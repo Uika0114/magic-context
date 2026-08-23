@@ -122,4 +122,44 @@ describe("registerPiFailClosedSurface", () => {
 		).resolves.toBeUndefined();
 		expect(opens).toBe(1);
 	});
+
+	it("keeps blocking when runtime startup fails after storage reopens", async () => {
+		const fake = createFakePi();
+		const fakeDb = { __test: true } as unknown as ContextDatabase;
+		let opens = 0;
+		let recoveries = 0;
+		registerPiFailClosedSurface(fake.pi as never, {
+			reason: { kind: "storage_failure", cause: "migration lock" },
+			tryReopen: async () => {
+				opens += 1;
+				return fakeDb;
+			},
+			onRecovered: async () => {
+				recoveries += 1;
+				if (recoveries === 1) throw new Error("runtime registration failed");
+			},
+		});
+
+		let firstError: unknown;
+		try {
+			await fake.emit("context", { messages: [] }, {});
+		} catch (error) {
+			firstError = error;
+		}
+		expect(isFailClosedBlockingError(firstError)).toBe(true);
+		expect(opens).toBe(1);
+		expect(recoveries).toBe(1);
+
+		// The controller retries every fifth blocked pass by default.
+		for (let pass = 2; pass < 5; pass += 1) {
+			await expect(
+				fake.emit("context", { messages: [] }, {}),
+			).rejects.toBeInstanceOf(Error);
+		}
+		await expect(
+			fake.emit("context", { messages: [] }, {}),
+		).resolves.toBeUndefined();
+		expect(opens).toBe(2);
+		expect(recoveries).toBe(2);
+	});
 });

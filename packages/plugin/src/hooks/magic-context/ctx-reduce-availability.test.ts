@@ -3,12 +3,14 @@
 import { describe, expect, it } from "bun:test";
 import {
     clearCtxReduceAvailability,
+    clearCtxReduceRegisteredForSession,
     clearTodowriteAvailability,
     permissionDisabled,
     resetCtxReduceRegisteredGloballyForTest,
     resolveCtxReduceAvailabilityFromMessages,
     resolveTodowriteAvailabilityFromMessages,
     resolveToolPermissionDenied,
+    setCtxReduceRegisteredForSession,
     setCtxReduceRegisteredGlobally,
 } from "./ctx-reduce-availability";
 
@@ -213,7 +215,7 @@ describe("OpenCode todowrite permission evaluator", () => {
     });
 });
 
-describe("ctx_reduce process-global registration override (compaction-off #266 S4)", () => {
+describe("ctx_reduce host registration overrides (compaction-off #266 S4)", () => {
     // The override is process-global and boot-resolved. Reset to the
     // default-true baseline after each test so a compaction-off test cannot
     // leak a false verdict into a later test in the same bun process.
@@ -258,6 +260,26 @@ describe("ctx_reduce process-global registration override (compaction-off #266 S
         clearCtxReduceAvailability("ses-plain-on");
         const verdict = resolveCtxReduceAvailabilityFromMessages("ses-plain-on", [userMsg()]);
         expect(verdict).toEqual({ callable: true, frozen: true });
+    });
+
+    it("keeps Pi registration state independent across concurrent sessions", () => {
+        setCtxReduceRegisteredGlobally(false);
+        setCtxReduceRegisteredForSession("ses-pi-off", false);
+        setCtxReduceRegisteredForSession("ses-pi-on", true);
+        try {
+            expect(
+                resolveCtxReduceAvailabilityFromMessages("ses-pi-off", [userMsg()]),
+            ).toEqual({ callable: false, frozen: true });
+            // A session-level true overrides the false process default used by
+            // another host registry and still honors this session's tools map.
+            expect(
+                resolveCtxReduceAvailabilityFromMessages("ses-pi-on", [userMsg()]),
+            ).toEqual({ callable: true, frozen: true });
+        } finally {
+            clearCtxReduceRegisteredForSession("ses-pi-off");
+            clearCtxReduceRegisteredForSession("ses-pi-on");
+            resetCtxReduceRegisteredGloballyForTest();
+        }
     });
 
     // Spec #266 S4 nudge-silence acceptance: both nudge channels (Channel-1

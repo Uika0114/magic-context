@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -19,28 +19,40 @@ function restoreEnv() {
 	}
 }
 
-function isolateXdgEnv() {
+function isolateXdgEnv(): string {
 	const root = mkdtempSync(join(tmpdir(), "magic-context-pi-latch-test-"));
 	process.env.XDG_CONFIG_HOME = join(root, "config");
 	process.env.XDG_DATA_HOME = join(root, "data");
+	return root;
 }
+
+type SessionStartHandler = (event: unknown, ctx: unknown) => unknown;
 
 /**
  * Counting ExtensionAPI seam. Every registration method pushes the name onto
- * a list, so a test can assert that a second init registered NOTHING (no
- * duplicate tools, events, commands, timers, or watchers). The `on` mock is
- * the key seam for the latch: a second init that no-ops must not register any
- * event handlers, because those handlers would wire timers / background scans.
+ * a list, and `on` captures handlers so a test can fire `session_start`
+ * explicitly. The deferred-boot contract makes this seam the center of the
+ * tests: the factory must register ONLY the boot hook, and the full runtime
+ * must appear exactly once per instance after the first `session_start`.
  */
-function createCountingPi() {
+function createCountingPi(options?: { throwOnceOnEvent?: string }) {
 	const events: string[] = [];
 	const tools: string[] = [];
 	const flags: string[] = [];
 	const commands: string[] = [];
 	const entryRenderers: string[] = [];
+	const handlers = new Map<string, SessionStartHandler[]>();
+	let eventThrowConsumed = false;
 	const pi = {
-		on: mock((event: string) => {
+		on: mock((event: string, handler: SessionStartHandler) => {
 			events.push(event);
+			if (options?.throwOnceOnEvent === event && !eventThrowConsumed) {
+				eventThrowConsumed = true;
+				throw new Error(`injected ${event} registration failure`);
+			}
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
 		}),
 		registerTool: mock((tool: { name?: string }) => {
 			tools.push(tool.name ?? "<unnamed>");
@@ -58,111 +70,225 @@ function createCountingPi() {
 		sendMessage: mock(() => undefined),
 		sendUserMessage: mock(() => undefined),
 	} as unknown as ExtensionAPI;
-	return { pi, events, tools, flags, commands, entryRenderers };
+	return {
+		pi,
+		events,
+		tools,
+		flags,
+		commands,
+		entryRenderers,
+		handlers,
+	};
+}
+
+/** Fire session_start with Pi's live handler-array iteration and error fanout. */
+async function fireSessionStart(
+	counting: ReturnType<typeof createCountingPi>,
+	options?: {
+		event?: Record<string, unknown>;
+		cwd?: string;
+		sessionId?: string;
+	},
+): Promise<unknown[]> {
+	const ctx = {
+		mode: "rpc",
+		cwd: options?.cwd ?? process.cwd(),
+		model: undefined,
+		hasUI: false,
+		ui: { setStatus: () => undefined, notify: () => undefined },
+		getContextUsage: () => undefined,
+		sessionManager: {
+			getSessionId: () => options?.sessionId ?? "latch-test-session",
+			getBranch: () => [],
+		},
+	};
+	const errors: unknown[] = [];
+	// ExtensionRunner.emit iterates the live array. Hooks registered during the
+	// deferred boot therefore observe this same first session_start event.
+	for (const handler of counting.handlers.get("session_start") ?? []) {
+		try {
+			await handler(
+				options?.event ?? { type: "session_start", reason: "startup" },
+				ctx,
+			);
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	return errors;
 }
 
 afterEach(() => {
+	__test.resetPiBootBackgroundTasks();
 	restoreEnv();
-	// The latch lives on globalThis (process-global by design), so clear it
-	// between tests or one test's init would suppress the next.
-	__test.clearPiMagicContextActive();
 });
 
-describe("Pi in-process re-init latch (#247)", () => {
-	it("second init in the same process is a no-op (no duplicate registrations)", async () => {
+describe("Pi deferred runtime boot for same-process bound sessions", () => {
+	it("keeps unbound in-process children side-effect-free (issue #247 regression)", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
-		__test.clearPiMagicContextActive();
 
-		const first = createCountingPi();
-		await magicContextPiExtension(first.pi);
+		// An in-process subagent child never binds extensions, so
+		// session_start never fires for it. The factory alone must therefore
+		// produce NO runtime side effects: one hook, nothing else.
+		const child = createCountingPi();
+		await magicContextPiExtension(child.pi);
 
-		// Sanity: the first init registered the full runtime.
-		expect(first.events.length).toBeGreaterThan(0);
-		expect(first.tools.length).toBeGreaterThan(0);
-		expect(first.commands.length).toBeGreaterThan(0);
-		expect(first.entryRenderers).toEqual(["ctx-status"]);
-
-		// The latch is now set in this process.
-		expect(__test.isPiMagicContextActiveInProcess()).toBe(true);
-
-		// Second init in the SAME process (the in-process child case).
-		// It must register nothing — same contract as a spawned subagent.
-		const second = createCountingPi();
-		await magicContextPiExtension(second.pi);
-
-		expect(second.events).toEqual([]);
-		expect(second.tools).toEqual([]);
-		expect(second.flags).toEqual([]);
-		expect(second.commands).toEqual([]);
-		expect(second.entryRenderers).toEqual([]);
-	}, 15_000);
-
-	it("clearing the latch (dispose) allows a full re-init", async () => {
-		isolateXdgEnv();
-		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
-		__test.clearPiMagicContextActive();
-
-		const first = createCountingPi();
-		await magicContextPiExtension(first.pi);
-		expect(first.tools.length).toBeGreaterThan(0);
-
-		// Simulate the session_shutdown dispose path clearing the latch.
-		__test.clearPiMagicContextActive();
-		expect(__test.isPiMagicContextActiveInProcess()).toBe(false);
-
-		// A subsequent init re-registers the full runtime.
-		const second = createCountingPi();
-		await magicContextPiExtension(second.pi);
-
-		expect(second.events.length).toBeGreaterThan(0);
-		expect(second.tools.length).toBeGreaterThan(0);
-		expect(second.commands.length).toBeGreaterThan(0);
-		expect(second.entryRenderers).toEqual(["ctx-status"]);
-	}, 15_000);
-
-	it("spawned-child env guard still no-ops even when the latch is clear", async () => {
-		isolateXdgEnv();
-		process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV] = "1";
-		__test.clearPiMagicContextActive();
-
-		const registrations = createCountingPi();
-		await magicContextPiExtension(registrations.pi);
-
-		expect(registrations.events).toEqual([]);
-		expect(registrations.tools).toEqual([]);
-		expect(registrations.flags).toEqual([]);
-		expect(registrations.commands).toEqual([]);
-		expect(registrations.entryRenderers).toEqual([]);
-		// The env guard returns BEFORE setting the latch, so a later in-process
-		// init in the same process would still initialize fully. This pins the
-		// spawned-child contract: the env guard is a separate, earlier gate.
-		expect(__test.isPiMagicContextActiveInProcess()).toBe(false);
+		expect(child.events).toEqual(["session_start"]);
+		expect(child.tools).toEqual([]);
+		expect(child.flags).toEqual([]);
+		expect(child.commands).toEqual([]);
+		expect(child.entryRenderers).toEqual([]);
+		expect(__test.getPiRuntimeBootState(child.pi)?.status).toBe("idle");
 	});
 
-	it("mutation direction: removing the latch makes the double-init test fail", async () => {
-		// This test documents the regression guard: if the latch check is
-		// removed from the entry, a second init would re-register everything.
-		// We simulate the "latch removed" state by clearing it between the two
-		// inits and asserting the second init then registers the full runtime
-		// — proving the latch is what suppresses it.
+	it("session_start boots the full runtime exactly once per instance", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
-		__test.clearPiMagicContextActive();
+
+		const session = createCountingPi();
+		await magicContextPiExtension(session.pi);
+		expect(session.tools).toEqual([]);
+
+		expect(await fireSessionStart(session)).toEqual([]);
+
+		expect(session.tools).toContain("ctx_search");
+		expect(session.commands).toContain("ctx-status");
+		expect(session.entryRenderers).toEqual(["ctx-status"]);
+		expect(session.events).toContain("before_agent_start");
+		expect(__test.getPiRuntimeBootState(session.pi)?.status).toBe("booted");
+		expect(__test.piBootBackgroundTaskCount()).toBe(2);
+
+		const toolCount = session.tools.length;
+		const commandCount = session.commands.length;
+		const eventCount = session.events.length;
+
+		// A second session_start on the SAME instance (host re-bind) must not re-boot.
+		expect(await fireSessionStart(session)).toEqual([]);
+
+		expect(session.tools.length).toBe(toolCount);
+		expect(session.commands.length).toBe(commandCount);
+		expect(session.events.length).toBe(eventCount);
+	}, 15_000);
+
+	it("shares one boot across concurrent session_start events", async () => {
+		isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+
+		const session = createCountingPi();
+		await magicContextPiExtension(session.pi);
+		const [firstErrors, secondErrors] = await Promise.all([
+			fireSessionStart(session),
+			fireSessionStart(session),
+		]);
+
+		expect(firstErrors).toEqual([]);
+		expect(secondErrors).toEqual([]);
+		expect(session.commands.filter((name) => name === "ctx-status")).toHaveLength(1);
+		expect(session.commands.filter((name) => name === "ctx-wrapup")).toHaveLength(1);
+		expect(session.events.filter((name) => name === "before_agent_start")).toHaveLength(1);
+		expect(__test.getPiRuntimeBootState(session.pi)?.status).toBe("booted");
+		expect(__test.piBootBackgroundTaskCount()).toBe(2);
+	}, 15_000);
+
+	it("boots distinct bound sessions independently in the same process", async () => {
+		isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
 
 		const first = createCountingPi();
 		await magicContextPiExtension(first.pi);
+		expect(await fireSessionStart(first)).toEqual([]);
 		expect(first.tools.length).toBeGreaterThan(0);
+		expect(first.commands).toContain("ctx-status");
+		expect(first.commands).toContain("ctx-wrapup");
 
-		// Simulate the latch being absent: clear it before the second init.
-		__test.clearPiMagicContextActive();
-
+		// A second real host session gets a fresh ExtensionAPI and independent boot;
+		// pi-web session switching is the observed production path.
 		const second = createCountingPi();
+		expect(__test.getPiRuntimeBootState(second.pi)).toBeUndefined();
 		await magicContextPiExtension(second.pi);
+		expect(second.events).toEqual(["session_start"]); // hook only, not yet booted
 
-		// Without the latch suppressing it, the second init re-registers.
-		expect(second.events.length).toBeGreaterThan(0);
-		expect(second.tools.length).toBeGreaterThan(0);
-		expect(second.commands.length).toBeGreaterThan(0);
+		expect(await fireSessionStart(second)).toEqual([]);
+
+		expect(second.tools).toContain("ctx_search");
+		expect(second.commands).toContain("ctx-status");
+		expect(second.commands).toContain("ctx-wrapup");
+		expect(second.entryRenderers).toEqual(["ctx-status"]);
+		expect(__test.getPiRuntimeBootState(second.pi)?.status).toBe("booted");
+		// Both full runtimes share one pair of process-level backfill tasks.
+		expect(__test.piBootBackgroundTaskCount()).toBe(2);
+	}, 15_000);
+
+	it("re-invoking the extension on the SAME ExtensionAPI instance is a safe no-op", async () => {
+		isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+
+		const first = createCountingPi();
+		await magicContextPiExtension(first.pi);
+		await magicContextPiExtension(first.pi);
+
+		// The guard allowed exactly one deferred-boot hook through.
+		expect(first.events).toEqual(["session_start"]);
+
+		// ...and booting runs once, not once per factory call.
+		expect(await fireSessionStart(first)).toEqual([]);
+		expect(first.tools).toContain("ctx_search");
+	}, 15_000);
+
+	it("boots from session_start ctx.cwd rather than the host process cwd", async () => {
+		const root = isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const sessionProject = join(root, "session-project");
+		const configDir = join(sessionProject, ".cortexkit");
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(
+			join(configDir, "magic-context.jsonc"),
+			JSON.stringify({ enabled: false }),
+		);
+
+		const session = createCountingPi();
+		await magicContextPiExtension(session.pi);
+		expect(await fireSessionStart(session, { cwd: sessionProject })).toEqual(
+			[],
+		);
+
+		expect(session.tools).toEqual([]);
+		expect(session.commands).toEqual([]);
+		expect(__test.getPiRuntimeBootState(session.pi)).toMatchObject({
+			status: "booted",
+			bootProjectDir: sessionProject,
+			db: null,
+		});
+		expect(__test.piBootBackgroundTaskCount()).toBe(0);
+	}, 15_000);
+
+	it("a partial boot failure is terminal on the same ExtensionAPI instance", async () => {
+		isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const session = createCountingPi({
+			throwOnceOnEvent: "before_agent_start",
+		});
+		await magicContextPiExtension(session.pi);
+
+		const firstErrors = await fireSessionStart(session);
+		expect(firstErrors).toHaveLength(1);
+		expect(String(firstErrors[0])).toContain(
+			"injected before_agent_start registration failure",
+		);
+		expect(__test.getPiRuntimeBootState(session.pi)?.status).toBe("failed");
+		const countsAfterFailure = {
+			tools: session.tools.length,
+			commands: session.commands.length,
+			events: session.events.length,
+		};
+
+		const secondErrors = await fireSessionStart(session);
+		expect(secondErrors).toHaveLength(1);
+		expect({
+			tools: session.tools.length,
+			commands: session.commands.length,
+			events: session.events.length,
+		}).toEqual(countsAfterFailure);
 	}, 15_000);
 });

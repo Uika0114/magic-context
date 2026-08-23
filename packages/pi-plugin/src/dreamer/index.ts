@@ -87,13 +87,23 @@ interface ProjectRegistration {
 	 *  `task` forces one task ignoring its gate; omitted runs all enabled. The
 	 *  registered dreamer timer also runs due tasks on its own schedule. */
 	runManual: (task?: DreamTaskName) => Promise<ManualRunResult>;
-	/** The directory this registration was built for. `resolveProjectIdentity`
-	 *  is intentionally identical across worktrees/clones of one repo, so a
-	 *  `/cd` into a different checkout of the SAME repo keeps the same identity
-	 *  but a different directory. We track it so re-registration can detect the
-	 *  switch and rebuild against the new checkout + its config instead of
-	 *  silently reusing the first one. */
+	/** Directory and config captured by this concrete timer/client registration. */
 	projectDir: string;
+}
+
+/** Stable owner token for one Pi runtime instance. */
+export type PiDreamerRegistrationOwner = object;
+
+const LEGACY_DREAMER_OWNER = Symbol.for(
+	"magic-context.pi.dreamer.legacy-owner",
+);
+type PiDreamerOwnerKey = PiDreamerRegistrationOwner | typeof LEGACY_DREAMER_OWNER;
+
+
+interface OwnedProjectRegistration {
+	registration: ProjectRegistration;
+	selectedOwner: PiDreamerOwnerKey;
+	owners: Map<PiDreamerOwnerKey, PiDreamerOptions>;
 }
 
 type PiSubagentRunnerFactory = () => PiSubagentRunner;
@@ -105,42 +115,50 @@ interface PiDreamerSession {
 	messages: unknown[];
 }
 
-const registeredProjects = new Map<string, ProjectRegistration>();
-const sessionsById = new Map<string, PiDreamerSession>();
-const inFlightDreams = new Set<Promise<unknown>>();
-let sessionCounter = 0;
+interface PiDreamerProcessState {
+	registeredProjects: Map<string, OwnedProjectRegistration>;
+	sessionsById: Map<string, PiDreamerSession>;
+	inFlightDreams: Set<Promise<unknown>>;
+	sessionCounter: number;
+}
+
+const PI_DREAMER_PROCESS_STATE_KEY = Symbol.for(
+	"magic-context.pi.dreamer-process-state.v1",
+);
+const PI_DREAMER_PROCESS_STATE = (() => {
+	const root = globalThis as Record<symbol, unknown>;
+	const existing = root[PI_DREAMER_PROCESS_STATE_KEY] as
+		| PiDreamerProcessState
+		| undefined;
+	if (
+		existing?.registeredProjects instanceof Map &&
+		existing.sessionsById instanceof Map &&
+		existing.inFlightDreams instanceof Set
+	) {
+		return existing;
+	}
+	const created: PiDreamerProcessState = {
+		registeredProjects: new Map(),
+		sessionsById: new Map(),
+		inFlightDreams: new Set(),
+		sessionCounter: 0,
+	};
+	root[PI_DREAMER_PROCESS_STATE_KEY] = created;
+	return created;
+})();
+
+const registeredProjects = PI_DREAMER_PROCESS_STATE.registeredProjects;
+const sessionsById = PI_DREAMER_PROCESS_STATE.sessionsById;
+const inFlightDreams = PI_DREAMER_PROCESS_STATE.inFlightDreams;
 let piSubagentRunnerFactory: PiSubagentRunnerFactory = () =>
 	new PiSubagentRunner();
 let startDreamScheduleTimerFn: typeof defaultStartDreamScheduleTimer =
 	defaultStartDreamScheduleTimer;
 
-/** Initialize the Pi-side dreamer integration: register this project with
- *  the singleton timer, ensure PiSubagentRunner is the active runner. */
-export function registerPiDreamerProject(opts: PiDreamerOptions): void {
-	if (opts.config.disable === true) {
-		return;
-	}
-
-	const existing = registeredProjects.get(opts.projectIdentity);
-	if (existing) {
-		// Same identity, same directory → genuinely already registered, no-op.
-		if (existing.projectDir === opts.projectDir) {
-			return;
-		}
-		// Same identity, DIFFERENT directory: a worktree/clone switch in the same
-		// process. The existing registration's timer + client closure are pinned
-		// to the OLD checkout and its boot-time dreamerConfig. Tear it down and
-		// rebuild against the new directory + freshly-resolved config below, so
-		// the dreamer runs in the right checkout (and honors a `dreamer.disable`
-		// that may differ between checkouts — handled by the disable early-return
-		// above, which fires before this).
-		existing.cleanup();
-		registeredProjects.delete(opts.projectIdentity);
-	}
-
+function createProjectRegistration(opts: PiDreamerOptions): ProjectRegistration {
 	// Build the dreamer client ONCE so both the timer and the immediate
 	// /ctx-dream path share the same `inFlightDreams` accounting + the
-	// same module-private `sessionsById` table.
+	// same process-shared `sessionsById` table.
 	const client = createPiDreamerClient(opts);
 
 	let cleanup: (() => void) | undefined;
@@ -177,10 +195,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 	});
 
 	// Manual /ctx-dream (Dreamer v2): run dream tasks NOW via the per-task
-	// scheduler, using the same DreamTimerClient facade the timer uses (cast at
-	// the boundary — it implements the session.{create,prompt,messages,delete}
-	// surface the executor consumes; TS can't see structural compatibility
-	// through the wrapper). Project-scoped: only this project's tasks run.
+	// scheduler, using the same DreamTimerClient facade the timer uses.
 	const runManual = async (task?: DreamTaskName): Promise<ManualRunResult> =>
 		runManualDream({
 			db: opts.db,
@@ -208,13 +223,65 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 			task,
 		});
 
-	registeredProjects.set(opts.projectIdentity, {
+	return {
 		cleanup: () => {
 			cancelled = true;
 			cleanup?.();
 		},
 		runManual,
 		projectDir: opts.projectDir,
+	};
+}
+
+function mostRecentOwner(
+	owners: Map<PiDreamerOwnerKey, PiDreamerOptions>,
+): [PiDreamerOwnerKey, PiDreamerOptions] | undefined {
+	let selected: [PiDreamerOwnerKey, PiDreamerOptions] | undefined;
+	for (const entry of owners) selected = entry;
+	return selected;
+}
+
+/**
+ * Register one runtime owner's interest in a project dreamer. Registrations are
+ * shared by project identity, but teardown is owner-specific so one active Pi
+ * session cannot remove another session's timer/client.
+ */
+export function registerPiDreamerProject(
+	opts: PiDreamerOptions,
+	owner?: PiDreamerRegistrationOwner,
+): void {
+	if (opts.config.disable === true) {
+		if (owner) {
+			unregisterPiDreamerProject({
+				projectIdentity: opts.projectIdentity,
+				owner,
+			});
+		}
+		return;
+	}
+
+	const ownerKey = owner ?? LEGACY_DREAMER_OWNER;
+	const existing = registeredProjects.get(opts.projectIdentity);
+	if (existing) {
+		existing.owners.delete(ownerKey);
+		existing.owners.set(ownerKey, opts);
+		// The latest caller selects the desired checkout. Reuse the concrete
+		// timer/client when that checkout is already active.
+		existing.selectedOwner = ownerKey;
+		if (existing.registration.projectDir === opts.projectDir) return;
+
+		// Same identity, different worktree/clone: preserve every owner's desired
+		// registration and make the most recently active checkout authoritative.
+		existing.registration.cleanup();
+		existing.registration = createProjectRegistration(opts);
+		existing.selectedOwner = ownerKey;
+		return;
+	}
+
+	registeredProjects.set(opts.projectIdentity, {
+		registration: createProjectRegistration(opts),
+		selectedOwner: ownerKey,
+		owners: new Map([[ownerKey, opts]]),
 	});
 }
 
@@ -235,26 +302,46 @@ export async function runPiDreamForProject(
 	projectIdentity: string,
 	task?: DreamTaskName,
 ): Promise<ManualRunResult> {
-	const registration = registeredProjects.get(projectIdentity);
-	if (!registration) {
+	const owned = registeredProjects.get(projectIdentity);
+	if (!owned) {
 		throw new Error(
 			`Pi dreamer not registered for project ${projectIdentity}; call registerPiDreamerProject() first`,
 		);
 	}
-	return registration.runManual(task);
+	return owned.registration.runManual(task);
 }
 
-/** Cleanup hook — call from session_shutdown to deregister this project. */
+/** Cleanup one runtime owner's project lease, or all owners for legacy callers. */
 export function unregisterPiDreamerProject(opts: {
 	projectIdentity: string;
+	owner?: PiDreamerRegistrationOwner;
 }): void {
-	const registration = registeredProjects.get(opts.projectIdentity);
-	if (!registration) {
+	const owned = registeredProjects.get(opts.projectIdentity);
+	if (!owned) return;
+
+	if (!opts.owner) {
+		owned.registration.cleanup();
+		registeredProjects.delete(opts.projectIdentity);
 		return;
 	}
 
-	registration.cleanup();
-	registeredProjects.delete(opts.projectIdentity);
+	const removedOwner = opts.owner;
+	if (!owned.owners.delete(removedOwner)) return;
+	if (owned.owners.size === 0) {
+		owned.registration.cleanup();
+		registeredProjects.delete(opts.projectIdentity);
+		return;
+	}
+	if (owned.selectedOwner !== removedOwner) return;
+
+	// The selected owner left while another owner remains. Select the most
+	// recent survivor, rebuilding only when its desired checkout differs.
+	const replacement = mostRecentOwner(owned.owners);
+	if (!replacement) return;
+	owned.selectedOwner = replacement[0];
+	if (owned.registration.projectDir === replacement[1].projectDir) return;
+	owned.registration.cleanup();
+	owned.registration = createProjectRegistration(replacement[1]);
 }
 
 /** Wait for any currently-running dreamer task to finish gracefully. Used
@@ -273,7 +360,7 @@ function createPiDreamerClient(opts: PiDreamerOptions): DreamTimerClient {
 
 	const session = {
 		create: async (args: SessionCreateArgs) => {
-			const sessionId = `magic-context-pi-dream-${++sessionCounter}`;
+			const sessionId = `magic-context-pi-dream-${++PI_DREAMER_PROCESS_STATE.sessionCounter}`;
 			sessionsById.set(sessionId, {
 				id: sessionId,
 				directory: readDirectory(args) ?? opts.projectDir,
@@ -485,6 +572,10 @@ function makeMessage(
 
 export const __test = {
 	registeredProjectCount: () => registeredProjects.size,
+	registeredOwnerCount: (projectIdentity: string) =>
+		registeredProjects.get(projectIdentity)?.owners.size ?? 0,
+	activeProjectDir: (projectIdentity: string) =>
+		registeredProjects.get(projectIdentity)?.registration.projectDir,
 	setPiSubagentRunnerFactory: (factory: PiSubagentRunnerFactory) => {
 		piSubagentRunnerFactory = factory;
 	},
@@ -494,13 +585,13 @@ export const __test = {
 		startDreamScheduleTimerFn = factory;
 	},
 	reset: () => {
-		for (const registration of registeredProjects.values()) {
-			registration.cleanup();
+		for (const owned of registeredProjects.values()) {
+			owned.registration.cleanup();
 		}
 		registeredProjects.clear();
 		sessionsById.clear();
 		inFlightDreams.clear();
-		sessionCounter = 0;
+		PI_DREAMER_PROCESS_STATE.sessionCounter = 0;
 		piSubagentRunnerFactory = () => new PiSubagentRunner();
 		startDreamScheduleTimerFn = defaultStartDreamScheduleTimer;
 	},
