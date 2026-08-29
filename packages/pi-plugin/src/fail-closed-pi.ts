@@ -42,11 +42,11 @@ export function registerPiFailClosedSurface(
 			try {
 				const db = await args.tryReopen();
 				if (!db) return false;
-				await args.onRecovered(db);
 				recovered = true;
 				controller.clear();
+				await args.onRecovered(db);
 				log(
-					`${PREFIX} storage re-probe succeeded; Magic Context recovery completed`,
+					`${PREFIX} storage re-probe succeeded; full Magic Context runtime starting`,
 				);
 				return true;
 			} catch (error) {

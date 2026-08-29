@@ -65,10 +65,7 @@ import {
 	recordOverflowDetected,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { runDeferredV22Backfill } from "@magic-context/core/features/magic-context/v22-deferred-backfill";
-import {
-	clearCtxReduceRegisteredForSession,
-	setCtxReduceRegisteredForSession,
-} from "@magic-context/core/hooks/magic-context/ctx-reduce-availability";
+import { setCtxReduceRegisteredGlobally } from "@magic-context/core/hooks/magic-context/ctx-reduce-availability";
 import {
 	deriveHistorianChunkTokens,
 	resolveHistorianContextLimit,
@@ -187,194 +184,53 @@ import {
 const PREFIX = "[magic-context][pi]";
 
 // ---------------------------------------------------------------------------
-// Same-process bound-session registration + deferred runtime boot
+// Process-global init latch (issue #247)
 //
-// Two lifecycle facts shape this design (verified against pi-coding-agent
-// 0.84.1 and the pi-subagents in-process transport):
+// `@gotgenes/pi-subagents` runs child agent sessions IN-PROCESS inside the
+// parent Pi process. Each child inherits the parent's user packages, so Pi
+// re-imports and re-runs this extension factory for every child session. The
+// existing recursion guard (`MAGIC_CONTEXT_PI_SUBAGENT=1`) only covers
+// SPAWNED subprocess children because in-process children share the parent's
+// env without that variable. Without a process-wide signal, every in-process
+// child re-ran the full Magic Context init — opening the DB, wiring timers /
+// watchers / event handlers, and scheduling background session scans. Four
+// parallel children fanned out concurrent `SessionManager.listAll` scans over
+// ~392 JSONL sessions and crashed the parent with heap OOM.
 //
-// 1. Every AgentSession owns its own ExtensionRunner, and every runner
-//    invokes this factory with a FRESH ExtensionAPI instance — including
-//    in-process subagent children (`@gotgenes/pi-subagents`), which share
-//    the parent's process and env but still re-trigger this factory.
-// 2. `session_start` is only emitted from `bindExtensions()` and `reload()`.
-//    Real user sessions (TUI "tui", pi-web/RPC "rpc", print/json CLI) all
-//    bind; in-process subagent children never bind, so they never fire
-//    `session_start`.
+// The latch below is a `Symbol.for` key on `globalThis` so it survives the
+// duplicate module instances Pi's jiti loader creates per session
+// (`moduleCache: false` resets module-level state on every re-import, but a
+// Symbol.for key is process-global). The first init in this process sets it;
+// every later init in the same process (in-process child, or a second factory
+// call from any source) sees it set and no-ops with the SAME contract as a
+// spawned subagent child — no watchers, no timers, no background scans. The
+// parent's already-registered extension instance keeps serving its session.
 //
-// The per-ExtensionAPI state map below dedupes same-instance factory re-entry,
-// while distinct bound sessions in a long-lived host process each register their
-// own tools, commands, and hooks. Pi-web is the observed production trigger.
-// All stateful side effects (DB open, timers, background scans, and the
-// historian/dreamer runtime) are deferred to that instance's first
-// `session_start`. In-process children never reach it, preserving the existing
-// issue-#247 isolation contract without retaining a process-global runtime latch.
+// Dispose / re-arm: Pi fires `session_shutdown` (reason "reload") before a
+// `/reload` re-imports extensions, and (reason "shutdown") when the user
+// leaves the session. Each AgentSession owns its own ExtensionRunner, so a
+// child session's `session_shutdown` only fires handlers the CHILD registered
+// (none, because the child no-op'd) — it cannot clear the parent's latch.
+// We clear the latch in the parent's `session_shutdown` handler so a `/reload`
+// legitimately re-initializes, while ephemeral in-process children never touch
+// it.
 // ---------------------------------------------------------------------------
+const PI_ACTIVE_LATCH = Symbol.for("magic-context.pi.active");
 
-// Per-instance runtime boot state. A failed boot is terminal for this API: Pi's
-// registration methods mutate handler arrays and tool/command maps in place, so
-// retrying on the same instance could duplicate a partially-registered runtime.
-type PiRuntimeBootStatus = "idle" | "booting" | "booted" | "failed";
-
-interface PiRuntimeBootState {
-	status: PiRuntimeBootStatus;
-	db: ContextDatabase | null;
-	compactionOff: boolean | null;
-	bootProjectDir: string | null;
-	sessionId: string | null;
-	bootPromise: Promise<void> | null;
-	error: Error | null;
+function isPiMagicContextActiveInProcess(): boolean {
+	return (globalThis as Record<symbol, unknown>)[PI_ACTIVE_LATCH] === true;
 }
 
-const PI_RUNTIME_STATES = new WeakMap<ExtensionAPI, PiRuntimeBootState>();
-
-interface PiBootBackgroundTaskEntry {
-	timer: ReturnType<typeof setTimeout> | null;
+function markPiMagicContextActive(): void {
+	(globalThis as Record<symbol, unknown>)[PI_ACTIVE_LATCH] = true;
 }
 
-// Process-global by design: Pi may evaluate the extension from multiple cwd-
-// scoped module instances, but DB backfills and SessionManager.listAll scans are
-// process resources. Symbol.for keeps one path-keyed registry across those copies.
-const PI_BOOT_BACKGROUND_TASKS_KEY = Symbol.for(
-	"magic-context.pi.boot-background-tasks.v1",
-);
-const PI_BOOT_BACKGROUND_TASKS = (() => {
-	const root = globalThis as Record<symbol, unknown>;
-	const existing = root[PI_BOOT_BACKGROUND_TASKS_KEY];
-	if (existing instanceof Map) {
-		return existing as Map<string, PiBootBackgroundTaskEntry>;
-	}
-	const created = new Map<string, PiBootBackgroundTaskEntry>();
-	root[PI_BOOT_BACKGROUND_TASKS_KEY] = created;
-	return created;
-})();
-
-function piBootBackgroundTaskKey(dbPath: string, task: string): string {
-	return `${resolve(dbPath)}\u0000${task}`;
-}
-
-function schedulePiBootBackgroundTaskOnce(
-	dbPath: string,
-	taskName: string,
-	task: () => Promise<void>,
-): void {
-	const key = piBootBackgroundTaskKey(dbPath, taskName);
-	if (PI_BOOT_BACKGROUND_TASKS.has(key)) return;
-
-	const entry: PiBootBackgroundTaskEntry = { timer: null };
-	PI_BOOT_BACKGROUND_TASKS.set(key, entry);
-	entry.timer = scheduleAfterBootQuiet(() => {
-		entry.timer = null;
-		void task().catch((error) => {
-			if (PI_BOOT_BACKGROUND_TASKS.get(key) === entry) {
-				PI_BOOT_BACKGROUND_TASKS.delete(key);
-			}
-			warn(
-				`[${taskName}] background runner failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		});
-	});
-}
-
-function schedulePiBootBackgroundTasks(
-	db: ContextDatabase,
-	dbPath: string,
-): void {
-	schedulePiBootBackgroundTaskOnce(dbPath, "v22-backfill", async () => {
-		await runDeferredV22Backfill(db);
-	});
-	schedulePiBootBackgroundTaskOnce(dbPath, "session-projects", async () => {
-		const api = await loadDefaultPiSessionApi();
-		const sessions = (await api.listSessions()) as Array<{
-			id?: unknown;
-			cwd?: unknown;
-		}>;
-		await runSessionProjectBackfill(
-			db,
-			sessions.map((session) => ({
-				sessionId: typeof session?.id === "string" ? session.id : "",
-				directory: typeof session?.cwd === "string" ? session.cwd : "",
-			})),
-		);
-	});
-}
-
-function resetPiBootBackgroundTasksForTests(): void {
-	for (const entry of PI_BOOT_BACKGROUND_TASKS.values()) {
-		if (entry.timer) clearTimeout(entry.timer);
-	}
-	PI_BOOT_BACKGROUND_TASKS.clear();
-}
-
-function getPiRuntimeBootState(
-	pi: ExtensionAPI,
-): PiRuntimeBootState | undefined {
-	return PI_RUNTIME_STATES.get(pi);
-}
-
-function errorFromUnknown(error: unknown): Error {
-	return error instanceof Error ? error : new Error(String(error));
-}
-
-function markPiRuntimeBootFailed(
-	state: PiRuntimeBootState,
-	error: unknown,
-): Error {
-	const normalized = errorFromUnknown(error);
-	if (state.status !== "failed") {
-		state.status = "failed";
-		state.error = normalized;
-		warn(`runtime boot failed: ${normalized.message}`);
-	}
-	return state.error ?? normalized;
-}
-
-async function ensurePiRuntimeBooted(
-	pi: ExtensionAPI,
-	state: PiRuntimeBootState,
-	bootProjectDir: string,
-): Promise<void> {
-	if (state.status === "idle") {
-		state.status = "booting";
-		state.bootProjectDir = bootProjectDir;
-		state.bootPromise = bootPiMagicContext(pi, state, bootProjectDir).then(
-			() => {
-				if (state.status === "booting") state.status = "booted";
-			},
-			(error) => {
-				throw markPiRuntimeBootFailed(state, error);
-			},
-		);
-	}
-	if (state.status === "failed") {
-		throw state.error ?? new Error("Magic Context runtime boot failed");
-	}
-	await state.bootPromise;
-}
-
-function resolvePiSessionId(ctx: {
-	sessionManager?: { getSessionId?: () => string | undefined };
-}): string | undefined {
+function clearPiMagicContextActive(): void {
 	try {
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		return typeof sessionId === "string" && sessionId.length > 0
-			? sessionId
-			: undefined;
+		delete (globalThis as Record<symbol, unknown>)[PI_ACTIVE_LATCH];
 	} catch {
-		return undefined;
-	}
-}
-
-function syncPiSessionCtxReduceRegistration(
-	state: PiRuntimeBootState,
-	sessionId: string | undefined,
-): void {
-	if (!sessionId) return;
-	if (state.sessionId && state.sessionId !== sessionId) {
-		clearCtxReduceRegisteredForSession(state.sessionId);
-	}
-	state.sessionId = sessionId;
-	if (state.compactionOff !== null) {
-		setCtxReduceRegisteredForSession(sessionId, !state.compactionOff);
+		// Some runtimes disallow delete on globalThis; fall back to overwrite.
+		(globalThis as Record<symbol, unknown>)[PI_ACTIVE_LATCH] = undefined;
 	}
 }
 
@@ -609,9 +465,9 @@ export const __test = {
 	resetLoggedPiConfigDirs(): void {
 		loggedPiConfigDirs.clear();
 	},
-	resetPiBootBackgroundTasks: resetPiBootBackgroundTasksForTests,
-	piBootBackgroundTaskCount: () => PI_BOOT_BACKGROUND_TASKS.size,
-	getPiRuntimeBootState,
+	isPiMagicContextActiveInProcess,
+	markPiMagicContextActive,
+	clearPiMagicContextActive,
 };
 
 function formatTokens(value: number): string {
@@ -861,13 +717,10 @@ export function resolveDreamerFromConfig(
 /**
  * Pi extension default export. Called once per Pi session.
  *
- * Registers only the deferred-boot hook at factory time. The full Magic
- * Context Pi runtime (tools, transform pipeline, historian trigger, nudges,
- * auto-search hint, /ctx-aug command, system-prompt injection, dreamer
- * scheduling) boots on the first `session_start` of each bound session —
- * see the guard block above for why factory-time side effects are unsafe in
- * long-lived multi-session hosts. All driven by the user's
- * `magic-context.jsonc` (Pi convention paths).
+ * Registers the full Magic Context Pi runtime: tools, transform pipeline
+ * (tagging + drops), historian trigger, nudges, auto-search hint,
+ * /ctx-aug command, system-prompt injection, and dreamer scheduling.
+ * All driven by the user's `magic-context.jsonc` (Pi convention paths).
  */
 export default async function (pi: ExtensionAPI): Promise<void> {
 	if (process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV] === "1") {
@@ -876,74 +729,27 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		);
 		return;
 	}
-
-	// A state entry means this ExtensionAPI already owns the deferred hook. Distinct
-	// bound sessions receive distinct ExtensionAPI instances and initialize independently.
-	if (PI_RUNTIME_STATES.has(pi)) {
+	// In-process child guard (issue #247): `@gotgenes/pi-subagents` runs child
+	// agent sessions in the SAME process as the parent. They share the parent's
+	// env (so the spawned-child env guard above never fires) and re-trigger this
+	// factory for every child session. The process-global latch marks that the
+	// full Magic Context runtime is already active in this process; a second
+	// init no-ops with the same contract as a spawned subagent (no watchers, no
+	// timers, no background scans). The parent's registered instance keeps
+	// serving. See the latch block above for the dispose / `/reload` re-arm path.
+	if (isPiMagicContextActiveInProcess()) {
 		log(
-			`${PREFIX} ExtensionAPI instance already registered; skipping duplicate registration`,
+			`${PREFIX} in-process re-init detected (Magic Context already active in this process); skipping full extension registration`,
 		);
 		return;
 	}
-
-	const state: PiRuntimeBootState = {
-		status: "idle",
-		db: null,
-		compactionOff: null,
-		bootProjectDir: null,
-		sessionId: null,
-		bootPromise: null,
-		error: null,
-	};
-
-	// Defer all stateful startup to the first session_start on this instance.
-	// As an issue-#247 non-regression constraint, in-process subagent children
-	// never bind extensions and therefore never fire session_start. Concurrent
-	// re-bind calls share one boot promise; a partial failure is terminal until Pi
-	// creates a fresh runner.
-	pi.on("session_start", async (event, ctx) => {
-		const sessionId = resolvePiSessionId(ctx);
-		try {
-			await ensurePiRuntimeBooted(pi, state, ctx.cwd);
-		} catch (error) {
-			try {
-				if (ctx.hasUI) {
-					ctx.ui.notify(
-						`Magic Context failed to start: ${errorFromUnknown(error).message}. Run /reload after fixing the cause.`,
-						"error",
-					);
-				}
-			} catch {
-				// Pi's extension error channel still receives the original error below.
-			}
-			throw error;
-		}
-		syncPiSessionCtxReduceRegistration(state, sessionId);
-		if (state.db) {
-			await handlePiCloneSessionStart(event, ctx, {
-				db: state.db,
-				signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
-			});
-		}
-	});
-	PI_RUNTIME_STATES.set(pi, state);
-}
-
-/**
- * Stateful Magic Context startup, deferred from the factory to the first
- * session_start. Opens the shared database and registers the full runtime,
- * or installs the fail-closed blocking surface when storage is unavailable.
- */
-async function bootPiMagicContext(
-	pi: ExtensionAPI,
-	state: PiRuntimeBootState,
-	bootProjectDir: string,
-): Promise<void> {
+	markPiMagicContextActive();
 	beginBootQuietPeriod();
 
 	// Resolve the user-tier storage policy before opening the shared database.
 	// Project config cannot alter it, so every project in this process shares the
 	// operator's chosen owner-private or externally managed permission policy.
+	const bootProjectDir = process.cwd();
 	ensureConfigLocationsMigrated(bootProjectDir);
 	const bootConfig = loadPiConfig({ cwd: bootProjectDir });
 	setStoragePrivatePermissionEnforcement(
@@ -971,8 +777,9 @@ async function bootPiMagicContext(
 	// cannot operate — when fail_closed_blocking is on (default), register a loud
 	// blocking surface instead of silently skipping hooks (native compaction).
 	if (!db) {
-		ensureConfigLocationsMigrated(bootProjectDir);
-		const early = loadPiConfig({ cwd: bootProjectDir });
+		const projectDirForConfig = process.cwd();
+		ensureConfigLocationsMigrated(projectDirForConfig);
+		const early = loadPiConfig({ cwd: projectDirForConfig });
 		if (!early.config.enabled) {
 			info(
 				"plugin DISABLED via config (enabled: false) — skipping registration",
@@ -1019,7 +826,7 @@ async function bootPiMagicContext(
 		warn(
 			`Magic Context (pi) storage unavailable at ${dbPath}: ${formatFailClosedBlockingMessage(reason)}`,
 		);
-		let recoveryAttempted = false;
+		let fullRuntimeStarted = false;
 		registerPiFailClosedSurface(pi, {
 			reason,
 			tryReopen: async () => {
@@ -1030,43 +837,15 @@ async function bootPiMagicContext(
 				}
 			},
 			onRecovered: async (recoveredDb) => {
-				if (recoveryAttempted) {
-					if (state.error) throw state.error;
-					return;
-				}
-				recoveryAttempted = true;
-				try {
-					const result = await startPiMagicContextRuntime(
-						pi,
-						recoveredDb,
-						dbPath,
-						bootProjectDir,
-					);
-					if (result) {
-						state.db = recoveredDb;
-						state.compactionOff = result.compactionOff;
-						syncPiSessionCtxReduceRegistration(
-							state,
-							state.sessionId ?? undefined,
-						);
-					}
-				} catch (error) {
-					throw markPiRuntimeBootFailed(state, error);
-				}
+				if (fullRuntimeStarted) return;
+				fullRuntimeStarted = true;
+				await startPiMagicContextRuntime(pi, recoveredDb, dbPath);
 			},
 		});
 		return;
 	}
-	const result = await startPiMagicContextRuntime(
-		pi,
-		db,
-		dbPath,
-		bootProjectDir,
-	);
-	if (result) {
-		state.db = db;
-		state.compactionOff = result.compactionOff;
-	}
+
+	await startPiMagicContextRuntime(pi, db, dbPath);
 }
 
 /**
@@ -1074,22 +853,48 @@ async function bootPiMagicContext(
  * Extracted so a healed re-probe from the fail-closed surface can start the
  * runtime without requiring a process restart.
  */
-interface PiRuntimeStartResult {
-	compactionOff: boolean;
-}
-
 async function startPiMagicContextRuntime(
 	pi: ExtensionAPI,
 	database: ContextDatabase,
 	dbPath: string,
-	projectDir: string,
-): Promise<PiRuntimeStartResult | null> {
+): Promise<void> {
 	const db = database;
 
-	// The first session_start context owns the boot cwd. Runtime hook/command
-	// resolution still follows later ctx.cwd changes through the per-project cache.
+	// v22 deferred legacy-memory identity backfill. openDatabase() has already
+	// run migrations; the runner is fire-and-forget and logs failures without
+	// blocking Pi startup.
+	scheduleAfterBootQuiet(() => {
+		runDeferredV22Backfill(db).catch((err) => {
+			warn(`[v22-backfill] background runner failed: ${err}`);
+		});
+	});
+
+	scheduleAfterBootQuiet(() => {
+		void (async () => {
+			try {
+				const api = await loadDefaultPiSessionApi();
+				const sessions = (await api.listSessions()) as Array<{
+					id?: unknown;
+					cwd?: unknown;
+				}>;
+				await runSessionProjectBackfill(
+					database,
+					sessions.map((session) => ({
+						sessionId: typeof session?.id === "string" ? session.id : "",
+						directory: typeof session?.cwd === "string" ? session.cwd : "",
+					})),
+				);
+			} catch (err) {
+				warn(`[session-projects] background runner failed: ${err}`);
+			}
+		})();
+	}, 0);
+
+	// Capture boot project for initial config load and logging only. Runtime
+	// identity/path resolution uses ctx.cwd per hook/command so session cwd
+	// switches follow the active project without reloading config.
+	const projectDir = process.cwd();
 	const seenDreamerProjectIdentities = new Set<string>();
-	const dreamerOwner = {};
 	// Step 5b: load the user's full magic-context.jsonc config. The loader
 	// reads the shared CortexKit project/user paths, validates them through the
 	// shared Zod schema, falls back to Pi-owned legacy files only while migration
@@ -1119,10 +924,10 @@ async function startPiMagicContextRuntime(
 		`loaded v${PLUGIN_VERSION} | harness=pi | db=${dbPath} | ` +
 			`project=${projectIdentity} | dir=${projectDir}`,
 	);
-	// Tools are registered per ExtensionAPI instance. Compaction ownership is
-	// boot-resolved for this session runtime and published through a session-keyed
-	// availability override after boot.
+	// Pi tools are registered once per process, so this mode is intentionally
+	// boot-resolved rather than following later /cd project config changes.
 	const compactionOff = !isCompactionEnabled(config);
+	setCtxReduceRegisteredGlobally(!compactionOff);
 	if (!compactionOff) {
 		try {
 			const pendingPiMarkerSessions = getSessionsWithPendingPiMarker(db);
@@ -1171,7 +976,7 @@ async function startPiMagicContextRuntime(
 	// nothing — same fail-closed posture the OpenCode plugin uses.
 	if (!config.enabled) {
 		info("plugin DISABLED via config (enabled: false) — skipping registration");
-		return null;
+		return;
 	}
 
 	await ensureProjectRegisteredFromPiDirectory(projectDir, db);
@@ -1382,9 +1187,12 @@ async function startPiMagicContextRuntime(
 				: "registered tools: ctx_search, ctx_memory, ctx_note, ctx_expand, ctx_reduce (todowrite disabled)",
 	);
 
-	// session_start / clone-inheritance handling lives in the factory-level
-	// deferred-boot hook (see the guard block at the top of this file), so the
-	// fork that triggered this session's first session_start is still seen.
+	pi.on("session_start", async (event, ctx) => {
+		await handlePiCloneSessionStart(event, ctx, {
+			db,
+			signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
+		});
+	});
 
 	const readLastTodoState = (sessionId: string) =>
 		getOrCreateSessionMeta(db, sessionId).lastTodoState;
@@ -1650,6 +1458,37 @@ async function startPiMagicContextRuntime(
 	});
 	info("registered /ctx-embed");
 
+	// Register Pi project with the singleton dreamer timer. When dreamer is
+	// disabled in config (default) this is a no-op. When enabled, the timer
+	// schedules dream runs based on config.dreamer.schedule and uses
+	// PiSubagentRunner to spawn child sessions for each task.
+	const dreamerConfig = bootProjectDeps.dreamerConfig;
+	if (dreamerConfig) {
+		registerPiDreamerProject({
+			db,
+			projectDir,
+			projectIdentity,
+			config: dreamerConfig,
+			// Council finding #7: thread real embedding + memory config so
+			// dreamer can do semantic dedup AND can write memory updates.
+			// Previously hardcoded to off/false, making most dreamer tasks
+			// useless on Pi.
+			embeddingConfig: bootProjectDeps.config.embedding,
+			memoryEnabled: bootProjectDeps.config.memory.enabled,
+			retinaHandoff: bootProjectDeps.config.smart_notes.retina_handoff,
+			mural: bootProjectDeps.config.mural,
+			language: bootProjectDeps.config.language,
+			gitCommitIndexing: bootProjectDeps.config.memory.git_commit_indexing,
+			onAdjunctsRefreshNeeded: signalPiSystemPromptRefreshForProject,
+		});
+		info(`registered dreamer (${summarizeDreamSchedule(dreamerConfig)})`);
+	} else {
+		info(
+			bootProjectDeps.dreamerEnabled
+				? "registered dreamer: DISABLED (no dreamer config)"
+				: "registered dreamer: DISABLED (dreamer.disable=true or no dreamer config)",
+		);
+	}
 
 	// Inject the magic-context guidance block into the system prompt for every agent
 	// turn, then run hash-detection + sticky-date freezing so the
@@ -1719,7 +1558,7 @@ async function startPiMagicContextRuntime(
 			seenDreamerProjectIdentities.add(currentProject.projectIdentity);
 
 			// Re-register the dreamer for the CURRENT project. The boot-time
-			// registration uses the first session_start cwd, but Pi can switch projects
+			// registration above used process.cwd(), but Pi can switch projects
 			// mid-process (`/cd`, multi-root). Without this, a switched-into
 			// project is never dreamed and `/ctx-dream` there throws
 			// "not registered". registerPiDreamerProject is idempotent for the
@@ -1734,21 +1573,18 @@ async function startPiMagicContextRuntime(
 			const effectiveDreamerConfig = effectiveProjectDeps.dreamerConfig;
 			if (effectiveDreamerConfig) {
 				try {
-					registerPiDreamerProject(
-						{
-							db,
-							projectDir: currentProject.projectDir,
-							projectIdentity: currentProject.projectIdentity,
-							config: effectiveDreamerConfig,
-							embeddingConfig: effectiveConfig.embedding,
-							memoryEnabled: effectiveConfig.memory.enabled,
-							retinaHandoff: effectiveConfig.smart_notes.retina_handoff,
-							language: effectiveConfig.language,
-							gitCommitIndexing: effectiveConfig.memory.git_commit_indexing,
-							onAdjunctsRefreshNeeded: signalPiSystemPromptRefreshForProject,
-						},
-						dreamerOwner,
-					);
+					registerPiDreamerProject({
+						db,
+						projectDir: currentProject.projectDir,
+						projectIdentity: currentProject.projectIdentity,
+						config: effectiveDreamerConfig,
+						embeddingConfig: effectiveConfig.embedding,
+						memoryEnabled: effectiveConfig.memory.enabled,
+						retinaHandoff: effectiveConfig.smart_notes.retina_handoff,
+						language: effectiveConfig.language,
+						gitCommitIndexing: effectiveConfig.memory.git_commit_indexing,
+						onAdjunctsRefreshNeeded: signalPiSystemPromptRefreshForProject,
+					});
 				} catch (err) {
 					warn("before_agent_start: registerPiDreamerProject threw:", err);
 				}
@@ -1759,7 +1595,6 @@ async function startPiMagicContextRuntime(
 				try {
 					unregisterPiDreamerProject({
 						projectIdentity: currentProject.projectIdentity,
-						owner: dreamerOwner,
 					});
 				} catch (err) {
 					warn("before_agent_start: unregisterPiDreamerProject threw:", err);
@@ -1768,9 +1603,21 @@ async function startPiMagicContextRuntime(
 			// Pi exposes `sessionManager.getSessionId()` once a session is
 			// active. We resolve it here defensively because before_agent_start
 			// fires once per agent turn.
-			const sessionId = resolvePiSessionId(ctx);
+			const sm = ctx.sessionManager;
+			let sessionId: string | undefined;
+			if (sm !== undefined) {
+				const getId = (sm as { getSessionId?: () => string | undefined })
+					.getSessionId;
+				if (typeof getId === "function") {
+					try {
+						const id = getId.call(sm);
+						if (typeof id === "string" && id.length > 0) sessionId = id;
+					} catch {
+						// Fail open — sessionId stays undefined.
+					}
+				}
+			}
 			if (sessionId) {
-				setCtxReduceRegisteredForSession(sessionId, !compactionOff);
 				trackSessionForProject(currentProject.projectIdentity, sessionId);
 
 				// Re-arm a pending Pi compaction-marker drain on session ACTIVATION,
@@ -1789,7 +1636,7 @@ async function startPiMagicContextRuntime(
 				// every turn would keep an undrainable signal armed. Only re-arm when the
 				// marker can actually be applied.
 				try {
-					const smForDrain = ctx.sessionManager as {
+					const smForDrain = sm as {
 						appendCompaction?: unknown;
 						getBranch?: unknown;
 					};
@@ -2447,10 +2294,7 @@ async function startPiMagicContextRuntime(
 		}
 		try {
 			for (const identity of seenDreamerProjectIdentities) {
-				unregisterPiDreamerProject({
-					projectIdentity: identity,
-					owner: dreamerOwner,
-				});
+				unregisterPiDreamerProject({ projectIdentity: identity });
 			}
 		} catch (err) {
 			warn("shutdown: unregisterPiDreamerProject threw:", err);
@@ -2463,22 +2307,34 @@ async function startPiMagicContextRuntime(
 		// resolved we just skip — Pi resets module state on /reload
 		// anyway.
 		try {
-			const sessionId = resolvePiSessionId(ctx);
-			if (sessionId) {
+			const sm = (
+				ctx as unknown as {
+					sessionManager?: { getSessionId?: () => string | undefined };
+				}
+			).sessionManager;
+			const sessionId =
+				typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
+			if (typeof sessionId === "string" && sessionId.length > 0) {
 				clearPiSystemPromptSession(sessionId);
 				promptSurfaceGuidanceEpochs.clear(sessionId);
-				clearCtxReduceRegisteredForSession(sessionId);
-				// Drain context-handler session-keyed maps too. Without this,
-				// sessions accumulate state across `session_shutdown` in long-lived
-				// Pi processes that re-init the extension.
+				// Drain context-handler session-keyed maps too. Without
+				// this, sessions accumulate state across `session_shutdown`
+				// in long-lived Pi processes that re-init the extension.
 				clearContextHandlerSession(sessionId);
 			}
 		} catch {
 			// best-effort cleanup
 		}
-		// No latch/boot-state cleanup needed here: `/reload` builds a fresh
-		// ExtensionRunner with a new ExtensionAPI instance, so this instance's
-		// WeakSet/WeakMap entries simply become unreachable.
+		// Re-arm the process-global init latch (issue #247). Pi fires
+		// `session_shutdown` (reason "reload") before a `/reload` re-imports
+		// extensions, and (reason "shutdown") when the user leaves the
+		// session. Each AgentSession owns its own ExtensionRunner, so an
+		// in-process child's `session_shutdown` only fires handlers the
+		// CHILD registered — and a child that no-op'd via the latch
+		// registered none, so it cannot clear the parent's latch. Clearing
+		// here lets a `/reload` legitimately re-initialize the full runtime,
+		// while ephemeral in-process children never touch it.
+		clearPiMagicContextActive();
 	});
 
 	// Pi has no `session_deleted` event, but `session_before_switch`
@@ -2511,45 +2367,12 @@ async function startPiMagicContextRuntime(
 				// full m[0] re-materialization (an avoidable prompt-cache bust).
 				clearPiSystemPromptSession(outgoingSessionId);
 				promptSurfaceGuidanceEpochs.clear(outgoingSessionId);
-				clearCtxReduceRegisteredForSession(outgoingSessionId);
 				clearContextHandlerSession(outgoingSessionId);
 			}
 		} catch {
 			// best-effort — Pi proceeds with the switch regardless
 		}
 	});
-
-	// Install process-level Dreamer ownership only after the runtime's shutdown
-	// cleanup hook exists. A later registration failure can then release this owner.
-	const dreamerConfig = bootProjectDeps.dreamerConfig;
-	if (dreamerConfig) {
-		registerPiDreamerProject(
-			{
-				db,
-				projectDir,
-				projectIdentity,
-				config: dreamerConfig,
-				embeddingConfig: bootProjectDeps.config.embedding,
-				memoryEnabled: bootProjectDeps.config.memory.enabled,
-				retinaHandoff: bootProjectDeps.config.smart_notes.retina_handoff,
-				mural: bootProjectDeps.config.mural,
-				language: bootProjectDeps.config.language,
-				gitCommitIndexing: bootProjectDeps.config.memory.git_commit_indexing,
-				onAdjunctsRefreshNeeded: signalPiSystemPromptRefreshForProject,
-			},
-			dreamerOwner,
-		);
-		info(`registered dreamer (${summarizeDreamSchedule(dreamerConfig)})`);
-	} else {
-		info(
-			bootProjectDeps.dreamerEnabled
-				? "registered dreamer: DISABLED (no dreamer config)"
-				: "registered dreamer: DISABLED (dreamer.disable=true or no dreamer config)",
-		);
-	}
-
-	schedulePiBootBackgroundTasks(db, dbPath);
-	return { compactionOff };
 }
 
 /**

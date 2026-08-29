@@ -84,20 +84,15 @@ describe("session_before_switch handler wiring", () => {
 });
 
 describe("session_shutdown handler also drains per-session maps", () => {
-	const handlerStart = INDEX_SRC.indexOf('pi.on("session_shutdown"');
-	const handlerEnd = INDEX_SRC.indexOf(
-		'pi.on("session_before_switch"',
-		handlerStart,
+	const handler = INDEX_SRC.match(
+		/pi\.on\("session_shutdown"[\s\S]*?\n\s*\}\);/,
 	);
-	const body =
-		handlerStart >= 0 && handlerEnd > handlerStart
-			? INDEX_SRC.slice(handlerStart, handlerEnd)
-			: "";
 
 	test("session_shutdown handler exists", () => {
-		expect(handlerStart).toBeGreaterThanOrEqual(0);
-		expect(handlerEnd).toBeGreaterThan(handlerStart);
+		expect(handler).not.toBeNull();
 	});
+
+	const body = handler?.[0] ?? "";
 
 	test("calls clearContextHandlerSession on shutdown", () => {
 		// Pre-audit: only clearPiSystemPromptSession was called. The
