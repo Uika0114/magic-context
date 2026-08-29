@@ -2,8 +2,8 @@
   "schema": 1,
   "provenance": {
     "generator": "crates/mc-module/gen/gen-differential-golden.ts",
-    "generator_version": "dg-reference-v1",
-    "input_sha256": "89d12463ba0fb8605eec3ced035cf658ae8dcb33bdb193521588407a63f0df09"
+    "generator_version": "dg-reference-v4",
+    "input_sha256": "c4dd5cfcbf788decc3ae0c758fdf6a3870c3c8f8e2a41a1efcf6c933e817c0fc"
   },
   "cases": [
     {
@@ -134,6 +134,345 @@
               }
             ],
             "meta": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "DG-4-contentless-assistant-tail",
+      "family": "user-terminated-tail",
+      "input": {
+        "session_id": "dg-assistant-tail",
+        "markers": [
+          "assistant-prefill",
+          "contentless"
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "retry prompt"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "prompt"
+            }
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": " \n"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "dead-shell"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "status": "ok",
+        "action": "passthrough",
+        "decision": "reanchor-user",
+        "wire": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": " \n"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "dead-shell"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "retry prompt"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "prompt"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "DG-5-newest-synthetic-live-prompt",
+      "family": "newest-synthetic-user",
+      "input": {
+        "session_id": "dg-notice-triggered",
+        "markers": [
+          "synthetic-user",
+          "live-prompt"
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "original prompt"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "prompt"
+            }
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "completed answer"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "answer"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "<system-reminder>[BACKGROUND BASH COMPLETED]</system-reminder>"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "notice",
+              "synthetic": true
+            }
+          }
+        ]
+      },
+      "expected": {
+        "status": "ok",
+        "action": "passthrough",
+        "decision": "preserve-live-prompt",
+        "wire": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "original prompt"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "prompt"
+            }
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "completed answer"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "answer"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "<system-reminder>[BACKGROUND BASH COMPLETED]</system-reminder>"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "notice",
+              "synthetic": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "DG-6-trailing-blank-keep-zero-source",
+      "family": "trailing-blank-keep-zero-source",
+      "input": {
+        "session_id": "dg-trailing-blank-incident",
+        "markers": [
+          "merged-composite",
+          "frozen-keep",
+          "zero-source-trailing"
+        ],
+        "frozen_decision": {
+          "message_id": "assistant-target",
+          "decision": "keep"
+        },
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "leading sibling text"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "assistant-sibling"
+            }
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "opaque",
+                  "source": {
+                    "source": "opencode"
+                  },
+                  "kind": "step-start",
+                  "raw": {
+                    "type": "step-start",
+                    "snapshot": "raw-store-step"
+                  }
+                }
+              },
+              {
+                "kind": {
+                  "type": "reasoning",
+                  "text": "merged reasoning",
+                  "signature": "sig"
+                }
+              },
+              {
+                "kind": {
+                  "type": "tool_call",
+                  "id": "call-incident",
+                  "name": "TERMINAL",
+                  "input": {
+                    "command": "pwd"
+                  },
+                  "provider_executed": false
+                }
+              },
+              {
+                "kind": {
+                  "type": "opaque",
+                  "source": {
+                    "source": "opencode"
+                  },
+                  "kind": "step-finish",
+                  "raw": {
+                    "type": "step-finish",
+                    "reason": "tool-calls"
+                  }
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "assistant-target"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "status": "ok",
+        "action": "passthrough",
+        "decision": "keep-no-manufacture",
+        "wire": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "leading sibling text"
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "assistant-sibling"
+            }
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "opaque",
+                  "source": {
+                    "source": "opencode"
+                  },
+                  "kind": "step-start",
+                  "raw": {
+                    "type": "step-start",
+                    "snapshot": "raw-store-step"
+                  }
+                }
+              },
+              {
+                "kind": {
+                  "type": "reasoning",
+                  "text": "merged reasoning",
+                  "signature": "sig"
+                }
+              },
+              {
+                "kind": {
+                  "type": "tool_call",
+                  "id": "call-incident",
+                  "name": "TERMINAL",
+                  "input": {
+                    "command": "pwd"
+                  },
+                  "provider_executed": false
+                }
+              },
+              {
+                "kind": {
+                  "type": "opaque",
+                  "source": {
+                    "source": "opencode"
+                  },
+                  "kind": "step-finish",
+                  "raw": {
+                    "type": "step-finish",
+                    "reason": "tool-calls"
+                  }
+                }
+              }
+            ],
+            "meta": {
+              "harness_id": "assistant-target"
+            }
           }
         ]
       }

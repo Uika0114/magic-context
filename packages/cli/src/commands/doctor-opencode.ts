@@ -1,4 +1,4 @@
-import { execSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -14,7 +14,10 @@ import {
 import { getLiveMigrationBlockingProcesses } from "@magic-context/core/features/magic-context/storage-db";
 import { detectConflicts } from "@magic-context/core/shared/conflict-detector";
 import { fixConflicts } from "@magic-context/core/shared/conflict-fixer";
-import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
+import {
+    getMagicContextStorageDir,
+    getMagicContextStorageResolution,
+} from "@magic-context/core/shared/data-path";
 import { ensureTuiPluginEntry } from "@magic-context/core/shared/tui-config";
 import { parse, stringify } from "comment-json";
 
@@ -35,8 +38,10 @@ import { collectDiagnostics } from "../lib/diagnostics-opencode";
 import {
     checkLocalEmbeddingRuntime,
     formatLocalEmbeddingRuntimeDoctorWarning,
+    formatLocalEmbeddingRuntimeWasmFallback,
     isLocalEmbeddingRuntimeBroken,
 } from "../lib/embedding-runtime";
+import { formatGithubIssueFallback, submitGithubIssue } from "../lib/github-issue";
 import { bundleIssueReport } from "../lib/logs-opencode";
 import { migrateDreamerV2ForDoctor } from "../lib/migrate-dreamer-v2-doctor";
 import { migrateExperimentalPinKeyFilesForDoctor } from "../lib/migrate-experimental-doctor";
@@ -262,15 +267,6 @@ function compareVersions(a: string, b: string): number {
 
 // ── Issue flow ──────────────────────────────────────────────────────
 
-function isGhInstalled(): boolean {
-    try {
-        execSync("gh --version", { stdio: "pipe" });
-        return true;
-    } catch {
-        return false;
-    }
-}
-
 function openBrowser(url: string): void {
     try {
         if (process.platform === "darwin") {
@@ -322,8 +318,12 @@ async function runIssueFlow(): Promise<number> {
                             displayTitle.length > 50
                                 ? `${displayTitle.slice(0, 47)}...`
                                 : displayTitle;
+                        const childPrefix = session.parentSessionId ? "  ↳ " : "";
+                        const parentSuffix = session.parentSessionId
+                            ? ` (child of ${session.parentSessionId})`
+                            : "";
                         return {
-                            label: `${truncatedTitle} — ${session.sessionId}${index === 0 ? " (most recent)" : ""}`,
+                            label: `${childPrefix}${truncatedTitle} — ${session.sessionId}${parentSuffix}${index === 0 ? " (most recent)" : ""}`,
                             value: session.sessionId,
                         };
                     }),
@@ -338,39 +338,33 @@ async function runIssueFlow(): Promise<number> {
 
         s.start("Bundling issue report");
         const bundled = await bundleIssueReport(report, description, title, sessionFilter);
-        s.stop(`Report written to ${bundled.path}`);
+        s.stop(
+            bundled.fullPath
+                ? `Report written to ${bundled.path}; full bundle at ${bundled.fullPath}`
+                : `Report written to ${bundled.path}`,
+        );
 
         const shouldSubmit = await confirm("Submit this issue on GitHub now?", true);
-        if (shouldSubmit && isGhInstalled()) {
-            const result = spawnSync(
-                "gh",
-                [
-                    "issue",
-                    "create",
-                    "-R",
-                    "cortexkit/magic-context",
-                    "--title",
-                    title,
-                    "--body-file",
-                    bundled.path,
-                ],
-                { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
-            );
-
-            if (result.status === 0) {
-                log.success(result.stdout.trim());
+        if (shouldSubmit) {
+            const result = submitGithubIssue(title, bundled.path);
+            if (result.ok) {
+                log.success(result.output);
+                if (bundled.fullPath) {
+                    log.info(
+                        `Full diagnostics bundle available to drag onto the issue: ${bundled.fullPath}`,
+                    );
+                }
                 outro("Issue submitted — thanks for the report!");
                 return 0;
             }
 
-            log.warn(result.stderr.trim() || "gh issue create failed");
-        } else if (shouldSubmit && !isGhInstalled()) {
-            log.warn("gh CLI not found — falling back to browser");
+            const fallbackPath = bundled.fullPath ?? bundled.path;
+            log.warn(formatGithubIssueFallback(result, fallbackPath));
         }
 
         const url = `https://github.com/cortexkit/magic-context/issues/new?title=${encodeURIComponent(title)}&template=bug_report.yml`;
         log.info(
-            `Open this URL and paste the contents of ${bundled.path} into the Diagnostics field:`,
+            `Open this URL and drag ${bundled.fullPath ?? bundled.path} into the Diagnostics field:`,
         );
         log.info(url);
         openBrowser(url);
@@ -413,6 +407,10 @@ function checkLocalEmbeddingRuntimeForDoctor(): {
     unverified?: boolean;
 } {
     const runtime = checkLocalEmbeddingRuntime(getOpenCodePluginCacheRoots());
+    if (runtime.state === "wasm-fallback") {
+        log.warn(formatLocalEmbeddingRuntimeWasmFallback(runtime));
+        return { issues: 0 };
+    }
     if (isLocalEmbeddingRuntimeBroken(runtime)) {
         log.warn(formatLocalEmbeddingRuntimeDoctorWarning(runtime));
         return { issues: 1, localRuntimeBroken: true };
@@ -421,7 +419,7 @@ function checkLocalEmbeddingRuntimeForDoctor(): {
         log.warn(`Local embedding runtime unverified: ${runtime.reason}`);
         return { issues: 0, unverified: true };
     }
-    log.success("Embedding provider: local (Xenova/all-MiniLM-L6-v2 bundled)");
+    log.success("Embedding provider: local (native runtime OK; Xenova/all-MiniLM-L6-v2 bundled)");
     return { issues: 0 };
 }
 
@@ -1268,7 +1266,9 @@ export async function runDoctor(
 
     // 7c. Shared context DB exists, opens, integrity_check, row counts.
     // This catches corrupted DB files and misaligned storage paths early.
-    const dbPath = join(getMagicContextStorageDir(), "context.db");
+    const storage = getMagicContextStorageResolution();
+    const dbPath = join(storage.path, "context.db");
+    log.info(`Shared storage: ${storage.path} (source: ${storage.source})`);
     if (!existsSync(dbPath)) {
         log.info(`Shared context DB not yet created at ${dbPath} (will be created on first run)`);
     } else {

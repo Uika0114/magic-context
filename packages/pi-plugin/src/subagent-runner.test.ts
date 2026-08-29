@@ -10,6 +10,7 @@ import {
 import { EventEmitter } from "node:events";
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -185,6 +186,7 @@ function buildArgsForTest(
 ) {
 	return __test.buildArgs(options, {
 		systemPromptPath: TEST_SYSTEM_PROMPT_PATH,
+		historianCalibrationEntryPath: null,
 		...opts,
 	});
 }
@@ -202,6 +204,7 @@ function nextTick() {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+const originalTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
 
 describe("subagent-runner pure helpers", () => {
@@ -234,6 +237,15 @@ describe("subagent-runner pure helpers", () => {
 		).toEqual({ text: null, stopReason: null, errorMessage: null });
 	});
 
+	it("distinguishes Pi from embedded Node hosts", () => {
+		expect(__test.isGenericRuntimeExecutable("/usr/bin/node24")).toBe(true);
+		expect(__test.isPiCliScript("/app/node_modules/.bin/next")).toBe(false);
+		expect(
+			__test.isPiCliScript(
+				"/app/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+			),
+		).toBe(true);
+	});
 	it("builds argv with system prompt, primary model, and prompt last", () => {
 		expect(
 			buildArgsForTest({
@@ -264,6 +276,24 @@ describe("subagent-runner pure helpers", () => {
 			// historian.thinking_level in their Pi magic-context.jsonc.
 			"summarize this session",
 		]);
+	});
+
+	it("loads the provider calibration extension only for historian requests", () => {
+		const historian = buildArgsForTest(
+			{ ...baseOptions, agent: "magic-context-historian" },
+			{ historianCalibrationEntryPath: "/tmp/historian-calibration.js" },
+		);
+		expect(historian).toEqual(
+			expect.arrayContaining([
+				"--extension",
+				"/tmp/historian-calibration.js",
+			]),
+		);
+		const sidekick = buildArgsForTest(
+			{ ...baseOptions, agent: "sidekick" },
+			{ historianCalibrationEntryPath: "/tmp/historian-calibration.js" },
+		);
+		expect(sidekick).not.toContain("/tmp/historian-calibration.js");
 	});
 
 	it("passes the active entry thinking level through Pi's --thinking flag", () => {
@@ -1020,6 +1050,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			...baseOptions,
 			model: "anthropic/claude-sonnet",
 			cwd: "/tmp/project",
+			temperature: 0.1,
+			maxOutputTokens: 32_000,
 		});
 		child.writeStderr("warning from pi");
 		child.writeStdoutLine({ type: "session", id: "s1" });
@@ -1043,6 +1075,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 				cwd: "/tmp/project",
 				env: expect.objectContaining({
 					MAGIC_CONTEXT_PI_SUBAGENT: "1",
+					MAGIC_CONTEXT_HISTORIAN_TEMPERATURE: "0.1",
+					MAGIC_CONTEXT_HISTORIAN_MAX_OUTPUT_TOKENS: "32000",
 					PATH: process.env.PATH,
 				}),
 				stdio: ["ignore", "pipe", "pipe"],
@@ -1061,6 +1095,55 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		// Default resolution must NOT spawn a bare "pi" (which ENOENTs on Windows
 		// because npm installs a pi.cmd shim, not a literal pi). It re-invokes the
 		// exact host CLI: process.execPath + process.argv[1], with no shell.
+		const root = mkdtempSync(join(tmpdir(), "mc-pi-cli-"));
+		const distDir = join(
+			root,
+			"node_modules",
+			"@earendil-works",
+			"pi-coding-agent",
+			"dist",
+		);
+		const cliPath = join(distDir, "cli.js");
+		mkdirSync(distDir, { recursive: true });
+		writeFileSync(cliPath, "");
+		const previousScript = process.argv[1];
+		process.argv[1] = cliPath;
+		try {
+			const child = createMockChild();
+			const spawnImpl = mock(() => child as never);
+			const runner = new PiSubagentRunner({ spawnImpl: spawnImpl as never });
+
+			const resultPromise = runner.run(baseOptions);
+			child.writeStdoutLine({ type: "session", id: "s1" });
+			child.writeStdoutLine(
+				agentEnd([
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "ok" }],
+						stopReason: "stop",
+					},
+				]),
+			);
+			child.emitClose(0);
+			await resultPromise;
+
+			const [command, spawnArgs, opts] = (
+				spawnImpl.mock.calls as unknown[][]
+			)[0] as [string, string[], { shell?: boolean }];
+			expect(command).toBe(process.execPath);
+			expect(spawnArgs[0]).toBe(cliPath);
+			// Crucially, never a bare "pi".
+			expect(command).not.toBe("pi");
+			expect(opts.shell).toBeFalsy();
+		} finally {
+			if (previousScript === undefined) delete process.argv[1];
+			else process.argv[1] = previousScript;
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("with no piBinary override, does not re-run an embedded host", async () => {
+		// The Bun test file stands in for pi-web's Next.js argv[1].
 		const child = createMockChild();
 		const spawnImpl = mock(() => child as never);
 		const { PiSubagentRunner } = await import("./subagent-runner");
@@ -1084,17 +1167,12 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		const [command, spawnArgs, opts] = (
 			spawnImpl.mock.calls as unknown[][]
 		)[0] as [string, string[], { shell?: boolean }];
-		// In this test runner argv[1] is a real on-disk script (bun/node test
-		// file), so the host-CLI branch fires: command is the runtime, the first
-		// arg is the running script, and the child is spawned without a shell.
-		expect(command).toBe(process.execPath);
-		expect(spawnArgs[0]).toBe(process.argv[1]);
+		expect(spawnArgs[0]).not.toBe(process.argv[1]);
 		expect(spawnArgs).toContain("--no-session");
+		expect(command.length).toBeGreaterThan(0);
 		// Never spawned through a shell (no cmd.exe in the path = no arg-escaping
 		// or injection on the untrusted prompt/task text).
 		expect(opts.shell).toBeFalsy();
-		// Crucially, never a bare "pi".
-		expect(command).not.toBe("pi");
 	});
 
 	it("returns model_failed promptly for live terminal error stopReason", async () => {
@@ -2479,6 +2557,7 @@ describe("Pi subagent schema-fence probe", () => {
 	it("does not spawn a Pi child when the shared database is newer than this build", async () => {
 		const dataHome = mkdtempSync(join(tmpdir(), "mc-pi-fence-probe-"));
 		try {
+			process.env.MAGIC_CONTEXT_TEST_DATA_DIR = dataHome;
 			process.env.XDG_DATA_HOME = dataHome;
 			closeDatabase();
 			__resetSchemaFenceStateForTests();
@@ -2505,6 +2584,9 @@ describe("Pi subagent schema-fence probe", () => {
 		} finally {
 			closeDatabase();
 			__resetSchemaFenceStateForTests();
+			if (originalTestDataDir === undefined)
+				delete process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+			else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = originalTestDataDir;
 			if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
 			else process.env.XDG_DATA_HOME = originalXdgDataHome;
 			rmSync(dataHome, { recursive: true, force: true });

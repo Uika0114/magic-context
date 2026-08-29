@@ -10,6 +10,7 @@ import {
     getAuthorityManagedMarker,
 } from "../../features/magic-context/context-authority";
 import { insertMemory } from "../../features/magic-context/memory";
+import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
 import { runMigrations } from "../../features/magic-context/migrations";
 import type { ContextDatabase } from "../../features/magic-context/storage";
 import { getChannel2NudgeState, setChannel2NudgeState } from "../../features/magic-context/storage";
@@ -34,9 +35,13 @@ import { Database, withPrivilegedWriter } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { deriveWindowGeometry } from "../../shared/window-geometry";
 import { createCtxSearchTools } from "../../tools/ctx-search/tools";
-import { EmergencyFailClosedError } from "./emergency-fail-closed";
+import {
+    EmergencyFailClosedError,
+    ENGINE_RECONNECTING_USER_MESSAGE,
+} from "./emergency-fail-closed";
 import { getVisibleMemoryIds } from "./inject-compartments";
-import { getSlot } from "./lkg-slot";
+import { createDbLkgPersistence } from "./lkg-persist";
+import { getSlot, registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
 import { MODULE_PAGE_MAX_BYTES } from "./module-wire";
 import { RawFallbackContextLimitError } from "./raw-fallback-context-limit";
 import { setRawMessageProvider } from "./read-session-chunk";
@@ -349,6 +354,15 @@ describe("Rust mode authority adapter", () => {
 
         expect(authorityRoots.length).toBeGreaterThan(0);
         expect(authorityRoots.every((root) => root === "/session/root-b")).toBe(true);
+        expect(
+            db
+                .prepare(
+                    "SELECT project_path FROM session_projects WHERE session_id = ? AND harness = 'opencode'",
+                )
+                .get(sessionId),
+        ).toEqual({
+            project_path: resolveProjectIdentityForSession("/session/root-b", false),
+        });
     });
 
     it("transports the host-resolved output_reserve as Rust usable_soft", () => {
@@ -433,6 +447,31 @@ describe("Rust mode authority adapter", () => {
             midTurn: false,
         });
         expect(body.history_budget_tokens).toBe(42_000);
+    });
+
+    it("copies the profile-resolved historian chain onto the authority wire", () => {
+        const historianModelChain = __rustModeTransformTest.resolvedHistorianModelChain({
+            historianModel: { model: "anthropic/profile-historian", qualifier: "high" },
+            fallbackModels: [
+                { model: "openai/profile-fallback", qualifier: "low" },
+                "anthropic/profile-historian",
+            ],
+        });
+        const body = __rustModeTransformTest.buildTransformBody({
+            sessionId: "profile-model-wire",
+            input: [],
+            nativeMessages: [],
+            passInputs: { historian_model_chain: historianModelChain },
+            usage: {},
+            modelKey: null,
+            providerId: null,
+            midTurn: false,
+        });
+
+        expect(body.historian_model_chain).toEqual([
+            "anthropic/profile-historian",
+            "openai/profile-fallback",
+        ]);
     });
 
     it("gates and copies a mural payload onto the transform wire", () => {
@@ -1738,6 +1777,60 @@ describe("Rust mode authority adapter", () => {
         }
     });
 
+    it("fails a completed-series timeout without uploading the page series again", async () => {
+        const sessionId = `rust-series-execute-timeout-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installAvailabilityDb(sessionId, {});
+        installRawProvider(sessionId);
+        const messages = makeMessages(sessionId);
+        messages[0]!.parts = [{ type: "text", text: "x".repeat(600_000) }];
+        const transformCalls: Array<{
+            body: Record<string, unknown>;
+            attemptClass: string | undefined;
+        }> = [];
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method, body, attemptClass }) => {
+                if (method !== "transform") return { ok: true };
+                const page = body as Record<string, unknown>;
+                transformCalls.push({ body: page, attemptClass });
+                if (page.transform_page_complete === true) {
+                    throw Object.assign(new Error("cold execute deadline"), { code: "ETIMEDOUT" });
+                }
+                return { staged: true };
+            },
+        };
+        const logSpy = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        try {
+            const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+            const output = { messages: [] as unknown[] };
+            await transform.run(sessionId, messages, output, makeMeta(db, sessionId));
+
+            const seriesStarts = transformCalls.filter(
+                ({ body }) => body.transform_page_index === 0,
+            );
+            expect(seriesStarts).toHaveLength(1);
+            expect(transformCalls.at(-1)?.attemptClass).toBe("transform_series_execute");
+            expect(
+                transformCalls
+                    .slice(0, -1)
+                    .every(({ attemptClass }) => attemptClass === "transform_page_upload"),
+            ).toBe(true);
+            expect(output.messages).toEqual(messages);
+            const logged = logSpy.mock.calls
+                .filter(([loggedSession]) => loggedSession === sessionId)
+                .map(([, message]) => message);
+            expect(logged.some((message) => message.startsWith("transform_series_restart"))).toBe(
+                false,
+            );
+            expect(logged.some((message) => message.startsWith("rust transform failed"))).toBe(
+                true,
+            );
+        } finally {
+            logSpy.mockRestore();
+        }
+    });
+
     it("falls through after a second paged transform series mismatch", async () => {
         const sessionId = `rust-series-restart-bound-${Date.now()}`;
         sessions.push(sessionId);
@@ -2336,6 +2429,37 @@ describe("Rust mode authority adapter", () => {
         expect(getSlot(sessionId)?.jsonPrefix).toContain("recovered synchronously");
     });
 
+    it("keeps the raw array untouched when overflow-state storage is unreadable", async () => {
+        const sessionId = `rust-overflow-state-fault-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const moduleCall = mock(async () => {
+            throw new Error("module must not run after the preflight storage fault");
+        });
+        const moduleClient: RustModeModuleClient = { call: moduleCall };
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+        const input = [
+            {
+                info: {
+                    id: "m1",
+                    role: "user",
+                    sessionID: sessionId,
+                    model: { providerID: "test-provider", modelID: "test-model" },
+                },
+                parts: [{ type: "text", text: "raw must survive" }],
+            },
+        ] as MessageLike[];
+        const meta = makeMeta(db, sessionId);
+        db.exec("DROP TABLE session_meta");
+        const output = { messages: [] as unknown[] };
+
+        await transform.run(sessionId, input, output, meta);
+
+        expect(output.messages).toEqual(input);
+        expect(moduleCall).not.toHaveBeenCalled();
+    });
+
     it("throws locally instead of serving raw above a known context limit", async () => {
         const sessionId = `rust-raw-limit-${Date.now()}`;
         sessions.push(sessionId);
@@ -2406,7 +2530,9 @@ describe("Rust mode authority adapter", () => {
         await expect(
             transform.run(sessionId, input, output, makeMeta(db, sessionId)),
         ).rejects.toBeInstanceOf(RawFallbackContextLimitError);
-        expect(estimatorCalls).toBe(1);
+        // The byte proxy proves the refusal before any tokenizer run, so an
+        // unavailable estimator is never even invoked on the failure path.
+        expect(estimatorCalls).toBe(0);
         expect(output.messages).toEqual([]);
     });
 
@@ -3631,5 +3757,561 @@ describe("Rust ladder observability constants", () => {
         expect(RUST_FAILURE_PARK_THRESHOLD).toBeGreaterThan(0);
         expect(RUST_PARK_RETRY_INTERVAL).toBeGreaterThan(0);
         expect(RUST_PARK_PROBE_PRESSURE_BYPASS_PCT).toBeLessThan(RUST_EMERGENCY_WALL_PCT);
+    });
+});
+
+describe("LKG durability across restarts", () => {
+    function durableSlotCount(db: ContextDatabase, sessionId: string): number {
+        const row = db
+            .prepare("SELECT COUNT(*) AS count FROM lkg_slots WHERE session_id = ?")
+            .get(sessionId) as { count: number };
+        return row.count;
+    }
+
+    function makeRestartModuleClient(
+        sessionId: string,
+        fail: () => boolean,
+    ): {
+        moduleClient: RustModeModuleClient;
+        servedNative: () => unknown[];
+    } {
+        const native = [
+            {
+                info: { id: "m1", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "cached prefix" }],
+            },
+            {
+                info: { id: "out-1", role: "assistant", sessionID: sessionId },
+                parts: [{ type: "text", text: "served by module" }],
+            },
+        ];
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method !== "transform") return { ok: true };
+                if (fail()) throw new Error("daemon unavailable");
+                return { decision: "HARD", native_messages: structuredClone(native) };
+            },
+        };
+        return { moduleClient, servedNative: () => structuredClone(native) };
+    }
+
+    function makeRestartInput(sessionId: string): MessageLike[] {
+        return [
+            {
+                info: {
+                    id: "m1",
+                    role: "user",
+                    sessionID: sessionId,
+                    model: { providerID: "test-provider", modelID: "test-model" },
+                },
+                parts: [{ type: "text", text: "current prefix" }],
+            },
+        ] as MessageLike[];
+    }
+
+    it("replays the durably persisted snapshot after a simulated process restart", async () => {
+        const sessionId = `rust-lkg-restart-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        let failTransform = false;
+        const { moduleClient, servedNative } = makeRestartModuleClient(
+            sessionId,
+            () => failTransform,
+        );
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+        const input = makeRestartInput(sessionId);
+        await transform.run(sessionId, input, { messages: [...input] }, makeMeta(db, sessionId));
+        expect(getSlot(sessionId)).toBeDefined();
+        expect(durableSlotCount(db, sessionId)).toBe(1);
+
+        // Simulated restart: the in-memory slot store is gone and hook init
+        // re-registers the durable backend; a fresh transform owns fresh state.
+        resetLkgSlotsForTest();
+        registerLkgPersistence(createDbLkgPersistence(db));
+        try {
+            expect(getSlot(sessionId)).toBeDefined(); // hydrated from disk
+            const restarted = createRustModeTransform(makeDeps(db, moduleClient), {
+                moduleClient,
+            });
+            failTransform = true;
+            const output = { messages: [...input] as unknown[] };
+            await restarted.run(sessionId, input, output, makeMeta(db, sessionId));
+            expect(output.messages).toEqual(servedNative());
+            expect(restarted.getState(sessionId).consecutiveFailures).toBe(1);
+        } finally {
+            resetLkgSlotsForTest();
+        }
+    });
+
+    it("freezes a replayed representation across defers and converts it on a bust", async () => {
+        const sessionId = `rust-lkg-frozen-transition-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const input = makeRestartInput(sessionId);
+        const representationA = [
+            {
+                info: { id: "m1", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "representation A" }],
+            },
+        ];
+        const representationB = [
+            {
+                info: { id: "m1", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "representation B" }],
+            },
+        ];
+        const representationC = [
+            ...representationB,
+            {
+                info: { id: "m2", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "delta tail" }],
+            },
+        ];
+        let pass = 0;
+        const transformBodies: Record<string, unknown>[] = [];
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method, body }) => {
+                if (method !== "transform") return { ok: true };
+                transformBodies.push(body as Record<string, unknown>);
+                pass += 1;
+                if (pass === 2) throw new Error("daemon unavailable");
+                return {
+                    decision: pass === 4 ? "HARD" : pass === 1 ? "HARD" : "SOFT+",
+                    native_messages: structuredClone(
+                        pass === 1 ? representationA : pass >= 5 ? representationC : representationB,
+                    ),
+                };
+            },
+        };
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+
+        const initial = { messages: [...input] as unknown[] };
+        await transform.run(sessionId, input, initial, makeMeta(db, sessionId));
+        expect(initial.messages).toEqual(representationA);
+
+        const fallback = { messages: [...input] as unknown[] };
+        await transform.run(sessionId, input, fallback, makeMeta(db, sessionId));
+        expect(fallback.messages).toEqual(representationA);
+
+        const deferred = { messages: [...input] as unknown[] };
+        await transform.run(sessionId, input, deferred, makeMeta(db, sessionId));
+        expect(deferred.messages).toEqual(representationA);
+
+        const busted = { messages: [...input] as unknown[] };
+        await transform.run(sessionId, input, busted, makeMeta(db, sessionId));
+        expect(busted.messages).toEqual(representationB);
+        expect(transformBodies[2]?.tail_delta).toBeUndefined();
+        expect(transformBodies[3]?.tail_delta).toBeUndefined();
+
+        const resumedInput = [
+            ...input,
+            {
+                info: {
+                    id: "m2",
+                    role: "user",
+                    sessionID: sessionId,
+                    model: { providerID: "test-provider", modelID: "test-model" },
+                },
+                parts: [{ type: "text", text: "delta tail" }],
+            },
+        ] as MessageLike[];
+        const resumed = { messages: [...resumedInput] as unknown[] };
+        await transform.run(sessionId, resumedInput, resumed, makeMeta(db, sessionId));
+        expect(resumed.messages).toEqual(representationC);
+        expect(transformBodies[4]?.tail_delta).toBeDefined();
+    });
+
+    it("drops a frozen LKG instead of replaying it after an in-process model flip", async () => {
+        const sessionId = `rust-lkg-frozen-model-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const input = makeRestartInput(sessionId);
+        const frozenRepresentation = [
+            {
+                info: { id: "m1", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "frozen representation" }],
+            },
+        ];
+        let calls = 0;
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method !== "transform") return { ok: true };
+                calls += 1;
+                if (calls > 1) throw new Error("daemon unavailable");
+                return {
+                    decision: "HARD",
+                    native_messages: structuredClone(frozenRepresentation),
+                };
+            },
+        };
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+        await transform.run(
+            sessionId,
+            input,
+            { messages: [...input] },
+            makeMeta(db, sessionId),
+        );
+        const fallback = { messages: [...input] as unknown[] };
+        await transform.run(sessionId, input, fallback, makeMeta(db, sessionId));
+        expect(fallback.messages).toEqual(frozenRepresentation);
+
+        const switchedInput = structuredClone(input);
+        switchedInput[0]!.info.model = {
+            providerID: "test-provider",
+            modelID: "other-model",
+        };
+        const switched = { messages: [...switchedInput] as unknown[] };
+        await transform.run(sessionId, switchedInput, switched, makeMeta(db, sessionId));
+
+        expect(switched.messages).toEqual(switchedInput);
+        expect(getSlot(sessionId)).toBeUndefined();
+        expect(transform.getState(sessionId).forceFullWire).toBe(true);
+    });
+
+    it("still refuses a model change on a hydrated slot", async () => {
+        const sessionId = `rust-lkg-restart-model-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        let failTransform = false;
+        const { moduleClient } = makeRestartModuleClient(sessionId, () => failTransform);
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+        const input = makeRestartInput(sessionId);
+        await transform.run(sessionId, input, { messages: [...input] }, makeMeta(db, sessionId));
+        expect(durableSlotCount(db, sessionId)).toBe(1);
+
+        resetLkgSlotsForTest();
+        registerLkgPersistence(createDbLkgPersistence(db));
+        try {
+            const restarted = createRustModeTransform(makeDeps(db, moduleClient), {
+                moduleClient,
+            });
+            failTransform = true;
+            // The session switched models across the restart: the replay model
+            // fence must drop the hydrated slot and the durable row with it.
+            const switchedInput = [
+                {
+                    info: {
+                        id: "m1",
+                        role: "user",
+                        sessionID: sessionId,
+                        model: { providerID: "test-provider", modelID: "other-model" },
+                    },
+                    parts: [{ type: "text", text: "current prefix" }],
+                },
+            ] as MessageLike[];
+            const output = { messages: [...switchedInput] as unknown[] };
+            await restarted.run(sessionId, switchedInput, output, makeMeta(db, sessionId));
+            expect(output.messages).toEqual(switchedInput); // raw fallback, not the stale prefix
+            expect(getSlot(sessionId)).toBeUndefined();
+            expect(durableSlotCount(db, sessionId)).toBe(0);
+        } finally {
+            resetLkgSlotsForTest();
+        }
+    });
+
+    it("still refuses an id-sequence divergence on a hydrated slot", async () => {
+        const sessionId = `rust-lkg-restart-ids-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        let failTransform = false;
+        const { moduleClient } = makeRestartModuleClient(sessionId, () => failTransform);
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+        const input = makeRestartInput(sessionId);
+        await transform.run(sessionId, input, { messages: [...input] }, makeMeta(db, sessionId));
+        expect(durableSlotCount(db, sessionId)).toBe(1);
+
+        resetLkgSlotsForTest();
+        registerLkgPersistence(createDbLkgPersistence(db));
+        try {
+            const restarted = createRustModeTransform(makeDeps(db, moduleClient), {
+                moduleClient,
+            });
+            failTransform = true;
+            // The conversation no longer contains the captured anchor message.
+            const divergedInput = [
+                {
+                    info: {
+                        id: "m2",
+                        role: "user",
+                        sessionID: sessionId,
+                        model: { providerID: "test-provider", modelID: "test-model" },
+                    },
+                    parts: [{ type: "text", text: "reshaped history" }],
+                },
+            ] as MessageLike[];
+            const output = { messages: [...divergedInput] as unknown[] };
+            await restarted.run(sessionId, divergedInput, output, makeMeta(db, sessionId));
+            expect(output.messages).toEqual(divergedInput);
+            expect(getSlot(sessionId)).toBeUndefined();
+            expect(durableSlotCount(db, sessionId)).toBe(0);
+        } finally {
+            resetLkgSlotsForTest();
+        }
+    });
+
+    it("clears the durable row when a slot is dropped", async () => {
+        const sessionId = `rust-lkg-drop-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const failTransform = false;
+        const { moduleClient } = makeRestartModuleClient(sessionId, () => failTransform);
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+        const input = makeRestartInput(sessionId);
+        await transform.run(sessionId, input, { messages: [...input] }, makeMeta(db, sessionId));
+        expect(durableSlotCount(db, sessionId)).toBe(1);
+
+        resetLkgSlotsForTest();
+        registerLkgPersistence(createDbLkgPersistence(db));
+        try {
+            // A drop with nothing in memory (the post-restart state) must still
+            // reach the durable row.
+            const { dropSlot } = await import("./lkg-slot");
+            dropSlot(sessionId, "test-drop");
+            expect(durableSlotCount(db, sessionId)).toBe(0);
+        } finally {
+            resetLkgSlotsForTest();
+        }
+    });
+});
+
+describe("raw fallback refusal copy and early abort", () => {
+    it("keeps the refusal copy calm and number-free while preserving the typed fields", () => {
+        const error = new RawFallbackContextLimitError(5_493_229, 1_000_000);
+        expect(error.message).toBe(ENGINE_RECONNECTING_USER_MESSAGE);
+        expect(error.message).not.toMatch(/\d/);
+        expect(error.estimatedTokens).toBe(5_493_229);
+        expect(error.contextLimitTokens).toBe(1_000_000);
+        expect(error.code).toBe("RAW_FALLBACK_CONTEXT_LIMIT");
+        expect(error.recoverable).toBe(true);
+    });
+
+    it("aborts the byte proxy early and never runs the estimator when the sum crosses the budget", async () => {
+        const sessionId = `rust-raw-early-abort-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        recordDetectedContextLimit(db, sessionId, 1_000, "test-provider/test-model");
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method === "transform") throw new Error("client closed");
+                return { ok: true };
+            },
+        };
+        const deps = makeDeps(db, moduleClient);
+        let estimatorCalls = 0;
+        const transform = createRustModeTransform(deps, {
+            moduleClient,
+            rawFallbackEstimatorForTests: () => {
+                estimatorCalls += 1;
+                return {
+                    tokens: 10,
+                    trusted: true,
+                    messageTokens: { conversation: 10, toolCall: 0 },
+                    systemTokens: 0,
+                    toolDefinitionTokens: 0,
+                };
+            },
+        });
+        // Budget is 1,000 tokens = 4,000 proxy bytes. Three ~2,000-byte messages
+        // cross it mid-array; the tokenizer pass must never run.
+        const input = [0, 1, 2].map(
+            (index) =>
+                ({
+                    info: {
+                        id: `m${index + 1}`,
+                        role: "user",
+                        sessionID: sessionId,
+                        model: { providerID: "test-provider", modelID: "test-model" },
+                    },
+                    parts: [{ type: "text", text: "x".repeat(2_000) }],
+                }) as MessageLike,
+        );
+        const logSpy = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        try {
+            const output = { messages: [] as unknown[] };
+            await expect(
+                transform.run(sessionId, input, output, makeMeta(db, sessionId)),
+            ).rejects.toBeInstanceOf(RawFallbackContextLimitError);
+            expect(estimatorCalls).toBe(0);
+            expect(output.messages).toEqual([]);
+            const refusalLine = logSpy.mock.calls
+                .map((call) => String(call[1] ?? ""))
+                .find((line) => line.startsWith("raw_fallback_over_context_limit"));
+            expect(refusalLine).toBeDefined();
+            expect(refusalLine).toContain("early_abort=true");
+            expect(refusalLine).toContain("estimated=skipped");
+        } finally {
+            logSpy.mockRestore();
+        }
+    });
+
+    it("uses the calm refusal copy for the rust emergency fail-closed throw", async () => {
+        const sessionId = `rust-fail-closed-copy-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        recordDetectedContextLimit(db, sessionId, 100_000, "test-provider/test-model");
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method === "transform") throw new Error("daemon unavailable");
+                return { ok: true };
+            },
+        };
+        const deps = makeDeps(db, moduleClient);
+        deps.contextUsageMap.set(sessionId, {
+            usage: { inputTokens: 96_000, percentage: 96 },
+            updatedAt: Date.now(),
+        });
+        const transform = createRustModeTransform(deps, { moduleClient });
+        const input = [
+            {
+                info: {
+                    id: "m1",
+                    role: "user",
+                    sessionID: sessionId,
+                    model: { providerID: "test-provider", modelID: "test-model" },
+                },
+                parts: [{ type: "text", text: "hello" }],
+            },
+        ] as MessageLike[];
+
+        const failure = transform
+            .run(sessionId, input, { messages: [...input] }, makeMeta(db, sessionId))
+            .catch((error: unknown) => error);
+        await expect(failure).resolves.toBeInstanceOf(EmergencyFailClosedError);
+        const error = (await failure) as EmergencyFailClosedError;
+        expect(error.message).toBe(ENGINE_RECONNECTING_USER_MESSAGE);
+        expect(error.message).not.toMatch(/\d/);
+        expect(error.code).toBe("EMERGENCY_FAIL_CLOSED");
+    });
+
+    it("notifies parked sessions with the calm reconnect line", async () => {
+        const sessionId = `rust-park-copy-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const moduleClient: RustModeModuleClient = {
+            call: async () => {
+                throw new Error("daemon unavailable");
+            },
+        };
+        const parkedMessages: string[] = [];
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), {
+            moduleClient,
+            notifyParked: (_sid, message) => {
+                parkedMessages.push(message);
+            },
+        });
+        for (let pass = 0; pass < RUST_FAILURE_PARK_THRESHOLD; pass += 1) {
+            const input = makeMessages(sessionId);
+            await transform.run(
+                sessionId,
+                input,
+                { messages: input as unknown[] },
+                makeMeta(db, sessionId),
+            );
+        }
+        expect(parkedMessages).toEqual([ENGINE_RECONNECTING_USER_MESSAGE]);
+    });
+});
+
+describe("authoritySeedRows — supersede pointer resolution (issue #377)", () => {
+    // The store records a pending memory reference for any seeded row whose
+    // superseded_by_memory_id it cannot resolve, and authority_finish_prepare
+    // rejects the memories-domain handoff while any pending references exist.
+    // A target outside the seed set can never resolve, so the pending survives
+    // the resolution sweep and blocks rust mode permanently.
+    function seedDb(): ContextDatabase {
+        const db = new Database(":memory:") as ContextDatabase;
+        initializeDatabase(db);
+        return db;
+    }
+
+    function insert(
+        db: ContextDatabase,
+        project: string,
+        content: string,
+        status: string,
+    ): number {
+        const now = Date.now();
+        db.prepare(
+            `INSERT INTO memories
+               (project_path, category, content, normalized_hash, source_type,
+                seen_count, retrieval_count, first_seen_at, created_at, updated_at,
+                last_seen_at, status)
+             VALUES (?, 'ARCHITECTURE', ?, ?, 'agent', 1, 0, ?, ?, ?, ?, ?)`,
+        ).run(project, content, `hash-${content}`, now, now, now, now, status);
+        return Number(
+            (db.prepare("SELECT last_insert_rowid() AS id").get() as { id: number }).id,
+        );
+    }
+
+    it("drops a supersede pointer whose target is absent from the seed set", () => {
+        const db = seedDb();
+        try {
+            const project = "git:seed-test";
+            const survivor = insert(db, project, "survivor", "active");
+            const superseded = insert(db, project, "superseded", "archived");
+            const orphaned = insert(db, project, "orphaned", "archived");
+
+            // Resolvable: target is in the same seed set.
+            db.prepare("UPDATE memories SET superseded_by_memory_id = ? WHERE id = ?").run(
+                survivor,
+                superseded,
+            );
+            // Unresolvable: target id never existed in this project.
+            db.prepare("UPDATE memories SET superseded_by_memory_id = ? WHERE id = ?").run(
+                999_999,
+                orphaned,
+            );
+
+            const rows = __rustModeTransformTest.authoritySeedRows(db, project, "memories");
+            const byId = new Map(
+                rows.map((row) => [
+                    Number((row as { source_row_id: unknown }).source_row_id),
+                    (row as { snapshot: Record<string, unknown> }).snapshot,
+                ]),
+            );
+
+            // The dead link is dropped so the module never records a pending reference.
+            expect(byId.get(orphaned)?.superseded_by_memory_id).toBeNull();
+            // The resolvable pointer is preserved verbatim — this must stay surgical,
+            // not a blanket null of the column.
+            expect(byId.get(superseded)?.superseded_by_memory_id).toBe(survivor);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("drops a supersede pointer whose target belongs to another project", () => {
+        const db = seedDb();
+        try {
+            const project = "git:seed-a";
+            const foreign = insert(db, "git:seed-b", "foreign-target", "active");
+            const local = insert(db, project, "local", "archived");
+            db.prepare("UPDATE memories SET superseded_by_memory_id = ? WHERE id = ?").run(
+                foreign,
+                local,
+            );
+
+            const rows = __rustModeTransformTest.authoritySeedRows(db, project, "memories");
+            const snapshot = (
+                rows.find(
+                    (row) => Number((row as { source_row_id: unknown }).source_row_id) === local,
+                ) as { snapshot: Record<string, unknown> }
+            ).snapshot;
+
+            // The seed set is project-scoped, so a cross-project target is
+            // equally unresolvable module-side.
+            expect(snapshot.superseded_by_memory_id).toBeNull();
+        } finally {
+            closeQuietly(db);
+        }
     });
 });

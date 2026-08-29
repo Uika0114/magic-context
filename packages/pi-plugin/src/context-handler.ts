@@ -937,8 +937,12 @@ export interface PiHistorianOptions {
 	fallbackModels?: readonly ModelInput[];
 	/** Historian context window — used to derive chunk token budget. */
 	historianChunkTokens: number;
-	/** Optional per-call timeout (default 120s). */
+	/** Optional per-call timeout (default 600s). */
 	timeoutMs?: number;
+	/** Provider sampling temperature; when omitted, uses the temperature configured for historian runs. */
+	temperature?: number;
+	/** Provider output budget; when omitted, uses the output-token budget configured for historian runs. */
+	maxOutputTokens?: number;
 	/** When true, run a second editor pass after a successful first pass to
 	 *  clean low-signal U: lines and cross-compartment duplicates. Mirrors
 	 *  OpenCode's `historian.two_pass` config. */
@@ -3364,14 +3368,22 @@ export function registerPiContextHandler(
 const inFlightHistorian = new Map<string, Promise<unknown>>();
 
 /**
- * Wait for all in-flight historian runs to complete. Called from the
- * Pi `session_shutdown` event handler so historian can finish writing
- * compartments before the process exits. Returns immediately if no
- * runs are in-flight.
+ * Wait for one session's in-flight historian run to complete. Called from the
+ * Pi `session_shutdown` event handler so its historian can finish writing
+ * compartments before that session shuts down. Omitting the session id waits
+ * for all runs and remains available for process-exit callers and tests. Returns
+ * immediately if no matching runs are in-flight.
  */
-export async function awaitInFlightHistorians(): Promise<void> {
-	if (inFlightHistorian.size === 0) return;
-	await Promise.allSettled(Array.from(inFlightHistorian.values()));
+export async function awaitInFlightHistorians(
+	sessionId?: string,
+): Promise<void> {
+	const runs = sessionId
+		? [inFlightHistorian.get(sessionId)].filter(
+				(run): run is Promise<unknown> => run !== undefined,
+			)
+		: [...inFlightHistorian.values()];
+	if (runs.length === 0) return;
+	await Promise.allSettled(runs);
 }
 
 export function resolvePiHistorianTriggerInputs(args: {
@@ -3643,6 +3655,8 @@ function spawnPiHistorianRun(args: {
 				refreshBoundarySnapshot,
 				currentContextLimit,
 				historianTimeoutMs: historian.timeoutMs,
+				temperature: historian.temperature,
+				maxOutputTokens: historian.maxOutputTokens,
 				twoPass: historian.twoPass,
 				thinkingLevel: historian.thinkingLevel,
 				memoryEnabled: historian.memoryEnabled,

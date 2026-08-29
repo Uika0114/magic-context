@@ -613,6 +613,26 @@ export function encodeOpenCodeMessagesToCk(messages: unknown[]): Array<{
             (typeof info.absolute_ordinal === "number" && info.absolute_ordinal) ||
             index + 1;
         const role = typeof info.role === "string" ? info.role : "user";
+        const time =
+            info.time !== null && typeof info.time === "object"
+                ? (info.time as Record<string, unknown>)
+                : {};
+        const createdAtMs =
+            typeof time.created === "number"
+                ? time.created
+                : typeof info.time_created === "number"
+                  ? info.time_created
+                  : typeof info.timeCreated === "number"
+                    ? info.timeCreated
+                    : undefined;
+        const completedAtMs =
+            typeof time.completed === "number"
+                ? time.completed
+                : typeof info.time_completed === "number"
+                  ? info.time_completed
+                  : typeof info.timeCompleted === "number"
+                    ? info.timeCompleted
+                    : undefined;
         const parts = Array.isArray(raw.parts) ? raw.parts : [];
         const synthetic =
             parts.length > 0 &&
@@ -624,6 +644,7 @@ export function encodeOpenCodeMessagesToCk(messages: unknown[]): Array<{
                         (part as Record<string, unknown>).syntheticTodoMarker === true),
             );
         const content: Record<string, unknown>[] = [];
+        const recoveryToolTitles: Record<string, string> = {};
         for (const partValue of parts) {
             if (partValue === null || typeof partValue !== "object") continue;
             const part = partValue as Record<string, unknown>;
@@ -686,6 +707,15 @@ export function encodeOpenCodeMessagesToCk(messages: unknown[]): Array<{
                 const input = state.input ?? part.input ?? part.args ?? {};
                 content.push({ kind: { type: "tool_call", id: callId, name: toolName, input } });
                 if (state.status === "completed" || state.status === "error") {
+                    const metadata =
+                        state.metadata !== null && typeof state.metadata === "object"
+                            ? (state.metadata as Record<string, unknown>)
+                            : {};
+                    const title =
+                        (typeof state.title === "string" && state.title.trim()) ||
+                        (typeof metadata.title === "string" && metadata.title.trim()) ||
+                        "";
+                    if (title) recoveryToolTitles[callId] = title;
                     const output =
                         typeof state.output === "string"
                             ? state.output
@@ -725,6 +755,13 @@ export function encodeOpenCodeMessagesToCk(messages: unknown[]): Array<{
             ck: {
                 role,
                 content,
+                ...(Object.keys(recoveryToolTitles).length > 0
+                    ? {
+                          provider_extras: {
+                              opencode: { ctx_expand_tool_titles: recoveryToolTitles },
+                          },
+                      }
+                    : {}),
                 meta: {
                     harness_id: id,
                     ordinal,
@@ -732,11 +769,8 @@ export function encodeOpenCodeMessagesToCk(messages: unknown[]): Array<{
                     summary: info.summary === true,
                     errored: info.error !== undefined && info.error !== null,
                     ...(typeof info.finish === "string" ? { finish: info.finish } : {}),
-                    ...(typeof info.time_created === "number"
-                        ? { created_at_ms: info.time_created }
-                        : typeof info.timeCreated === "number"
-                          ? { created_at_ms: info.timeCreated }
-                          : {}),
+                    ...(createdAtMs === undefined ? {} : { created_at_ms: createdAtMs }),
+                    ...(completedAtMs === undefined ? {} : { completed_at_ms: completedAtMs }),
                 },
             },
         };

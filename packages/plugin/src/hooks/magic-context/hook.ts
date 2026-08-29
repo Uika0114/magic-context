@@ -41,6 +41,7 @@ import {
 } from "../../features/magic-context/memory/project-identity";
 import {
     embedSessionCompartmentChunks,
+    embedUnembeddedMemoriesForProject,
     getEmbeddingCoverageStatus,
 } from "../../features/magic-context/project-embedding-registry";
 import type { Scheduler } from "../../features/magic-context/scheduler";
@@ -88,7 +89,8 @@ import {
 } from "./event-resolvers";
 import { formatEmbedStatusText } from "./format-embed-status";
 import { clearInjectionCache } from "./inject-compartments";
-import { dropSlot } from "./lkg-slot";
+import { createDbLkgPersistence } from "./lkg-persist";
+import { dropSlot, registerLkgPersistence } from "./lkg-slot";
 import { SubcModuleTransport } from "./module-transport";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
 import type { ManagedRecompContext } from "./recomp-orchestrator";
@@ -176,6 +178,10 @@ export interface MagicContextDeps {
             min_chars: number;
         };
         transform_mode?: ResolvedTransformMode;
+        /** Path to the subc daemon's connection file. Threaded to the module
+         *  transport so a host that publishes it outside the default data-dir
+         *  location (e.g. a systemd RuntimeDirectory) is actually reachable. */
+        subc?: { connection_file: string };
         /** Compaction-off mode gate (issue #266). Resolved ONCE here at the
          *  session-hook construction boundary via isCompactionEnabled; the
          *  resolved boolean is threaded to the transform phases. */
@@ -772,7 +778,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     const authorityRecoveryModuleClient =
         deps.rustModeModuleClient ??
         (() => {
-            const transport = new SubcModuleTransport();
+            const transport = new SubcModuleTransport(deps.config.subc?.connection_file);
             const client: RustModeModuleClient = {
                 call: (args) => transport.call(args),
                 stateSyncCapabilities: (args) => transport.stateSyncCapabilities(args),
@@ -904,8 +910,12 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                                   action,
                                   content,
                                   memory_project: memoryProject,
-                                  surface_condition: surfaceCondition,
-                                  filter,
+                                   surface_condition: surfaceCondition,
+                                   compiled_provider: compiledProvider,
+                                   compiled_config: compiledConfig,
+                                   compiled_at: compiledAt,
+                                   compile_status: compileStatus,
+                                   filter,
                                   limit,
                                   offset,
                                   note_id: noteId,
@@ -970,6 +980,27 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                       // Auto-search and local RPC/dashboard reads consume the mirror,
                       // so publish the module mutation to that read model before return.
                       await syncModuleMemories();
+                      if (
+                          !moduleNoteResponseIsError(response) &&
+                          (action === "write" || action === "update" || action === "merge")
+                      ) {
+                          // TypeScript memory writes queue embedding work immediately.
+                          // The Rust path must do the same after publishing its memory.
+                          void (async () => {
+                              await ensureProjectRegisteredFromOpenCodeDirectory(projectRoot, db);
+                              const embedded = await embedUnembeddedMemoriesForProject(
+                                  db,
+                                  memoryProject,
+                              );
+                              if (embedded > 0) {
+                                  log(
+                                      `[magic-context] proactively embedded ${embedded} mirrored ${embedded === 1 ? "memory" : "memories"} for project ${memoryProject}`,
+                                  );
+                              }
+                          })().catch((error) => {
+                              log("[magic-context] mirrored memory embedding failed:", error);
+                          });
+                      }
                       return response;
                   },
                   noteEvaluationAvailable: (evaluationProjectPath: string) =>
@@ -1049,6 +1080,12 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                 log(`[magic-context] rust park toast failed for ${sessionId}:`, error),
             );
     };
+
+    // Durable LKG replay: register the db-backed backend so slot drops clear the
+    // persisted row and in-memory misses (notably the first pass after a
+    // process restart) hydrate the snapshot captured by the last applied pass.
+    // Re-registration on a healed storage reopen replaces the stale handle.
+    registerLkgPersistence(createDbLkgPersistence(db));
 
     const transform = createTransform({
         tagger: deps.tagger,

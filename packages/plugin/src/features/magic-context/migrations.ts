@@ -1,6 +1,7 @@
 import { extractTiersFromInner } from "../../hooks/magic-context/compartment-parser";
 import { log } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
+import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { ensureColumn, healAllNullColumns } from "./storage-schema-helpers";
 import { bumpEpochsForWorkspaceMemberSet } from "./workspaces";
 
@@ -2846,6 +2847,49 @@ export const MIGRATIONS: Migration[] = [
             ensureColumn(db, "transform_decisions", "m0_tool_set_hash_new", "TEXT");
         },
     },
+    {
+        version: 81,
+        description: "persist last-known-good transform snapshots across restarts",
+        up(db: Database): void {
+            // Durable home for the LKG replay slot. The in-memory slot dies with
+            // the process, so a plugin restart right after a module bounce left
+            // the recovery ladder with nothing to replay. One row per session;
+            // json_prefix stores the exact serialized prefix captured by the
+            // applied pass (never re-serialized on write or read).
+            db.exec(`
+                CREATE TABLE IF NOT EXISTS lkg_slots (
+                    session_id TEXT PRIMARY KEY,
+                    json_prefix TEXT NOT NULL,
+                    input_id_seq TEXT NOT NULL,
+                    input_content_digests TEXT NOT NULL,
+                    input_content_signatures TEXT,
+                    last_input_message_id TEXT NOT NULL,
+                    model_key TEXT,
+                    provider_key TEXT,
+                    captured_at INTEGER NOT NULL,
+                    row_version INTEGER,
+                    capture_sequence INTEGER
+                );
+            `);
+        },
+    },
+    {
+        version: 82,
+        description: "record the origin of memory file-independent mappings",
+        up(db: Database): void {
+            // This column preserves who made the no-file disposition: the mapper's
+            // explicit independent choice versus a host fallback after rejecting all
+            // supplied paths. Existing mappings predate that distinction, so they
+            // conservatively retain the mapper default.
+            if (!tableExists(db, "memory_verifications")) return;
+            ensureColumn(
+                db,
+                "memory_verifications",
+                "mapping_origin",
+                "TEXT NOT NULL DEFAULT 'mapper'",
+            );
+        },
+    },
 ];
 
 /**
@@ -2944,6 +2988,7 @@ export function runMigrations(db: Database): void {
         let migration: Migration | undefined;
         let currentVersion = 0;
         try {
+            const transactionStartedAt = performance.now();
             const applied = db
                 .transaction(() => {
                     currentVersion = getCurrentVersion(db);
@@ -2978,6 +3023,7 @@ export function runMigrations(db: Database): void {
                     return true;
                 })
                 .immediate();
+            logSlowWriteTransaction("migration-runner", transactionStartedAt);
 
             if (!applied || !migration) break;
             if (migration.version <= 61) touchedLegacyAuthorityBatch = true;
@@ -3014,7 +3060,9 @@ export function runMigrations(db: Database): void {
 
     if (touchedLegacyAuthorityBatch) {
         try {
+            const transactionStartedAt = performance.now();
             db.transaction(() => installLatestAuthorityTriggers(db)).immediate();
+            logSlowWriteTransaction("migration-runner", transactionStartedAt);
         } catch (error) {
             throw new Error(
                 `Migration authority-trigger postcondition failed: ${error instanceof Error ? error.message : String(error)}. Database may need manual repair.`,

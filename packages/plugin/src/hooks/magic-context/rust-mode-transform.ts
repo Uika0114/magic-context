@@ -12,9 +12,13 @@ import {
     reconcileAuthorityProject,
 } from "../../features/magic-context/context-authority";
 import { DEFAULT_PROTECTED_TAGS } from "../../features/magic-context/defaults";
-import { resolveProjectIdentity } from "../../features/magic-context/memory/project-identity";
+import {
+    resolveProjectIdentity,
+    resolveProjectIdentityForSession,
+} from "../../features/magic-context/memory/project-identity";
 import { getMemoryVerifications } from "../../features/magic-context/memory/storage-memory-verifications";
 import { resolveMuralWire } from "../../features/magic-context/mural/render-trigger";
+import { recordSessionProjectIdentity } from "../../features/magic-context/session-project-storage";
 import type { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import {
     casChannel2NudgeState,
@@ -44,7 +48,10 @@ import {
     type ToolAvailabilityVerdict,
     todowritePermissionDenied,
 } from "./ctx-reduce-availability";
-import { EmergencyFailClosedError } from "./emergency-fail-closed";
+import {
+    EmergencyFailClosedError,
+    ENGINE_RECONNECTING_USER_MESSAGE,
+} from "./emergency-fail-closed";
 import {
     resolveContextWindowGeometry,
     resolveExecuteThreshold,
@@ -52,6 +59,7 @@ import {
     resolveTrustedContextLimit,
 } from "./event-resolvers";
 import { estimateFinalWireInputTokens } from "./final-wire-token-estimate";
+import { saveLkgSlotToDb } from "./lkg-persist";
 import { replayLkg, resolveLkgModelKeys } from "./lkg-replay";
 import {
     captureSlot,
@@ -79,7 +87,11 @@ import {
     mirrorModuleCompartments,
     syncModuleState,
 } from "./module-state-sync";
-import { isModuleTransportGenerationChangedResult } from "./module-transport";
+import {
+    isModuleTransportGenerationChangedResult,
+    TRANSFORM_COLD_START_EXECUTE_TIMEOUT_MS,
+    TRANSFORM_PAGE_UPLOAD_TIMEOUT_MS,
+} from "./module-transport";
 import {
     buildPagedModuleTransformPayloads,
     encodeOpenCodeMessagesToCk,
@@ -157,14 +169,31 @@ async function resolveCombinedTodowriteVerdict(
 }
 const RAW_FALLBACK_BYTES_PER_CONTEXT_TOKEN = 4;
 
-function rawFallbackSerializedBytes(messages: readonly MessageLike[]): number | null {
+/**
+ * Serialize the raw array message-by-message with a running byte sum, aborting
+ * as soon as the sum proves the prompt is over the context limit. A refusal
+ * then costs a fraction of the full serialization and never runs the
+ * tokenizer; when the sum stays under the budget the total matches a
+ * whole-array serialization up to array punctuation.
+ */
+function rawFallbackSerializedBytes(
+    messages: readonly MessageLike[],
+    abortAboveBytes: number,
+): { bytes: number; aborted: boolean } | null {
+    let bytes = 0;
     try {
-        const serialized = JSON.stringify(messages);
-        return typeof serialized === "string" ? Buffer.byteLength(serialized) : null;
+        for (const message of messages) {
+            const serialized = JSON.stringify(message);
+            if (typeof serialized !== "string") return null;
+            // +1 accounts for the separator between array entries.
+            bytes += Buffer.byteLength(serialized) + 1;
+            if (bytes > abortAboveBytes) return { bytes, aborted: true };
+        }
     } catch {
         // Serialization is itself required before these messages can reach a provider.
         return null;
     }
+    return { bytes: bytes + 1, aborted: false };
 }
 
 export interface RustModeModuleClient extends ModuleStateSyncClient {
@@ -256,10 +285,14 @@ interface RustSessionState extends ModuleStateSyncState {
     memoryAuthorityProject: string | null;
     memoryAuthorityRoot: string | null;
     memoryAuthorityReady: boolean;
+    recordedSessionProjectIdentity: string | null;
     authorityMemorySyncSkipLogged?: boolean;
     lkgCaptureSequence: number;
     lkgLastCapturedRowVersion: number;
     lkgSyncCaptureRequired: boolean;
+    /** A fallback replay is provider-visible output. Keep that exact representation until the
+     * module authorizes a cache-busting pass instead of replacing it during a later defer. */
+    lkgRepresentationFrozen: boolean;
 }
 
 export interface RustModeTransformOptions {
@@ -719,10 +752,12 @@ function ensureState(states: Map<string, RustSessionState>, sessionId: string): 
             memoryAuthorityProject: null,
             memoryAuthorityRoot: null,
             memoryAuthorityReady: false,
+            recordedSessionProjectIdentity: null,
             authorityMemorySyncSkipLogged: false,
             lkgCaptureSequence: 0,
             lkgLastCapturedRowVersion: 0,
             lkgSyncCaptureRequired: false,
+            lkgRepresentationFrozen: false,
         };
         states.set(sessionId, state);
     }
@@ -892,22 +927,41 @@ function authoritySeedRows(
                   )
                   .all(projectPath, projectPath);
     const memoryRows = snapshots.filter(isRecord);
+    // A `superseded_by_memory_id` pointing outside this seed set can never resolve
+    // module-side: the store records it as a pending memory reference, and the
+    // resolution sweep only clears pendings whose target later appears in
+    // mc_memories. A target that is absent here is absent for good (its row was
+    // hard-deleted after an archive), so the pending would survive to
+    // authority_finish_prepare and permanently reject the memories-domain handoff.
+    // Dropping the dead link here keeps the gate meaningful for the case it exists
+    // to catch: a target the host DID send that the module failed to ingest.
+    const seededIds = new Set(memoryRows.map((row) => Number(row.id)));
     const mappings =
         domain === "memories"
             ? getMemoryVerifications(
                   db,
                   memoryRows.map((row) => Number(row.id)),
               )
-            : new Map<number, { files: string[]; hasSentinel: boolean }>();
+            : new Map<number, { files: string[]; hasSentinel: boolean; mappingOrigin: "mapper" }>();
     return memoryRows.map((snapshot) => {
         const id = Number(snapshot.id);
         const mapping = mappings.get(id);
+        const resolvedSnapshot =
+            domain === "memories" &&
+            snapshot.superseded_by_memory_id != null &&
+            !seededIds.has(Number(snapshot.superseded_by_memory_id))
+                ? { ...snapshot, superseded_by_memory_id: null }
+                : snapshot;
         const seededSnapshot =
             domain === "memories" && mapping
-                ? { ...snapshot, mapping: mapping.hasSentinel ? null : mapping.files }
+                ? {
+                      ...resolvedSnapshot,
+                      mapping: mapping.hasSentinel ? null : mapping.files,
+                      mapping_origin: mapping.mappingOrigin,
+                  }
                 : domain === "notes" && snapshot.project_path == null
-                  ? { ...snapshot, project_path: projectPath }
-                  : snapshot;
+                  ? { ...resolvedSnapshot, project_path: projectPath }
+                  : resolvedSnapshot;
         return { source_row_id: snapshot.id, snapshot: seededSnapshot };
     });
 }
@@ -1170,6 +1224,15 @@ export function applyNativeMessagesVerbatim(
     ]);
 }
 
+function resolvedHistorianModelChain(
+    deps: Pick<TransformDeps, "historianModel" | "fallbackModels">,
+): string[] {
+    const models = [deps.historianModel, ...(deps.fallbackModels ?? [])]
+        .map((entry) => (typeof entry === "string" ? entry : entry?.model))
+        .filter((model): model is string => typeof model === "string" && model.length > 0);
+    return [...new Set(models)];
+}
+
 function muralInputForWire(
     mural: ReturnType<typeof resolveMuralWire> | undefined,
 ): Record<string, unknown> | undefined {
@@ -1189,10 +1252,41 @@ function muralInputForWire(
     };
 }
 
+function toolInputKeyOrders(input: unknown[]): Record<string, string[]> {
+    const orders: Record<string, string[]> = {};
+    for (const entry of input) {
+        if (!entry || typeof entry !== "object") continue;
+        const record = entry as Record<string, unknown>;
+        const mid = typeof record.mid === "string" ? record.mid : null;
+        const ck = record.ck;
+        if (!mid || !ck || typeof ck !== "object") continue;
+        const content = (ck as Record<string, unknown>).content;
+        if (!Array.isArray(content)) continue;
+        for (let index = 0; index < content.length; index += 1) {
+            const block = content[index];
+            if (!block || typeof block !== "object") continue;
+            const kind = (block as Record<string, unknown>).kind;
+            if (!kind || typeof kind !== "object") continue;
+            const kindRecord = kind as Record<string, unknown>;
+            const toolInput = kindRecord.input;
+            if (
+                kindRecord.type === "tool_call" &&
+                toolInput !== null &&
+                typeof toolInput === "object" &&
+                !Array.isArray(toolInput)
+            ) {
+                orders[`${mid}#${index}`] = Object.keys(toolInput as Record<string, unknown>);
+            }
+        }
+    }
+    return orders;
+}
+
 function buildTransformBody(args: {
     sessionId: string;
     input: unknown[];
     nativeMessages: unknown[];
+    toolInputKeyOrders?: Record<string, string[]>;
     passInputs: Record<string, unknown>;
     usage: Record<string, number | boolean>;
     geometry?: TransformGeometryWire;
@@ -1236,6 +1330,7 @@ function buildTransformBody(args: {
         protected_tags: args.passInputs.protected_tags ?? DEFAULT_PROTECTED_TAGS,
         messages: args.input,
         native_messages: args.nativeMessages,
+        tool_input_key_orders: args.toolInputKeyOrders ?? toolInputKeyOrders(args.input),
         ...(args.fullArrayFingerprint ? { full_array_fingerprint: args.fullArrayFingerprint } : {}),
         ...(args.tailDelta
             ? {
@@ -1275,6 +1370,7 @@ function buildTransformBody(args: {
         auto_search_score_threshold: args.passInputs.auto_search_score_threshold,
         auto_search_min_prompt_chars: args.passInputs.auto_search_min_prompt_chars,
         history_budget_tokens: args.passInputs.history_budget_tokens,
+        historian_model_chain: args.passInputs.historian_model_chain,
         clear_reasoning_age: args.passInputs.clear_reasoning_age,
         caveman_enabled: args.passInputs.caveman_enabled === true,
         caveman_min_chars: args.passInputs.caveman_min_chars ?? 500,
@@ -1334,11 +1430,12 @@ export function createRustModeTransform(
 
     const callModule = async (
         args: Parameters<RustModeModuleClient["call"]>[0],
+        attemptTimeoutMs = timeoutMs,
     ): Promise<unknown> => {
         const controller = new AbortController();
         const timer = setTimeout(
             () => controller.abort(new Error("rust module request timed out")),
-            timeoutMs,
+            attemptTimeoutMs,
         );
         try {
             return await options.moduleClient.call({ ...args, signal: controller.signal });
@@ -1356,8 +1453,7 @@ export function createRustModeTransform(
         state.parkCount += 1;
         state.passesSincePark = 0;
         state.warningSent = true;
-        const warning =
-            "Rust Magic Context is unavailable for this session; retry after the module recovers.";
+        const warning = ENGINE_RECONNECTING_USER_MESSAGE;
         sessionLog(
             sessionId,
             `mc_rust_park_transition failure_passes=${state.consecutiveFailures} pass_count=${state.passCount} park_count=${state.parkCount}`,
@@ -1538,7 +1634,7 @@ export function createRustModeTransform(
                   }
                 : undefined,
         );
-        const captured = captureSlot(plan.sessionId, {
+        const slot = {
             jsonPrefix: plan.jsonPrefix,
             inputIdSeq: plan.inputIds,
             inputContentDigests,
@@ -1549,8 +1645,13 @@ export function createRustModeTransform(
             capturedAt: plan.capturedAt,
             rowVersion: plan.rowVersion,
             captureSequence: plan.captureSequence,
-        });
+        };
+        const captured = captureSlot(plan.sessionId, slot);
         if (!captured) throw new Error("LKG slot rejected the prepared snapshot");
+        // Durability across restarts: store the exact accepted snapshot (the
+        // jsonPrefix string is reused as-is, never re-serialized). Best-effort —
+        // a write failure leaves the in-memory slot serving this process.
+        saveLkgSlotToDb(deps.db, plan.sessionId, slot);
         state.lkgLastCapturedRowVersion = plan.rowVersion;
         state.lkgSyncCaptureRequired = false;
         return "captured";
@@ -1654,32 +1755,41 @@ export function createRustModeTransform(
                     ? overflowState.detectedContextLimit
                     : undefined);
             if (contextLimit !== undefined) {
-                let estimate: ReturnType<typeof estimateFinalWireInputTokens> | undefined;
-                try {
-                    estimate = rawFallbackEstimator({
-                        messages,
-                        systemPromptTokens: sessionMeta.systemPromptTokens,
-                        providerID: model?.providerID,
-                        modelID: model?.modelID,
-                        agentName: deps.getNotificationParams?.(sessionId)?.agent,
-                    });
-                } catch {
-                    // The byte proxy below remains available when tokenization does not.
-                }
-                const rawBytes = rawFallbackSerializedBytes(messages);
                 // The local tokenizer is telemetry-grade and can materially undercount a new
                 // provider tokenizer. Four serialized bytes per context token is an independent,
                 // conservative risk budget for a raw full-history fallback.
+                const proxyBudgetBytes = contextLimit * RAW_FALLBACK_BYTES_PER_CONTEXT_TOKEN;
+                // Byte proxy first: once the running serialized sum crosses the budget,
+                // the refusal is proven and the tokenizer pass — seconds on giant
+                // histories — is skipped entirely on the failure path.
+                const proxy = rawFallbackSerializedBytes(messages, proxyBudgetBytes);
                 const proxyTokens =
-                    rawBytes === null
+                    proxy === null
                         ? contextLimit + 1
-                        : Math.ceil(rawBytes / RAW_FALLBACK_BYTES_PER_CONTEXT_TOKEN);
+                        : Math.ceil(proxy.bytes / RAW_FALLBACK_BYTES_PER_CONTEXT_TOKEN);
+                let estimate: ReturnType<typeof estimateFinalWireInputTokens> | undefined;
+                let estimatorRan = false;
+                if (proxy !== null && !proxy.aborted) {
+                    try {
+                        estimate = rawFallbackEstimator({
+                            messages,
+                            systemPromptTokens: sessionMeta.systemPromptTokens,
+                            providerID: model?.providerID,
+                            modelID: model?.modelID,
+                            agentName: deps.getNotificationParams?.(sessionId)?.agent,
+                        });
+                        estimatorRan = true;
+                    } catch {
+                        // The byte proxy above remains available when tokenization does not.
+                    }
+                }
                 const refusalTokens = Math.max(estimate?.tokens ?? 0, proxyTokens);
                 if (refusalTokens > contextLimit) {
                     sessionLog(
                         sessionId,
-                        `raw_fallback_over_context_limit estimated=${estimate?.tokens ?? "unavailable"} ` +
-                            `proxy_bytes=${rawBytes ?? "unavailable"} proxy_tokens=${proxyTokens} limit=${contextLimit}`,
+                        `raw_fallback_over_context_limit estimated=${estimate?.tokens ?? (estimatorRan ? "unavailable" : "skipped")} ` +
+                            `proxy_bytes=${proxy?.bytes ?? "unavailable"} proxy_tokens=${proxyTokens} limit=${contextLimit}` +
+                            (proxy?.aborted === true ? " early_abort=true" : ""),
                     );
                     throw new RawFallbackContextLimitError(refusalTokens, contextLimit, { cause });
                 }
@@ -1823,16 +1933,36 @@ export function createRustModeTransform(
         resolveTodowriteAvailabilityFromMessages(sessionId, messages);
         const todoAvailability = resolveTodowriteAvailability(sessionId);
         const toolPresent = reduceAvailability.frozen && reduceAvailability.callable;
-        const todoToolPresent = await resolveCombinedTodowriteVerdict(
-            deps,
-            sessionId,
-            messages,
-            todoAvailability,
-        );
+        let todoToolPresent = false;
+        try {
+            todoToolPresent = await resolveCombinedTodowriteVerdict(
+                deps,
+                sessionId,
+                messages,
+                todoAvailability,
+            );
+        } catch (error) {
+            preflightError ??= error;
+        }
         try {
             if (preflightError) throw preflightError;
             if (!overflowState) throw new Error("rust overflow state unavailable");
-            const { directory } = await getSessionDirectory(deps, sessionId);
+            const { directory, resolvedFromHost } = await getSessionDirectory(deps, sessionId);
+            if (resolvedFromHost) {
+                const sessionProjectIdentity = resolveProjectIdentityForSession(
+                    directory,
+                    deps.allowHomeProject,
+                );
+                if (
+                    sessionProjectIdentity &&
+                    state.recordedSessionProjectIdentity !== sessionProjectIdentity
+                ) {
+                    // Missing chunk embeddings are restored through the session's
+                    // host-owned project binding, not through Rust module state.
+                    recordSessionProjectIdentity(deps.db, sessionId, sessionProjectIdentity);
+                    state.recordedSessionProjectIdentity = sessionProjectIdentity;
+                }
+            }
             if (model) deps.liveModelBySession?.set(sessionId, model);
             const usage = passUsageSnapshot;
             requestInputTokens = Math.max(0, Math.floor(usage.inputTokens));
@@ -1891,6 +2021,7 @@ export function createRustModeTransform(
                 auto_search_score_threshold: deps.autoSearch?.scoreThreshold ?? 0.6,
                 auto_search_min_prompt_chars: deps.autoSearch?.minPromptChars ?? 20,
                 history_budget_tokens: historyBudgetTokens,
+                historian_model_chain: resolvedHistorianModelChain(deps),
                 clear_reasoning_age: deps.clearReasoningAge,
                 caveman_enabled:
                     !sessionMeta.isSubagent && deps.cavemanTextCompression?.enabled === true,
@@ -2208,6 +2339,7 @@ export function createRustModeTransform(
                 sessionId,
                 input: encodedInput,
                 nativeMessages: wireDelta ? messages.slice(wireDelta.rawStart) : messages,
+                toolInputKeyOrders: toolInputKeyOrders(encodedInput),
                 fullArrayFingerprint: pendingWireCache.fingerprint,
                 tailDelta: wireDelta
                     ? {
@@ -2262,15 +2394,31 @@ export function createRustModeTransform(
                     const transportStartedAt = performance.now();
                     let moduleResponse: unknown;
                     try {
-                        moduleResponse = await callModule({
-                            sessionId,
-                            projectRoot,
-                            method: "transform",
-                            body: page,
-                            // A reconnect discards a collecting page series. Page zero can be
-                            // retried safely, but later pages must make the caller restart it.
-                            generationSensitive: paged && index > 0,
-                        });
+                        const attemptClass = paged
+                            ? index === pages.length - 1
+                                ? "transform_series_execute"
+                                : "transform_page_upload"
+                            : undefined;
+                        const attemptTimeoutMs =
+                            options.moduleTimeoutMs ??
+                            (attemptClass === "transform_series_execute"
+                                ? TRANSFORM_COLD_START_EXECUTE_TIMEOUT_MS
+                                : attemptClass === "transform_page_upload"
+                                  ? TRANSFORM_PAGE_UPLOAD_TIMEOUT_MS
+                                  : timeoutMs);
+                        moduleResponse = await callModule(
+                            {
+                                sessionId,
+                                projectRoot,
+                                method: "transform",
+                                body: page,
+                                // A reconnect discards a collecting page series. Page zero can be
+                                // retried safely, but later pages must make the caller restart it.
+                                generationSensitive: paged && index > 0,
+                                attemptClass,
+                            },
+                            attemptTimeoutMs,
+                        );
                     } catch (error) {
                         if (paged && isTransformPageAttemptMismatch(error)) {
                             return {
@@ -2429,6 +2577,7 @@ export function createRustModeTransform(
                         sessionId,
                         input: retryEncodedInput,
                         nativeMessages: messages,
+                        toolInputKeyOrders: toolInputKeyOrders(retryEncodedInput),
                         fullArrayFingerprint: pendingWireCache.fingerprint,
                         passInputs,
                         usage: {
@@ -2511,7 +2660,7 @@ export function createRustModeTransform(
                 // Validate and postprocess the module result before touching the caller-owned
                 // array. This keeps failure recovery O(1) on the steady path: no defensive
                 // full-array clone is needed just in case boundary validation rejects it.
-                appliedMessages = applyNativeMessagesVerbatim(
+                const moduleMessages = applyNativeMessagesVerbatim(
                     { messages: [] },
                     response,
                     previousWireCache?.nativeOutput
@@ -2521,17 +2670,42 @@ export function createRustModeTransform(
                           }
                         : undefined,
                 );
+                let replayedFrozenRepresentation = false;
+                if (state.lkgRepresentationFrozen && !cacheBustingPass) {
+                    const keys = resolveLkgModelKeys(messages);
+                    const frozen = replayLkg({
+                        sessionId,
+                        messages,
+                        modelKey: keys.modelKey,
+                        providerKey: keys.providerKey,
+                    });
+                    if (!frozen.ok) {
+                        throw new Error(
+                            `frozen LKG representation cannot replay on a defer pass: ${frozen.reason}`,
+                        );
+                    }
+                    appliedMessages = frozen.messages;
+                    replayedFrozenRepresentation = true;
+                    servedFrom = "lkg_frozen";
+                    sessionLog(sessionId, "lkg_frozen_replay_served");
+                } else {
+                    appliedMessages = moduleMessages;
+                }
                 pendingWireCache.nativeOutput = appliedMessages;
-                runRustModePostprocess({
-                    db: deps.db,
-                    sessionId,
-                    messages: appliedMessages as MessageLike[],
-                    projectPath: memoryProjectPath,
-                    fullFeatureMode: !sessionMeta.isSubagent,
-                    compactionOff: deps.compactionOff,
-                    tagger: deps.tagger,
-                    ctxReduceAvailability: reduceAvailability,
-                });
+                // LKG captures postprocessed output, so running postprocess again would stop the
+                // fallback artifact from being an exact replay.
+                if (!replayedFrozenRepresentation) {
+                    runRustModePostprocess({
+                        db: deps.db,
+                        sessionId,
+                        messages: appliedMessages as MessageLike[],
+                        projectPath: memoryProjectPath,
+                        fullFeatureMode: !sessionMeta.isSubagent,
+                        compactionOff: deps.compactionOff,
+                        tagger: deps.tagger,
+                        ctxReduceAvailability: reduceAvailability,
+                    });
+                }
                 const boundaryId = response.boundary_id;
                 if (typeof boundaryId === "string" && boundaryId.length > 0) {
                     assertNativeBoundary(appliedMessages, sessionId, boundaryId);
@@ -2637,6 +2811,9 @@ export function createRustModeTransform(
                 }
                 throw error;
             }
+            if (cacheBustingPass) {
+                state.lkgRepresentationFrozen = false;
+            }
             try {
                 mirrorRustRenderedMemoryIds({ db: deps.db, sessionId, response });
             } catch (error) {
@@ -2673,9 +2850,10 @@ export function createRustModeTransform(
             state.parked = false;
             state.passesSincePark = 0;
             state.warningSent = false;
-            // An applied pass proves the module reconstructed the wire; delta
-            // transport may resume on the next pass.
-            state.forceFullWire = false;
+            // A frozen LKG representation is not the module's acknowledged native prefix, so
+            // output deltas cannot safely splice against it. Full transport resumes deltas only
+            // after a cache-busting pass adopts the module representation.
+            state.forceFullWire = state.lkgRepresentationFrozen;
 
             const directiveText = directiveTextOf(response);
             if (syntheticTurn) {
@@ -2804,10 +2982,9 @@ export function createRustModeTransform(
                 sessionLog(sessionId, "mc_rust_emergency_refusal before_lkg");
                 markFailure(sessionId, state, error);
                 finishPass(false, false);
-                throw new EmergencyFailClosedError(
-                    "Rust Magic Context was unavailable at a provider-proven context limit",
-                    { cause: error },
-                );
+                throw new EmergencyFailClosedError(ENGINE_RECONNECTING_USER_MESSAGE, {
+                    cause: error,
+                });
             }
             // Validation happens before the caller-owned array is replaced, so the
             // original live array is still available for fail-open replay.
@@ -2817,6 +2994,8 @@ export function createRustModeTransform(
                 output,
                 sessionMeta.systemPromptTokens,
             );
+            state.lkgRepresentationFrozen = replayed;
+            if (replayed) state.forceFullWire = true;
             servedFrom = replayed ? "lkg" : "raw";
             if (decision.toLowerCase() !== "need_full_sync") decision = "error";
             materializeReason = "none";
@@ -2876,6 +3055,7 @@ export async function runRustModeTransform(
 
 export const __rustModeTransformTest = {
     applyNativeMessagesVerbatim,
+    authoritySeedRows,
     contentSnapshotsFor,
     snapshotTags: {
         array: LKG_SNAPSHOT_ARRAY,
@@ -2893,6 +3073,7 @@ export const __rustModeTransformTest = {
     transformGeometryForWire,
     hardWallUsagePercentage,
     muralInputForWire,
+    resolvedHistorianModelChain,
     formatRustPassLog,
     shouldDisarmRustEmergencyRecovery,
     createRustModeTransform,
