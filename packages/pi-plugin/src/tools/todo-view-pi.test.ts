@@ -83,7 +83,7 @@ describe("todowrite tool rendering", () => {
 			.render(120)
 			.join("\n");
 		expect(rendered).toContain("○ #a Plan");
-		expect(rendered).toContain("◐ #b Build");
+		expect(rendered).toMatch(/[◐◓◑◒] #b Build/);
 		expect(rendered).toContain("✓ #c Done");
 		expect(rendered).toContain("✗ #d Drop");
 		expect(
@@ -163,7 +163,7 @@ describe("todowrite tool rendering", () => {
 		)
 			.render(120)
 			.join("\n");
-		expect(rendered).toContain("◐ #1 Work");
+		expect(rendered).toMatch(/[◐◓◑◒] #1 Work/);
 		expect(rendered).toContain("✓ #2 Done");
 	});
 	it("prefers parsed tool results over cached todos when both are present", () => {

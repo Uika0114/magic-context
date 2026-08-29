@@ -1,5 +1,7 @@
 # Magic Context — Pi / OMP extension
 
+> **Private fork:** this repository builds `@uika0114/pi-magic-context@0.40.1-uika.1` from upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb`, including the Pi Web multi-session fix from PR #350. The package is not published; deploy it only as a commit-bound local tarball. Installation commands below describe the upstream `@cortexkit/pi-magic-context` package.
+
 Cross-session memory and context management for [Pi coding agent](https://github.com/earendil-works/pi-mono) and [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). The same extension package runs on both hosts and shares its SQLite database with the [OpenCode plugin](https://www.npmjs.com/package/@cortexkit/opencode-magic-context).
 
 Requires Pi `>= 0.74.0` or OMP `>= 17.1.7`.

@@ -1,6 +1,12 @@
 # Changelog
 
-Magic Context ships three npm packages from this repo (`@cortexkit/magic-context`, `@cortexkit/opencode-magic-context`, `@cortexkit/pi-magic-context`) and a Tauri dashboard. All three plugin packages share a single version line and ship together. The dashboard tracks its own `dashboard-vX.Y.Z` tag line.
+Magic Context ships three npm packages from this repo (`@cortexkit/magic-context`, `@cortexkit/opencode-magic-context`, `@cortexkit/pi-magic-context`) and a Tauri dashboard. All three upstream plugin packages share a single version line and ship together. The dashboard tracks its own `dashboard-vX.Y.Z` tag line.
+
+## Unreleased (private fork)
+
+- The Pi package is maintained locally as private `@uika0114/pi-magic-context@0.40.1-uika.1`, based on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` with PR #350's Pi Web multi-session/RPC fix.
+- Direct Pi-package dependencies are pinned exactly; development and peer dependencies target Pi `0.84.1`. The private package is built and installed only from a commit-bound local tarball.
+- Pi-package build cleanup is cross-platform on Windows, and the todo renderer test accepts every valid animated in-progress frame exposed by Pi `0.84.1`.
 
 ## Source of truth
 
