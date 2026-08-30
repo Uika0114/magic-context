@@ -1,6 +1,6 @@
 {
   "name": "@uika0114/pi-magic-context",
-  "version": "0.40.1-uika.1",
+  "version": "0.40.1-uika.2",
   "private": true,
   "type": "module",
   "description": "Private Pi and OMP extension build of Magic Context — cross-session memory and context management",
@@ -32,7 +32,7 @@
     "build": "tsc -p ../retina-local-fs/tsconfig.build.json && node scripts/clean-dist.mjs && bun build src/index.ts src/subagent-entry.ts src/historian-calibration-extension.ts --outdir dist --target node --format esm --splitting --external @earendil-works/pi-coding-agent --external @earendil-works/pi-tui --external @huggingface/transformers --external node:sqlite",
     "build:e2e-argv": "bun build src/subagent-runner.ts --outfile ../../tests/docker/.generated/subagent-runner-e2e.mjs --target node --format esm --external node:sqlite",
     "typecheck": "tsc -p ../retina-local-fs/tsconfig.build.json && tsc --noEmit",
-    "test": "bun install --frozen-lockfile && bun test",
+    "test": "bun install --frozen-lockfile --ignore-scripts && bun test",
     "lint": "biome check src",
     "lint:fix": "biome check --write src",
     "format": "biome format --write src",
@@ -52,17 +52,17 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.1",
-    "@earendil-works/pi-ai": "0.84.1",
-    "@earendil-works/pi-coding-agent": "0.84.1",
-    "@earendil-works/pi-tui": "0.84.1",
+    "@earendil-works/pi-ai": "0.84.4",
+    "@earendil-works/pi-coding-agent": "0.84.4",
+    "@earendil-works/pi-tui": "0.84.4",
     "@types/better-sqlite3": "7.6.13",
     "@types/bun": "1.4.0",
     "@types/node": "22.20.0",
     "typescript": "5.9.3"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "0.84.1",
-    "@earendil-works/pi-tui": "0.84.1"
+    "@earendil-works/pi-coding-agent": "0.84.4",
+    "@earendil-works/pi-tui": "0.84.4"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {

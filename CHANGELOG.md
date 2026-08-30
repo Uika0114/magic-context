@@ -4,9 +4,9 @@ Magic Context ships three npm packages from this repo (`@cortexkit/magic-context
 
 ## Unreleased (private fork)
 
-- The Pi package is maintained locally as private `@uika0114/pi-magic-context@0.40.1-uika.1`, based on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` with PR #350's Pi Web multi-session/RPC fix.
-- Direct Pi-package dependencies are pinned exactly; development and peer dependencies target Pi `0.84.1`. The private package is built and installed only from a commit-bound local tarball.
-- Pi-package build cleanup is cross-platform on Windows, and the todo renderer test accepts every valid animated in-progress frame exposed by Pi `0.84.1`.
+- Prepared private Pi source candidate `@uika0114/pi-magic-context@0.40.1-uika.2` on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus PR #350's Pi Web multi-session/RPC fix; the installed `0.40.1-uika.1` Artifact remains unchanged until later gates.
+- Direct Pi-package dependencies remain pinned exactly; source-candidate development and peer dependencies target Pi `0.84.4`. The private package is built and installed only from a commit-bound local tarball.
+- Source verification for the `0.84.4` candidate passes exact dependency resolution, strict typecheck, production build, 881/881 tests under Bun `1.3.14` on Linux, and a 27-file pack dry-run. Production audit still reports four unfixed high advisories inherited through `@huggingface/transformers`; commit-bound Artifact, installation, and runtime acceptance remain pending.
 
 ## Source of truth
 
