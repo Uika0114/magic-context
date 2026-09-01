@@ -237,14 +237,41 @@ describe("subagent-runner pure helpers", () => {
 		).toEqual({ text: null, stopReason: null, errorMessage: null });
 	});
 
-	it("distinguishes Pi from embedded Node hosts", () => {
+	it("distinguishes both published Pi CLI layouts from embedded Node hosts", () => {
 		expect(__test.isGenericRuntimeExecutable("/usr/bin/node24")).toBe(true);
 		expect(__test.isPiCliScript("/app/node_modules/.bin/next")).toBe(false);
-		expect(
-			__test.isPiCliScript(
-				"/app/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
-			),
-		).toBe(true);
+		for (const cliPath of [
+			"/app/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+			"/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+		]) {
+			expect(__test.isPiCliScript(cliPath)).toBe(true);
+		}
+	});
+
+	it("rejects package bin entries that name the root or escape it", () => {
+		const packageRoot = mkdtempSync(join(tmpdir(), "mc-pi-bin-safety-"));
+		const cliDir = join(packageRoot, "dist", "bundle");
+		const cliPath = join(cliDir, "cli.js");
+		const outsideName = `${basename(packageRoot)}-outside.js`;
+		const outsidePath = join(packageRoot, "..", outsideName);
+		mkdirSync(cliDir, { recursive: true });
+		writeFileSync(cliPath, "");
+		writeFileSync(outsidePath, "");
+		try {
+			for (const bin of [".", `../${outsideName}`]) {
+				writeFileSync(
+					join(packageRoot, "package.json"),
+					JSON.stringify({
+						name: "@earendil-works/pi-coding-agent",
+						bin: { pi: bin },
+					}),
+				);
+				expect(__test.resolvePiCliFromPackageRoot(packageRoot)).toBe(cliPath);
+			}
+		} finally {
+			rmSync(packageRoot, { recursive: true, force: true });
+			rmSync(outsidePath, { force: true });
+		}
 	});
 	it("builds argv with system prompt, primary model, and prompt last", () => {
 		expect(
@@ -1091,10 +1118,10 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		});
 	});
 
-	it("with no piBinary override, spawns the host runtime + cli.js (Windows-safe, #177)", async () => {
-		// Default resolution must NOT spawn a bare "pi" (which ENOENTs on Windows
-		// because npm installs a pi.cmd shim, not a literal pi). It re-invokes the
-		// exact host CLI: process.execPath + process.argv[1], with no shell.
+	it("with no piBinary override, spawns the Pi 0.84.4 host runtime + bundle/cli.js (Windows-safe)", async () => {
+		// Pi 0.84.4 changed package.json#bin.pi from dist/cli.js to
+		// dist/bundle/cli.js. The host path must still win over bare `pi`, which
+		// ENOENTs on Windows when spawn runs without a shell.
 		const root = mkdtempSync(join(tmpdir(), "mc-pi-cli-"));
 		const distDir = join(
 			root,
@@ -1102,6 +1129,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			"@earendil-works",
 			"pi-coding-agent",
 			"dist",
+			"bundle",
 		);
 		const cliPath = join(distDir, "cli.js");
 		mkdirSync(distDir, { recursive: true });
@@ -1132,8 +1160,67 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			)[0] as [string, string[], { shell?: boolean }];
 			expect(command).toBe(process.execPath);
 			expect(spawnArgs[0]).toBe(cliPath);
-			// Crucially, never a bare "pi".
 			expect(command).not.toBe("pi");
+			expect(opts.shell).toBeFalsy();
+		} finally {
+			if (previousScript === undefined) delete process.argv[1];
+			else process.argv[1] = previousScript;
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("resolves package.json#bin.pi from an embedded host's sibling node_modules", async () => {
+		const root = mkdtempSync(join(tmpdir(), "mc-pi-embedded-cli-"));
+		const hostDir = join(root, "node_modules", "@uika0114", "pi-web");
+		const hostPath = join(hostDir, "server.js");
+		const piRoot = join(
+			root,
+			"node_modules",
+			"@earendil-works",
+			"pi-coding-agent",
+		);
+		const cliDir = join(piRoot, "dist", "bundle");
+		const cliPath = join(cliDir, "cli.js");
+		mkdirSync(hostDir, { recursive: true });
+		mkdirSync(cliDir, { recursive: true });
+		writeFileSync(hostPath, "");
+		writeFileSync(cliPath, "");
+		writeFileSync(
+			join(piRoot, "package.json"),
+			JSON.stringify({
+				name: "@earendil-works/pi-coding-agent",
+				exports: { ".": "./dist/index.js" },
+				bin: { pi: "dist/bundle/cli.js" },
+			}),
+		);
+
+		const previousScript = process.argv[1];
+		process.argv[1] = hostPath;
+		try {
+			const child = createMockChild();
+			const spawnImpl = mock(() => child as never);
+			const runner = new PiSubagentRunner({ spawnImpl: spawnImpl as never });
+
+			const resultPromise = runner.run(baseOptions);
+			child.writeStdoutLine({ type: "session", id: "s1" });
+			child.writeStdoutLine(
+				agentEnd([
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "ok" }],
+						stopReason: "stop",
+					},
+				]),
+			);
+			child.emitClose(0);
+			await resultPromise;
+
+			const [command, spawnArgs, opts] = (
+				spawnImpl.mock.calls as unknown[][]
+			)[0] as [string, string[], { shell?: boolean }];
+			expect(command).toBe(process.execPath);
+			expect(spawnArgs[0]).toBe(cliPath);
+			expect(spawnArgs[0]).not.toBe(hostPath);
 			expect(opts.shell).toBeFalsy();
 		} finally {
 			if (previousScript === undefined) delete process.argv[1];

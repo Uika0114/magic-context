@@ -13,6 +13,7 @@ import {
 	dirname,
 	isAbsolute,
 	join,
+	sep,
 	resolve as resolvePath,
 } from "node:path";
 import { createInterface } from "node:readline";
@@ -36,41 +37,128 @@ import type {
 	SubagentRunResult,
 } from "@magic-context/core/shared/subagent-runner";
 
+/** Package identities whose CLI can host the Pi-compatible extension. */
+const PI_PACKAGE_NAMES = [
+	"@earendil-works/pi-coding-agent",
+	"@oh-my-pi/pi-coding-agent",
+] as const;
+
+/** Resolve the published CLI entry from a physical Pi/OMP package root. */
+function resolvePiCliFromPackageRoot(packageRoot: string): string | null {
+	try {
+		const manifest = JSON.parse(
+			readFileSync(join(packageRoot, "package.json"), "utf-8"),
+		) as { name?: unknown; bin?: unknown };
+		if (
+			typeof manifest.name !== "string" ||
+			!PI_PACKAGE_NAMES.includes(
+				manifest.name as (typeof PI_PACKAGE_NAMES)[number],
+			)
+		) {
+			return null;
+		}
+
+		const configuredBins: string[] = [];
+		if (typeof manifest.bin === "string") {
+			configuredBins.push(manifest.bin);
+		} else if (
+			manifest.bin &&
+			typeof manifest.bin === "object" &&
+			!Array.isArray(manifest.bin)
+		) {
+			const bins = manifest.bin as Record<string, unknown>;
+			for (const key of ["pi", "omp"]) {
+				if (typeof bins[key] === "string") configuredBins.push(bins[key]);
+			}
+		}
+
+		const resolvedRoot = resolvePath(packageRoot);
+		const rootPrefix = `${resolvedRoot}${sep}`;
+		for (const relativeEntry of new Set([
+			...configuredBins,
+			"dist/bundle/cli.js",
+			"dist/cli.js",
+		])) {
+			const candidate = resolvePath(resolvedRoot, relativeEntry);
+			if (candidate === resolvedRoot || !candidate.startsWith(rootPrefix)) {
+				continue;
+			}
+			if (existsSync(candidate)) return candidate;
+		}
+	} catch {
+		// Missing or malformed package metadata is not a usable CLI candidate.
+	}
+	return null;
+}
+
 /**
- * Resolve the Pi CLI entry that should be spawned for historian/dreamer/
- * sidekick subagents.
- *
- * Why this isn't just "pi": when the Pi plugin runs inside an interactive
- * `pi` session, that user has the `pi` binary on PATH and `spawn("pi", ...)`
- * works. But in other deployment shapes the plugin runs without that:
- *   - CI runners and e2e harnesses: Pi is installed only into node_modules
- *     via `bun install` / `npm install`. No `pi` symlink on PATH.
- *   - npm-only user installs: same shape — `@earendil-works/pi-coding-agent`
- *     is in node_modules but its bin entry isn't globally linked.
- *   - Any environment where the user uses `npx` rather than the
- *     globally-installed Pi CLI.
- *
- * Strategy: try to resolve `@earendil-works/pi-coding-agent`'s package.json
- * via Node's `require.resolve` rooted at this module, then spawn the
- * package's `dist/cli.js` directly. Pi's CLI ships with `#!/usr/bin/env node`
- * and npm sets the exec bit during install, so the OS spawns it under Node
- * with no extra runtime needed. Fall back to plain `pi` on PATH so the
- * happy path for interactive Pi users is unchanged.
- *
- * Returns null when resolution fails — caller falls back to "pi" on PATH.
+ * Find a Pi/OMP package visible from an on-disk host/module path without
+ * relying on a package.json subpath export. Pi 0.84.4 exports neither `.` nor
+ * `./package.json`, so createRequire(...).resolve() alone cannot discover it.
+ */
+function resolvePiCliFromSearchRoot(startPath: string): string | null {
+	let current = dirname(resolvePath(startPath));
+	const visited = new Set<string>();
+	while (true) {
+		const packageRoots = [current];
+		for (const packageName of PI_PACKAGE_NAMES) {
+			const segments = packageName.split("/");
+			packageRoots.push(
+				join(current, "node_modules", ...segments),
+				join(current, ...segments),
+			);
+		}
+		for (const packageRoot of packageRoots) {
+			if (visited.has(packageRoot)) continue;
+			visited.add(packageRoot);
+			const cliPath = resolvePiCliFromPackageRoot(packageRoot);
+			if (cliPath) return cliPath;
+		}
+
+		const parent = dirname(current);
+		if (parent === current) return null;
+		current = parent;
+	}
+}
+
+/**
+ * Resolve a Pi CLI for embedded hosts such as pi-web. Prefer the host's physical
+ * node_modules ancestry, then retain require.resolve for package-manager layouts
+ * that expose package.json. The package manifest's `bin.pi`/`bin.omp` is the
+ * authority; legacy CLI paths are compatibility fallbacks.
  */
 function resolveBundledPiCli(): string | null {
-	try {
-		const require_ = createRequire(import.meta.url);
-		const pkgJson = require_.resolve(
-			"@earendil-works/pi-coding-agent/package.json",
-		);
-		const cliPath = join(dirname(pkgJson), "dist/cli.js");
-		if (existsSync(cliPath)) return cliPath;
-		return null;
-	} catch {
-		return null;
+	const currentScript = process.argv[1];
+	const roots = [
+		...(currentScript && !currentScript.startsWith("/$bunfs/root/")
+			? [resolvePath(currentScript)]
+			: []),
+		fileURLToPath(import.meta.url),
+	];
+	const visitedRoots = new Set<string>();
+	for (const root of roots) {
+		if (visitedRoots.has(root)) continue;
+		visitedRoots.add(root);
+
+		const physical = resolvePiCliFromSearchRoot(root);
+		if (physical) return physical;
+
+		try {
+			const require_ = createRequire(root);
+			for (const packageName of PI_PACKAGE_NAMES) {
+				try {
+					const pkgJson = require_.resolve(`${packageName}/package.json`);
+					const cliPath = resolvePiCliFromPackageRoot(dirname(pkgJson));
+					if (cliPath) return cliPath;
+				} catch {
+					// Try the next compatible package identity/root.
+				}
+			}
+		} catch {
+			// Invalid require roots fall through to the next root/PATH fallback.
+		}
 	}
+	return null;
 }
 
 /** How to spawn a Pi child: the binary plus any fixed leading args. Always
@@ -104,8 +192,8 @@ interface PiInvocation {
  *      `/$bunfs/root/` virtual path) -> `execPath cli.js ...`.
  *   2. execPath is a packaged binary (basename not node/bun) -> `execPath ...`
  *      (the compiled binary IS pi; no script arg).
- *   3. A bundled `@earendil-works/pi-coding-agent/dist/cli.js` resolves ->
- *      `execPath cli.js ...` (node + resolved cli.js).
+ *   3. A Pi/OMP package visible from the host/module roots resolves its declared
+ *      package bin -> `execPath cli.js ...` (node + resolved CLI).
  *   4. Last resort: bare `pi` on PATH.
  *
  * Everything is spawned WITHOUT a shell. The primary path (execPath + argv[1])
@@ -117,7 +205,7 @@ interface PiInvocation {
  */
 function isPiCliScript(scriptPath: string): boolean {
 	const normalized = scriptPath.replaceAll("\\", "/");
-	return /\/@(?:earendil-works|oh-my-pi)\/pi-coding-agent\/dist\/cli\.js$/.test(
+	return /\/@(?:earendil-works|oh-my-pi)\/pi-coding-agent\/dist\/(?:bundle\/)?cli\.js$/.test(
 		normalized,
 	);
 }
@@ -1952,6 +2040,7 @@ export const __test = {
 	extractFinalAssistant,
 	isGenericRuntimeExecutable,
 	isPiCliScript,
+	resolvePiCliFromPackageRoot,
 	parsePiEventLine,
 	terminateChild,
 	DREAMER_ACTION_AGENTS,

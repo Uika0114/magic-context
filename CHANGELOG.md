@@ -4,9 +4,10 @@ Magic Context ships three npm packages from this repo (`@cortexkit/magic-context
 
 ## Unreleased (private fork)
 
-- Prepared private Pi source candidate `@uika0114/pi-magic-context@0.40.1-uika.2` on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus PR #350's Pi Web multi-session/RPC fix; the installed `0.40.1-uika.1` Artifact remains unchanged until later gates.
-- Direct Pi-package dependencies remain pinned exactly; source-candidate development and peer dependencies target Pi `0.84.4`. The private package is built and installed only from a commit-bound local tarball.
-- Source verification for the `0.84.4` candidate passes exact dependency resolution, strict typecheck, production build, 881/881 tests under Bun `1.3.14` on Linux, and a 27-file pack dry-run. Production audit still reports four unfixed high advisories inherited through `@huggingface/transformers`; commit-bound Artifact, installation, and runtime acceptance remain pending.
+- Prepared private Pi repair candidate `@uika0114/pi-magic-context@0.40.1-uika.3` on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus the private Pi `0.84.4` compatibility line. It recognizes both `dist/cli.js` and Pi `0.84.4`'s `dist/bundle/cli.js`, and resolves an embedded host's declared `package.json#bin.pi`/`bin.omp` without relying on blocked package subpath exports.
+- The installed `0.40.1-uika.2` Artifact remains unchanged until the later installation and reload gates. Direct Pi-package dependencies remain pinned exactly, and the private package remains commit-bound and unpublished.
+- Source verification passes changed-file Biome lint, strict typecheck, a clean production build, 5/5 targeted CLI-spawn regressions, and a 27-file pack dry-run. The complete runner file reports 84 pass / 4 pre-existing Windows baseline failures; the broader Pi source suite reports 862 pass / 21 unrelated Windows path, cleanup, and golden-source baseline failures, with no targeted regression failure.
+- The previous `0.40.1-uika.2` source candidate established the Pi `0.84.4` dependency/peer contract and 881/881 Linux source-test baseline. Production dependencies are unchanged; the inherited `@huggingface/transformers` advisories remain outside this repair.
 
 ## Source of truth
 
