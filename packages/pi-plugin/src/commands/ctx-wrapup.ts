@@ -52,6 +52,7 @@ export interface RegisterCtxWrapupDeps {
 	historianFallbacks?: readonly ModelInput[];
 	historianTimeoutMs?: number;
 	historianThinkingLevel?: string;
+	twoPass?: boolean;
 	language?: string;
 	memoryEnabled: boolean;
 	autoPromote: boolean;
@@ -428,6 +429,7 @@ export async function runPiWrapup(
 						currentContextLimit: contextLimit,
 						historianTimeoutMs: deps.historianTimeoutMs,
 						thinkingLevel: deps.historianThinkingLevel,
+						twoPass: deps.twoPass,
 						memoryEnabled: deps.memoryEnabled,
 						autoPromote: deps.autoPromote,
 						userMemoriesEnabled: deps.userMemoriesEnabled,

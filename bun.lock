@@ -70,7 +70,7 @@
     },
     "packages/pi-plugin": {
       "name": "@uika0114/pi-magic-context",
-      "version": "0.40.1-uika.3",
+      "version": "0.40.1-uika.4",
       "dependencies": {
         "@cortexkit/subc-client": "0.4.1",
         "@huggingface/transformers": "4.2.0",

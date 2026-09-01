@@ -1,6 +1,8 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, it, mock } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
 	acquireCompartmentLease,
 	releaseCompartmentLease,
@@ -31,6 +33,8 @@ import {
 	type RegisterCtxWrapupDeps,
 	runPiWrapup,
 } from "./ctx-wrapup";
+
+const INDEX_SRC = readFileSync(join(import.meta.dir, "../index.ts"), "utf8");
 
 function createDb(): Database {
 	const db = new Database(":memory:");
@@ -301,7 +305,7 @@ describe("Pi /ctx-wrapup", () => {
 		}
 	});
 
-	it("passes the active session model as the wrapup historian last-resort fallback", async () => {
+	it("passes the active session model and historian execution options to wrapup", async () => {
 		const db = createDb();
 		try {
 			const sessionId = "pi-wrapup-session-model";
@@ -312,18 +316,35 @@ describe("Pi /ctx-wrapup", () => {
 
 			await runPiWrapup(
 				pi().api,
-				deps(db, { runPiHistorianForWrapup }),
+				deps(db, {
+					runPiHistorianForWrapup,
+					historianThinkingLevel: "max",
+					twoPass: true,
+				}),
 				ctx(sessionId, 8),
 				sessionId,
 				2,
 			);
 
 			expect(runPiHistorianForWrapup).toHaveBeenCalledWith(
-				expect.objectContaining({ fallbackModelId: "anthropic/claude" }),
+				expect.objectContaining({
+					fallbackModelId: "anthropic/claude",
+					thinkingLevel: "max",
+					twoPass: true,
+				}),
 			);
 		} finally {
 			closeQuietly(db);
 		}
+	});
+
+	it("wires historian.two_pass from boot and runtime project config", () => {
+		expect(INDEX_SRC).toContain(
+			"twoPass: bootProjectDeps.config.historian?.two_pass === true",
+		);
+		expect(INDEX_SRC).toContain(
+			"twoPass: current.config.historian?.two_pass === true",
+		);
 	});
 
 	it("aborts when wrapup marker ownership is lost and leaves the foreign marker", async () => {
