@@ -19,6 +19,7 @@ import {
 	getOrCreateSessionMeta,
 	getPendingOps,
 	getPendingPiCompactionMarkerState,
+	getSessionsWithPendingOps,
 	getTagsBySession,
 	hasPiFallbackToolOwnerTags,
 	incrementHistorianFailure,
@@ -1539,6 +1540,73 @@ describe("registerPiContextHandler", () => {
 			const meta = getOrCreateSessionMeta(db, sessionId);
 			expect(meta.lastContextPercentage).toBe(0);
 			expect(meta.lastInputTokens).toBe(0);
+		} finally {
+			clearContextHandlerSession(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it("materializes queued drops on the first low-pressure pass after startup rehydration", async () => {
+		// Regression: a wrapup/flush queued drops and armed the flush-grade
+		// materialization signal, but the host rebuilt the session runtime in a
+		// fresh process (pi-web RPC rebuild / restart) before the next pass — the
+		// process-local signal was lost and low-pressure sessions never reached
+		// the force band, so the drops sat in pending_ops forever while the UI
+		// had already reported success. The boot rehydration in index.ts re-arms
+		// the signal from durable pending_ops rows; this test reproduces that
+		// exact sequence.
+		const db = createTestDb();
+		const sessionId = "ses-pi-rehydrate-pending-ops";
+		try {
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, {
+				db,
+				protectedTags: 0,
+				scheduler: { executeThresholdPercentage: 65 },
+			});
+			const handler = fake.handlers.get("context") as (
+				event: { messages: never[] },
+				ctx: never,
+			) => Promise<{ messages: never[] }>;
+			const messages = [
+				userMessage("keep", 1),
+				assistantMessage("queued drop must materialize after rebuild", 2),
+			] as never[];
+
+			await handler({ messages }, fakeContext(sessionId) as never);
+			queuePendingOp(db, sessionId, 2, "drop");
+			// Simulate the runtime rebuild: every volatile signal set is cleared
+			// (clearContextHandlerSession deletes pendingMaterializationSessions),
+			// then the boot rehydration re-arms from durable DB state.
+			clearContextHandlerSession(sessionId);
+			for (const sid of getSessionsWithPendingOps(db)) {
+				signalPiPendingMaterialization(sid);
+			}
+			// Keep the rebuilt session inside the cache-TTL window so the
+			// scheduler defers (review: with the default lastResponseTime=0 the
+			// TTL check executes instead, and the test would pass even without
+			// the rehydration above). The fix path under test is: defer pass +
+			// flush-grade signal => pending ops still materialize.
+			updateSessionMeta(db, sessionId, {
+				lastResponseTime: Date.now(),
+				cacheTtl: "59m",
+			});
+
+			const ctx = {
+				...fakeContext(sessionId),
+				getContextUsage: () => ({
+					tokens: 1_000,
+					percent: 1,
+					contextWindow: 100_000,
+				}),
+			};
+			const result = await handler({ messages }, ctx as never);
+
+			expect(getPendingOps(db, sessionId)).toHaveLength(0);
+			expect(hasPendingMaterialization(sessionId)).toBe(false);
+			expect(textOf(result.messages[1] as never)).not.toContain(
+				"queued drop must materialize after rebuild",
+			);
 		} finally {
 			clearContextHandlerSession(sessionId);
 			closeQuietly(db);

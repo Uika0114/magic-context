@@ -99,6 +99,22 @@ export function getPendingOps(db: Database, sessionId: string): PendingOp[] {
     return rows.map(toPendingOp).filter((op): op is PendingOp => op !== null);
 }
 
+/**
+ * Boot-time rehydration support: sessions that still have queued pending ops
+ * for THIS harness. Pending ops are durable intent — queued drops that were
+ * never applied because the process-local materialization signal was lost
+ * (restart, or an RPC/multi-process host rebuilding the session runtime).
+ * The Pi plugin re-signals these sessions at startup so the first pass of
+ * the fresh runtime materializes them.
+ */
+export function getSessionsWithPendingOps(db: Database): string[] {
+    const rows = db
+        .prepare(
+            "SELECT DISTINCT session_id FROM pending_ops WHERE harness = ?",
+        )
+        .all(getHarness()) as Array<{ session_id: string }>;
+    return rows.map((r) => r.session_id);
+}
 export function clearPendingOps(db: Database, sessionId: string): void {
     getClearPendingOpsStatement(db).run(sessionId);
 }

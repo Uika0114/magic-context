@@ -251,6 +251,7 @@ export {
 export {
     clearPendingOps,
     getPendingOps,
+    getSessionsWithPendingOps,
     queuePendingOp,
     removePendingOp,
 } from "./storage-ops";

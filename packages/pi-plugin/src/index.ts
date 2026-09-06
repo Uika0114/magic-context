@@ -51,6 +51,7 @@ import type { ContextDatabase } from "@magic-context/core/features/magic-context
 import {
 	getOrCreateSessionMeta,
 	getPendingPiCompactionMarkerState,
+	getSessionsWithPendingOps,
 	getSessionsWithPendingPiMarker,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
@@ -1005,9 +1006,25 @@ async function startPiMagicContextRuntime(
 					`${PREFIX} rehydrated ${pendingPiMarkerSessions.length} Pi deferred compaction marker session(s)`,
 				);
 			}
+			// Queued pending ops are durable intent: the process-local
+			// materialization signal that drains them is lost on restart and on
+			// RPC/multi-process hosts (pi-web) rebuilding a session runtime in a
+			// fresh process. Re-arm the flush-grade signal so the first pass of
+			// the new runtime materializes them — cache-free (a fresh runtime
+			// holds no provider prefix cache) — instead of waiting for the
+			// force-materialization band a low-pressure session may never reach.
+			const pendingOpsSessions = getSessionsWithPendingOps(db);
+			for (const sid of pendingOpsSessions) {
+				signalPiPendingMaterialization(sid);
+			}
+			if (pendingOpsSessions.length > 0) {
+				log(
+					`${PREFIX} rehydrated ${pendingOpsSessions.length} Pi session(s) with queued pending ops`,
+				);
+			}
 		} catch (err) {
 			warn(
-				`Magic Context (pi) failed to rehydrate deferred Pi compaction markers: ${err instanceof Error ? err.message : String(err)}`,
+				`Magic Context (pi) failed to rehydrate deferred Pi signals: ${err instanceof Error ? err.message : String(err)}`,
 			);
 		}
 	}

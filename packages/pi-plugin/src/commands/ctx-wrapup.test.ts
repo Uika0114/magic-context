@@ -27,6 +27,7 @@ import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	consumeDeferredHistoryRefresh,
 	consumeDeferredMaterialization,
+	consumePendingMaterialization,
 } from "../context-handler";
 import {
 	parseWrapupArgs,
@@ -280,7 +281,7 @@ describe("Pi /ctx-wrapup", () => {
 		}
 	});
 
-	it("signals deferred history and materialization after a wrapup publish", async () => {
+	it("signals deferred history refresh and flush-grade materialization after a wrapup publish", async () => {
 		const db = createDb();
 		try {
 			const sessionId = "pi-wrapup-signals";
@@ -299,7 +300,10 @@ describe("Pi /ctx-wrapup", () => {
 
 			expect(result).toContain("## Magic Wrapup");
 			expect(consumeDeferredHistoryRefresh(sessionId)).toBe(true);
-			expect(consumeDeferredMaterialization(sessionId)).toBe(true);
+			// Flush-grade signal: the next pass materializes the queued drops
+			// regardless of pressure (see ctx-wrapup-signals.test.ts).
+			expect(consumePendingMaterialization(sessionId)).toBe(true);
+			expect(consumeDeferredMaterialization(sessionId)).toBe(false);
 		} finally {
 			closeQuietly(db);
 		}
@@ -429,7 +433,8 @@ describe("Pi /ctx-wrapup", () => {
 				expect.objectContaining({ ordinal: 6, endMessageId: "m-6" }),
 			);
 			expect(consumeDeferredHistoryRefresh(sessionId)).toBe(true);
-			expect(consumeDeferredMaterialization(sessionId)).toBe(true);
+			expect(consumePendingMaterialization(sessionId)).toBe(true);
+			expect(consumeDeferredMaterialization(sessionId)).toBe(false);
 		} finally {
 			closeQuietly(db);
 		}

@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
-import { clearPendingOps, getPendingOps, queuePendingOp, removePendingOp } from "./storage-ops";
+import { clearPendingOps, getPendingOps, getSessionsWithPendingOps, queuePendingOp, removePendingOp } from "./storage-ops";
 
 let db: Database;
 
@@ -68,6 +68,29 @@ describe("storage-ops", () => {
             clearPendingOps(db, "ses-1");
             expect(getPendingOps(db, "ses-1")).toEqual([]);
             expect(getPendingOps(db, "ses-2")).toHaveLength(1);
+        });
+
+        it("lists sessions with queued ops for the current harness only", () => {
+            db = makeMemoryDatabase();
+
+            queuePendingOp(db, "ses-1", 1, "drop", 10);
+            queuePendingOp(db, "ses-1", 2, "drop", 20);
+            queuePendingOp(db, "ses-2", 3, "drop", 30);
+            // Cross-harness rows belong to a different plugin instance
+            // (e.g. Pi vs OpenCode sharing one DB) and must not leak into
+            // this harness's startup rehydration.
+            db.prepare(
+                "INSERT INTO pending_ops (session_id, tag_id, operation, queued_at, harness) VALUES (?, ?, ?, ?, ?)",
+            ).run("ses-other-harness", 4, "drop", 40, "pi");
+
+            const sessions = getSessionsWithPendingOps(db);
+            expect(sessions).toHaveLength(2);
+            expect(sessions).toContain("ses-1");
+            expect(sessions).toContain("ses-2");
+            expect(sessions).not.toContain("ses-other-harness");
+
+            clearPendingOps(db, "ses-1");
+            expect(getSessionsWithPendingOps(db)).toEqual(["ses-2"]);
         });
     });
 

@@ -34,7 +34,7 @@ import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner"
 import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
 	signalPiDeferredHistoryRefresh,
-	signalPiDeferredMaterialization,
+	signalPiPendingMaterialization,
 } from "../context-handler";
 import { ensureProjectRegisteredFromPiDirectory } from "../embedding-bootstrap";
 import { resolvePiUsableContextLimit } from "../pi-context-limit";
@@ -450,7 +450,15 @@ export async function runPiWrapup(
 						onPublished: () => {
 							updateStatusLine(ctx, { db: deps.db, projectIdentity: ctx.cwd });
 							signalPiDeferredHistoryRefresh(sessionId);
-							signalPiDeferredMaterialization(sessionId);
+							// /ctx-wrapup is an explicit user command whose success copy
+							// promises "materializes on your next message": use the
+							// flush-grade signal so the next pass applies the queued
+							// drops regardless of pressure (same semantics as
+							// /ctx-flush). The deferred signal would wait for the
+							// force band, which a manual low-pressure wrapup may never
+							// reach. Cross-process loss (pi-web RPC rebuild / restart)
+							// is covered by the startup rehydration in index.ts.
+							signalPiPendingMaterialization(sessionId);
 						},
 					});
 				} finally {
