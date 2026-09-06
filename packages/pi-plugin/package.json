@@ -1,6 +1,6 @@
 {
   "name": "@uika0114/pi-magic-context",
-  "version": "0.40.1-uika.4",
+  "version": "0.40.1-uika.5",
   "private": true,
   "type": "module",
   "description": "Private Pi and OMP extension build of Magic Context — cross-session memory and context management",
