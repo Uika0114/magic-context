@@ -1,7 +1,19 @@
-import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+	acquireCompartmentLease,
+	releaseCompartmentLease,
+} from "@magic-context/core/features/magic-context/compartment-lease";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	__resetMessageIndexAsyncForTests,
@@ -25,6 +37,7 @@ import {
 	incrementHistorianFailure,
 	insertTag,
 	queuePendingOp,
+	releaseWrapupInProgress,
 	setChannel1NudgeState,
 	setLastNudgeUndropped,
 	setPendingPiCompactionMarkerState,
@@ -86,6 +99,16 @@ import {
 	userMessage,
 } from "./test-utils.test";
 import { createPiTranscript } from "./transcript-pi";
+
+// Bun finalizes some prepared statements only after their test scope is gone.
+// Defer disk-fixture removal until then so Windows can release WAL handles.
+const fallbackRaceDirectories: string[] = [];
+afterAll(() => {
+	Bun.gc(true);
+	for (const directory of fallbackRaceDirectories) {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
 
 describe("applyForwardPressureFloor", () => {
 	const { FORWARD_PRESSURE_LIMIT_FACTOR, applyForwardPressureFloor } =
@@ -161,8 +184,8 @@ describe("applyForwardPressureFloor", () => {
 			);
 			expect(src).toContain("let pendingOpsDidMutate = false");
 			expect(src).toContain("let heuristicOrReasoningDidMutate = false");
-			expect(src).toContain(
-				"const alreadyMutatingThisPass =\n\t\tpendingOpsDidMutate || heuristicOrReasoningDidMutate",
+			expect(src).toMatch(
+				/const alreadyMutatingThisPass =\r?\n\t\tpendingOpsDidMutate \|\| heuristicOrReasoningDidMutate/,
 			);
 			expect(src).toContain("heuristicsResult.droppedStaleReduceCalls");
 			expect(src).toContain("buildSyntheticToolReclaimOps");
@@ -513,7 +536,7 @@ describe("Pi fallback tag adoption", () => {
 		} finally {
 			closeQuietly(siblingDb);
 			closeQuietly(db);
-			rmSync(dir, { recursive: true, force: true });
+			fallbackRaceDirectories.push(dir);
 		}
 	});
 
@@ -3485,10 +3508,244 @@ describe("registerPiContextHandler", () => {
 		}
 	});
 
-	it("fires a recovery historian on the first pass after persisted failure", async () => {
+	for (const tokens of [1_000, 85_000]) {
+		it(`defers restart recovery during cooldown and resumes on a later context event at ${tokens} tokens`, async () => {
+			const db = createTestDb();
+			const sessionId = `ses-recovery-cooldown-${tokens}`;
+			try {
+				incrementHistorianFailure(db, sessionId, "fixture failure");
+				updateSessionMeta(db, sessionId, { compartmentInProgress: true });
+				const runner = {
+					harness: "pi",
+					run: mock(async () => ({
+						ok: true as const,
+						assistantText:
+							'<compartment start="1" end="2" title="Recovered"><p1>Recovered prior Pi history.</p1></compartment>',
+						durationMs: 1,
+					})),
+				} as unknown as SubagentRunner;
+				const fake = createFakePi();
+				const notify = mock(() => undefined);
+				registerPiContextHandler(fake.pi as never, {
+					db,
+					historian: {
+						runner,
+						model: "test/model",
+						historianChunkTokens: 20_000,
+					},
+				});
+				const handler = fake.handlers.get("context") as (
+					event: { messages: never[] },
+					ctx: never,
+				) => Promise<unknown>;
+				const runPass = async () => {
+					const messages = Array.from({ length: 12 }, (_, index) =>
+						index % 2 === 0
+							? userMessage(`user ${index}`, index + 1)
+							: assistantMessage(`assistant ${index}`, index + 1),
+					) as never[];
+					await handler({ messages }, {
+						...fakeContext(
+							sessionId,
+							process.cwd(),
+							messages.map((_, index) => `entry-${index + 1}`),
+							messages,
+						),
+						ui: { notify },
+						getContextUsage: () => ({
+							tokens,
+							percent: tokens / 1000,
+							contextWindow: 100_000,
+						}),
+					} as never);
+					await awaitInFlightHistorians(sessionId);
+				};
+				await runPass();
+				await runPass();
+				expect(runner.run).not.toHaveBeenCalled();
+				expect(notify).not.toHaveBeenCalledWith(
+					expect.stringContaining("Historian recovery"),
+				);
+				expect(
+					getOrCreateSessionMeta(db, sessionId).compartmentInProgress,
+				).toBe(false);
+				expect(getHistorianFailureState(db, sessionId).failureCount).toBe(1);
+				db.prepare(
+					"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+				).run(Date.now() - 61_000, sessionId);
+				await runPass();
+				expect(runner.run).toHaveBeenCalledTimes(1);
+				expect(notify).toHaveBeenCalledWith(
+					expect.stringContaining("Historian recovery"),
+				);
+			} finally {
+				clearContextHandlerSession(sessionId);
+				closeQuietly(db);
+			}
+		});
+	}
+
+	for (const blocker of [
+		"boundary",
+		"lease",
+		"fresh-cooldown",
+		"initial-wrapup",
+		"sync-throw",
+	]) {
+		it(`keeps recovery pending across ${blocker} until runner invocation`, async () => {
+			const db = createTestDb();
+			const sessionId = `ses-recovery-admission-${blocker}`;
+			let injectCooldown = false;
+			const expireCooldown = () => {
+				db.prepare(
+					"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+				).run(Date.now() - 16 * 60_000, sessionId);
+			};
+			try {
+				incrementHistorianFailure(db, sessionId, "fixture failure");
+				if (blocker === "boundary") {
+					appendCompartments(db, sessionId, [
+						{
+							sequence: 0,
+							startMessage: 1,
+							endMessage: 2,
+							startMessageId: "entry-1",
+							endMessageId: "entry-2",
+							title: "Already covered",
+							content: "Older fixture history.",
+						},
+					]);
+				}
+				if (blocker === "initial-wrapup") {
+					acquireWrapupInProgress(db, sessionId, {
+						holderId: "fixture-wrapup",
+						messagesToKeep: 2,
+						anchorRawMessageCount: 12,
+						targetEligibleEndOrdinal: 2,
+						lastCompartmentEnd: 0,
+						chunkIndex: 0,
+						expectedChunks: 1,
+					});
+				}
+				const runner = {
+					harness: "pi",
+					run: mock(() => {
+						if (blocker === "sync-throw") {
+							throw new Error("invalid request: synchronous fixture failure");
+						}
+						return Promise.resolve(
+							blocker === "lease"
+								? {
+										ok: false as const,
+										reason: "model_failed" as const,
+										error: "invalid request: fixture failure after invocation",
+										durationMs: 1,
+									}
+								: {
+										ok: true as const,
+										assistantText: `<compartment start="${blocker === "boundary" ? 3 : 1}" end="${blocker === "boundary" ? 4 : 2}" title="Recovered"><p1>Recovered prior Pi history.</p1></compartment>`,
+										durationMs: 1,
+									},
+						);
+					}),
+				};
+				const fake = createFakePi();
+				const notify = mock(() => undefined);
+				registerPiContextHandler(fake.pi as never, {
+					db,
+					historian: {
+						get runner() {
+							// Inject a competing failure after scheduling but before runner admission.
+							if (injectCooldown) {
+								injectCooldown = false;
+								incrementHistorianFailure(
+									db,
+									sessionId,
+									"competing fixture failure",
+								);
+							}
+							return runner;
+						},
+						model: "test/model",
+						historianChunkTokens: 20_000,
+					},
+				});
+				const handler = fake.handlers.get("context") as (
+					event: { messages: never[] },
+					ctx: never,
+				) => Promise<unknown>;
+				const runPass = async (count = 12) => {
+					const messages = Array.from({ length: count }, (_, index) =>
+						index % 2 === 0
+							? userMessage(`user ${index}`, index + 1)
+							: assistantMessage(`assistant ${index}`, index + 1),
+					) as never[];
+					await handler({ messages }, {
+						...fakeContext(
+							sessionId,
+							process.cwd(),
+							messages.map((_, i) => `entry-${i + 1}`),
+							messages,
+						),
+						ui: { notify },
+						getContextUsage: () => ({
+							tokens: 1_000,
+							percent: 1,
+							contextWindow: 100_000,
+						}),
+					} as never);
+					await awaitInFlightHistorians(sessionId);
+				};
+				await runPass(blocker === "boundary" ? 2 : 12);
+				expireCooldown();
+				if (blocker === "lease" || blocker === "sync-throw") {
+					expect(
+						acquireCompartmentLease(db, sessionId, "fixture-other"),
+					).not.toBeNull();
+				}
+				injectCooldown = blocker === "fresh-cooldown";
+				await runPass(blocker === "boundary" ? 2 : 12);
+				expect(runner.run).not.toHaveBeenCalled();
+				expect(notify).not.toHaveBeenCalledWith(
+					expect.stringContaining("Historian recovery"),
+				);
+				if (blocker === "fresh-cooldown") {
+					expect(getHistorianFailureState(db, sessionId).failureCount).toBe(2);
+				}
+				releaseCompartmentLease(db, sessionId, "fixture-other");
+				releaseWrapupInProgress(db, sessionId, "fixture-wrapup");
+				expireCooldown();
+				await runPass();
+				const invocationCount = runner.run.mock.calls.length;
+				expect(invocationCount).toBeGreaterThan(0);
+				expect(notify).toHaveBeenCalledWith(
+					expect.stringContaining("Historian recovery"),
+				);
+				// Consumed once even when the actual attempt fails: no permanent low-pressure retry loop.
+				if (getHistorianFailureState(db, sessionId).failureCount === 0) {
+					incrementHistorianFailure(
+						db,
+						sessionId,
+						"later external fixture failure",
+					);
+				}
+				expireCooldown();
+				await runPass();
+				expect(runner.run).toHaveBeenCalledTimes(invocationCount);
+			} finally {
+				clearContextHandlerSession(sessionId);
+				closeQuietly(db);
+			}
+		});
+	}
+
+	it("fires a recovery historian on the first pass after an expired persisted failure cooldown", async () => {
 		const db = createTestDb();
 		try {
 			incrementHistorianFailure(db, "ses-context", "previous failure");
+			db.prepare(
+				"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+			).run(Date.now() - 61_000, "ses-context");
 			const runner = {
 				harness: "pi",
 				run: mock(async () => ({
@@ -3601,6 +3858,9 @@ describe("registerPiContextHandler", () => {
 		let release!: () => void;
 		try {
 			incrementHistorianFailure(db, sessionId, "previous failure");
+			db.prepare(
+				"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+			).run(Date.now() - 61_000, sessionId);
 			const runner = {
 				harness: "pi",
 				run: mock(async () => {
@@ -3663,6 +3923,9 @@ describe("registerPiContextHandler", () => {
 		let release!: () => void;
 		try {
 			incrementHistorianFailure(db, sessionId, "previous failure");
+			db.prepare(
+				"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+			).run(Date.now() - 61_000, sessionId);
 			const runner = {
 				harness: "pi",
 				run: mock(async () => {
@@ -3724,6 +3987,11 @@ describe("registerPiContextHandler", () => {
 		try {
 			incrementHistorianFailure(db, clearedSessionId, "previous failure");
 			incrementHistorianFailure(db, activeSessionId, "previous failure");
+			for (const sessionId of [clearedSessionId, activeSessionId]) {
+				db.prepare(
+					"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+				).run(Date.now() - 61_000, sessionId);
+			}
 			const runner = {
 				harness: "pi",
 				run: mock(async () => {

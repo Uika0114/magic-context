@@ -278,14 +278,28 @@ function estimateTokensHeuristically(text: string): number {
     return Math.ceil(text.length / 3.5);
 }
 
+// ai-tokenizer's BPE merge scans/splices an entire pre-tokenized piece for
+// every merge. Long unbroken tool output can therefore take quadratic time.
+// Bound each encode input (and its temporary token array), not the source text.
+// Counts for larger inputs are deterministic chunked estimates; no text is lost.
+const MAX_TOKENIZER_CHUNK_CHARS = 4_096;
+
 export function estimateTokens(text: string): number {
     if (!text) return 0;
     const activeTokenizer = getTokenizer();
     if (!activeTokenizer) return estimateTokensHeuristically(text);
     try {
-        // Encode with allowedSpecial="all" so literal special-token strings (e.g.
-        // `<EOT>` in tool output) are counted as text instead of throwing.
-        return activeTokenizer.encode(text, "all").length;
+        // allowedSpecial="all" also makes literal special-token strings safe.
+        let tokens = 0;
+        for (let start = 0; start < text.length; ) {
+            let end = Math.min(start + MAX_TOKENIZER_CHUNK_CHARS, text.length);
+            // Do not split a UTF-16 surrogate pair at a chunk boundary.
+            const lastCodeUnit = text.charCodeAt(end - 1);
+            if (end < text.length && lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) end--;
+            tokens += activeTokenizer.encode(text.slice(start, end), "all").length;
+            start = end;
+        }
+        return tokens;
     } catch (error) {
         // Estimation must not fail a prompt. Latch the deterministic fallback for
         // the rest of this process so identical text does not alternate between

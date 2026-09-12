@@ -214,7 +214,11 @@ import {
 	resolvePiUsableContextLimit,
 	resolvePiWindowGeometry,
 } from "./pi-context-limit";
-import { type PiHistorianDeps, runPiHistorian } from "./pi-historian-runner";
+import {
+	getPiHistorianRetryDelayMs,
+	type PiHistorianDeps,
+	runPiHistorian,
+} from "./pi-historian-runner";
 import { injectSyntheticTodowriteForPi } from "./pi-todo-inject";
 import {
 	convertEntriesToRawMessages,
@@ -469,6 +473,9 @@ const rawMessageProviderUnregistersBySession = new Map<string, () => void>();
 const activeContextHandlerSessions = new Set<string>();
 const lastHeuristicsTurnIdBySession = new Map<string, string>();
 const firstContextPassSeenBySession = new Set<string>();
+// A restart recovery deferred by cooldown resumes on a later context event,
+// without a timer, repeated notifications, or losing the one-shot recovery.
+const pendingHistorianRecoverySessions = new Set<string>();
 const liveModelBySession = new Map<string, string>();
 const taggedStableMessageIdsBySession = new Map<string, Set<string>>();
 const taggersBySession = new Map<string, Tagger>();
@@ -3639,6 +3646,7 @@ function spawnPiHistorianRun(args: {
 		}
 		const renewal = startPiCompartmentLeaseRenewal(db, sessionId, holderId);
 		try {
+			const runner = historian.runner;
 			await runPiHistorian({
 				db,
 				sessionId,
@@ -3646,7 +3654,23 @@ function spawnPiHistorianRun(args: {
 				provider,
 				appendCompaction: resolvePiAppendCompaction(ctx),
 				readBranchEntries: resolvePiReadBranchEntries(ctx),
-				runner: historian.runner,
+				runner: {
+					harness: runner.harness,
+					run: (options) => {
+						try {
+							return runner.run(options);
+						} finally {
+							// Admission skips never call this wrapper. An actual invocation
+							// consumes recovery even when the runner throws synchronously.
+							if (pendingHistorianRecoverySessions.delete(sessionId)) {
+								sendPiIgnoredNotification(
+									ctx,
+									"## Historian recovery\n\nMagic Context is retrying history comparting after the previous failure cooldown.",
+								);
+							}
+						}
+					},
+				},
 				historianModel: historian.model,
 				fallbackModels: historian.fallbackModels,
 				fallbackModelId,
@@ -3789,6 +3813,13 @@ function maybeFireHistorian(args: {
 	taggerFloor?: number;
 }): void {
 	const { ctx, sessionId, db, historian, isFirstContextPassForSession } = args;
+	// Preserve the first-pass intent even when an early gate defers evaluation.
+	if (
+		isFirstContextPassForSession &&
+		getHistorianFailureState(db, sessionId).failureCount > 0
+	) {
+		pendingHistorianRecoverySessions.add(sessionId);
+	}
 
 	if (inFlightHistorian.has(sessionId)) {
 		sessionLog(sessionId, "historian trigger eval: in-flight, skipping");
@@ -3983,25 +4014,23 @@ function maybeFireHistorian(args: {
 					"historian: cleared stale compartmentInProgress flag on first context pass after restart",
 				);
 			}
+		}
 
-			const failureState = getHistorianFailureState(db, sessionId);
+		const failureState = getHistorianFailureState(db, sessionId);
+		const retryInMs = getPiHistorianRetryDelayMs(failureState);
+		if (failureState.failureCount === 0) {
+			pendingHistorianRecoverySessions.delete(sessionId);
+		}
+		if (pendingHistorianRecoverySessions.has(sessionId) && retryInMs === 0) {
 			if (failureState.failureCount > 0) {
 				boundarySnapshot = resolveRunnablePiBoundarySnapshot();
 			}
-			const shouldRecoverOnFirstPass =
+			const shouldRecover =
 				failureState.failureCount > 0 &&
 				boundarySnapshot !== undefined &&
 				hasEligiblePiCompartmentHistory(db, sessionId, boundarySnapshot);
-			if (shouldRecoverOnFirstPass) {
+			if (shouldRecover) {
 				triggered = true;
-				sessionLog(
-					sessionId,
-					`historian recovery triggered on session load after ${failureState.failureCount} failure(s)`,
-				);
-				sendPiIgnoredNotification(
-					ctx,
-					`## Historian recovery\n\nHistorian previously failed ${failureState.failureCount} time(s), so Magic Context is retrying history comparting immediately after restart.`,
-				);
 				spawnPiHistorianRun({
 					pi: args.pi,
 					ctx,
@@ -4092,6 +4121,16 @@ function maybeFireHistorian(args: {
 					`historian: emergency-recovery disarm check failed: ${err instanceof Error ? err.message : String(err)}`,
 				);
 			}
+			return;
+		}
+
+		// Keep the shared trigger's reasoning/emergency housekeeping above, but
+		// do not announce or acquire a lease for an invocation admission will deny.
+		if (retryInMs > 0) {
+			sessionLog(
+				sessionId,
+				`historian trigger deferred: cooldown ${retryInMs}ms`,
+			);
 			return;
 		}
 
@@ -6163,6 +6202,7 @@ export function clearContextHandlerSession(sessionId: string): void {
 	deferredHistoryRefreshSessions.delete(sessionId);
 	deferredMaterializationSessions.delete(sessionId);
 	firstContextPassSeenBySession.delete(sessionId);
+	pendingHistorianRecoverySessions.delete(sessionId);
 	commitSeenLastPass.delete(sessionId);
 	liveModelBySession.delete(sessionId);
 	taggedStableMessageIdsBySession.delete(sessionId);

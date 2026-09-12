@@ -57,6 +57,7 @@ import {
 	clearEmergencyRecovery,
 	clearHistorianDrainFailure,
 	clearHistorianFailureState,
+	getHistorianFailureState,
 	getOverflowState,
 	incrementHistorianFailure,
 	isWrapupInProgress,
@@ -132,10 +133,26 @@ import {
 const HISTORIAN_AGENT_NAME = "magic-context-historian";
 const DEFAULT_HISTORIAN_TIMEOUT_MS = 600_000;
 const MAX_HISTORIAN_RETRIES = 2;
+const HISTORIAN_FAILURE_COOLDOWN_BASE_MS = 60_000;
+const HISTORIAN_FAILURE_COOLDOWN_MAX_MS = 15 * 60_000;
 
 /** Keep historian alert noise to once per minute per session. */
 const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
 const lastHistorianAlertBySession = new Map<string, number>();
+
+/** Persisted session-wide admission delay, shared by scheduling and execution. */
+export function getPiHistorianRetryDelayMs(
+	failure: ReturnType<typeof getHistorianFailureState>,
+	now = Date.now(),
+): number {
+	if (failure.failureCount <= 0 || failure.lastFailureAt === null) return 0;
+	const cooldownMs = Math.min(
+		HISTORIAN_FAILURE_COOLDOWN_MAX_MS,
+		HISTORIAN_FAILURE_COOLDOWN_BASE_MS *
+			2 ** Math.min(failure.failureCount - 1, 4),
+	);
+	return Math.max(0, failure.lastFailureAt + cooldownMs - now);
+}
 
 function getHistorianRetryBackoffMs(retryIndex: number): number {
 	if (retryIndex === 0) {
@@ -147,6 +164,9 @@ function getHistorianRetryBackoffMs(retryIndex: number): number {
 
 function isTransientHistorianPromptError(message: string): boolean {
 	const normalized = message.toLowerCase();
+	// A reported credential-pool cooldown is not a short transient failure.
+	// Try the next configured model instead of respawning this one in 2–8s.
+	if (normalized.includes("model_cooldown")) return false;
 	if (
 		normalized.includes("invalid request") ||
 		normalized.includes("bad request") ||
@@ -461,6 +481,23 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		forceDrainQuota,
 		forceKeepLastCompartment,
 	} = deps;
+
+	// All automatic entry paths (normal pressure, force band and restart recovery)
+	// converge here. The drain quota's failure backoff only guards its over-quota
+	// bypass and must not substitute for this session-wide admission check.
+	// Reuse persisted failure metadata so reload/restart cannot reset the delay.
+	// Explicit /ctx-wrapup already opts into forceDrainQuota and remains available.
+	if (!forceDrainQuota) {
+		const failure = getHistorianFailureState(db, sessionId);
+		const retryInMs = getPiHistorianRetryDelayMs(failure);
+		if (retryInMs > 0) {
+			sessionLog(
+				sessionId,
+				`historian cooldown skip: ${failure.failureCount} failure(s), retry in ${retryInMs}ms`,
+			);
+			return;
+		}
+	}
 
 	let issueNotified = false;
 	const notify = async (message: string): Promise<void> => {

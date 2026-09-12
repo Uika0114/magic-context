@@ -84,27 +84,13 @@ export function isSecretKey(key: string): boolean {
         return Boolean(first && SECRET_SEGMENT_PATTERN.test(first));
     }
 
-    for (let i = 0; i < segments.length; i++) {
-        const seg = segments[i];
-        if (!seg || !SECRET_SEGMENT_PATTERN.test(seg)) continue;
-
-        let trailingOk = true;
-        for (let j = i + 1; j < segments.length; j++) {
-            const tail = segments[j];
-            if (!tail) continue;
-            if (TRAILING_DESCRIPTORS.has(tail)) continue;
-            if (SECRET_SEGMENT_PATTERN.test(tail)) continue;
-            trailingOk = false;
-            break;
-        }
-        if (!trailingOk) continue;
-
-        for (let k = i - 1; k >= 0; k--) {
-            const lead = segments[k];
-            if (lead && SECRET_QUALIFIERS.has(lead)) return true;
-        }
-    }
-    return false;
+    // Only the last non-descriptor segment can be the rightmost secret word.
+    // Earlier candidates cannot repair an invalid suffix. Scan once instead of
+    // re-walking the suffix/prefix for every occurrence in a long key.
+    let last = segments.length - 1;
+    while (last >= 0 && TRAILING_DESCRIPTORS.has(segments[last])) last--;
+    if (last < 0 || !SECRET_SEGMENT_PATTERN.test(segments[last])) return false;
+    return segments.slice(0, last).some((segment) => SECRET_QUALIFIERS.has(segment));
 }
 
 export function sanitizePathString(value: string): string {
@@ -123,6 +109,9 @@ export function sanitizePathString(value: string): string {
     return sanitized;
 }
 
+// Keyed patterns test the secret word in a lookahead, then consume the key
+// once. Never retry an assignment at each '-' / '.' word boundary, or consume
+// a non-secret assignment's value (it may itself contain an inline secret).
 const SECRET_TEXT_PATTERNS: Array<{
     pattern: RegExp;
     replacement: string | ((match: string, ...groups: string[]) => string);
@@ -169,7 +158,7 @@ const SECRET_TEXT_PATTERNS: Array<{
     },
     {
         pattern:
-            /(["'])([^"']*(?:key|token|secret|password|auth|bearer|credential)[^"']*)\1(\s*:\s*)(["'])([^"']*)\4/gi,
+            /(["'])(?=[^"']*(?:key|token|secret|password|auth|bearer|credential))([^"']*)\1(\s*:\s*)(["'])([^"']*)\4/gi,
         replacement: (
             full: string,
             quote: string,
@@ -186,12 +175,15 @@ const SECRET_TEXT_PATTERNS: Array<{
     },
     {
         pattern:
-            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*([^\s'"`]+)/gi,
+            /(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential))([A-Za-z0-9_.-]+)\s*=\s*([^\s'"`]+)/gi,
         replacement: (full: string, key: string, value: string) =>
             // tokens.input=45000 / hasUsageTokens=true are diagnostics, not
             // secrets — keep them readable. Real secret values are still caught
-            // by the value-shaped patterns above.
-            isNonSecretScalarValue(value) ? full : `${key}=<REDACTED:${redactionTypeForKey(key)}>`,
+            // by the value-shaped patterns above. Leading CLI punctuation was
+            // outside the old word-boundary match; preserve its placeholder label.
+            isNonSecretScalarValue(value)
+                ? full
+                : `${key}=<REDACTED:${redactionTypeForKey(key.replace(/^[.-]+/, ""))}>`,
     },
 ];
 

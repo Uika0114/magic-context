@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { Tokenizer } from "ai-tokenizer";
+import * as claudeEncoding from "ai-tokenizer/encoding/claude";
 import { estimateTokens } from "./read-session-formatting";
 
 // The real Claude tokenizer throws "Text contains disallowed special token"
@@ -27,5 +29,32 @@ describe("estimateTokens — special-token safety", () => {
         // A fixed, special-token-free string — stable count regardless of the
         // allowedSpecial encoding path.
         expect(estimateTokens("the quick brown fox jumps over the lazy dog")).toBeGreaterThan(5);
+    });
+});
+
+describe("estimateTokens — bounded BPE inputs", () => {
+    const exact = new Tokenizer(claudeEncoding);
+
+    it("preserves single-chunk counts for ordinary and special-token text", () => {
+        for (const text of ["the quick brown fox", "中文测试🙂 <EOT>", "a".repeat(4_096)]) {
+            expect(estimateTokens(text)).toBe(exact.encode(text, "all").length);
+        }
+    });
+
+    it("counts every bounded chunk of long unbroken text deterministically", () => {
+        const chunk = "a".repeat(4_096);
+        const text = `${chunk.repeat(20)}tail`;
+        const expected =
+            20 * exact.encode(chunk, "all").length + exact.encode("tail", "all").length;
+        expect(estimateTokens(text)).toBe(expected);
+        expect(estimateTokens(text)).toBe(expected);
+    });
+
+    it("does not cut surrogate pairs at the chunk boundary", () => {
+        const prefix = "a".repeat(4_095);
+        const suffix = "🙂中文 <EOT> tail";
+        expect(estimateTokens(prefix + suffix)).toBe(
+            exact.encode(prefix, "all").length + exact.encode(suffix, "all").length,
+        );
     });
 });

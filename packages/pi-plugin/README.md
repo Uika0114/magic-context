@@ -1,12 +1,19 @@
 # Magic Context — Pi / OMP extension
 
-> **Private fork:** this repository prepares `@uika0114/pi-magic-context@0.40.1-uika.4` from upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus the private Pi `0.84.4` compatibility line. It includes PR #350's Pi Web multi-session fix, resolves hidden subagents through the host's declared package bin, makes `/ctx-wrapup` honor `historian.two_pass`, and preserves terminal Provider errors even when the assistant text is empty. The package is not published; deploy it only as a commit-bound local tarball. Installation commands below describe the upstream `@cortexkit/pi-magic-context` package.
+> **Private fork:** current source package identity is `@uika0114/pi-magic-context@0.40.1-uika.6`, based on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus the private Pi `0.84.4` compatibility line. It includes PR #350's Pi Web multi-session fix, resolves hidden subagents through the host's declared package bin, makes `/ctx-wrapup` honor `historian.two_pass`, preserves terminal Provider errors even when the assistant text is empty, and adds Historian admission cooldown plus bounded tokenizer/redaction freeze hardening. The package is not published; deploy it only as a commit-bound local tarball. Unreleased source changes below do not change an already installed artifact. Installation commands below describe the upstream `@cortexkit/pi-magic-context` package.
 
 Cross-session memory and context management for [Pi coding agent](https://github.com/earendil-works/pi-mono) and [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). The same extension package runs on both hosts and shares its SQLite database with the [OpenCode plugin](https://www.npmjs.com/package/@cortexkit/opencode-magic-context).
 
 Requires Pi `>= 0.74.0` or OMP `>= 17.1.7`.
 
 ---
+
+## Unreleased stability hardening
+
+- Automatic Historian admission uses persisted failure metadata for a **1, 2, 4, 8, then 15 minute** cooldown. Success clears the failure state. Ordinary pressure, emergency pressure, and restart recovery share the same scheduling/execution checks.
+- Restart recovery intent survives missing eligible history, lease contention, wrapup, and fresh execution-time cooldown until a later context event can invoke the existing runner. Only that invocation consumes the one-shot recovery, including failed results or synchronous throws; no background retry timer or permanent low-pressure retry loop is added. Explicit `/ctx-wrapup` can still retry immediately. A reported `model_cooldown` moves to the existing fallback chain instead of short-retrying the same model.
+- Secret-key detection and text redaction avoid repeated suffix scans while retaining nested-assignment redaction. Token estimation processes all text in chunks of at most 4,096 UTF-16 code units without splitting surrogate pairs; large-input counts are deterministic estimates and can differ from whole-text tokenization at chunk boundaries. Message content is not truncated.
+- No settings, dependency, or database-schema change is required. Installation, reload, and live runtime verification remain separate gates.
 
 ## What it does
 
