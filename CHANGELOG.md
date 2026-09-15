@@ -4,6 +4,9 @@ Magic Context ships three npm packages from this repo (`@cortexkit/magic-context
 
 ## Unreleased (private fork)
 
+- Docs: added the root [PATCH.md](./PATCH.md) inventory of private differences, regression entrypoints, and maintenance proposals awaiting owner review; no runtime behavior or package identity changed.
+- Tests: added a component-level control/treatment comparison for startup rehydration affecting another still-live session's background queue inside cache TTL, plus an actual factory/shutdown/re-init test showing same-process reload still needs recovery. Retained the existing manual-wrapup/rebuild signal checks; clarified that fresh local runtime state does not prove provider cache expiry. Recovery policy and production code remain unchanged.
+
 - Prepared private Pi freeze-hardening candidate `@uika0114/pi-magic-context@0.40.1-uika.6` from `0.40.1-uika.5` on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus the private Pi `0.84.4` compatibility line. Automatic Pi Historian admission now shares persisted exponential cooldown across scheduling/execution, including deferred restart recovery; explicit `/ctx-wrapup` remains available. Recovery intent survives admission refusals and is consumed once at runner invocation (also on synchronous throws), with boundary/lease/cooldown/wrapup regressions. `model_cooldown` uses the existing fallback chain without short retries.
 - Removed repeated-suffix secret-redaction scans and bounded BPE inputs to 4,096 UTF-16 code units without truncating message text. Added slow-input and cooldown regressions, including low/high-pressure restart recovery; made affected Windows test cleanup and source assertions independent of delayed WAL finalization and CRLF checkout.
 - This commit prepares the local tarball identity only; installation, reload, and live runtime verification remain separate gates. Existing installed artifacts remain unchanged until a separately authorized install.

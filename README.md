@@ -1,3 +1,5 @@
+> **Private Pi fork:** see [PATCH.md](./PATCH.md) for the current local differences, regression checks, and proposals awaiting owner review. The upstream product documentation and installation instructions follow below.
+
 <p align="center">
   <strong>English</strong> |
   <a href="./README.zh.md">简体中文</a> |

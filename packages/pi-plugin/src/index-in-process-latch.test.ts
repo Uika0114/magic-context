@@ -3,8 +3,21 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { awaitInFlightHistorians } from "./context-handler";
+import {
+	clearPendingOps,
+	getOrCreateSessionMeta,
+	getPendingOps,
+	queuePendingOp,
+	updateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
+import { openDatabaseAsync } from "@magic-context/core/features/magic-context/storage-db";
+import {
+	awaitInFlightHistorians,
+	hasPendingMaterialization,
+	signalPiDeferredMaterialization,
+} from "./context-handler";
 import { __test as dreamerTest } from "./dreamer";
+import * as embeddingBootstrap from "./embedding-bootstrap";
 import magicContextPiExtension, { __test } from "./index";
 import { awaitInFlightRecomps, spawnPiRecompRun } from "./pi-recomp-runner";
 import {
@@ -142,6 +155,92 @@ describe("Pi in-process child guard (#247)", () => {
 		await magicContextPiExtension(second.pi);
 		expect(__test.claimPiStartupMaintenance()).toBe(false);
 	}, 15_000);
+	it("characterizes broad rehydration on independent factory init and same-process reload", async () => {
+		const configHome = isolateXdgEnv();
+		mkdirSync(configHome, { recursive: true });
+		const previousCwd = process.cwd();
+		process.chdir(configHome);
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		// Suppress unrelated process-wide background scans, not rehydration.
+		// The actual factory must still recover pending ops after this is claimed.
+		__test.claimPiStartupMaintenance();
+		const ensureRegistered = spyOn(
+			embeddingBootstrap,
+			"ensureProjectRegisteredFromPiDirectory",
+		).mockResolvedValue(undefined);
+		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async () => {
+			throw new Error("network is forbidden in the rehydration factory test");
+		});
+		const runnerSpy = spyOn(
+			PiSubagentRunner.prototype,
+			"run",
+		).mockRejectedValue(
+			new Error("subagents are forbidden in the rehydration factory test"),
+		);
+		const sessionA = "ses-factory-rehydration-live-a";
+		const sessionB = "ses-factory-rehydration-new-b";
+		const active: Array<{
+			runtime: ReturnType<typeof createCountingPi>;
+			id: string;
+		}> = [];
+		let db: Awaited<ReturnType<typeof openDatabaseAsync>> = null;
+		const shutdownCtx = (sessionId: string) => ({
+			sessionManager: { getSessionId: () => sessionId },
+			ui: { setStatus: () => undefined },
+		});
+		try {
+			const runtimeA = createCountingPi();
+			await magicContextPiExtension(runtimeA.pi);
+			active.push({ runtime: runtimeA, id: sessionA });
+			db = await openDatabaseAsync();
+			if (!db) throw new Error("expected isolated test database");
+			getOrCreateSessionMeta(db, sessionA);
+			queuePendingOp(db, sessionA, 1, "drop");
+			updateSessionMeta(db, sessionA, {
+				lastResponseTime: Date.now(),
+				cacheTtl: "59m",
+			});
+			signalPiDeferredMaterialization(sessionA);
+			expect(hasPendingMaterialization(sessionA)).toBe(false);
+
+			const runtimeB = createCountingPi();
+			await magicContextPiExtension(runtimeB.pi);
+			active.push({ runtime: runtimeB, id: sessionB });
+			expect(runtimeB.events).toContain("context");
+			// No rehydration loop is copied into this test: B's real factory did it.
+			expect(hasPendingMaterialization(sessionA)).toBe(true);
+			expect(hasPendingMaterialization(sessionB)).toBe(false);
+			expect(getPendingOps(db, sessionA)).toHaveLength(1);
+
+			await runtimeA.emitPiEvent("session_shutdown", {}, shutdownCtx(sessionA));
+			active.splice(0, 1);
+			expect(hasPendingMaterialization(sessionA)).toBe(false);
+			expect(getPendingOps(db, sessionA)).toHaveLength(1);
+			expect(__test.claimPiStartupMaintenance()).toBe(false);
+
+			const reloadedA = createCountingPi();
+			await magicContextPiExtension(reloadedA.pi);
+			active.push({ runtime: reloadedA, id: sessionA });
+			expect(hasPendingMaterialization(sessionA)).toBe(true);
+			expect(getPendingOps(db, sessionA)).toHaveLength(1);
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(runnerSpy).not.toHaveBeenCalled();
+		} finally {
+			try {
+				for (const { runtime, id } of active) {
+					await runtime.emitPiEvent("session_shutdown", {}, shutdownCtx(id));
+				}
+				if (db) clearPendingOps(db, sessionA);
+				// openDatabaseAsync owns the cached handle; do not close it on reload.
+			} finally {
+				ensureRegistered.mockRestore();
+				fetchSpy.mockRestore();
+				runnerSpy.mockRestore();
+				process.chdir(previousCwd);
+			}
+		}
+	}, 15_000);
+
 	it("registers independent sessions in the same process", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];

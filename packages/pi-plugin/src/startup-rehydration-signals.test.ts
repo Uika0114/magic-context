@@ -26,11 +26,12 @@ describe("Pi startup rehydration signal contract", () => {
 		// runtime in a fresh process — queued drops then sat in pending_ops
 		// until the force band (or forever in low-pressure sessions), even
 		// though /ctx-wrapup had already reported success. The boot path
-		// re-arms the flush-grade signal from durable pending_ops rows so the
-		// first pass of the new runtime materializes them (cache-free: a fresh
-		// runtime holds no provider prefix cache). Runtime behavior is covered
-		// by context-handler.test.ts ("materializes queued drops on the first
-		// low-pressure pass after startup rehydration").
+		// re-arms the flush-grade signal from durable pending_ops rows. A new
+		// runtime does not by itself prove the provider's prefix cache expired.
+		// The single-session rebuild case is covered by context-handler.test.ts
+		// ("materializes queued drops on the first low-pressure pass after startup
+		// rehydration"); startup-rehydration-context.test.ts characterizes the
+		// separate effect on another still-live session with a valid cache TTL.
 		const source = readFileSync(join(import.meta.dir, "index.ts"), "utf8");
 		const block = source.slice(
 			source.indexOf("const pendingOpsSessions"),
