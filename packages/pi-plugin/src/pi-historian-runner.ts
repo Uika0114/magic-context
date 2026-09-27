@@ -39,6 +39,7 @@
 
 import * as crypto from "node:crypto";
 import { withContentLanguageDirective } from "@magic-context/core/agents/language-directive";
+import { withPiMaintenanceWork } from "@magic-context/core/features/magic-context/pi-maintenance";
 import { embedAndStoreCompartmentChunks } from "@magic-context/core/features/magic-context/compartment-embedding";
 import { insertCompartmentEvents } from "@magic-context/core/features/magic-context/compartment-events";
 import { isCompartmentLeaseHeld } from "@magic-context/core/features/magic-context/compartment-lease";
@@ -448,7 +449,11 @@ export interface PiHistorianDeps {
 	forceKeepLastCompartment?: boolean;
 }
 
-export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
+export function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
+	return withPiMaintenanceWork("historian", () => runPiHistorianAccepted(deps));
+}
+
+async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 	const {
 		db,
 		sessionId,
@@ -1433,7 +1438,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						sourceChunkText: chunk.text,
 					}))
 					.filter((c) => typeof c.id === "number");
-				void (async () => {
+				void withPiMaintenanceWork("historian_embedding", async () => {
 					try {
 						await ensureProjectRegistered(directory, db);
 					} catch (error) {
@@ -1471,7 +1476,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 							error,
 						);
 					}
-				})();
+				}).catch((error) => sessionLog(sessionId, "historian embedding failed:", error));
 			}
 
 			// historian_runs telemetry — full success metrics.

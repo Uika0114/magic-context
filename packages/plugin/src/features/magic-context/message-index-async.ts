@@ -1,3 +1,4 @@
+import { isPiMaintenancePaused, withPiMaintenanceWork } from "./pi-maintenance";
 import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
 import { scheduleAfterBootQuiet } from "../../plugin/boot-quiet";
 import { log, sessionLog } from "../../shared/logger";
@@ -76,6 +77,7 @@ const reconciledSessions = new Set<string>();
 const reconciliationScheduledSessions = new Set<string>();
 const sessionLocks = new Map<string, Promise<void>>();
 const incrementalTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const incrementalFinishes = new Map<string, () => void>();
 const pendingIncrementalKeys = new Set<string>();
 const completedIncrementalKeys = new Set<string>();
 
@@ -200,11 +202,13 @@ export function scheduleReconciliation(
     sessionId: string,
     readMessages: ReadMessages,
 ): void {
+    if (isPiMaintenancePaused()) return;
     if (reconciledSessions.has(sessionId) || reconciliationScheduledSessions.has(sessionId)) {
         return;
     }
     reconciliationScheduledSessions.add(sessionId);
 
+    void withPiMaintenanceWork("message_index", () => new Promise<void>((finish) => {
     scheduleAfterBootQuiet(() => {
         defer(() => {
             void reconcileSessionIndex(db, sessionId, readMessages)
@@ -213,8 +217,13 @@ export function scheduleReconciliation(
                 })
                 .finally(() => {
                     reconciliationScheduledSessions.delete(sessionId);
+                    finish();
                 });
         });
+    });
+    })).catch((error) => {
+        reconciliationScheduledSessions.delete(sessionId);
+        logIndexingError(sessionId, "reconciliation", error);
     });
 }
 
@@ -224,12 +233,16 @@ export function scheduleIncrementalIndex(
     messageId: string,
     messageSource: IncrementalMessageSource,
 ): void {
+    if (isPiMaintenancePaused()) return;
     const schedulingKey = `${sessionId}\u0000${messageId}`;
     if (incrementalTimers.has(schedulingKey) || pendingIncrementalKeys.has(schedulingKey)) {
         return;
     }
 
+    void withPiMaintenanceWork("message_index", () => new Promise<void>((finish) => {
+    incrementalFinishes.set(schedulingKey, finish);
     const timer = setTimeout(() => {
+        incrementalFinishes.delete(schedulingKey);
         incrementalTimers.delete(schedulingKey);
         pendingIncrementalKeys.add(schedulingKey);
         void runWithSessionLock(sessionId, () => {
@@ -265,10 +278,12 @@ export function scheduleIncrementalIndex(
             })
             .finally(() => {
                 pendingIncrementalKeys.delete(schedulingKey);
+                finish();
             });
     }, INCREMENTAL_DEBOUNCE_MS);
 
     incrementalTimers.set(schedulingKey, timer);
+    })).catch((error) => logIndexingError(sessionId, "schedule incremental", error));
 }
 
 export function scheduleClearAndReindex(
@@ -276,10 +291,12 @@ export function scheduleClearAndReindex(
     sessionId: string,
     readMessages: ReadMessages,
 ): void {
+    if (isPiMaintenancePaused()) return;
     reconciledSessions.delete(sessionId);
     reconciliationScheduledSessions.delete(sessionId);
     clearCompletedIncrementalKeys(sessionId);
 
+    void withPiMaintenanceWork("message_index", () => new Promise<void>((finish) => {
     scheduleAfterBootQuiet(() => {
         defer(() => {
             void runWithSessionLock(sessionId, () => {
@@ -294,9 +311,10 @@ export function scheduleClearAndReindex(
                 .catch((error) => {
                     reconciledSessions.delete(sessionId);
                     logIndexingError(sessionId, "clear and reindex", error);
-                });
+                }).finally(finish);
         });
     });
+    })).catch((error) => logIndexingError(sessionId, "schedule clear", error));
 }
 
 export function isSessionReconciled(sessionId: string): boolean {
@@ -313,6 +331,8 @@ export function clearSessionTracking(sessionId: string): void {
         if (key.startsWith(prefix)) {
             clearTimeout(timer);
             incrementalTimers.delete(key);
+            incrementalFinishes.get(key)?.();
+            incrementalFinishes.delete(key);
         }
     }
 
@@ -330,6 +350,8 @@ export function __resetMessageIndexAsyncForTests(): void {
     for (const timer of incrementalTimers.values()) {
         clearTimeout(timer);
     }
+    for (const finish of incrementalFinishes.values()) finish();
+    incrementalFinishes.clear();
     reconciledSessions.clear();
     reconciliationScheduledSessions.clear();
     sessionLocks.clear();

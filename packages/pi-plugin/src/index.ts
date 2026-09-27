@@ -20,6 +20,8 @@
  *   Falls back to schema defaults when neither file exists.
  */
 
+import { withPiMaintenanceWork } from "@magic-context/core/features/magic-context/pi-maintenance";
+import { withPiMaintenance } from "./maintenance";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -186,6 +188,14 @@ import {
 } from "./tools/todo-view-pi";
 
 const PREFIX = "[magic-context][pi]";
+
+function schedulePiStartupWork(work: () => unknown | Promise<unknown>): void {
+	void withPiMaintenanceWork("startup", () => new Promise<void>((resolve, reject) => {
+		scheduleAfterBootQuiet(() => {
+			void Promise.resolve().then(work).then(() => resolve(), reject);
+		}, 0);
+	})).catch((error) => warn("startup work failed:", error));
+}
 
 // ---------------------------------------------------------------------------
 // In-process child guard (issue #247)
@@ -758,6 +768,7 @@ export function resolveDreamerFromConfig(
  * All driven by the user's `magic-context.jsonc` (Pi convention paths).
  */
 export default async function (pi: ExtensionAPI): Promise<void> {
+	pi = withPiMaintenance(pi);
 	if (process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV] === "1") {
 		log(
 			`${PREFIX} subagent child detected (${MAGIC_CONTEXT_PI_SUBAGENT_ENV}=1); skipping full extension registration`,
@@ -899,14 +910,13 @@ async function startPiMagicContextRuntime(
 	// blocking Pi startup. Multiple independent AgentSessions share one process, so
 	// only the first full runtime schedules process-wide startup maintenance.
 	if (claimPiStartupMaintenance()) {
-		scheduleAfterBootQuiet(() => {
+		schedulePiStartupWork(() =>
 			runDeferredV22Backfill(db).catch((err) => {
 				warn(`[v22-backfill] background runner failed: ${err}`);
-			});
-		});
+			}),
+		);
 
-		scheduleAfterBootQuiet(() => {
-			void (async () => {
+		schedulePiStartupWork(async () => {
 				try {
 					let sessions:
 						| Array<{ sessionId: string; directory: string }>
@@ -949,8 +959,7 @@ async function startPiMagicContextRuntime(
 				} catch (err) {
 					warn(`[session-projects] background runner failed: ${err}`);
 				}
-			})();
-		}, 0);
+		});
 	}
 
 	// Capture boot project for initial config load and logging only. Runtime
@@ -1746,7 +1755,7 @@ async function startPiMagicContextRuntime(
 					ctx.hasUI &&
 					effectiveProjectDeps.historianConfig?.model
 				) {
-					void maybeSendUpgradeReminder(
+					void withPiMaintenanceWork("upgrade_reminder", () => maybeSendUpgradeReminder(
 						{
 							client: null,
 							db,
@@ -1761,7 +1770,7 @@ async function startPiMagicContextRuntime(
 							deliveryPersists: false,
 						},
 						sessionId,
-					).catch(() => {
+					)).catch(() => {
 						// Never block agent start on reminder delivery.
 					});
 				}

@@ -1,5 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	isPiMaintenancePaused,
+	withPiMaintenanceWork,
+} from "@magic-context/core/features/magic-context/pi-maintenance";
+import {
 	embedSessionCompartmentChunks,
 	getEmbeddingCoverageStatus,
 	type SessionChunkBackfillProgress,
@@ -31,6 +35,12 @@ export function clearPiEmbedSessionState(sessionId: string): void {
 }
 
 export async function runEmbedDrain(
+	...args: Parameters<typeof runEmbedDrainImpl>
+): ReturnType<typeof runEmbedDrainImpl> {
+	return withPiMaintenanceWork("embedding", () => runEmbedDrainImpl(...args));
+}
+
+async function runEmbedDrainImpl(
 	db: ContextDatabase,
 	projectIdentity: string,
 	sessionId: string,
@@ -265,11 +275,12 @@ export function maybeAutoEmbedPiSession(
 	projectIdentity: string,
 	notify: (text: string) => void,
 ): void {
+	if (isPiMaintenancePaused()) return;
 	if (autoEmbedAttemptedBySession.has(sessionId)) return;
 	if (embedPauseBySession.has(sessionId)) return;
 	if (deps.memoryEnabled === false) return;
 	autoEmbedAttemptedBySession.add(sessionId);
-	void (async () => {
+	void withPiMaintenanceWork("auto_embedding", async () => {
 		let completedDrainWithWork = false;
 		try {
 			// Defer off the context-handler thread before any DB/config work:
@@ -301,5 +312,5 @@ export function maybeAutoEmbedPiSession(
 			if (!completedDrainWithWork)
 				autoEmbedAttemptedBySession.delete(sessionId);
 		}
-	})();
+	});
 }

@@ -13,6 +13,8 @@ import {
 	type ManualRunResult,
 	runManualDream,
 } from "@magic-context/core/features/magic-context/dreamer/task-scheduler";
+import { log } from "@magic-context/core/shared/logger";
+import { withPiMaintenanceWork } from "@magic-context/core/features/magic-context/pi-maintenance";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { startDreamScheduleTimer as defaultStartDreamScheduleTimer } from "@magic-context/core/plugin/dream-timer";
 import { ensureProjectRegisteredFromPiDirectory } from "../embedding-bootstrap";
@@ -199,7 +201,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 
 	let cleanup: (() => void) | undefined;
 	let cancelled = false;
-	void startDreamScheduleTimerFn({
+	void withPiMaintenanceWork("dreamer_startup", () => startDreamScheduleTimerFn({
 		directory: opts.projectDir,
 		projectIdentity: opts.projectIdentity,
 		harness: "pi",
@@ -233,7 +235,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 			return;
 		}
 		cleanup = timerCleanup;
-	});
+	})).catch((error) => log("Pi dreamer timer registration failed:", error));
 
 	// Manual /ctx-dream (Dreamer v2): run dream tasks NOW via the per-task
 	// scheduler, using an owner-bound DreamTimerClient facade (cast at the
@@ -324,6 +326,14 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
  * re-registration always resolves the current owner options.
  */
 export async function runPiDreamForProject(
+	...args: Parameters<typeof runPiDreamForProjectImpl>
+): ReturnType<typeof runPiDreamForProjectImpl> {
+	return withPiMaintenanceWork("manual_dream", () =>
+		runPiDreamForProjectImpl(...args),
+	);
+}
+
+async function runPiDreamForProjectImpl(
 	projectIdentity: string,
 	task: DreamTaskName | undefined,
 	registrationOwner: object,
