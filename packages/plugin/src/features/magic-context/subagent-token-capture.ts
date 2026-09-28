@@ -48,6 +48,11 @@ function tokenObjectFromMessage(message: Record<string, unknown>): Record<string
     }
     const tokens = message.tokens;
     if (tokens && typeof tokens === "object") return tokens as Record<string, unknown>;
+    // Pi harness: AssistantMessage.usage = { input, output, cacheRead, cacheWrite, ... }.
+    // The existing cacheRead/cacheWrite accumulation already maps the flat
+    // cacheRead/cache_write aliases, so the Pi usage object needs no further shaping.
+    const usage = message.usage;
+    if (usage && typeof usage === "object") return usage as Record<string, unknown>;
     return null;
 }
 

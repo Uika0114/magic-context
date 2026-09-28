@@ -89,7 +89,13 @@ git diff 4e429da9fe69a9aa1adc1d8ed65d1b0169681efb HEAD -- packages/pi-plugin pac
 - **必须保留**：`isSecretKey` 保持分类语义；quoted key、命令行标点和嵌套赋值中的敏感值仍可脱敏，正常标量诊断不被误抹掉。
 - **位置**：`packages/plugin/src/shared/redaction.ts` 的 `isSecretKey`、`SECRET_TEXT_PATTERNS` 与 `redactSecretText`；来源 `e0610ad6`。同样属于共享核心，不能只验证 Pi 显示。
 - **检查**：同目录 `redaction.test.ts` 的长输入、嵌套赋值、占位符标签及已有标量/敏感文本用例；仅使用虚构值。
-- **删除条件**：上游等价性能修复通过脱敏语义回归；不是删掉脱敏能力。现有样例不是整个正则集合的复杂度证明。
+### MC-09 — Pi 子进程 token 记账识别 usage 形状
+
+- **目的**：Pi 路径子代理（historian/editor/sidekick/dreamer 等）以 `pi --print --mode json --no-session` 运行，`message_end` 消息携带 `AssistantMessage.usage = { input, output, cacheRead, cacheWrite, ... }`；而 `tokenObjectFromMessage` 只认 OpenCode 的 `info.tokens` / `tokens` 形状，导致 `subagent_invocations` 的 token 四列恒为 0。补上 `usage` 回退后 Pi 调用的精确 token 进入既有记账表。
+- **必须保留**：仅新增回退分支；OpenCode 两种既有形状优先级不变，Pi `usage` 中 reasoning/totalTokens/cost 等额外字段被累加器忽略；多轮 assistant 消息沿用既有求和语义（每轮 input 均计，即计费口径）。
+- **位置**：`packages/plugin/src/features/magic-context/subagent-token-capture.ts` 的 `tokenObjectFromMessage`；配套新增同目录 `subagent-token-capture.test.ts`。2026-09-28。
+- **检查**：新测试文件覆盖 Pi usage 形状、两种 OpenCode 形状回归、多轮求和、非 assistant 跳过、非有限值归零；`dream-task-token-telemetry.test.ts` 等既有 recordChildInvocation 相关用例不回退；`pi-plugin` 的 `bun run typecheck` 通过。仅离线验证，未含真实 Provider。
+- **删除条件**：上游 `tokenObjectFromMessage` 等价支持 Pi `usage` 形状并通过同一组回归；不得以“表里已有模型/时间列”为由回退提取。
 
 ### 配套测试调整（不另算产品功能）
 
