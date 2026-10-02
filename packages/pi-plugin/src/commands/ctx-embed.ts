@@ -1,6 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
+	isPiMaintenancePaused,
+	withPiMaintenanceWork,
+} from "@magic-context/core/features/magic-context/pi-maintenance";
+import {
 	embedSessionCompartmentChunks,
 	getAutoEmbeddingSessionCoverage,
 	getEmbeddingCoverageStatus,
@@ -44,6 +48,17 @@ export async function runEmbedDrain(
 		now?: () => number;
 		batchSize?: number;
 	} = {},
+): Promise<EmbedDrainStatus> {
+	return withPiMaintenanceWork("embedding", () =>
+		runEmbedDrainAccepted(db, projectIdentity, sessionId, options),
+	);
+}
+
+async function runEmbedDrainAccepted(
+	db: ContextDatabase,
+	projectIdentity: string,
+	sessionId: string,
+	options: Parameters<typeof runEmbedDrain>[3] = {},
 ): Promise<EmbedDrainStatus> {
 	// Idempotent start: a drain already running for this session means a second
 	// start would abort it then race the just-released lease to "busy" — killing
@@ -265,6 +280,7 @@ export function maybeAutoEmbedPiSession(
 	projectDir: string,
 	projectIdentity: string,
 ): void {
+	if (isPiMaintenancePaused()) return;
 	// Embeddings are stored per project; a session outside any project (empty
 	// identity) has nothing to embed under.
 	if (!isUsableProjectIdentity(projectIdentity)) return;
@@ -282,7 +298,7 @@ export function maybeAutoEmbedPiSession(
 	if (embedPauseBySession.has(sessionId)) return;
 	autoEmbedAttemptedBySession.add(sessionId);
 	autoEmbedIdentityBySession.set(sessionId, embedIdentity);
-	void (async () => {
+	void withPiMaintenanceWork("auto_embedding", async () => {
 		try {
 			// Defer off the context-handler thread before any DB/config work:
 			// ensureProjectRegisteredFromPiDirectory does its config load + stale
@@ -311,5 +327,5 @@ export function maybeAutoEmbedPiSession(
 		} catch {
 			// best-effort background drain
 		}
-	})();
+	});
 }

@@ -1,4 +1,8 @@
 import {
+	isPiMaintenancePaused,
+	withPiMaintenanceWork,
+} from "@magic-context/core/features/magic-context/pi-maintenance";
+import {
 	type RawMessageProvider,
 	setRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -72,33 +76,37 @@ export function spawnPiRecompRun(args: {
 	onStatusChange: () => void;
 	work: (signal: AbortSignal) => Promise<void>;
 }): void {
+	if (isPiMaintenancePaused())
+		throw new Error("Magic Context is paused for maintenance");
 	const { sessionId, provider, onStatusChange, work } = args;
 	const controller = new AbortController();
 	const unregister = setRawMessageProvider(sessionId, provider);
 	setMagicContextRecompActive(sessionId, true);
 
 	let run: InFlightRecompRun;
-	const runPromise = Promise.resolve()
-		.then(async () => {
-			try {
-				await work(controller.signal);
-			} catch (err) {
-				if (!controller.signal.aborted) {
-					sessionLog(
-						sessionId,
-						`pi recomp run failed (detached): ${err instanceof Error ? err.message : String(err)}`,
-					);
+	const runPromise = withPiMaintenanceWork("recomp", () =>
+		Promise.resolve()
+			.then(async () => {
+				try {
+					await work(controller.signal);
+				} catch (err) {
+					if (!controller.signal.aborted) {
+						sessionLog(
+							sessionId,
+							`pi recomp run failed (detached): ${err instanceof Error ? err.message : String(err)}`,
+						);
+					}
 				}
-			}
-		})
-		.finally(() => {
-			if (inFlightRecomp.get(sessionId) === run) {
-				inFlightRecomp.delete(sessionId);
-			}
-			setMagicContextRecompActive(sessionId, false);
-			unregister();
-			if (!controller.signal.aborted) onStatusChange();
-		});
+			})
+			.finally(() => {
+				if (inFlightRecomp.get(sessionId) === run) {
+					inFlightRecomp.delete(sessionId);
+				}
+				setMagicContextRecompActive(sessionId, false);
+				unregister();
+				if (!controller.signal.aborted) onStatusChange();
+			}),
+	);
 	run = { promise: runPromise, controller };
 	inFlightRecomp.set(sessionId, run);
 	onStatusChange();

@@ -66,6 +66,30 @@ describe("registerPiFailClosedSurface", () => {
 		});
 	}
 
+	it("rejects an identical-copy refusal at the MC callback identity boundary", async () => {
+		const fake = createFakePi();
+		const host = contextHost();
+		Object.assign(fake.pi, host.api);
+		registerPiFailClosedSurface(fake.pi as never, {
+			reason: { kind: "storage_failure", cause: "synthetic fixture" },
+			tryReopen: async () => null,
+			onRecovered: async () => {},
+		});
+		const handler = fake.handlers.get("context")?.[0];
+		if (!handler) throw new Error("Missing refusal context handler");
+		const raw = [{ role: "user", content: "original", timestamp: 1 }];
+		const served = await host.emit(
+			(async (event: { messages: unknown[] }, ctx: unknown) => {
+				const result = (await handler(event, ctx)) as { messages: unknown[] };
+				return { messages: [...result.messages] };
+			}) as never,
+			raw,
+			{},
+		);
+		expect(served).toEqual(raw);
+		expect(() => host.assertRefused(served, raw)).toThrow();
+	});
+
 	it("cancels session_before_compact and throws fence error from context", async () => {
 		const fake = createFakePi();
 		registerPiFailClosedSurface(fake.pi as never, {

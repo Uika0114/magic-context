@@ -12,6 +12,7 @@ import { markSessionCleanupPending, openDatabase } from "../features/magic-conte
 import { _resetHarnessForTesting, type HarnessId, setHarness } from "../shared/harness";
 import type { StatusDetail } from "../shared/rpc-types";
 import { statusSummaryFromDetail } from "../shared/status-summary";
+import { createTestTempDir } from "../shared/test-temp-dir";
 import {
     _resetDreamTimerForTests,
     _setDreamTimerStagesForTests,
@@ -31,7 +32,7 @@ import {
  */
 describe("schema-fence null-DB contract", () => {
     test("openDatabase returns falsy (never throws) when DB schema exceeds supported version", () => {
-        const dir = mkdtempSync(join(tmpdir(), "mc-fence-"));
+        const { dir, cleanup } = createTestTempDir("mc-v2-surface-", "dream-fence-");
         const dbPath = join(dir, "context.db");
         try {
             // First open migrates the fresh DB to the current LATEST schema.
@@ -52,7 +53,7 @@ describe("schema-fence null-DB contract", () => {
             const supported = openDatabase({ dbPath, latestSupportedVersion: 999 });
             expect(supported).toBeTruthy();
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            cleanup();
         }
     });
 });

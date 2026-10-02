@@ -222,9 +222,22 @@ describe("ADV Pi: SIGKILL between the HARD fold commit and legacy conversion", (
 				JSON.stringify(summary, null, 2),
 			);
 			h.ch.clearContextHandlerSession(SESSION);
+			expect(child.error).toBeUndefined();
 			if (variant === "kill") {
-				expect(child.signal).toBe("SIGKILL");
+				// Windows TerminateProcess is reported as exit 1, not a POSIX signal.
+				if (process.platform === "win32") {
+					expect(child.signal).toBeNull();
+					expect(child.status).toBe(1);
+				} else {
+					expect(child.signal).toBe("SIGKILL");
+				}
 				expect(killpoint).toContain("reached conversion");
+				expect(child.stderr).not.toContain("unreachable");
+				expect(hardRec).toBeNull();
+			} else {
+				expect(child.status).toBe(0);
+				expect(child.signal).toBeNull();
+				expect(hardRec).not.toBeNull();
 			}
 			expect(next1).toBe(next2);
 		}, 120_000);

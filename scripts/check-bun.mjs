@@ -19,7 +19,7 @@ const belowFloor =
 
 if (belowFloor) {
 	console.error(
-		`Bun ${found} is below the ${floor} floor; upgrade Bun, or use the serial test lane (bun run test:serial) which stays green on older releases`,
+		`Bun ${found} is below the ${floor} floor; upgrade to ${packageJson.packageManager} before installing or running repository gates (bun.lock requires v3 support)`,
 	);
 	process.exit(1);
 }

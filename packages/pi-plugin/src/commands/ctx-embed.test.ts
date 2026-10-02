@@ -8,6 +8,7 @@ import type {
 } from "@magic-context/core/features/magic-context/memory/embedding-provider";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import { backfillMessageFtsRowidMapBatch } from "@magic-context/core/features/magic-context/message-fts-rowid-map";
+import { piMaintenance } from "@magic-context/core/features/magic-context/pi-maintenance";
 import {
 	_resetProjectEmbeddingRegistryForTests,
 	_setTestProviderFactoryForProject,
@@ -15,7 +16,11 @@ import {
 	registerProjectEmbedding,
 } from "@magic-context/core/features/magic-context/project-embedding-registry";
 import { recordSessionProjectIdentity } from "@magic-context/core/features/magic-context/session-project-storage";
-import { autoEmbedAttemptedBySession } from "@magic-context/core/hooks/magic-context/embed-session-state";
+import {
+	autoEmbedAttemptedBySession,
+	autoEmbedIdentityBySession,
+	embedRunStateBySession,
+} from "@magic-context/core/hooks/magic-context/embed-session-state";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { createTestDb } from "../test-utils.test";
 import {
@@ -386,6 +391,116 @@ describe("Pi /ctx-embed progress", () => {
 				level: "success",
 			});
 		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("maintenance rejects manual embedding before controller or provider setup", async () => {
+		const db = createTestDb();
+		const project = "pi-embed-maintenance-paused";
+		const sessionId = "pi-embed-maintenance-paused-session";
+		let providerCreated = false;
+		_setTestProviderFactoryForProject(() => {
+			providerCreated = true;
+			return new FakeEmbeddingProvider();
+		});
+		try {
+			registerEmbedding(db, project);
+			seedCompartments(db, sessionId, 1);
+			expect(
+				piMaintenance.control("pause", "embed-test", Date.now() + 10_000)
+					.paused,
+			).toBe(true);
+			await expect(runEmbedDrain(db, project, sessionId)).rejects.toThrow(
+				"Magic Context is paused for maintenance",
+			);
+			expect(providerCreated).toBe(false);
+			expect(embedRunStateBySession.has(sessionId)).toBe(false);
+		} finally {
+			piMaintenance.control("resume", "embed-test", 0);
+			clearPiEmbedSessionState(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it("maintenance preserves the automatic admission latch for a later context pass", async () => {
+		const db = createTestDb();
+		const project = "pi-auto-embed-maintenance-paused";
+		const sessionId = "pi-auto-embed-maintenance-paused-session";
+		try {
+			registerEmbedding(db, project);
+			recordSessionProjectIdentity(db, sessionId, project);
+			seedCompartments(db, sessionId, 1);
+			piMaintenance.control("pause", "embed-test", Date.now() + 10_000);
+			maybeAutoEmbedPiSession(
+				{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
+				sessionId,
+				"/tmp/pi-embed",
+				project,
+			);
+			expect(autoEmbedAttemptedBySession.has(sessionId)).toBe(false);
+			expect(autoEmbedIdentityBySession.has(sessionId)).toBe(false);
+			expect(embedRunStateBySession.has(sessionId)).toBe(false);
+		} finally {
+			piMaintenance.control("resume", "embed-test", 0);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			clearPiEmbedSessionState(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it("maintenance counts an accepted embedding drain through result and controller cleanup", async () => {
+		const db = createTestDb();
+		const project = "pi-embed-maintenance-accepted";
+		const sessionId = "pi-embed-maintenance-accepted-session";
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let signal: AbortSignal | undefined;
+		let statusBusy = false;
+		class SlowFakeEmbeddingProvider extends FakeEmbeddingProvider {
+			override async embedBatch(
+				texts: string[],
+				activeSignal?: AbortSignal,
+			): Promise<Float32Array[]> {
+				signal = activeSignal;
+				started.resolve();
+				await gate.promise;
+				return super.embedBatch(texts, activeSignal);
+			}
+		}
+		_setTestProviderFactoryForProject(() => new SlowFakeEmbeddingProvider());
+		let pending: ReturnType<typeof runEmbedDrain> | undefined;
+		try {
+			registerEmbedding(db, project);
+			seedCompartments(db, sessionId, 1);
+			pending = runEmbedDrain(db, project, sessionId, {
+				onStatus: () => {
+					statusBusy = piMaintenance
+						.control("probe", "embed-test", 0)
+						.blockers.includes("embedding");
+				},
+			});
+			await started.promise;
+			piMaintenance.control("pause", "embed-test", Date.now() + 10_000);
+			expect(
+				piMaintenance.control("probe", "embed-test", 0).blockers,
+			).toContain("embedding");
+			expect(piMaintenance.control("seal", "embed-test", 0).blockers).toContain(
+				"maintenance_busy",
+			);
+			expect(signal?.aborted).toBe(false);
+			gate.resolve();
+			expect((await pending).level).toBe("success");
+			expect(statusBusy).toBe(true);
+			expect(embedRunStateBySession.has(sessionId)).toBe(false);
+			expect(piMaintenance.control("probe", "embed-test", 0).blockers).toEqual(
+				[],
+			);
+		} finally {
+			gate.resolve();
+			await pending;
+			piMaintenance.control("resume", "embed-test", 0);
+			clearPiEmbedSessionState(sessionId);
 			closeQuietly(db);
 		}
 	});

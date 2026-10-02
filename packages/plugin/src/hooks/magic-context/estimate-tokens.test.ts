@@ -1,4 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import { createRequire } from "node:module";
+import { Tokenizer } from "ai-tokenizer";
+import * as claudeEncoding from "ai-tokenizer/encoding/claude";
 import { estimateTokens } from "./read-session-formatting";
 
 // The real Claude tokenizer throws "Text contains disallowed special token"
@@ -27,5 +30,71 @@ describe("estimateTokens — special-token safety", () => {
         // A fixed, special-token-free string — stable count regardless of the
         // allowedSpecial encoding path.
         expect(estimateTokens("the quick brown fox jumps over the lazy dog")).toBeGreaterThan(5);
+    });
+});
+
+describe("G1 bounded tokenizer input coverage", () => {
+    // The lazy production loader selects the require branch, not the ESM constructor.
+    const installedTokenizer = createRequire(import.meta.url)("ai-tokenizer");
+    const ProductionTokenizer: typeof Tokenizer =
+        installedTokenizer.default ?? installedTokenizer.Tokenizer;
+    for (const text of [
+        "",
+        "hello 中文 <EOT>",
+        `${"a".repeat(4_096 * 12)}tail`,
+        `${"a".repeat(4_095)}🙂中文 <EOT> tail`,
+        `${"a".repeat(4_095)}🙂${"b".repeat(4_096)}𠮷終`,
+    ]) {
+        it(`preserves every code unit in bounded calls for length ${text.length}`, () => {
+            const chunks: string[] = [];
+            const encode = spyOn(ProductionTokenizer.prototype, "encode").mockImplementation(
+                (chunk, allowedSpecial) => {
+                    expect(allowedSpecial).toBe("all");
+                    chunks.push(chunk);
+                    return new Array(Array.from(chunk).length).fill(0);
+                },
+            );
+            try {
+                expect(estimateTokens(text)).toBe(Array.from(text).length);
+                expect(chunks.join("")).toBe(text);
+                for (const chunk of chunks) {
+                    expect(chunk.length).toBeGreaterThan(0);
+                    expect(chunk.length).toBeLessThanOrEqual(4_096);
+                    expect(/^[\uDC00-\uDFFF]/u.test(chunk)).toBe(false);
+                    expect(/[\uD800-\uDBFF]$/u.test(chunk)).toBe(false);
+                }
+                if (text.length > 4_096) expect(chunks.length).toBeGreaterThan(1);
+                if (text.length === 0) expect(chunks).toHaveLength(0);
+            } finally {
+                encode.mockRestore();
+            }
+        });
+    }
+});
+
+describe("estimateTokens — bounded BPE inputs", () => {
+    const exact = new Tokenizer(claudeEncoding);
+
+    it("preserves single-chunk counts for ordinary and special-token text", () => {
+        for (const text of ["the quick brown fox", "中文测试🙂 <EOT>", "a".repeat(4_096)]) {
+            expect(estimateTokens(text)).toBe(exact.encode(text, "all").length);
+        }
+    });
+
+    it("counts every bounded chunk of long unbroken text deterministically", () => {
+        const chunk = "a".repeat(4_096);
+        const text = `${chunk.repeat(20)}tail`;
+        const expected =
+            20 * exact.encode(chunk, "all").length + exact.encode("tail", "all").length;
+        expect(estimateTokens(text)).toBe(expected);
+        expect(estimateTokens(text)).toBe(expected);
+    });
+
+    it("does not cut surrogate pairs at the chunk boundary", () => {
+        const prefix = "a".repeat(4_095);
+        const suffix = "🙂中文 <EOT> tail";
+        expect(estimateTokens(prefix + suffix)).toBe(
+            exact.encode(prefix, "all").length + exact.encode(suffix, "all").length,
+        );
     });
 });

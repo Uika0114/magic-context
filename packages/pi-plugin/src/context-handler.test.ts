@@ -63,6 +63,10 @@ import { resolvePromptSurface } from "@magic-context/core/shared/prompt-surface"
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import { tagTranscript } from "@magic-context/core/shared/tag-transcript";
+import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
 
 import { clearAutoSearchForPiSession } from "./auto-search-pi";
 import {
@@ -851,7 +855,7 @@ describe("Pi fallback tag adoption", () => {
 	});
 
 	it("re-probes a stale negative after fingerprint construction before skipping adoption", () => {
-		const dir = mkdtempSync(join(tmpdir(), "mc-pi-fallback-race-"));
+		const { dir } = createTestTempDir("mc-pi-fallback-race-");
 		const dbPath = join(dir, "context.db");
 		const db = createTestDb(dbPath);
 		const siblingDb = createTestDb(dbPath);
@@ -908,7 +912,7 @@ describe("Pi fallback tag adoption", () => {
 		} finally {
 			closeQuietly(siblingDb);
 			closeQuietly(db);
-			rmSync(dir, { recursive: true, force: true });
+			cleanupTestTempDir(dir);
 		}
 	});
 
@@ -2625,7 +2629,7 @@ describe("registerPiContextHandler", () => {
 	});
 
 	it("clears a stale unkeyed detected limit from the same database after restart", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "mc-pi-stale-limit-"));
+		const { dir } = createTestTempDir("mc-pi-stale-limit-");
 		const path = join(dir, "context.db");
 		const sessionId = "ses-pi-stale-detected-restart";
 		let db = createTestDb(path);
@@ -2658,7 +2662,7 @@ describe("registerPiContextHandler", () => {
 			expect(notify).not.toHaveBeenCalled();
 		} finally {
 			closeQuietly(db);
-			rmSync(dir, { recursive: true, force: true });
+			cleanupTestTempDir(dir);
 		}
 	});
 
@@ -4235,6 +4239,10 @@ describe("registerPiContextHandler", () => {
 		const db = createTestDb();
 		try {
 			incrementHistorianFailure(db, "ses-context", "previous failure");
+			// This recovery/publication fixture starts after the persisted cooldown.
+			db.prepare(
+				"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+			).run(Date.now() - 60_001, "ses-context");
 			const runner = {
 				harness: "pi",
 				run: mock(async () => ({
@@ -4283,13 +4291,14 @@ describe("registerPiContextHandler", () => {
 			};
 
 			await handler({ messages }, ctx as never);
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await awaitInFlightHistorians("ses-context");
 
 			expect(runner.run).toHaveBeenCalledTimes(1);
 			expect(notify).toHaveBeenCalledWith(
 				expect.stringContaining("Historian recovery"),
 			);
 		} finally {
+			await awaitInFlightHistorians("ses-context");
 			closeQuietly(db);
 		}
 	});
@@ -4347,6 +4356,10 @@ describe("registerPiContextHandler", () => {
 		let release!: () => void;
 		try {
 			incrementHistorianFailure(db, sessionId, "previous failure");
+			// This recovery/publication fixture starts after the persisted cooldown.
+			db.prepare(
+				"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+			).run(Date.now() - 60_001, sessionId);
 			const runner = {
 				harness: "pi",
 				run: mock(async () => {
@@ -4398,6 +4411,8 @@ describe("registerPiContextHandler", () => {
 			expect(consumeDeferredHistoryRefresh(sessionId)).toBe(true);
 			expect(consumeDeferredMaterialization(sessionId)).toBe(true);
 		} finally {
+			release?.();
+			await awaitInFlightHistorians(sessionId);
 			clearContextHandlerSession(sessionId);
 			closeQuietly(db);
 		}
@@ -4409,6 +4424,10 @@ describe("registerPiContextHandler", () => {
 		let release!: () => void;
 		try {
 			incrementHistorianFailure(db, sessionId, "previous failure");
+			// This recovery/publication fixture starts after the persisted cooldown.
+			db.prepare(
+				"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+			).run(Date.now() - 60_001, sessionId);
 			const runner = {
 				harness: "pi",
 				run: mock(async () => {
@@ -4457,6 +4476,8 @@ describe("registerPiContextHandler", () => {
 			expect(consumeDeferredHistoryRefresh(sessionId)).toBe(true);
 			expect(consumeDeferredMaterialization(sessionId)).toBe(true);
 		} finally {
+			release?.();
+			await awaitInFlightHistorians(sessionId);
 			clearContextHandlerSession(sessionId);
 			closeQuietly(db);
 		}
@@ -4470,6 +4491,12 @@ describe("registerPiContextHandler", () => {
 		try {
 			incrementHistorianFailure(db, clearedSessionId, "previous failure");
 			incrementHistorianFailure(db, activeSessionId, "previous failure");
+			// Both publication fixtures start after their own persisted cooldown.
+			for (const sessionId of [clearedSessionId, activeSessionId]) {
+				db.prepare(
+					"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+				).run(Date.now() - 60_001, sessionId);
+			}
 			const runner = {
 				harness: "pi",
 				run: mock(async () => {
@@ -4535,6 +4562,11 @@ describe("registerPiContextHandler", () => {
 			expect(consumeDeferredHistoryRefresh(activeSessionId)).toBe(true);
 			expect(consumeDeferredMaterialization(activeSessionId)).toBe(true);
 		} finally {
+			for (const release of releases) release();
+			await Promise.all([
+				awaitInFlightHistorians(clearedSessionId),
+				awaitInFlightHistorians(activeSessionId),
+			]);
 			clearContextHandlerSession(clearedSessionId);
 			clearContextHandlerSession(activeSessionId);
 			closeQuietly(db);
@@ -6472,7 +6504,7 @@ for (const withTools of [false, true]) {
 
 describe("Pi transform_decisions dropped_tokens telemetry", () => {
 	it("sums persisted output token counts for dropped tags and records dropped_tokens", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "pi-dropped-tokens-sum-"));
+		const { dir: tempDir } = createTestTempDir("pi-dropped-tokens-", "sum-");
 		const dbPath = join(tempDir, "context.db");
 		const db = openDatabase(dbPath);
 		const sessionId = "ses-pi-dropped-tokens-sum";
@@ -6567,12 +6599,12 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 		} finally {
 			clearContextHandlerSession(sessionId);
 			closeQuietly(db);
-			rmSync(tempDir, { recursive: true, force: true });
+			cleanupTestTempDir(tempDir);
 		}
 	});
 
 	it("never sends a whole multi-megabyte message array to the exact tokenizer seam during drop pass", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "pi-dropped-tokens-seam-"));
+		const { dir: tempDir } = createTestTempDir("pi-dropped-tokens-", "seam-");
 		const dbPath = join(tempDir, "context.db");
 		const db = openDatabase(dbPath);
 		const sessionId = "ses-pi-tokenizer-seam";
@@ -6655,12 +6687,12 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 		} finally {
 			clearContextHandlerSession(sessionId);
 			closeQuietly(db);
-			rmSync(tempDir, { recursive: true, force: true });
+			cleanupTestTempDir(tempDir);
 		}
 	});
 
 	it("keeps execute and following defer bytes pinned while draining the same operations", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "pi-dropped-tokens-parity-"));
+		const { dir: tempDir } = createTestTempDir("pi-dropped-tokens-", "parity-");
 		const dbPath = join(tempDir, "context.db");
 		const db = openDatabase(dbPath);
 		const sessionId = "ses-pi-wire-parity";
@@ -6742,12 +6774,12 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 		} finally {
 			clearContextHandlerSession(sessionId);
 			closeQuietly(db);
-			rmSync(tempDir, { recursive: true, force: true });
+			cleanupTestTempDir(tempDir);
 		}
 	});
 
 	it("constant-mutation test: fails if writer records constant 0 across passes with different reduction masses", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "pi-const-mutation-test-"));
+		const { dir: tempDir } = createTestTempDir("pi-const-mutation-test-");
 		const dbPath = join(tempDir, "context.db");
 		const db = openDatabase(dbPath);
 		try {
@@ -6887,7 +6919,7 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 			clearContextHandlerSession("ses-mass-1");
 			clearContextHandlerSession("ses-mass-2");
 			closeQuietly(db);
-			rmSync(tempDir, { recursive: true, force: true });
+			cleanupTestTempDir(tempDir);
 		}
 	});
 });

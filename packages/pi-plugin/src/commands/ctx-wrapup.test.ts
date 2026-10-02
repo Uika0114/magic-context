@@ -54,6 +54,7 @@ import {
 import {
 	parseWrapupArgs,
 	type RegisterCtxWrapupDeps,
+	registerCtxWrapupCommand,
 	runPiWrapup,
 } from "./ctx-wrapup";
 
@@ -684,6 +685,89 @@ describe("Pi /ctx-wrapup", () => {
 			closeQuietly(db);
 		}
 	});
+});
+
+describe("G1 manual wrapup two-pass propagation", () => {
+	for (const twoPass of [undefined, false, true]) {
+		it(`passes boot two-pass=${twoPass} to every manual chunk`, async () => {
+			const db = createDb();
+			try {
+				const sessionId = `pi-wrapup-two-pass-boot-${twoPass}`;
+				const seenTwoPass: Array<boolean | undefined> = [];
+				const defaultHistorian = deps(db).runPiHistorianForWrapup;
+				if (!defaultHistorian) throw new Error("historian fixture missing");
+				const options = deps(db, {
+					historianTwoPass: twoPass,
+					runPiHistorianForWrapup: async (args) => {
+						seenTwoPass.push(args.twoPass);
+						await defaultHistorian(args);
+					},
+				});
+				const result = await runPiWrapup(
+					pi().api,
+					options,
+					ctx(sessionId, 10),
+					sessionId,
+					2,
+				);
+				expect(result).not.toContain("Magic Wrapup — Partial");
+				expect(seenTwoPass.length).toBeGreaterThan(1);
+				for (const actual of seenTwoPass) {
+					expect(actual).toBe(twoPass);
+				}
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+
+	for (const runtimeTwoPass of [undefined, false, true]) {
+		it(`uses runtime two-pass=${runtimeTwoPass} instead of boot config`, async () => {
+			const db = createDb();
+			try {
+				const sessionId = `pi-wrapup-two-pass-runtime-${runtimeTwoPass}`;
+				const seenTwoPass: Array<boolean | undefined> = [];
+				const defaultHistorian = deps(db).runPiHistorianForWrapup;
+				if (!defaultHistorian) throw new Error("historian fixture missing");
+				const runtime = deps(db, {
+					historianTwoPass: runtimeTwoPass,
+					runPiHistorianForWrapup: async (args) => {
+						seenTwoPass.push(args.twoPass);
+						await defaultHistorian(args);
+					},
+				});
+				const commands = new Map<
+					string,
+					(args: string, context: ReturnType<typeof ctx>) => Promise<void>
+				>();
+				const api = {
+					...(pi().api as object),
+					registerCommand: (
+						name: string,
+						command: {
+							handler: (
+								args: string,
+								context: ReturnType<typeof ctx>,
+							) => Promise<void>;
+						},
+					) => commands.set(name, command.handler),
+				};
+				registerCtxWrapupCommand(api as never, {
+					...deps(db, { historianTwoPass: runtimeTwoPass !== true }),
+					resolveRuntimeDeps: () => runtime,
+				});
+				const handler = commands.get("ctx-wrapup");
+				if (!handler) throw new Error("wrapup command not registered");
+				await handler("2", ctx(sessionId, 10));
+				expect(seenTwoPass.length).toBeGreaterThan(1);
+				for (const actual of seenTwoPass) {
+					expect(actual).toBe(runtimeTwoPass);
+				}
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
 });
 
 beforeEach(async () => {

@@ -57,12 +57,17 @@ import {
 } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { scheduleIncrementalIndex } from "@magic-context/core/features/magic-context/message-index-async";
 import { detectOverflow } from "@magic-context/core/features/magic-context/overflow-detection";
+import {
+	isPiMaintenancePaused,
+	withPiMaintenanceWork,
+} from "@magic-context/core/features/magic-context/pi-maintenance";
 import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
 import { runSessionProjectBackfill } from "@magic-context/core/features/magic-context/session-project-backfill";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
 	getOrCreateSessionMeta,
 	getPendingPiCompactionMarkerState,
+	getSessionsWithPendingOps,
 	getSessionsWithPendingPiMarker,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
@@ -181,6 +186,7 @@ import {
 	unregisterPiProjectEmbeddings,
 } from "./embedding-bootstrap";
 import { registerPiFailClosedSurface } from "./fail-closed-pi";
+import { withPiMaintenance } from "./maintenance";
 import { bootPiRuntimeWithDeadline } from "./pi-boot-deadline";
 import {
 	resolvePiUsableContextLimit,
@@ -1067,6 +1073,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		);
 		return;
 	}
+	pi = withPiMaintenance(pi);
 	const unregisterPiSubagentInitContext = registerPiSubagentInitContext(pi);
 	registerPiSubagentInitContextCleanup(pi, unregisterPiSubagentInitContext);
 
@@ -1187,72 +1194,94 @@ async function startPiMagicContextRuntime(
 	// run migrations; the runner is fire-and-forget and logs failures without
 	// blocking Pi startup. Multiple independent AgentSessions share one process, so
 	// only the first full runtime schedules process-wide startup maintenance.
-	if (claimPiStartupMaintenance()) {
-		scheduleAfterBootQuiet(() => {
-			runDeferredV22Backfill(db).catch((err) => {
-				warn(`[v22-backfill] background runner failed: ${err}`);
-			});
+	if (!isPiMaintenancePaused() && claimPiStartupMaintenance()) {
+		void withPiMaintenanceWork(
+			"startup_maintenance",
+			() =>
+				new Promise<void>((finish) => {
+					scheduleAfterBootQuiet(() => {
+						void runDeferredV22Backfill(db)
+							.catch((err) => {
+								warn(`[v22-backfill] background runner failed: ${err}`);
+							})
+							.finally(finish);
+					});
+				}),
+		).catch((err) => {
+			warn(`[v22-backfill] background runner failed: ${err}`);
 		});
 
-		scheduleAfterBootQuiet(() => {
-			void (async () => {
-				try {
-					let sessions:
-						| Array<{ sessionId: string; directory: string }>
-						| undefined;
-					await runSessionProjectBackfill(
-						database,
-						async (afterSessionId, limit) => {
-							if (!sessions) {
+		void withPiMaintenanceWork(
+			"startup_maintenance",
+			() =>
+				new Promise<void>((finish) => {
+					scheduleAfterBootQuiet(() => {
+						void (async () => {
+							try {
+								let sessions:
+									| Array<{ sessionId: string; directory: string }>
+									| undefined;
+								await runSessionProjectBackfill(
+									database,
+									async (afterSessionId, limit) => {
+										if (!sessions) {
+											const api = await loadDefaultPiSessionApi();
+											const sessionsById = new Map<
+												string,
+												{ sessionId: string; directory: string }
+											>();
+											for (const session of (await api.listSessions()) as Array<{
+												id?: unknown;
+												cwd?: unknown;
+											}>) {
+												const sessionId =
+													typeof session?.id === "string" ? session.id : "";
+												const directory =
+													typeof session?.cwd === "string" ? session.cwd : "";
+												if (
+													sessionId &&
+													(!sessionsById.has(sessionId) || directory)
+												) {
+													sessionsById.set(sessionId, { sessionId, directory });
+												}
+											}
+											sessions = [...sessionsById.values()];
+										}
+										const offset =
+											afterSessionId === null
+												? 0
+												: sessions.findIndex(
+														(session) => session.sessionId === afterSessionId,
+													) + 1;
+										return sessions.slice(offset, offset + limit);
+									},
+								);
 								const api = await loadDefaultPiSessionApi();
-								const sessionsById = new Map<
-									string,
-									{ sessionId: string; directory: string }
-								>();
+								const paths = new Map<string, string>();
 								for (const session of (await api.listSessions()) as Array<{
 									id?: unknown;
-									cwd?: unknown;
+									path?: unknown;
 								}>) {
-									const sessionId =
-										typeof session?.id === "string" ? session.id : "";
-									const directory =
-										typeof session?.cwd === "string" ? session.cwd : "";
 									if (
-										sessionId &&
-										(!sessionsById.has(sessionId) || directory)
-									) {
-										sessionsById.set(sessionId, { sessionId, directory });
-									}
+										typeof session.id === "string" &&
+										typeof session.path === "string"
+									)
+										paths.set(session.id, session.path);
 								}
-								sessions = [...sessionsById.values()];
+								await backfillPiSessionActivity(
+									database,
+									PI_HARNESS_KIND,
+									paths,
+								);
+							} catch (err) {
+								warn(`[session-projects] background runner failed: ${err}`);
 							}
-							const offset =
-								afterSessionId === null
-									? 0
-									: sessions.findIndex(
-											(session) => session.sessionId === afterSessionId,
-										) + 1;
-							return sessions.slice(offset, offset + limit);
-						},
-					);
-					const api = await loadDefaultPiSessionApi();
-					const paths = new Map<string, string>();
-					for (const session of (await api.listSessions()) as Array<{
-						id?: unknown;
-						path?: unknown;
-					}>) {
-						if (
-							typeof session.id === "string" &&
-							typeof session.path === "string"
-						)
-							paths.set(session.id, session.path);
-					}
-					await backfillPiSessionActivity(database, PI_HARNESS_KIND, paths);
-				} catch (err) {
-					warn(`[session-projects] background runner failed: ${err}`);
-				}
-			})();
-		}, 0);
+						})().finally(finish);
+					}, 0);
+				}),
+		).catch((err) => {
+			warn(`[session-projects] background runner failed: ${err}`);
+		});
 	}
 
 	// Capture boot project for initial config load and logging only. Runtime
@@ -1320,6 +1349,24 @@ async function startPiMagicContextRuntime(
 		} catch (err) {
 			warn(
 				`Magic Context (pi) failed to rehydrate deferred Pi compaction markers: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+		try {
+			// Restore durable pending-op Session ID signals on each runtime rebuild.
+			// This does not open sessions or run models; queued operations are still
+			// consumed by their next eligible context pass within the current harness.
+			const pendingOpsSessions = getSessionsWithPendingOps(db);
+			for (const sid of pendingOpsSessions) {
+				signalPiPendingMaterialization(sid);
+			}
+			if (pendingOpsSessions.length > 0) {
+				log(
+					`${PREFIX} rehydrated ${pendingOpsSessions.length} Pi session(s) with queued pending ops`,
+				);
+			}
+		} catch (err) {
+			warn(
+				`Magic Context (pi) failed to rehydrate pending operation signals: ${err instanceof Error ? err.message : String(err)}`,
 			);
 		}
 	}
@@ -1913,6 +1960,7 @@ async function startPiMagicContextRuntime(
 		historianFallbacks: bootProjectDeps.historianConfig?.fallbackModels,
 		historianTimeoutMs: bootProjectDeps.config.historian_timeout_ms,
 		historianThinkingLevel: bootProjectDeps.historianConfig?.thinkingLevel,
+		historianTwoPass: bootProjectDeps.historianConfig?.twoPass,
 		language: bootProjectDeps.config.language,
 		memoryEnabled: bootProjectDeps.config.memory.enabled,
 		autoPromote: bootProjectDeps.config.memory.auto_promote,
@@ -1947,6 +1995,7 @@ async function startPiMagicContextRuntime(
 				historianTimeoutMs:
 					historian?.timeoutMs ?? current.config.historian_timeout_ms,
 				historianThinkingLevel: historian?.thinkingLevel,
+				historianTwoPass: historian?.twoPass,
 				language: current.config.language,
 				memoryEnabled: current.config.memory.enabled,
 				autoPromote: fresh.memory.auto_promote,

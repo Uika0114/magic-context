@@ -1,8 +1,10 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it } from "bun:test";
+import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import * as storageOps from "./storage-ops";
 import {
     clearPendingOps,
     getPendingOps,
@@ -30,6 +32,7 @@ function makeMemoryDatabase(): Database {
 
 afterEach(() => {
     if (db) closeQuietly(db);
+    _resetHarnessForTesting();
 });
 
 describe("storage-ops", () => {
@@ -87,6 +90,47 @@ describe("storage-ops", () => {
             clearPendingOps(db, "ses-1");
             expect(getPendingOps(db, "ses-1")).toEqual([]);
             expect(getPendingOps(db, "ses-2")).toHaveLength(1);
+        });
+    });
+
+    describe("G1 pending operation recovery", () => {
+        it("exports the durable session enumeration without a new schema", () => {
+            expect(typeof storageOps.getSessionsWithPendingOps).toBe("function");
+        });
+
+        for (const harness of ["pi", "omp", "opencode", "opencode2"] as const) {
+            it(`enumerates distinct pending sessions for ${harness} only`, () => {
+                _resetHarnessForTesting();
+                setHarness(harness);
+                db = makeMemoryDatabase();
+                queuePendingOp(db, "ses-1", 1, "drop", 10);
+                queuePendingOp(db, "ses-1", 2, "drop", 20);
+                queuePendingOp(db, "ses-2", 3, "drop", 30);
+                const other = harness === "pi" ? "opencode" : "pi";
+                db.prepare(
+                    "INSERT INTO pending_ops (session_id, tag_id, operation, queued_at, harness) VALUES (?, ?, ?, ?, ?)",
+                ).run("ses-foreign", 4, "drop", 40, other);
+
+                const sessions = storageOps.getSessionsWithPendingOps(db);
+                expect(sessions.toSorted()).toEqual(["ses-1", "ses-2"]);
+                expect(sessions).not.toContain("ses-foreign");
+                expect(getPendingOpsCount(db, "ses-1")).toBe(2);
+                clearPendingOps(db, "ses-1");
+                expect(storageOps.getSessionsWithPendingOps(db)).toEqual(["ses-2"]);
+                clearPendingOps(db, "ses-2");
+                expect(storageOps.getSessionsWithPendingOps(db)).toEqual([]);
+            });
+        }
+
+        it("preserves durable DB errors rather than returning an empty recovery set", () => {
+            const failingDb = {
+                prepare: () => {
+                    throw new Error("db-recovery-error");
+                },
+            } as unknown as Database;
+            expect(() => storageOps.getSessionsWithPendingOps(failingDb)).toThrow(
+                "db-recovery-error",
+            );
         });
     });
 

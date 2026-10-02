@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import {
 	copyFileSync,
 	mkdirSync,
@@ -105,6 +105,10 @@ describe("loadDefaultPiSessionApi", () => {
 	beforeEach(() => {
 		clearCachedModule();
 	});
+	afterEach(() => {
+		// Synthetic loader modules must not become later providers' cached host.
+		clearCachedModule();
+	});
 
 	it("resolves the session APIs from the installed pi-coding-agent", async () => {
 		const api = await loadDefaultPiSessionApi();
@@ -195,11 +199,19 @@ describe("loadDefaultPiSessionApi", () => {
 			writeFixturePackage(pkgRoot, {
 				files: { "index.js": fixtureModule("fake-9.9.9") },
 			});
-			// bin shim: bin/pi -> <pkgRoot>/index.js (a symlink to the real entry)
+			// Canonicalize a linked entry on both platforms without requiring
+			// privileged Windows file symlinks; POSIX keeps the original bin shim.
 			const binDir = join(dir, "bin");
 			mkdirSync(binDir, { recursive: true });
-			const shim = join(binDir, "pi");
-			symlinkSync(join(pkgRoot, "index.js"), shim);
+			const shim =
+				process.platform === "win32"
+					? join(binDir, "pi", "index.js")
+					: join(binDir, "pi");
+			if (process.platform === "win32") {
+				symlinkSync(pkgRoot, dirname(shim), "junction");
+			} else {
+				symlinkSync(join(pkgRoot, "index.js"), shim);
+			}
 
 			const origCwd = process.cwd();
 			try {

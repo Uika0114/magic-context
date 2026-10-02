@@ -1,6 +1,11 @@
-import { afterEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { piMaintenance } from "@magic-context/core/features/magic-context/pi-maintenance";
+import {
+	BOOT_QUIET_MS,
+	setBootQuietPeriodForTests,
+} from "@magic-context/core/plugin/boot-quiet";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,
@@ -61,7 +66,24 @@ function createCountingPi() {
 	return { pi, events, tools, flags, commands, entryRenderers };
 }
 
-afterEach(() => {
+beforeEach(() => {
+	setBootQuietPeriodForTests(Date.now() - BOOT_QUIET_MS);
+});
+
+afterEach(async () => {
+	// Settle the real jobs this factory fixture accepted before removing its roots.
+	for (let turn = 0; turn < 500; turn += 1) {
+		if (
+			piMaintenance.control("probe", "env-guard-fixture", 0).blockers.length ===
+			0
+		)
+			break;
+		await new Promise((resolve) => setTimeout(resolve, 2));
+	}
+	expect(
+		piMaintenance.control("probe", "env-guard-fixture", 0).blockers,
+	).toEqual([]);
+	setBootQuietPeriodForTests(null);
 	restoreEnv();
 	for (const root of tempRoots.splice(0)) cleanupTestTempDir(root);
 	// Clear the process-global marker context so one test's full init does not

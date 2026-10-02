@@ -90,11 +90,13 @@ const PRE_FIX_FIXTURE_SHA256 =
 	"2894b16e4bc059211132f5f592e60b4ee0306cd58f56090db15a191c57a5d68f";
 
 it("F no-system served arrays equal pre-fix master on every replay", () => {
-	// The baseline is read from committed bytes, never from repository history: CI
-	// checkouts are shallow, and a test that resolves a commit passes or fails on
-	// what the checkout happens to contain rather than on the code under test.
-	const fixtureBytes = readFileSync(
-		join(import.meta.dir, "fixtures/issue-485-pre-fix-served-arrays.json"),
+	// Hash the committed LF representation, independent of Git's Windows checkout
+	// line endings. The pin and all replay byte/content checks stay unchanged.
+	const fixtureBytes = Buffer.from(
+		readFileSync(
+			join(import.meta.dir, "fixtures/issue-485-pre-fix-served-arrays.json"),
+			"utf8",
+		).replace(/\r\n/g, "\n"),
 	);
 	expect(createHash("sha256").update(fixtureBytes).digest("hex")).toBe(
 		PRE_FIX_FIXTURE_SHA256,

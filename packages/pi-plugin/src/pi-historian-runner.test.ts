@@ -12,6 +12,7 @@ import {
 	getOverflowState,
 	getPendingPiCompactionMarkerState,
 	getPersistedNoteNudge,
+	incrementHistorianFailure,
 	loadProtectedTailMeta,
 	recordOverflowDetected,
 	reserveProtectedTailDrainTokens,
@@ -241,6 +242,7 @@ async function runHistorianWith(args: {
 	refreshBoundarySnapshot?: () => ProtectedTailBoundarySnapshot;
 	providerMessages?: RawMessage[];
 	forceKeepLastCompartment?: boolean;
+	forceDrainQuota?: boolean;
 	historianChunkTokens?: number;
 	historianContextLimit?: number;
 	producerContextLimits?: ReadonlyMap<string, number>;
@@ -304,11 +306,68 @@ async function runHistorianWith(args: {
 		compartmentLeaseHolderId: holderId,
 		ensureProjectRegistered: args.ensureProjectRegistered,
 		forceKeepLastCompartment: args.forceKeepLastCompartment,
+		forceDrainQuota: args.forceDrainQuota,
 	});
 	return { db, runner };
 }
 
 describe("runPiHistorian", () => {
+	for (const gate of ["cooling", "expired", "healthy", "manual"] as const) {
+		it(`G1 persisted cooldown ${gate} preserves automatic and manual boundaries`, async () => {
+			const { db, runner } = await runHistorianWith({
+				outputs: [successXml()],
+				forceDrainQuota: gate === "manual",
+				beforeRun: (db) => {
+					if (gate === "healthy") return;
+					incrementHistorianFailure(db, "ses-historian", "fixture failure");
+					if (gate === "expired") {
+						db.prepare(
+							"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+						).run(Date.now() - 60_001, "ses-historian");
+					}
+				},
+			});
+			try {
+				const cooling = gate === "cooling";
+				expect(runner.run).toHaveBeenCalledTimes(cooling ? 0 : 1);
+				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+					cooling ? 1 : 0,
+				);
+				expect(getCompartments(db, "ses-historian")).toHaveLength(
+					cooling ? 0 : 1,
+				);
+				expect(
+					loadProtectedTailMeta(db, "ses-historian").protectedTailDrainTokens,
+				).toEqual(cooling ? 0 : expect.any(Number));
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+
+	it("G1 does not rapidly retry a model_cooldown 429 result before a configured fallback", async () => {
+		const runner = runnerWithSteps([
+			{
+				ok: false,
+				reason: "model_failed",
+				error: "429 model_cooldown: fixture pool cooling down",
+				durationMs: 1,
+			},
+			successXml("Configured fallback preserved."),
+		]);
+		const { db } = await runHistorianWith({
+			runner,
+			fallbackModels: ["fallback/model"],
+			retryBackoffMs: () => 0,
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual(["test/model", "fallback/model"]);
+			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("uses the Pi registry with an empty cache and sends without a window when registry misses", async () => {
 		for (const known of [true, false]) {
 			const runner = runnerReturning([successXml()]);

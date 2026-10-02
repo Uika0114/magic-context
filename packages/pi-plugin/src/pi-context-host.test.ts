@@ -15,6 +15,7 @@ export function contextHost() {
 	const errors: unknown[] = [];
 	const controller = new AbortController();
 	let original: unknown[] | undefined;
+	let callbackMessages: unknown[] | undefined;
 	return {
 		entries,
 		renderers,
@@ -52,7 +53,12 @@ export function contextHost() {
 											context: unknown,
 										) => {
 											original = event.messages;
-											return handler(event as never, context as never);
+											const result = (await handler(
+												event as never,
+												context as never,
+											)) as { messages: unknown[] } | undefined;
+											callbackMessages = result?.messages;
+											return result;
 										},
 									],
 								],
@@ -72,7 +78,9 @@ export function contextHost() {
 					"Magic Context could not safely prepare this turn; send your message again.",
 			});
 			expect(renderers.has(entries[0]?.customType ?? "")).toBe(true);
-			expect(served).toBe(original);
+			// MC must retain its callback input; the host owns any later cloning
+			// or restoration of system messages in the final served transcript.
+			expect(callbackMessages).toBe(original);
 			expect(served).toEqual(pristine);
 			expect(errors).toEqual([]);
 		},

@@ -51,6 +51,10 @@ import {
 import { isUsableProjectIdentity } from "../features/magic-context/memory/project-identity";
 import { sweepOrphanedOpenCodeMessageIndexes } from "../features/magic-context/message-index";
 import {
+    isPiMaintenancePaused,
+    withPiMaintenanceWork,
+} from "../features/magic-context/pi-maintenance";
+import {
     drainCommitBacklogForProject,
     sweepStaleEmbeddingIdentitiesForProject,
 } from "../features/magic-context/project-embedding-registry";
@@ -353,8 +357,9 @@ export function _setDreamTimerStagesForTests(overrides: Partial<typeof tickStage
  * task scheduling for every project, on every tick, forever (issue 496).
  */
 function runTick(origin: "startup" | "interval"): void {
+    if (isPiMaintenancePaused()) return;
     log(`[dreamer] timer tick (${origin}) — projects=${registeredProjects.size}`);
-    void (async () => {
+    void withPiMaintenanceWork("scheduled_maintenance", async () => {
         try {
             const db = openTimerDatabaseOrNull("maintenance tick");
             if (!db) return;
@@ -400,7 +405,9 @@ function runTick(origin: "startup" | "interval"): void {
         } catch (error) {
             log("[magic-context] timer-triggered maintenance check failed:", error);
         }
-    })();
+    }).catch((error) => {
+        log("[magic-context] timer-triggered maintenance check failed:", error);
+    });
 }
 
 /**
@@ -485,6 +492,13 @@ function scheduleInitialProjectRun(reg: ProjectRegistration, db: Database): void
 }
 
 async function runProjectMaintenance(
+    ...args: Parameters<typeof runProjectMaintenanceImpl>
+): ReturnType<typeof runProjectMaintenanceImpl> {
+    if (isPiMaintenancePaused()) return;
+    return withPiMaintenanceWork("project_maintenance", () => runProjectMaintenanceImpl(...args));
+}
+
+async function runProjectMaintenanceImpl(
     reg: ProjectRegistration,
     origin: "startup" | "interval",
     db: Database,

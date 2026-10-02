@@ -52,12 +52,14 @@ import {
 } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { getMemoriesByProject } from "@magic-context/core/features/magic-context/memory/storage-memory";
+import { withPiMaintenanceWork } from "@magic-context/core/features/magic-context/pi-maintenance";
 import {
 	clearEmergencyDrainLatch,
 	clearEmergencyRecovery,
 	clearHistorianDrainFailure,
 	clearHistorianFailureState,
 	describeProtectedTailDrainBudgetSkip,
+	getHistorianFailureState,
 	getOverflowState,
 	incrementHistorianFailure,
 	isWrapupInProgress,
@@ -153,6 +155,21 @@ import { isPiSystemEntry } from "./system-entry-pi";
 const HISTORIAN_AGENT_NAME = "magic-context-historian";
 const DEFAULT_HISTORIAN_TIMEOUT_MS = 600_000;
 const MAX_HISTORIAN_RETRIES = 2;
+const HISTORIAN_FAILURE_BACKOFF_MS = 60_000;
+const MAX_HISTORIAN_FAILURE_BACKOFF_MS = 15 * 60_000;
+
+/** Remaining automatic retry delay, derived from durable state across restarts. */
+export function getPiHistorianRetryDelayMs(
+	failure: ReturnType<typeof getHistorianFailureState>,
+	now = Date.now(),
+): number {
+	if (failure.failureCount <= 0 || failure.lastFailureAt === null) return 0;
+	const backoff = Math.min(
+		MAX_HISTORIAN_FAILURE_BACKOFF_MS,
+		HISTORIAN_FAILURE_BACKOFF_MS * 2 ** Math.min(failure.failureCount - 1, 4),
+	);
+	return Math.max(0, failure.lastFailureAt + backoff - now);
+}
 
 /** Keep historian alert noise to once per minute per session. */
 const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
@@ -168,6 +185,9 @@ function getHistorianRetryBackoffMs(retryIndex: number): number {
 
 function isTransientHistorianPromptError(message: string): boolean {
 	const normalized = message.toLowerCase();
+	// A reported credential-pool cooldown is not a short transient failure.
+	// Continue through the existing configured fallback chain instead.
+	if (normalized.includes("model_cooldown")) return false;
 	if (
 		normalized.includes("invalid request") ||
 		normalized.includes("bad request") ||
@@ -497,7 +517,11 @@ export interface PiHistorianDeps {
 	forceKeepLastCompartment?: boolean;
 }
 
-export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
+export function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
+	return withPiMaintenanceWork("historian", () => runPiHistorianAccepted(deps));
+}
+
+async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 	const {
 		db,
 		sessionId,
@@ -596,6 +620,21 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			});
 		}
 	};
+
+	// Manual wrapup keeps its explicit bypass; all automatic paths, including
+	// restart recovery, respect the same persisted failure deadline.
+	if (!forceDrainQuota) {
+		const retryDelayMs = getPiHistorianRetryDelayMs(
+			getHistorianFailureState(db, sessionId),
+		);
+		if (retryDelayMs > 0) {
+			sessionLog(
+				sessionId,
+				`historian skip: failure cooldown active (${Math.ceil(retryDelayMs / 1000)}s remaining)`,
+			);
+			return;
+		}
+	}
 
 	updateSessionMeta(db, sessionId, { compartmentInProgress: true });
 
@@ -1613,7 +1652,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						sourceChunkText: chunk.text,
 					}))
 					.filter((c) => typeof c.id === "number");
-				void (async () => {
+				void withPiMaintenanceWork("historian_embedding", async () => {
 					try {
 						await ensureProjectRegistered(directory, db);
 					} catch (error) {
@@ -1651,7 +1690,9 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 							error,
 						);
 					}
-				})();
+				}).catch((error) =>
+					sessionLog(sessionId, "historian embedding failed:", error),
+				);
 			}
 
 			// historian_runs telemetry — full success metrics.

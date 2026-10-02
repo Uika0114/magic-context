@@ -1,6 +1,4 @@
 import { afterEach, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import {
@@ -9,6 +7,10 @@ import {
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { Database } from "@magic-context/core/shared/sqlite";
 import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
+import {
 	applyPiProactiveThinkingStrip,
 	applyPiThinkingBindingRecovery,
 	resolvePiBindingStripOrder,
@@ -16,8 +18,7 @@ import {
 
 const roots: string[] = [];
 afterEach(() => {
-	for (const root of roots.splice(0))
-		rmSync(root, { recursive: true, force: true });
+	for (const root of roots.splice(0)) cleanupTestTempDir(root);
 });
 
 const assistant = (content: object[]) => ({ role: "assistant", content });
@@ -45,7 +46,7 @@ const input = () => [
 ];
 
 it("replays strip-all across independent connections, restart, and undo with the same entry ids", () => {
-	const root = mkdtempSync(join(tmpdir(), "mc-strip-gate-"));
+	const { dir: root } = createTestTempDir("mc-strip-gate-");
 	roots.push(root);
 	const path = join(root, "context.db");
 	const first = new Database(path);

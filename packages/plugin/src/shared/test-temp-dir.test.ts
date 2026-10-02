@@ -21,6 +21,26 @@ function createFixtureRoot(): string {
 }
 
 describe("test temp directories", () => {
+    it.each([
+        "pi-write-admission-",
+        "pi-marker-contention-",
+        "pi-node-admission-",
+        "mc-strip-gate-",
+        "pi-lkg-",
+        "pi-native-episode-",
+        "mc-gate-",
+        "mc-pi-fallback-race-",
+        "mc-pi-stale-limit-",
+        "pi-dropped-tokens-",
+        "pi-const-mutation-test-",
+    ] as const)("owns and cleans the %s fixture root", (prefix) => {
+        const { dir, cleanup } = createTestTempDir(prefix);
+        tempDirs.push(dir);
+        expect(existsSync(dir)).toBe(true);
+        cleanup();
+        expect(existsSync(dir)).toBe(false);
+    });
+
     it("removes a root when its fixture callback throws", () => {
         let directory = "";
 

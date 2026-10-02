@@ -1,8 +1,10 @@
-# Magic Context — Pi / OMP extension
+# Magic Context — private Pi candidate
 
-Cross-session memory and context management for [Pi coding agent](https://github.com/earendil-works/pi-mono) and [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). The same extension package runs on both hosts and shares its SQLite database with the [OpenCode plugin](https://www.npmjs.com/package/@cortexkit/opencode-magic-context).
+`@uika0114/pi-magic-context@0.44.3-uika.1` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `0.99.1`; the G1 validation target is the fixed C1 `0.99.1+uika.2` SDK artifact, not whichever SDK happens to be installed locally.
 
-Requires Pi `>= 0.74.0` or OMP `>= 17.1.7`.
+This fork preserves embedded-host CLI resolution, terminal failure diagnostics, manual two-pass propagation, pending-op recovery signals, failure cooldown and recovery admission, bounded tokenization, redaction performance, and opt-in process-local maintenance cooperation. It retains one shared core source for the Pi adapter and future cross-harness work. It does not introduce a Hermes adapter or restore upstream's retired `/ctx-session-upgrade` flow.
+
+Local source reviews and fixture checks are not installed-runtime, real-provider, migration, OMP, or Hermes compatibility evidence. OMP code paths and bundled TypeBox behavior remain present, but this candidate does not claim OMP `>=17.1.7` compatibility.
 
 ---
 
@@ -25,55 +27,11 @@ Magic Context is a context engine that keeps long Pi sessions productive by:
 
 ## Installation
 
-The fastest path is the unified Magic Context CLI — `--harness pi` selects the Pi-specific setup pipeline (registers the extension with Pi, writes a sensible `magic-context.jsonc`, and verifies your model picks):
+This private fork is not published to npm. Do not use the upstream setup wizard or an unpinned `@latest` command to install it: those select the public package and can change configuration.
 
-```bash
-npx @cortexkit/magic-context@latest setup --harness pi
-```
+Candidate delivery uses an actual tarball built from a clean source commit, its recorded SHA-256/SRI, and a normal dependency installation paired with the fixed C1 SDK. Source, dependencies, build, candidate preparation, isolated runtime acceptance, and live enablement remain separate gates. Do not install or link this source directory into a live Pi profile.
 
-This handles everything for you:
-1. Adds `npm:@cortexkit/pi-magic-context` to Pi's `packages` array in `~/.pi/agent/settings.json` (the same place `pi install` writes to)
-2. Creates `~/.config/cortexkit/magic-context.jsonc` with defaults
-3. Prompts you for historian, dreamer, and embedding model choices
-4. Warns about provider-specific gotchas (e.g. GitHub Copilot reasoning models need an explicit `thinking_level`)
-
-If you'd rather register the Pi extension package directly with Pi (skipping the wizard), use Pi's own installer:
-
-```bash
-pi install npm:@cortexkit/pi-magic-context
-```
-
-This adds the extension to `~/.pi/agent/settings.json` but won't write `magic-context.jsonc` for you — create the shared config manually at `~/.config/cortexkit/magic-context.jsonc` (see Configuration below).
-
-To check installation health later:
-
-```bash
-npx @cortexkit/magic-context@latest doctor --harness pi
-```
-
-### Oh My Pi (OMP)
-
-Use the OMP-specific setup path. It installs the package through OMP's plugin manager, disables OMP native compaction and automatic memory to prevent duplicate context managers, and verifies the effective project plugin state:
-
-```bash
-npx @cortexkit/magic-context@latest setup --harness omp
-```
-
-Manual installation is also supported:
-
-```bash
-omp plugin install @cortexkit/pi-magic-context
-omp config set compaction.enabled false
-omp config set memory.backend off
-```
-
-Verify with:
-
-```bash
-npx @cortexkit/magic-context@latest doctor --harness omp
-```
-
-OMP's legacy Pi loader maps `@earendil-works/*` imports to its bundled `@oh-my-pi/*` runtime. Magic Context identifies OMP from `@oh-my-pi/pi-utils`'s in-process `APP_NAME` through the running host's module graph, not from an executable basename, so compiled and symlinked launches behave the same. It also re-invokes the current host executable for historian and dreamer children, so OMP children remain OMP processes.
+The package retains Pi and OMP extension entry metadata. OMP's legacy Pi loader mapping, child-process behavior, and the shared database remain upstream code paths, not additional compatibility claims.
 
 ---
 
@@ -198,6 +156,20 @@ This package is part of the [magic-context monorepo](https://github.com/cortexki
 The unified [`@cortexkit/magic-context`](https://www.npmjs.com/package/@cortexkit/magic-context) CLI exposes separate `pi` and `omp` setup/doctor pipelines while both use this runtime adapter.
 
 For deeper architectural detail, see the main repo's [ARCHITECTURE.md](https://github.com/cortexkit/magic-context/blob/master/ARCHITECTURE.md).
+
+---
+
+## Development and candidate builds
+
+Use the repository-pinned Bun `1.4.2` and `bun install --frozen-lockfile --ignore-scripts`; changing a manifest requires an explicit same-version lock refresh followed by a fresh frozen install. The old `0.86`/`0.87` SDK aliases are retained upstream test fixtures, not the runtime or validation target.
+
+From this package, `bun run typecheck`, `bun run lint`, and `bun run build` are the source checks. Ensure nested bare `bun` calls resolve to the same pinned version; choosing an absolute outer executable alone does not establish that. Run tests directly with the existing test preload in an isolated home/storage environment; do not use wrappers that run an unguarded install. Tests and builds must not read live sessions/credentials, download embedding models, or call providers.
+
+The fixed upstream Git objects contain CRLF, while Biome expects LF. Full static lint is additionally checked on a validation-only complete source copy normalized solely from CRLF to LF, with an upstream LF control and unchanged formatter/linter configuration. Preserve the original source and raw red receipts; do not report the raw lint command as passing or run a blanket format. The repository-root `PATCH.md` documents this source-check boundary and the remaining artifact gates; it is source documentation, not an additional file shipped in the Pi package.
+
+Build cleanup uses `node scripts/clean-dist.mjs` and removes only generated entry/chunk JS. It preserves other files and assets; only `bun run clean` passes explicit `--all`. `bun run test:clean` verifies the boundary using test-owned directories without deleting real build outputs. These scripts are source-tree development tools, not runtime entrypoints.
+
+Package from an independent archive of a clean reviewed commit with `npm pack --ignore-scripts`. Inspect actual package files, the external/native dependency graph, SDK identity, and production audit separately. An audit of a development tree does not prove the packed production graph safe.
 
 ---
 

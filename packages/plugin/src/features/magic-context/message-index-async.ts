@@ -12,6 +12,7 @@ import {
     isMessageIndexReconciledThrough,
     isMessageIndexSourceCurrent,
 } from "./message-index";
+import { isPiMaintenancePaused, withPiMaintenanceWork } from "./pi-maintenance";
 
 /**
  * Detect SQLite "database is locked" errors so the async indexer can
@@ -77,6 +78,7 @@ class MagicContextMessageIndexHeapHolder {
     readonly reconciliationScheduledSessions = new Set<string>();
     readonly sessionLocks = new Map<string, Promise<void>>();
     readonly incrementalTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    readonly incrementalFinishes = new Map<string, () => void>();
     readonly pendingIncrementalKeys = new Set<string>();
     readonly completedIncrementalKeys = new Set<string>();
     readonly activeReconcilerBuffers = new Map<string, readonly RawMessage[]>();
@@ -234,6 +236,7 @@ export function scheduleReconciliation(
     sessionId: string,
     readMessages: MessageReconciliationSource,
 ): void {
+    if (isPiMaintenancePaused()) return;
     if (
         heapHolder.reconciledSessions.has(sessionId) ||
         heapHolder.reconciliationScheduledSessions.has(sessionId)
@@ -242,21 +245,31 @@ export function scheduleReconciliation(
     }
     heapHolder.reconciliationScheduledSessions.add(sessionId);
 
-    scheduleAfterBootQuiet(() => {
-        defer(() => {
-            void reconcileSessionIndex(db, sessionId, readMessages)
-                .catch((error) => {
-                    logIndexingError(sessionId, "reconciliation", error);
-                    if (isDatabaseLockedError(error))
-                        setTimeout(
-                            () => scheduleReconciliation(db, sessionId, readMessages),
-                            1000,
-                        ).unref();
-                })
-                .finally(() => {
-                    heapHolder.reconciliationScheduledSessions.delete(sessionId);
+    void withPiMaintenanceWork(
+        "message_index",
+        () =>
+            new Promise<void>((finish) => {
+                scheduleAfterBootQuiet(() => {
+                    defer(() => {
+                        void reconcileSessionIndex(db, sessionId, readMessages)
+                            .catch((error) => {
+                                logIndexingError(sessionId, "reconciliation", error);
+                                if (isDatabaseLockedError(error))
+                                    setTimeout(
+                                        () => scheduleReconciliation(db, sessionId, readMessages),
+                                        1000,
+                                    ).unref();
+                            })
+                            .finally(() => {
+                                heapHolder.reconciliationScheduledSessions.delete(sessionId);
+                                finish();
+                            });
+                    });
                 });
-        });
+            }),
+    ).catch((error) => {
+        heapHolder.reconciliationScheduledSessions.delete(sessionId);
+        logIndexingError(sessionId, "reconciliation", error);
     });
 }
 
@@ -266,60 +279,91 @@ export function scheduleIncrementalIndex(
     messageId: string,
     messageSource: IncrementalMessageSource,
 ): void {
+    if (isPiMaintenancePaused()) return;
     const schedulingKey = `${sessionId}\u0000${messageId}`;
     if (heapHolder.pendingIncrementalKeys.has(schedulingKey)) return;
 
     const activeTimer = heapHolder.incrementalTimers.get(schedulingKey);
-    if (activeTimer) clearTimeout(activeTimer);
+    if (activeTimer) {
+        clearTimeout(activeTimer);
+        heapHolder.incrementalFinishes.get(schedulingKey)?.();
+        heapHolder.incrementalFinishes.delete(schedulingKey);
+    }
 
     // Restart the settle window for every update. OpenCode can repeat a terminal
     // message.updated event as its final parts land; a trailing debounce reads the
     // authoritative message once after that burst instead of once per timer window.
-    const timer = setTimeout(() => {
-        heapHolder.incrementalTimers.delete(schedulingKey);
-        heapHolder.pendingIncrementalKeys.add(schedulingKey);
-        void runWithSessionLock(sessionId, () => {
-            const message =
-                typeof messageSource === "function"
-                    ? messageSource(sessionId, messageId)
-                    : messageSource;
-            if (!message) return;
+    void withPiMaintenanceWork(
+        "message_index",
+        () =>
+            new Promise<void>((finish) => {
+                heapHolder.incrementalFinishes.set(schedulingKey, finish);
+                const timer = setTimeout(() => {
+                    heapHolder.incrementalTimers.delete(schedulingKey);
+                    heapHolder.incrementalFinishes.delete(schedulingKey);
+                    heapHolder.pendingIncrementalKeys.add(schedulingKey);
+                    void runWithSessionLock(sessionId, () => {
+                        const message =
+                            typeof messageSource === "function"
+                                ? messageSource(sessionId, messageId)
+                                : messageSource;
+                        if (!message) return;
 
-            const revisionKey = `${schedulingKey}\u0000${getMessageIndexSourceIdentity(message)}`;
-            if (heapHolder.completedIncrementalKeys.has(revisionKey)) return;
+                        const revisionKey = `${schedulingKey}\u0000${getMessageIndexSourceIdentity(message)}`;
+                        if (heapHolder.completedIncrementalKeys.has(revisionKey)) return;
 
-            const currentWatermark = getLastIndexedOrdinal(db, sessionId);
-            if (
-                message.ordinal <= currentWatermark &&
-                isMessageIndexSourceCurrent(db, sessionId, message)
-            ) {
-                heapHolder.completedIncrementalKeys.add(revisionKey);
-                return;
-            }
+                        const currentWatermark = getLastIndexedOrdinal(db, sessionId);
+                        if (
+                            message.ordinal <= currentWatermark &&
+                            isMessageIndexSourceCurrent(db, sessionId, message)
+                        ) {
+                            heapHolder.completedIncrementalKeys.add(revisionKey);
+                            return;
+                        }
 
-            const wasReconciled = heapHolder.reconciledSessions.delete(sessionId);
-            withSqliteBackgroundWriter(() => indexSingleMessage(db, sessionId, message));
-            const finalWatermark = getLastIndexedOrdinal(db, sessionId);
-            if (wasReconciled && isMessageIndexReconciledThrough(db, sessionId, finalWatermark)) {
-                heapHolder.reconciledSessions.add(sessionId);
-            }
-            heapHolder.completedIncrementalKeys.add(revisionKey);
-        })
-            .catch((error) => {
-                heapHolder.reconciledSessions.delete(sessionId);
-                logIndexingError(sessionId, `incremental index for ${messageId}`, error);
-                if (isDatabaseLockedError(error))
-                    setTimeout(
-                        () => scheduleIncrementalIndex(db, sessionId, messageId, messageSource),
-                        1000,
-                    ).unref();
-            })
-            .finally(() => {
-                heapHolder.pendingIncrementalKeys.delete(schedulingKey);
-            });
-    }, INCREMENTAL_DEBOUNCE_MS);
+                        const wasReconciled = heapHolder.reconciledSessions.delete(sessionId);
+                        withSqliteBackgroundWriter(() =>
+                            indexSingleMessage(db, sessionId, message),
+                        );
+                        const finalWatermark = getLastIndexedOrdinal(db, sessionId);
+                        if (
+                            wasReconciled &&
+                            isMessageIndexReconciledThrough(db, sessionId, finalWatermark)
+                        ) {
+                            heapHolder.reconciledSessions.add(sessionId);
+                        }
+                        heapHolder.completedIncrementalKeys.add(revisionKey);
+                    })
+                        .catch((error) => {
+                            heapHolder.reconciledSessions.delete(sessionId);
+                            logIndexingError(
+                                sessionId,
+                                `incremental index for ${messageId}`,
+                                error,
+                            );
+                            if (isDatabaseLockedError(error))
+                                setTimeout(
+                                    () =>
+                                        scheduleIncrementalIndex(
+                                            db,
+                                            sessionId,
+                                            messageId,
+                                            messageSource,
+                                        ),
+                                    1000,
+                                ).unref();
+                        })
+                        .finally(() => {
+                            heapHolder.pendingIncrementalKeys.delete(schedulingKey);
+                            finish();
+                        });
+                }, INCREMENTAL_DEBOUNCE_MS);
 
-    heapHolder.incrementalTimers.set(schedulingKey, timer);
+                heapHolder.incrementalTimers.set(schedulingKey, timer);
+            }),
+    ).catch((error) => {
+        logIndexingError(sessionId, `incremental index for ${messageId}`, error);
+    });
 }
 
 export function scheduleClearAndReindex(
@@ -327,26 +371,37 @@ export function scheduleClearAndReindex(
     sessionId: string,
     readMessages: MessageReconciliationSource,
 ): void {
+    if (isPiMaintenancePaused()) return;
     heapHolder.reconciledSessions.delete(sessionId);
     heapHolder.reconciliationScheduledSessions.delete(sessionId);
     clearCompletedIncrementalKeys(sessionId);
 
-    scheduleAfterBootQuiet(() => {
-        defer(() => {
-            void runWithSessionLock(sessionId, () => {
-                // An older boot-quiet reconciliation can finish after this clear was
-                // scheduled, so invalidate process state under the same session lock
-                // that clears the durable index.
-                heapHolder.reconciledSessions.delete(sessionId);
-                clearCompletedIncrementalKeys(sessionId);
-                clearIndexedMessages(db, sessionId);
-            })
-                .then(() => reconcileSessionIndex(db, sessionId, readMessages))
-                .catch((error) => {
-                    heapHolder.reconciledSessions.delete(sessionId);
-                    logIndexingError(sessionId, "clear and reindex", error);
+    void withPiMaintenanceWork(
+        "message_index",
+        () =>
+            new Promise<void>((finish) => {
+                scheduleAfterBootQuiet(() => {
+                    defer(() => {
+                        void runWithSessionLock(sessionId, () => {
+                            // An older boot-quiet reconciliation can finish after this clear was
+                            // scheduled, so invalidate process state under the same session lock
+                            // that clears the durable index.
+                            heapHolder.reconciledSessions.delete(sessionId);
+                            clearCompletedIncrementalKeys(sessionId);
+                            clearIndexedMessages(db, sessionId);
+                        })
+                            .then(() => reconcileSessionIndex(db, sessionId, readMessages))
+                            .catch((error) => {
+                                heapHolder.reconciledSessions.delete(sessionId);
+                                logIndexingError(sessionId, "clear and reindex", error);
+                            })
+                            .finally(finish);
+                    });
                 });
-        });
+            }),
+    ).catch((error) => {
+        heapHolder.reconciledSessions.delete(sessionId);
+        logIndexingError(sessionId, "clear and reindex", error);
     });
 }
 
@@ -399,6 +454,8 @@ export function clearSessionTracking(sessionId: string): void {
         if (key.startsWith(prefix)) {
             clearTimeout(timer);
             heapHolder.incrementalTimers.delete(key);
+            heapHolder.incrementalFinishes.get(key)?.();
+            heapHolder.incrementalFinishes.delete(key);
         }
     }
 
@@ -416,6 +473,8 @@ export function __resetMessageIndexAsyncForTests(): void {
     for (const timer of heapHolder.incrementalTimers.values()) {
         clearTimeout(timer);
     }
+    for (const finish of heapHolder.incrementalFinishes.values()) finish();
+    heapHolder.incrementalFinishes.clear();
     heapHolder.reconciledSessions.clear();
     heapHolder.reconciliationScheduledSessions.clear();
     heapHolder.sessionLocks.clear();

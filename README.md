@@ -1,3 +1,9 @@
+# Private Pi compatibility fork
+
+This repository preserves the upstream Magic Context product while maintaining the private Pi candidate **`@uika0114/pi-magic-context@0.44.3-uika.1`**. It is not the public npm release line; read [FORK.md](FORK.md) for purpose, [PATCH.md](PATCH.md) for net implementation differences, and the [private Pi README](packages/pi-plugin/README.md) for exact host/build and delivery boundaries.
+
+The setup/`@latest`/installer examples below are retained **upstream documentation**, not commands for installing this private candidate. Do not run them to deploy this fork, link source into a live profile, enable background tasks, or migrate a live store. Candidate delivery requires a clean reviewed commit and an actual archive-built tarball with its dependency/SDK evidence; activation is a separate gate.
+
 <p align="center">
   <strong>English</strong> |
   <a href="./README.zh.md">简体中文</a> |
@@ -389,7 +395,10 @@ Magic Context also writes to a few other locations:
 
 ## Development
 
-**Requirements:** [Bun](https://bun.sh) ≥ 1.4.0
+**Requirements:** [Bun](https://bun.sh) ≥ 1.4.2 (the development lock uses v3 version-scoped SDK rules).
+Use the exact `packageManager` version for candidate validation. The `.99.1` SDK
+closure is pinned without replacing the retained `.86` / `.87` compatibility aliases;
+this development graph does not prove a private C1 artifact's installed bytes.
 
 Bun 1.3.x has module-evaluation and resolver error-shape differences that can turn unrelated contributor changes into noisy parallel-test and build failures (issues [#445](https://github.com/cortexkit/magic-context/issues/445) and [#446](https://github.com/cortexkit/magic-context/issues/446)). Repository gates run a version preflight so unsupported Bun releases fail with the required version instead of unrelated test errors.
 

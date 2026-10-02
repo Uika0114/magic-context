@@ -79,9 +79,17 @@ function bunGlobalHost(): BunGlobalHost {
 	writeEsmOnlyOmpUtils(nodeModules);
 
 	const binDirectory = join(root, "bin");
-	const launcher = join(binDirectory, "omp");
+	const launcher =
+		process.platform === "win32"
+			? join(binDirectory, "omp", "cli.js")
+			: join(binDirectory, "omp");
 	mkdirSync(binDirectory, { recursive: true });
-	symlinkSync(relative(binDirectory, hostEntry), launcher);
+	if (process.platform === "win32") {
+		// Exercise realpath through an unprivileged directory junction.
+		symlinkSync(dirname(hostEntry), dirname(launcher), "junction");
+	} else {
+		symlinkSync(relative(binDirectory, hostEntry), launcher);
+	}
 	return { launcher, hostEntry };
 }
 

@@ -27,6 +27,10 @@ import { getSubagentInvocations } from "@magic-context/core/features/magic-conte
 import * as logger from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
 import { __setPiHarnessKindForTesting } from "../pi-harness-kind";
 import { PiSubagentRunner } from "../subagent-runner";
 import {
@@ -158,7 +162,7 @@ afterEach(() => {
 });
 
 describe("Pi dreamer wiring", () => {
-	test("shutdown aborts an owner-bound dreamer child and ps finds no survivor", async () => {
+	test("shutdown aborts an owner-bound dreamer child and no PID survives", async () => {
 		db = createDb();
 		const owner = {};
 		const identity = "git:pi-dream-shutdown-child";
@@ -207,15 +211,34 @@ describe("Pi dreamer wiring", () => {
 			body: { parts: [{ text: "dream" }] },
 		});
 		await flushMicrotasks();
-		expect(pid).toBeGreaterThan(0);
-		abortInFlightDreamers(owner);
-		await expect(prompt).rejects.toThrow("abort");
-		await awaitInFlightDreamers(owner);
-		expect(() =>
-			execFileSync("ps", ["-p", String(pid), "-o", "pid="], {
-				windowsHide: true,
-			}),
-		).toThrow();
+		try {
+			expect(pid).toBeGreaterThan(0);
+			expect(() => process.kill(pid, 0)).not.toThrow();
+			if (process.platform !== "win32") {
+				expect(
+					execFileSync("ps", ["-p", String(pid), "-o", "pid="], {
+						encoding: "utf8",
+						windowsHide: true,
+					}).trim(),
+				).toBe(String(pid));
+			}
+			abortInFlightDreamers(owner);
+			await expect(prompt).rejects.toThrow("abort");
+			await awaitInFlightDreamers(owner);
+			if (process.platform === "win32") {
+				expect(() => process.kill(pid, 0)).toThrow();
+			} else {
+				expect(() =>
+					execFileSync("ps", ["-p", String(pid), "-o", "pid="], {
+						windowsHide: true,
+					}),
+				).toThrow();
+			}
+		} finally {
+			abortInFlightDreamers(owner);
+			await prompt.catch(() => {});
+			await awaitInFlightDreamers(owner);
+		}
 	});
 	test("manual dreamer uses the cap sampled for each child run", async () => {
 		db = createDb();
@@ -778,8 +801,9 @@ describe("Pi dreamer wiring", () => {
 	});
 
 	test("persists an OMP 18.1.11 dreamer task stream with tokens and task label", async () => {
-		const testDataDir = mkdtempSync(
-			join(tmpdir(), "mc-pi-dreamer-accounting-"),
+		const { dir: testDataDir } = createTestTempDir(
+			"mc-v2-surface-",
+			"pi-dreamer-accounting-",
 		);
 		const previousTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
 		const previousXdgDataHome = process.env.XDG_DATA_HOME;
@@ -867,7 +891,7 @@ describe("Pi dreamer wiring", () => {
 			else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previousTestDataDir;
 			if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
 			else process.env.XDG_DATA_HOME = previousXdgDataHome;
-			rmSync(testDataDir, { recursive: true, force: true });
+			cleanupTestTempDir(testDataDir);
 		}
 	});
 

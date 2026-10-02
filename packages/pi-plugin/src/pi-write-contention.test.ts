@@ -1,8 +1,8 @@
 import { expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	freezePiContentDecision,
 	getPiContentDecisions,
@@ -17,6 +17,7 @@ import { createTagger } from "@magic-context/core/features/magic-context/tagger"
 import { applyPendingOperations } from "@magic-context/core/hooks/magic-context/apply-operations";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { tagTranscript } from "@magic-context/core/shared/tag-transcript";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import { authorizePiToolRemoval } from "./native-replay-state-pi";
 import {
 	assistantToolCall,
@@ -26,7 +27,7 @@ import {
 import { createPiTranscript } from "./transcript-pi";
 
 it("Pi write admission preserves the last served array under contention and retries reclaim", () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-write-admission-"));
+	const dir = createTestTempDir("pi-write-admission-").dir;
 	const path = join(dir, "context.db");
 	const db = createTestDb(path);
 	const blocker = new Database(path);
@@ -109,12 +110,11 @@ it("Pi write admission preserves the last served array under contention and retr
 	} finally {
 		blocker.close();
 		db.close();
-		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("Pi content marker contention declines only the new decision and retries after unlock", () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-marker-contention-"));
+	const dir = createTestTempDir("pi-marker-contention-").dir;
 	const path = join(dir, "context.db");
 	const db = createTestDb(path);
 	const blocker = new Database(path);
@@ -137,12 +137,11 @@ it("Pi content marker contention declines only the new decision and retries afte
 	} finally {
 		blocker.close();
 		db.close();
-		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("Node Pi bootstrap retains its timeout and async admission waits out a short pending-op writer", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-node-admission-"));
+	const dir = createTestTempDir("pi-node-admission-").dir;
 	const path = join(dir, "context.db");
 	const db = createTestDb(path);
 	const blocker = new Database(path);
@@ -150,21 +149,25 @@ it("Node Pi bootstrap retains its timeout and async admission waits out a short 
 	try {
 		insertTag(db, "node-wait", "message", "message", 3, 1);
 		queuePendingOp(db, "node-wait", 1, "drop");
-		const storage = new URL(
-			"../../plugin/src/features/magic-context/storage-db.ts",
-			import.meta.url,
-		).pathname;
-		const operations = new URL(
-			"../../plugin/src/hooks/magic-context/apply-operations.ts",
-			import.meta.url,
-		).pathname;
+		const storage = fileURLToPath(
+			new URL(
+				"../../plugin/src/features/magic-context/storage-db.ts",
+				import.meta.url,
+			),
+		);
+		const operations = fileURLToPath(
+			new URL(
+				"../../plugin/src/hooks/magic-context/apply-operations.ts",
+				import.meta.url,
+			),
+		);
 		const entry = join(dir, "entry.ts");
 		writeFileSync(
 			entry,
 			`
 import { openDatabase } from ${JSON.stringify(storage)};
 import { applyPendingOperations } from ${JSON.stringify(operations)};
-import { withAsyncPrivilegedWriter } from ${JSON.stringify(new URL("../../plugin/src/shared/sqlite.ts", import.meta.url).pathname)};
+import { withAsyncPrivilegedWriter } from ${JSON.stringify(fileURLToPath(new URL("../../plugin/src/shared/sqlite.ts", import.meta.url)))};
 const db = openDatabase(${JSON.stringify(path)});
 process.stdout.write('READY ' + db.prepare('PRAGMA busy_timeout').get().timeout + '\\n');
 await new Promise(resolve => process.stdin.once('data', resolve));
@@ -218,9 +221,11 @@ process.stdin.destroy();
 		expect(result.elapsed).toBeGreaterThanOrEqual(80);
 		expect(getPendingOps(db, "node-wait")).toHaveLength(0);
 	} finally {
-		child?.kill();
+		if (child) {
+			child.kill();
+			await child.exited;
+		}
 		blocker.close();
 		db.close();
-		rmSync(dir, { recursive: true, force: true });
 	}
 }, 30000);

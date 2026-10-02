@@ -281,6 +281,17 @@ function defaultResolvePiPackageJson(from: string | undefined): string | null {
 						requester.startsWith("file:") ? requester : resolvePath(requester),
 					)
 				: createRequire(import.meta.url);
+			// Resolve the physical host package without depending on metadata exports.
+			for (const searchPath of require_.resolve.paths(PI_CODING_AGENT_MODULE) ??
+				[]) {
+				for (const packageName of PI_CODING_AGENT_PACKAGE_NAMES) {
+					const candidate = join(searchPath, packageName, "package.json");
+					const manifest = readPiManifest(candidate, DEFAULT_PI_RESOLUTION_FS);
+					if (packageHarnessKind(manifest?.name)) {
+						return DEFAULT_PI_RESOLUTION_FS.realpathSync(candidate);
+					}
+				}
+			}
 			return require_.resolve(`${PI_CODING_AGENT_MODULE}/package.json`);
 		} catch {
 			// If the package is absent from the running entry's module paths, try this plugin's module paths.
@@ -1982,6 +1993,24 @@ export class PiSubagentRunner implements SubagentRunner {
 					const completedMemoryCalls = completedCalls.filter(
 						(call) => call.name === "ctx_memory",
 					);
+					// Terminal failure outranks empty text and tool-only completion.
+					if (
+						finalStopReason === "error" ||
+						finalStopReason === "aborted" ||
+						finalStopReason === "length"
+					) {
+						settle({
+							ok: false,
+							reason:
+								finalStopReason === "length" ? "truncated" : "model_failed",
+							error:
+								finalErrorMessage ??
+								`pi assistant stopped with reason "${finalStopReason}"`,
+							durationMs: Date.now() - startTime,
+							meta: { stderr: stderr.length > 0 ? stderr : undefined },
+						});
+						return;
+					}
 					const trimmedAssistantText = finalAssistantText?.trim() ?? null;
 					if (
 						trimmedAssistantText === null ||
@@ -2013,23 +2042,6 @@ export class PiSubagentRunner implements SubagentRunner {
 								stderr: stderr.length > 0 ? stderr : undefined,
 								sawProtocolOutput: true,
 							},
-						});
-						return;
-					}
-					if (
-						finalStopReason === "error" ||
-						finalStopReason === "aborted" ||
-						finalStopReason === "length"
-					) {
-						settle({
-							ok: false,
-							reason:
-								finalStopReason === "length" ? "truncated" : "model_failed",
-							error:
-								finalErrorMessage ??
-								`pi assistant stopped with reason "${finalStopReason}"`,
-							durationMs: Date.now() - startTime,
-							meta: { stderr: stderr.length > 0 ? stderr : undefined },
 						});
 						return;
 					}

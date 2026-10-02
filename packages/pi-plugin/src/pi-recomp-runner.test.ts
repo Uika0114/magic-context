@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { piMaintenance } from "@magic-context/core/features/magic-context/pi-maintenance";
 import { createPiHistorianClient } from "./pi-recomp-client-shared";
 import {
 	abortInFlightRecomps,
 	awaitInFlightRecomps,
+	isPiRecompInFlight,
 	spawnPiRecompRun,
 } from "./pi-recomp-runner";
 
@@ -103,4 +105,80 @@ test("historian client forwards cancellation and rejects a late result", async (
 	await expect(prompt).rejects.toThrow("prompt aborted by external signal");
 	expect(runnerSignal).toBe(controller.signal);
 	expect(runCalls).toBe(1);
+});
+
+test("maintenance rejects a new recomp before registration or status changes", async () => {
+	const state = piMaintenance;
+	let runs = 0;
+	let statusChanges = 0;
+	expect(
+		state.control("pause", "recomp-test", Date.now() + 10_000).paused,
+	).toBe(true);
+	try {
+		expect(() =>
+			spawnPiRecompRun({
+				sessionId: "recomp-paused-root",
+				provider: { readMessages: () => [] },
+				onStatusChange: () => {
+					statusChanges++;
+				},
+				work: async () => {
+					runs++;
+				},
+			}),
+		).toThrow("paused for maintenance");
+		expect(isPiRecompInFlight("recomp-paused-root")).toBe(false);
+		expect(statusChanges).toBe(0);
+		expect(runs).toBe(0);
+		expect(state.control("probe", "recomp-test", 0).blockers).toEqual([]);
+	} finally {
+		await awaitInFlightRecomps("recomp-paused-root");
+		state.control("resume", "recomp-test", 0);
+	}
+});
+
+test("maintenance waits through detached recomp final cleanup without aborting accepted work", async () => {
+	const state = piMaintenance;
+	const gate = deferred();
+	let signal: AbortSignal | undefined;
+	let statusChanges = 0;
+	let finalBusy = false;
+	try {
+		spawnPiRecompRun({
+			sessionId: "recomp-accepted-work",
+			provider: { readMessages: () => [] },
+			onStatusChange: () => {
+				statusChanges++;
+				finalBusy = state
+					.control("probe", "recomp-test", 0)
+					.blockers.includes("recomp");
+			},
+			work: async (activeSignal) => {
+				signal = activeSignal;
+				await gate.promise;
+			},
+		});
+		await Promise.resolve();
+		state.control("pause", "recomp-test", Date.now() + 10_000);
+		expect(state.control("probe", "recomp-test", 0).blockers).toEqual([
+			"recomp",
+		]);
+		expect(state.control("seal", "recomp-test", 0).blockers).toContain(
+			"recomp",
+		);
+		expect(signal?.aborted).toBe(false);
+		gate.resolve();
+		await awaitInFlightRecomps("recomp-accepted-work");
+		expect(statusChanges).toBe(2);
+		expect(finalBusy).toBe(true);
+		expect(state.control("probe", "recomp-test", 0).blockers).toEqual([]);
+		expect(state.control("resume", "recomp-test", 0)).toEqual({
+			paused: false,
+			blockers: [],
+		});
+	} finally {
+		gate.resolve();
+		await awaitInFlightRecomps("recomp-accepted-work");
+		state.control("resume", "recomp-test", 0);
+	}
 });

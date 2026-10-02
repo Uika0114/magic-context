@@ -18,11 +18,14 @@ import { join } from "node:path";
  * `event-handler.ts:262-276`.
  */
 
-const INDEX_SRC = readFileSync(join(import.meta.dir, "index.ts"), "utf8");
+const INDEX_SRC = readFileSync(
+	join(import.meta.dir, "index.ts"),
+	"utf8",
+).replace(/\r\n/g, "\n");
 const HANDLER_SRC = readFileSync(
 	join(import.meta.dir, "context-handler.ts"),
 	"utf8",
-);
+).replace(/\r\n/g, "\n");
 
 describe("clearContextHandlerSession internals", () => {
 	// The function body must drain all three signal sets — historian

@@ -19,7 +19,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import {
 	closeDatabase,
@@ -32,6 +32,7 @@ import {
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import type { SubagentRunOptions } from "@magic-context/core/shared/subagent-runner";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { __test, PiSubagentRunner } from "./subagent-runner";
@@ -241,6 +242,11 @@ function writePiCliFixture(bin: string, useBinShim = false) {
 
 	const shim = join(root, "bin", "pi");
 	mkdirSync(dirname(shim), { recursive: true });
+	if (process.platform === "win32") {
+		// Directory junctions exercise realpath without privileged file symlinks.
+		symlinkSync(packageRoot, shim, "junction");
+		return { root, packageRoot, cliPath, entry: join(shim, bin) };
+	}
 	symlinkSync(cliPath, shim);
 	return { root, packageRoot, cliPath, entry: shim };
 }
@@ -272,6 +278,11 @@ function writeOmpCliFixture(bin: string, useBinShim = false) {
 
 	const shim = join(root, "bin", "omp");
 	mkdirSync(dirname(shim), { recursive: true });
+	if (process.platform === "win32") {
+		// Retain native path canonicalization coverage without symlink privilege.
+		symlinkSync(packageRoot, shim, "junction");
+		return { root, packageRoot, cliPath, entry: join(shim, bin) };
+	}
 	symlinkSync(cliPath, shim);
 	return { root, packageRoot, cliPath, entry: shim };
 }
@@ -507,6 +518,8 @@ describe("subagent-runner pure helpers", () => {
 			const invocation = __test.resolvePiInvocation({
 				execPath: "/runtime/node",
 				argv1: cliPath,
+				platform: "linux",
+				env: {},
 				resolvePackageJson: () => null,
 			});
 			expect(invocation.command).toBe("pi");
@@ -520,6 +533,8 @@ describe("subagent-runner pure helpers", () => {
 		const invocation = __test.resolvePiInvocation({
 			execPath: "/runtime/node",
 			argv1: "/not-a-pi-host/cli.js",
+			platform: "linux",
+			env: {},
 			resolvePackageJson: () => null,
 		});
 		expect(invocation.command).toBe("pi");
@@ -538,6 +553,8 @@ describe("subagent-runner pure helpers", () => {
 			const invocation = __test.resolvePiInvocation({
 				execPath: "/runtime/node",
 				argv1: fixture.entry,
+				platform: "linux",
+				env: {},
 				resolvePackageJson: () => null,
 			});
 			expect(invocation.command).toBe("pi");
@@ -548,13 +565,24 @@ describe("subagent-runner pure helpers", () => {
 	});
 
 	it.each([
-		[".EXE", "/Pi/pi.exe", "/Pi/pi.exe", []],
-		[".CMD", "/Pi/pi.cmd", "cmd.exe", ["/d", "/s", "/c", "/Pi/pi.cmd"]],
+		[".EXE", join("/Pi", "pi.exe"), join("/Pi", "pi.exe"), []],
+		[
+			".CMD",
+			join("/Pi", "pi.cmd"),
+			"cmd.exe",
+			["/d", "/s", "/c", join("/Pi", "pi.cmd")],
+		],
 		[
 			".PS1",
-			"/Pi/pi.ps1",
+			join("/Pi", "pi.ps1"),
 			"powershell.exe",
-			["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "/Pi/pi.ps1"],
+			[
+				"-NoLogo",
+				"-NoProfile",
+				"-NonInteractive",
+				"-File",
+				join("/Pi", "pi.ps1"),
+			],
 		],
 	])("uses the PATHEXT-resolved %s Pi command without shell:true", (extension, expectedPath, command, prefixArgs) => {
 		const invocation = __test.resolvePiInvocation({
@@ -732,7 +760,7 @@ describe("subagent-runner pure helpers", () => {
 			const firstExtension = args.indexOf("--extension");
 			expect(args.slice(firstExtension, firstExtension + 2)).toEqual([
 				"--extension",
-				"/tmp/omp-profile/agent/provider-package",
+				resolve("/tmp/omp-profile/agent", "provider-package"),
 			]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
@@ -1266,7 +1294,10 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		const { runner } = runnerWith(child, {
 			invocation: { command: "omp", prefixArgs: [], targetHarness: "omp" },
 		});
-		const testDataDir = mkdtempSync(join(tmpdir(), "mc-pi-accounting-"));
+		const { dir: testDataDir, cleanup } = createTestTempDir(
+			"mc-pi-test-xdg-",
+			"accounting-",
+		);
 		const previousTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
 		const previousXdgDataHome = process.env.XDG_DATA_HOME;
 		process.env.MAGIC_CONTEXT_TEST_DATA_DIR = testDataDir;
@@ -1338,7 +1369,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previousTestDataDir;
 			if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
 			else process.env.XDG_DATA_HOME = previousXdgDataHome;
-			rmSync(testDataDir, { recursive: true, force: true });
+			cleanup();
 		}
 	});
 
@@ -1347,7 +1378,10 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		const { runner } = runnerWith(child, {
 			invocation: { command: "omp", prefixArgs: [], targetHarness: "omp" },
 		});
-		const testDataDir = mkdtempSync(join(tmpdir(), "mc-pi-accounting-empty-"));
+		const { dir: testDataDir, cleanup } = createTestTempDir(
+			"mc-pi-test-xdg-",
+			"accounting-empty-",
+		);
 		const previousTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
 		const previousXdgDataHome = process.env.XDG_DATA_HOME;
 		process.env.MAGIC_CONTEXT_TEST_DATA_DIR = testDataDir;
@@ -1389,7 +1423,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previousTestDataDir;
 			if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
 			else process.env.XDG_DATA_HOME = previousXdgDataHome;
-			rmSync(testDataDir, { recursive: true, force: true });
+			cleanup();
 		}
 	});
 
@@ -1603,7 +1637,10 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 
 	it("spawns pi, parses stdout, trims assistant text, and captures stderr", async () => {
 		const child = createMockChild();
-		const { runner, spawnImpl } = runnerWith(child, { piBinary: "custom-pi" });
+		const { runner, spawnImpl } = runnerWith(child, {
+			piBinary: "custom-pi",
+			platform: "linux",
+		});
 
 		const resultPromise = runner.run({
 			...baseOptions,
@@ -2222,11 +2259,10 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 
 		expect(await resultPromise).toEqual({
 			ok: false,
-			reason: "no_assistant",
-			error:
-				"pi assistant produced empty text (provider error: OpenAI API error (400): Unsupported parameter: temperature)",
+			reason: "model_failed",
+			error: "OpenAI API error (400): Unsupported parameter: temperature",
 			durationMs: expect.any(Number),
-			meta: { stderr: undefined, sawProtocolOutput: true },
+			meta: { stderr: undefined },
 		});
 	});
 
@@ -2981,7 +3017,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 
 	it("passes fallback models, cwd, prompt arguments, and merged subagent env through spawn", async () => {
 		const child = createMockChild();
-		const { runner, spawnImpl } = runnerWith(child);
+		const { runner, spawnImpl } = runnerWith(child, { platform: "linux" });
 
 		const resultPromise = runner.run({
 			...baseOptions,
@@ -3279,7 +3315,10 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 
 describe("Pi subagent schema-fence probe", () => {
 	it("does not spawn a Pi child when the shared database is newer than this build", async () => {
-		const dataHome = mkdtempSync(join(tmpdir(), "mc-pi-fence-probe-"));
+		const { dir: dataHome, cleanup } = createTestTempDir(
+			"mc-pi-test-xdg-",
+			"fence-probe-",
+		);
 		try {
 			process.env.MAGIC_CONTEXT_TEST_DATA_DIR = dataHome;
 			process.env.XDG_DATA_HOME = dataHome;
@@ -3313,7 +3352,7 @@ describe("Pi subagent schema-fence probe", () => {
 			else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = originalTestDataDir;
 			if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
 			else process.env.XDG_DATA_HOME = originalXdgDataHome;
-			rmSync(dataHome, { recursive: true, force: true });
+			cleanup();
 		}
 	});
 });
@@ -3638,5 +3677,249 @@ describe("Pi dreamer prompt-token budget", () => {
 				},
 			});
 		expect(await run).toMatchObject({ ok: false, reason: "token_budget" });
+	});
+});
+
+describe("G1 terminal error precedence", () => {
+	for (const protocol of ["agent_end", "message_end"] as const) {
+		for (const stopReason of ["error", "aborted", "length"] as const) {
+			for (const blank of ["no content", "whitespace"] as const) {
+				it(`${protocol}/${stopReason}/${blank} preserves terminal failure`, async () => {
+					const child = createMockChild();
+					const { runner, spawnImpl } = runnerWith(child);
+					const pending = runner.run(baseOptions);
+					const message = {
+						role: "assistant",
+						content:
+							blank === "no content" ? [] : [{ type: "text", text: " \n\t" }],
+						stopReason,
+						errorMessage: "fixture terminal problem",
+					};
+					child.writeStdoutLine(
+						protocol === "agent_end"
+							? agentEnd([message])
+							: { type: "message_end", message },
+					);
+					child.emitClose(0);
+					expect(await pending).toMatchObject({
+						ok: false,
+						reason: stopReason === "length" ? "truncated" : "model_failed",
+						error: expect.stringContaining("fixture terminal problem"),
+					});
+					expect(spawnImpl).toHaveBeenCalledTimes(1);
+				});
+			}
+		}
+
+		for (const blank of ["no content", "whitespace"] as const) {
+			it(`${protocol}/stop/${blank} remains a genuine empty answer`, async () => {
+				const child = createMockChild();
+				const { runner, spawnImpl } = runnerWith(child);
+				const pending = runner.run(baseOptions);
+				const message = {
+					role: "assistant",
+					content:
+						blank === "no content" ? [] : [{ type: "text", text: " \n\t" }],
+					stopReason: "stop",
+				};
+				child.writeStdoutLine(
+					protocol === "agent_end"
+						? agentEnd([message])
+						: { type: "message_end", message },
+				);
+				child.emitClose(0);
+				expect(await pending).toMatchObject({
+					ok: false,
+					reason: "no_assistant",
+					meta: { sawProtocolOutput: true },
+				});
+				expect(spawnImpl).toHaveBeenCalledTimes(1);
+			});
+		}
+	}
+
+	for (const stopReason of ["error", "aborted", "length"] as const) {
+		it(`completed memory call cannot hide terminal ${stopReason}`, async () => {
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child);
+			const pending = runner.run({ ...baseOptions, agent: "dreamer" });
+			child.writeStdoutLine(
+				agentEnd([
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: "fixture-memory",
+								name: "ctx_memory",
+								arguments: { action: "archive" },
+							},
+						],
+						stopReason: "toolUse",
+					},
+					{
+						role: "toolResult",
+						toolCallId: "fixture-memory",
+						toolName: "ctx_memory",
+						isError: false,
+					},
+					{
+						role: "assistant",
+						content: [],
+						stopReason,
+						errorMessage: "fixture terminal problem",
+					},
+				]),
+			);
+			child.emitClose(0);
+			expect(await pending).toMatchObject({
+				ok: false,
+				reason: stopReason === "length" ? "truncated" : "model_failed",
+				error: expect.stringContaining("fixture terminal problem"),
+			});
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+		});
+	}
+});
+
+describe("G1 embedded host CLI resolution", () => {
+	for (const [packageName, binKey, bin, exports] of [
+		[
+			"@earendil-works/pi-coding-agent",
+			"pi",
+			"dist/cli.js",
+			{ "./package.json": "./package.json" },
+		],
+		[
+			"@earendil-works/pi-coding-agent",
+			"pi",
+			"dist/bundle/cli.js",
+			{ ".": { import: "./dist/index.js" } },
+		],
+		[
+			"@oh-my-pi/pi-coding-agent",
+			"omp",
+			"dist/cli.js",
+			{ ".": { import: "./dist/index.js" } },
+		],
+	] as const) {
+		it(`resolves ${packageName}/${bin} without a metadata subpath export`, () => {
+			const root = mkdtempSync(join(tmpdir(), "mc-g1-embedded-cli-"));
+			try {
+				const host = join(root, "embedded", "server", "start.js");
+				const packageRoot = join(root, "node_modules", packageName);
+				const cli = join(packageRoot, bin);
+				mkdirSync(dirname(host), { recursive: true });
+				mkdirSync(dirname(cli), { recursive: true });
+				writeFileSync(host, "// fictional embedded host; never executed\n");
+				writeFileSync(cli, "// fixture CLI; never executed\n");
+				writeFileSync(
+					join(packageRoot, "package.json"),
+					JSON.stringify({
+						name: packageName,
+						version: "0.99.1",
+						type: "module",
+						exports,
+						bin: { [binKey]: bin },
+					}),
+				);
+				expect(
+					__test.resolvePiInvocation({
+						execPath: process.execPath,
+						argv1: host,
+						platform: "linux",
+						env: {},
+					}),
+				).toEqual({
+					command: process.execPath,
+					prefixArgs: [realpathSync(cli)],
+					targetHarness: binKey === "omp" ? "omp" : "pi",
+				});
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("prefers the embedded host's nearer SDK over an ancestor installation", () => {
+		const root = mkdtempSync(join(tmpdir(), "mc-g1-nearest-cli-"));
+		try {
+			const hostRoot = join(root, "embedded");
+			const host = join(hostRoot, "server", "start.js");
+			mkdirSync(dirname(host), { recursive: true });
+			writeFileSync(host, "// fictional host\n");
+			const clis: string[] = [];
+			for (const [base, bin] of [
+				[hostRoot, "dist/bundle/cli.js"],
+				[root, "dist/cli.js"],
+			] as const) {
+				const packageRoot = join(
+					base,
+					"node_modules",
+					"@earendil-works/pi-coding-agent",
+				);
+				const cli = join(packageRoot, bin);
+				mkdirSync(dirname(cli), { recursive: true });
+				writeFileSync(cli, "// fixture CLI\n");
+				writeFileSync(
+					join(packageRoot, "package.json"),
+					JSON.stringify({
+						name: "@earendil-works/pi-coding-agent",
+						version: "0.99.1",
+						exports: { ".": { import: "./dist/index.js" } },
+						bin: { pi: bin },
+					}),
+				);
+				clis.push(realpathSync(cli));
+			}
+			const invocation = __test.resolvePiInvocation({
+				execPath: process.execPath,
+				argv1: host,
+				platform: "linux",
+				env: {},
+			});
+			expect(invocation.prefixArgs).toEqual([clis[0]]);
+			expect(invocation.prefixArgs).not.toContain(clis[1]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("still rejects an embedded package bin escaping its physical package root", () => {
+		const root = mkdtempSync(join(tmpdir(), "mc-g1-embedded-escape-"));
+		try {
+			const host = join(root, "embedded", "start.js");
+			const packageRoot = join(
+				root,
+				"node_modules",
+				"@earendil-works/pi-coding-agent",
+			);
+			mkdirSync(dirname(host), { recursive: true });
+			mkdirSync(packageRoot, { recursive: true });
+			writeFileSync(host, "// fictional host\n");
+			writeFileSync(
+				join(dirname(packageRoot), "outside-cli.js"),
+				"// must not select\n",
+			);
+			writeFileSync(
+				join(packageRoot, "package.json"),
+				JSON.stringify({
+					name: "@earendil-works/pi-coding-agent",
+					exports: {},
+					bin: { pi: "../outside-cli.js" },
+				}),
+			);
+			const invocation = __test.resolvePiInvocation({
+				execPath: process.execPath,
+				argv1: host,
+				platform: "linux",
+				env: {},
+			});
+			expect(invocation.command).toBe("pi");
+			expect(invocation.prefixArgs).toEqual([]);
+			expect(invocation.fallbackDiagnostic).toContain("outside-cli.js");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });

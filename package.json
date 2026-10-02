@@ -2,7 +2,7 @@
   "private": true,
   "packageManager": "bun@1.4.2",
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.4.2"
   },
   "workspaces": [
     "packages/*"
@@ -28,7 +28,15 @@
     "audit:packed-packages": "bun scripts/audit-packed-packages.ts"
   },
   "overrides": {
-    "adm-zip": "^0.6.1"
+    "adm-zip": "^0.6.1",
+    "@earendil-works/chord@0.99.1": "0.99.1",
+    "@earendil-works/pi-agent-core@0.99.1": "0.99.1",
+    "@earendil-works/pi-ai@0.99.1": "0.99.1",
+    "@earendil-works/pi-codemode@0.99.1": "0.99.1",
+    "@earendil-works/pi-coding-agent@0.99.1": "0.99.1",
+    "@earendil-works/pi-mcp@0.99.1": "0.99.1",
+    "@earendil-works/pi-telemetry@0.99.1": "0.99.1",
+    "@earendil-works/pi-tui@0.99.1": "0.99.1"
   },
   "trustedDependencies": [
     "@opencode/cli"

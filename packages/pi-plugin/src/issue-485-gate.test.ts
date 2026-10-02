@@ -15,6 +15,10 @@ import {
 import { createTagger } from "@magic-context/core/features/magic-context/tagger";
 import { tagTranscript } from "@magic-context/core/shared/tag-transcript";
 import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
+import {
 	getCurrentSystemPrompt,
 	getCurrentTools,
 	getInitialSystemMessage,
@@ -167,7 +171,7 @@ it.skipIf(!process.env.MC_GATE_RESTART)("A restart child", async () => {
 });
 
 it("A C D reporter fold, process restart, LKG and second cut", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "mc-gate-"));
+	const { dir } = createTestTempDir("mc-gate-");
 	const dbPath = join(dir, "gate.sqlite");
 	const db = createTestDb(dbPath);
 	const manager = SessionManager.create(process.cwd(), dir);
@@ -267,7 +271,7 @@ it("A C D reporter fold, process restart, LKG and second cut", async () => {
 	} finally {
 		clearContextHandlerSession(sid);
 		db.close();
-		rmSync(dir, { recursive: true, force: true });
+		cleanupTestTempDir(dir);
 	}
 });
 

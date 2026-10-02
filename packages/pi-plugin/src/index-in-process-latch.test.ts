@@ -15,6 +15,7 @@ import {
 	acquireCompartmentLease,
 	releaseCompartmentLease,
 } from "@magic-context/core/features/magic-context/compartment-lease";
+import { piMaintenance } from "@magic-context/core/features/magic-context/pi-maintenance";
 import {
 	clearSession,
 	getOrCreateSessionMeta,
@@ -27,6 +28,10 @@ import {
 	clearProducerModelObservations,
 	observeProducerModelsForTest,
 } from "@magic-context/core/hooks/magic-context/producer-window-test-support";
+import {
+	BOOT_QUIET_MS,
+	setBootQuietPeriodForTests,
+} from "@magic-context/core/plugin/boot-quiet";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,
@@ -154,7 +159,19 @@ function createCountingPi() {
 	};
 }
 
-afterEach(() => {
+afterEach(async () => {
+	// Wait for actual startup/index reservations; never reset the maintenance ledger.
+	for (let turn = 0; turn < 500; turn += 1) {
+		if (
+			piMaintenance.control("probe", "latch-fixture", 0).blockers.length === 0
+		)
+			break;
+		await new Promise((resolve) => setTimeout(resolve, 2));
+	}
+	expect(piMaintenance.control("probe", "latch-fixture", 0).blockers).toEqual(
+		[],
+	);
+	setBootQuietPeriodForTests(null);
 	restoreEnv();
 	for (const root of tempRoots.splice(0)) cleanupTestTempDir(root);
 	// The marker context lives on globalThis (process-global by design), so clear it
@@ -507,6 +524,7 @@ describe("Pi in-process child guard (#247)", () => {
 				}),
 			]);
 			expect(pid).toBeGreaterThan(0);
+			expect(() => process.kill(pid, 0)).not.toThrow();
 			await runtime.emitPiEvent(
 				"session_shutdown",
 				{},
@@ -516,18 +534,26 @@ describe("Pi in-process child guard (#247)", () => {
 				},
 			);
 			await awaitInFlightHistorians(sessionId);
-			expect(() =>
-				execFileSync("ps", ["-p", String(pid), "-o", "pid="], {
-					windowsHide: true,
-				}),
-			).toThrow();
+			expect(() => {
+				if (process.platform === "win32") process.kill(pid, 0);
+				else
+					execFileSync("ps", ["-p", String(pid), "-o", "pid="], {
+						windowsHide: true,
+					});
+			}).toThrow();
 			expect(
 				acquireCompartmentLease(db, sessionId, "next-process"),
 			).not.toBeNull();
 			releaseCompartmentLease(db, sessionId, "next-process");
 		} finally {
 			if (startTimeout) clearTimeout(startTimeout);
-			for (const child of children) child.kill("SIGKILL");
+			for (const child of children) {
+				const closed = new Promise<void>((resolve) =>
+					child.once("close", () => resolve()),
+				);
+				child.kill(process.platform === "win32" ? "SIGTERM" : "SIGKILL");
+				await closed;
+			}
 			historianRun.mockRestore();
 		}
 	}, 20_000);
@@ -908,6 +934,7 @@ describe("Pi in-process child guard (#247)", () => {
 });
 
 beforeEach(async () => {
+	setBootQuietPeriodForTests(Date.now() - BOOT_QUIET_MS);
 	await observeProducerModelsForTest(["test/historian"]);
 });
 afterEach(clearProducerModelObservations);

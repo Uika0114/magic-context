@@ -115,6 +115,7 @@ import {
 	clearThinkingBindingRecoveryIf,
 	getAutoSearchHintDecisions,
 	getEmergencyInputSample,
+	getHistorianFailureState,
 	getNoteNudgeAnchors,
 	isProviderOverflowFailClosedProven,
 	type NoteNudgeAnchor,
@@ -265,7 +266,11 @@ import {
 	resolvePiWindowGeometry,
 } from "./pi-context-limit";
 import { registerPiGuardedContext } from "./pi-context-refusal";
-import { type PiHistorianDeps, runPiHistorian } from "./pi-historian-runner";
+import {
+	getPiHistorianRetryDelayMs,
+	type PiHistorianDeps,
+	runPiHistorian,
+} from "./pi-historian-runner";
 import {
 	clearPiLkgSessionState,
 	createPiLkgCoordinator,
@@ -563,6 +568,8 @@ const activeContextHandlerSessions = new Set<string>();
 const lastHeuristicsTurnIdBySession = new Map<string, string>();
 const routinePressureAppliedBySession = new Map<string, boolean>();
 const firstContextPassSeenBySession = new Set<string>();
+// False means the first historian-enabled admission was handled in this runtime.
+const historianRecoveryPendingBySession = new Map<string, boolean>();
 const liveModelBySession = new Map<string, string>();
 const latestAssistantModelTimestampBySession = new Map<string, number>();
 const taggedStableMessageIdsBySession = new Map<string, Set<string>>();
@@ -4251,6 +4258,7 @@ function spawnPiHistorianRun(args: {
 	refreshBoundarySnapshot?: () => ProtectedTailBoundarySnapshot;
 	currentContextLimit: number;
 	fallbackModelId?: string;
+	recovery?: boolean;
 }): void {
 	const {
 		pi,
@@ -4264,6 +4272,7 @@ function spawnPiHistorianRun(args: {
 		refreshBoundarySnapshot,
 		currentContextLimit,
 		fallbackModelId,
+		recovery,
 	} = args;
 	const holderId = crypto.randomUUID();
 	const controller = new AbortController();
@@ -4287,6 +4296,23 @@ function spawnPiHistorianRun(args: {
 		}
 		const renewal = startPiCompartmentLeaseRenewal(db, sessionId, holderId);
 		try {
+			if (recovery) {
+				const failure = getHistorianFailureState(db, sessionId);
+				if (failure.failureCount <= 0) {
+					historianRecoveryPendingBySession.set(sessionId, false);
+					return;
+				}
+				if (getPiHistorianRetryDelayMs(failure) > 0) return;
+				// Only consume intent after abort, lease, wrapup and cooldown admission.
+				// Keeping this inside try also releases the lease if the fresh read throws.
+				historianRecoveryPendingBySession.set(sessionId, false);
+				if (isContextHandlerSessionActive(sessionId)) {
+					sendPiIgnoredNotification(
+						ctx,
+						`## Historian recovery\n\nHistorian previously failed ${failure.failureCount} time(s); Magic Context is retrying on this eligible context pass.`,
+					);
+				}
+			}
 			await runPiHistorian({
 				db,
 				sessionId,
@@ -4489,6 +4515,19 @@ function maybeFireHistorian(args: {
 		piUsage,
 		historianStateSnapshot,
 	} = args;
+
+	// Record recovery intent before temporary gates consume the generic first pass.
+	// A paused compaction pass never calls this function, so the first later enabled
+	// admission must also initialize its own per-session state.
+	if (
+		isFirstContextPassForSession ||
+		!historianRecoveryPendingBySession.has(sessionId)
+	) {
+		historianRecoveryPendingBySession.set(
+			sessionId,
+			historianStateSnapshot.historianFailureCount > 0,
+		);
+	}
 
 	if (inFlightHistorian.has(sessionId)) {
 		sessionLog(sessionId, "historian trigger eval: in-flight, skipping");
@@ -4694,39 +4733,36 @@ function maybeFireHistorian(args: {
 					"historian: cleared stale compartmentInProgress flag on first context pass after restart",
 				);
 			}
+		}
 
-			const failureCount = historianStateSnapshot.historianFailureCount;
-			if (failureCount > 0) {
+		if (historianRecoveryPendingBySession.get(sessionId)) {
+			const failure = getHistorianFailureState(db, sessionId);
+			if (failure.failureCount <= 0) {
+				historianRecoveryPendingBySession.set(sessionId, false);
+			} else if (getPiHistorianRetryDelayMs(failure) === 0) {
 				boundarySnapshot = resolveRunnablePiBoundarySnapshot();
-			}
-			const shouldRecoverOnFirstPass =
-				failureCount > 0 &&
-				boundarySnapshot !== undefined &&
-				hasEligiblePiCompartmentHistory(db, sessionId, boundarySnapshot);
-			if (shouldRecoverOnFirstPass) {
-				triggered = true;
-				sessionLog(
-					sessionId,
-					`historian recovery triggered on session load after ${failureCount} failure(s)`,
-				);
-				sendPiIgnoredNotification(
-					ctx,
-					`## Historian recovery\n\nHistorian previously failed ${failureCount} time(s), so Magic Context is retrying history comparting immediately after restart.`,
-				);
-				spawnPiHistorianRun({
-					pi: args.pi,
-					ctx,
-					sessionId,
-					db,
-					historian,
-					provider,
-					unregister,
-					boundarySnapshot: boundarySnapshot as ProtectedTailBoundarySnapshot,
-					refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
-					currentContextLimit: boundaryContextLimit,
-					fallbackModelId: modelKey,
-				});
-				return;
+				if (hasEligiblePiCompartmentHistory(db, sessionId, boundarySnapshot)) {
+					triggered = true;
+					sessionLog(
+						sessionId,
+						`historian recovery admitted after ${failure.failureCount} failure(s)`,
+					);
+					spawnPiHistorianRun({
+						pi: args.pi,
+						ctx,
+						sessionId,
+						db,
+						historian,
+						provider,
+						unregister,
+						boundarySnapshot,
+						refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
+						currentContextLimit: boundaryContextLimit,
+						fallbackModelId: modelKey,
+						recovery: true,
+					});
+					return;
+				}
 			}
 		}
 
@@ -7536,6 +7572,7 @@ export function clearContextHandlerSession(sessionId: string): void {
 	deferredHistoryRefreshSessions.delete(sessionId);
 	deferredMaterializationSessions.delete(sessionId);
 	firstContextPassSeenBySession.delete(sessionId);
+	historianRecoveryPendingBySession.delete(sessionId);
 	commitSeenLastPass.delete(sessionId);
 	liveModelBySession.delete(sessionId);
 	latestAssistantModelTimestampBySession.delete(sessionId);

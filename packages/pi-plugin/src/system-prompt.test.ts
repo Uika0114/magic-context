@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { insertUserMemory } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
+import { readA1GoldenDocument } from "@magic-context/core/shared/prompt-surface-a1-golden";
 import {
 	createPromptSurfaceGuidanceEpochCache,
 	createPromptSurfaceRuntime,
@@ -44,9 +46,7 @@ describe("Pi single system-prompt serialization parity", () => {
 				reasoning: false,
 				input: ["text"],
 			} as unknown as Parameters<typeof convertMessages>[0],
-			{ systemPrompt: composedPrompt, messages: [] } as Parameters<
-				typeof convertMessages
-			>[1],
+			normalizeContext({ systemPrompt: composedPrompt, messages: [] }),
 			{ supportsDeveloperRole: false } as unknown as Parameters<
 				typeof convertMessages
 			>[2],
@@ -223,13 +223,7 @@ describe("buildMagicContextBlock v2 system-prompt parity", () => {
 });
 
 function readA1PrimaryGuidance(): { guidance: string; hash: string } {
-	const document = readFileSync(
-		join(
-			import.meta.dir,
-			"../../plugin/src/shared/prompt-surface-a1-golden.md",
-		),
-		"utf8",
-	);
+	const document = readA1GoldenDocument();
 	const guidance = document.match(
 		/### PRIMARY full \(reduce=on, memory=on, dreamer=on, temporal=on\)[\s\S]*?```markdown\n([\s\S]*?)\n```/,
 	)?.[1];

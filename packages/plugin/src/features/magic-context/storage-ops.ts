@@ -118,6 +118,14 @@ export function getPendingOpsCount(db: Database, sessionId: string): number | nu
     }
 }
 
+/** Recover durable queued intent for this harness without applying or consuming it. */
+export function getSessionsWithPendingOps(db: Database): string[] {
+    const rows = db
+        .prepare("SELECT DISTINCT session_id FROM pending_ops WHERE harness = ?")
+        .all(getHarness()) as Array<{ session_id: string }>;
+    return rows.map((row) => row.session_id);
+}
+
 export function clearPendingOps(db: Database, sessionId: string): void {
     getClearPendingOpsStatement(db).run(sessionId);
 }
