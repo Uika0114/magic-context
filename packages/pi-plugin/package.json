@@ -1,6 +1,6 @@
 {
 	"name": "@uika0114/pi-magic-context",
-	"version": "0.44.3-uika.1",
+	"version": "0.44.3-uika.2",
 	"private": true,
 	"type": "module",
 	"description": "Pi and OMP coding agent extension for Magic Context — cross-session memory and context management",
@@ -58,14 +58,14 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.5.1",
-		"@earendil-works/chord": "0.99.1",
-		"@earendil-works/pi-agent-core": "0.99.1",
-		"@earendil-works/pi-ai": "0.99.1",
-		"@earendil-works/pi-codemode": "0.99.1",
-		"@earendil-works/pi-coding-agent": "0.99.1",
-		"@earendil-works/pi-mcp": "0.99.1",
-		"@earendil-works/pi-telemetry": "0.99.1",
-		"@earendil-works/pi-tui": "0.99.1",
+		"@earendil-works/chord": "1.0.0",
+		"@earendil-works/pi-agent-core": "1.0.0",
+		"@earendil-works/pi-ai": "1.0.0",
+		"@earendil-works/pi-codemode": "1.0.0",
+		"@earendil-works/pi-coding-agent": "1.0.0",
+		"@earendil-works/pi-mcp": "1.0.0",
+		"@earendil-works/pi-telemetry": "1.0.0",
+		"@earendil-works/pi-tui": "1.0.0",
 		"@huggingface/transformers": "4.3.0",
 		"@types/better-sqlite3": "7.6.13",
 		"@types/bun": "1.4.2",
@@ -78,8 +78,8 @@
 		"typescript": "5.9.3"
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-coding-agent": "0.99.1",
-		"@earendil-works/pi-tui": "0.99.1",
+		"@earendil-works/pi-coding-agent": "1.0.0",
+		"@earendil-works/pi-tui": "1.0.0",
 		"typebox": "*"
 	},
 	"peerDependenciesMeta": {

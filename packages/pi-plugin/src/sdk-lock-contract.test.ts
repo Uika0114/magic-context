@@ -27,22 +27,22 @@ const lock = parse(readFileSync(new URL("bun.lock", rootUrl), "utf8")) as {
 describe("private development SDK lock contract", () => {
 	test("uses only version-scoped rules, never a global SDK override", () => {
 		for (const name of sdk) {
-			expect(root.overrides[`${name}@0.99.1`]).toBe("0.99.1");
+			expect(root.overrides[`${name}@1.0.0`]).toBe("1.0.0");
 			expect(root.overrides[name]).toBeUndefined();
-			expect(pkg.devDependencies[name]).toBe("0.99.1");
+			expect(pkg.devDependencies[name]).toBe("1.0.0");
 		}
 		expect(root.overrides["adm-zip"]).toBe("^0.6.1");
 		expect(Object.keys(root.overrides)).toHaveLength(9);
 	});
 
-	test("has eight target records and no nested .99.x replacement", () => {
+	test("has eight target records and no nested 1.x replacement", () => {
 		const target = Object.values(lock.packages)
 			.map(([identity]) => identity)
 			.filter((identity) =>
-				sdk.some((name) => identity.startsWith(`${name}@0.99.`)),
+				sdk.some((name) => identity.startsWith(`${name}@1.`)),
 			);
 		expect(lock.lockfileVersion).toBe(3);
-		expect(target.sort()).toEqual(sdk.map((name) => `${name}@0.99.1`).sort());
+		expect(target.sort()).toEqual(sdk.map((name) => `${name}@1.0.0`).sort());
 	});
 
 	test("retains every explicit older compatibility alias", () => {

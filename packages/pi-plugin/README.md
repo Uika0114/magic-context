@@ -1,6 +1,6 @@
 # Magic Context — private Pi candidate
 
-`@uika0114/pi-magic-context@0.44.3-uika.1` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `0.99.1`; the G1 validation target is the fixed C1 `0.99.1+uika.2` SDK artifact, not whichever SDK happens to be installed locally.
+`@uika0114/pi-magic-context@0.44.3-uika.2` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. The old `.1` candidate remains a frozen `0.99.1` reference, not a substitute for this target's validation.
 
 This fork preserves embedded-host CLI resolution, terminal failure diagnostics, manual two-pass propagation, pending-op recovery signals, failure cooldown and recovery admission, bounded tokenization, redaction performance, and opt-in process-local maintenance cooperation. It retains one shared core source for the Pi adapter and future cross-harness work. It does not introduce a Hermes adapter or restore upstream's retired `/ctx-session-upgrade` flow.
 
@@ -165,11 +165,11 @@ Use the repository-pinned Bun `1.4.2` and `bun install --frozen-lockfile --ignor
 
 From this package, `bun run typecheck`, `bun run lint`, and `bun run build` are the source checks. Ensure nested bare `bun` calls resolve to the same pinned version; choosing an absolute outer executable alone does not establish that. Run tests directly with the existing test preload in an isolated home/storage environment; do not use wrappers that run an unguarded install. Tests and builds must not read live sessions/credentials, download embedding models, or call providers.
 
-The fixed upstream Git objects contain CRLF, while Biome expects LF. Full static lint is additionally checked on a validation-only complete source copy normalized solely from CRLF to LF, with an upstream LF control and unchanged formatter/linter configuration. Preserve the original source and raw red receipts; do not report the raw lint command as passing or run a blanket format. The repository-root `PATCH.md` documents this source-check boundary and the remaining artifact gates; it is source documentation, not an additional file shipped in the Pi package.
+Both full Pi/shared lint scripts run directly on this candidate's source. The prior blanket claim that upstream Git objects inherently contain CRLF is corrected by a raw Git-object/literal-archive comparison; older Windows raw-red/canonical-LF records remain historical evidence, not this candidate's results. Preserve failures and fix only task-owned errors, without disabling rules or blanket-formatting unrelated source. The repository-root `PATCH.md` documents this source-check boundary and the remaining artifact checks; it is not an additional file shipped in the Pi package.
 
 Build cleanup uses `node scripts/clean-dist.mjs` and removes only generated entry/chunk JS. It preserves other files and assets; only `bun run clean` passes explicit `--all`. `bun run test:clean` verifies the boundary using test-owned directories without deleting real build outputs. These scripts are source-tree development tools, not runtime entrypoints.
 
-Package from an independent archive of a clean reviewed commit with `npm pack --ignore-scripts`. Inspect actual package files, the external/native dependency graph, SDK identity, and production audit separately. An audit of a development tree does not prove the packed production graph safe.
+Package from an independent archive of a clean source commit with `npm pack --ignore-scripts`. Inspect actual package files, the external/native dependency graph, SDK identity, and production audit separately. An audit of a development tree does not prove the packed production graph safe. Independent review is waived by the owner only for this Pi 1.0.0 G1; it is not recorded as PASS and does not waive the automatic checks or separate runtime authorization.
 
 ---
 

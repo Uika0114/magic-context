@@ -1,8 +1,8 @@
 # Private Pi compatibility fork
 
-This repository preserves the upstream Magic Context product while maintaining the private Pi candidate **`@uika0114/pi-magic-context@0.44.3-uika.1`**. It is not the public npm release line; read [FORK.md](FORK.md) for purpose, [PATCH.md](PATCH.md) for net implementation differences, and the [private Pi README](packages/pi-plugin/README.md) for exact host/build and delivery boundaries.
+This repository preserves the upstream Magic Context product while maintaining the private Pi candidate **`@uika0114/pi-magic-context@0.44.3-uika.2`** for Pi `1.0.0`. It is not the public npm release line; read [FORK.md](FORK.md) for purpose, [PATCH.md](PATCH.md) for net implementation differences, and the [private Pi README](packages/pi-plugin/README.md) for exact host/build and delivery boundaries.
 
-The setup/`@latest`/installer examples below are retained **upstream documentation**, not commands for installing this private candidate. Do not run them to deploy this fork, link source into a live profile, enable background tasks, or migrate a live store. Candidate delivery requires a clean reviewed commit and an actual archive-built tarball with its dependency/SDK evidence; activation is a separate gate.
+The setup/`@latest`/installer examples below are retained **upstream documentation**, not commands for installing this private candidate. Do not run them to deploy this fork, link source into a live profile, enable background tasks, or migrate a live store. Candidate delivery requires a clean source commit and an actual archive-built tarball with its dependency/SDK evidence; activation is a separate gate. Independent review is waived by the owner for this Pi 1.0.0 G1 only, not recorded as PASS; automated checks and artifact provenance remain required.
 
 <p align="center">
   <strong>English</strong> |
@@ -396,7 +396,7 @@ Magic Context also writes to a few other locations:
 ## Development
 
 **Requirements:** [Bun](https://bun.sh) ≥ 1.4.2 (the development lock uses v3 version-scoped SDK rules).
-Use the exact `packageManager` version for candidate validation. The `.99.1` SDK
+Use the exact `packageManager` version for candidate validation. The `1.0.0` SDK
 closure is pinned without replacing the retained `.86` / `.87` compatibility aliases;
 this development graph does not prove a private C1 artifact's installed bytes.
 
