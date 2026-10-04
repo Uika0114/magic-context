@@ -26,6 +26,7 @@ pub const DEFAULT_HISTORY_BUDGET_TOKENS: u32 = 60_000;
 /// tiers (None / empty = not a v2-tiered row); `legacy = Some(1)` marks a pre-v2
 /// flat-content row; `importance` defaults to 50 when absent.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct DecayRenderCompartment {
     pub start_message: i64,
     pub end_message: i64,
@@ -39,6 +40,17 @@ pub struct DecayRenderCompartment {
     pub p4: Option<String>,
     pub importance: Option<i32>,
     pub legacy: Option<i32>,
+}
+
+impl DecayRenderCompartment {
+    /// Empty payload rows advance coverage but are not summaries or decay inputs.
+    pub fn is_no_content(&self) -> bool {
+        self.title.is_empty()
+            && self.content.is_empty()
+            && [&self.p1, &self.p2, &self.p3, &self.p4]
+                .iter()
+                .all(|p| p.as_deref().unwrap_or("").is_empty())
+    }
 }
 
 impl From<&StoredCompartment> for DecayRenderCompartment {
@@ -221,7 +233,7 @@ pub fn render_compartment_at_tier(c: &DecayRenderCompartment, tier: u8) -> Strin
 }
 
 fn render_one_compartment(c: &DecayRenderCompartment, tier: u8) -> String {
-    if tier >= 5 {
+    if c.is_no_content() || tier >= 5 {
         return String::new(); // archived
     }
     let heading = compartment_heading(c);
@@ -253,11 +265,17 @@ fn render_one_compartment(c: &DecayRenderCompartment, tier: u8) -> String {
 /// curve indexes from newest (1 = newest). Legacy rows are governed by deterministic
 /// truncation, not the curve, and are EXCLUDED from the pressure inputs so unrelated
 /// legacy cost can't demote v2 paraphrases (budget honesty for mixed sessions).
-fn compute_tiers(compartments: &[DecayRenderCompartment], history_budget: f64) -> Vec<u8> {
+///
+/// Accepts owned or borrowed compartments so callers holding references (the
+/// prepared renderer) need not copy summary bodies just to pick tiers.
+fn compute_tiers<C: std::borrow::Borrow<DecayRenderCompartment>>(
+    compartments: &[C],
+    history_budget: f64,
+) -> Vec<u8> {
     let v2_indices: Vec<usize> = compartments
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.legacy != Some(1))
+        .filter(|(_, c)| c.borrow().legacy != Some(1))
         .map(|(i, _)| i)
         .collect();
     let v2_total = v2_indices.len();
@@ -269,6 +287,7 @@ fn compute_tiers(compartments: &[DecayRenderCompartment], history_budget: f64) -
         let curve_index = (v2_total - v2_ordinal) as u32;
         curve_index_by_original.insert(original_index, curve_index);
         let importance = compartments[original_index]
+            .borrow()
             .importance
             .unwrap_or(50)
             .clamp(1, 100);
@@ -287,6 +306,7 @@ fn compute_tiers(compartments: &[DecayRenderCompartment], history_budget: f64) -
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            let c = c.borrow();
             if c.legacy == Some(1) {
                 legacy_tier(c)
             } else {
@@ -313,6 +333,20 @@ pub fn render_decayed_compartments(
     if compartments.is_empty() {
         return String::new();
     }
+    let filtered;
+    let compartments = if compartments
+        .iter()
+        .any(DecayRenderCompartment::is_no_content)
+    {
+        filtered = compartments
+            .iter()
+            .filter(|c| !c.is_no_content())
+            .cloned()
+            .collect::<Vec<_>>();
+        filtered.as_slice()
+    } else {
+        compartments
+    };
     let mut tiers = compute_tiers(compartments, history_budget_tokens);
 
     let render = |tiers: &[u8]| -> String {
@@ -351,6 +385,89 @@ pub fn render_decayed_compartments(
     body
 }
 
+#[derive(Default)]
+struct PreparedTier {
+    text: String,
+    final_count: usize,
+    continued_count: usize,
+}
+
+/// A compose-local tier cache. Retry attempts change pressure, not tier bytes.
+/// Only tiers actually visited by the curve or demotion loop are rendered.
+pub(crate) struct PreparedDecay<'a> {
+    compartments: Vec<&'a DecayRenderCompartment>,
+    tiers: Vec<[Option<PreparedTier>; 4]>,
+    pub tokenize_ms: f64,
+}
+
+impl<'a> PreparedDecay<'a> {
+    pub fn new(compartments: &'a [DecayRenderCompartment]) -> Self {
+        let compartments: Vec<_> = compartments.iter().filter(|c| !c.is_no_content()).collect();
+        let tiers = (0..compartments.len())
+            .map(|_| Default::default())
+            .collect();
+        Self {
+            compartments,
+            tiers,
+            tokenize_ms: 0.0,
+        }
+    }
+
+    fn tier(&mut self, index: usize, tier: u8) -> &PreparedTier {
+        let slot = &mut self.tiers[index][usize::from(tier - 1)];
+        slot.get_or_insert_with(|| {
+            let text = render_one_compartment(self.compartments[index], tier);
+            let start = std::time::Instant::now();
+            let (final_count, continued_count) = mc_tokenizer::history_paragraph_counts(&text);
+            self.tokenize_ms += start.elapsed().as_secs_f64() * 1000.0;
+            PreparedTier {
+                text,
+                final_count,
+                continued_count,
+            }
+        })
+    }
+
+    pub fn render(&mut self, budget: f64) -> String {
+        let mut tiers = compute_tiers(&self.compartments, budget);
+        let mut active: std::collections::VecDeque<_> = tiers
+            .iter()
+            .enumerate()
+            .filter(|(_, tier)| **tier < 5)
+            .map(|(i, _)| i)
+            .collect();
+        let mut continued_total: usize = active
+            .iter()
+            .map(|&i| self.tier(i, tiers[i]).continued_count)
+            .sum();
+        while let Some(&last) = active.back() {
+            let last_tier = self.tier(last, tiers[last]);
+            let exact = continued_total - last_tier.continued_count + last_tier.final_count;
+            if budget.is_nan() || budget <= 0.0 || exact as f64 <= budget {
+                break;
+            }
+            let first = *active.front().unwrap();
+            continued_total -= self.tier(first, tiers[first]).continued_count;
+            tiers[first] += 1;
+            if tiers[first] == 5 {
+                active.pop_front();
+            } else {
+                continued_total += self.tier(first, tiers[first]).continued_count;
+            }
+        }
+        // Same bytes as joining the selected tier texts with blank lines, written
+        // straight into one buffer instead of cloning each prepared text first.
+        let mut out = String::new();
+        for (position, &i) in active.iter().enumerate() {
+            if position > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(&self.tier(i, tiers[i]).text);
+        }
+        out
+    }
+}
+
 /// Extract a top-level m0 block slice (e.g. "session-history") for budget measurement
 /// and token attribution. Returns the full `<tag>…</tag>` slice or None. Manual
 /// shortest-match (the non-greedy `<tag>[\s\S]*?</tag>`): the first `</tag>` after the
@@ -370,6 +487,184 @@ mod tests {
     use super::*;
     use crate::test_support::FixtureBuilder;
     use serde::Deserialize;
+
+    #[test]
+    fn incremental_decay_matches_generic_for_nonmonotone_tiers_and_whitespace() {
+        let rows = (0..30)
+            .map(|i| DecayRenderCompartment {
+                start_message: i * 2,
+                end_message: i * 2 + 1,
+                title: format!("title {i} \t"),
+                p1: Some("small🙂".into()),
+                p2: Some("larger tier 漢字 \n".repeat(10)),
+                p3: Some("x".into()),
+                p4: Some(String::new()),
+                importance: Some(50),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let mut prepared = PreparedDecay::new(&rows);
+        for budget in [0.0, 1.0, 40.0, 200.0, 500.0, 10_000.0] {
+            assert_eq!(
+                prepared.render(budget),
+                render_decayed_compartments(&rows, budget, |s| mc_tokenizer::encode_ordinary(s)
+                    .len()),
+                "budget={budget}"
+            );
+        }
+    }
+
+    /// The prepared renderer as it was before tier selection borrowed rows: it
+    /// cloned every compartment for `compute_tiers` and cloned every selected
+    /// tier text before joining. Kept only as the differential reference.
+    fn cloning_prepared_render(prepared: &mut PreparedDecay<'_>, budget: f64) -> String {
+        let mapped: Vec<_> = prepared.compartments.iter().map(|c| (*c).clone()).collect();
+        let mut tiers = compute_tiers(&mapped, budget);
+        let mut active: std::collections::VecDeque<_> = tiers
+            .iter()
+            .enumerate()
+            .filter(|(_, tier)| **tier < 5)
+            .map(|(i, _)| i)
+            .collect();
+        let mut continued_total: usize = active
+            .iter()
+            .map(|&i| prepared.tier(i, tiers[i]).continued_count)
+            .sum();
+        while let Some(&last) = active.back() {
+            let last_tier = prepared.tier(last, tiers[last]);
+            let exact = continued_total - last_tier.continued_count + last_tier.final_count;
+            if budget.is_nan() || budget <= 0.0 || exact as f64 <= budget {
+                break;
+            }
+            let first = *active.front().unwrap();
+            continued_total -= prepared.tier(first, tiers[first]).continued_count;
+            tiers[first] += 1;
+            if tiers[first] == 5 {
+                active.pop_front();
+            } else {
+                continued_total += prepared.tier(first, tiers[first]).continued_count;
+            }
+        }
+        active
+            .iter()
+            .map(|&i| prepared.tier(i, tiers[i]).text.clone())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Borrowed tier selection and direct output assembly must produce the same
+    /// bytes and the same tier choices as the cloning renderer, across legacy,
+    /// malformed pseudo-v2, no-content, tiered and mixed-importance rows, over
+    /// budgets from unbounded to tight enough to archive everything.
+    #[test]
+    fn borrowed_prepared_render_matches_cloning_render() {
+        let mut rows = Vec::new();
+        for i in 0..60i64 {
+            let row = match i % 6 {
+                0 => DecayRenderCompartment {
+                    content: format!("U: legacy {i}\nA: reply\n").repeat(40),
+                    legacy: Some(1),
+                    ..Default::default()
+                },
+                1 => DecayRenderCompartment {
+                    content: format!("flat body {i}"),
+                    legacy: Some(0),
+                    p1: Some(String::new()),
+                    ..Default::default()
+                },
+                2 => DecayRenderCompartment::default(),
+                _ => DecayRenderCompartment {
+                    p1: Some(format!("full {i} ").repeat(30)),
+                    p2: Some(format!("dense {i}\n## fake heading")),
+                    p3: (i % 2 == 0).then(|| "x".to_string()),
+                    p4: Some(String::new()),
+                    importance: Some((i * 17 % 100) as i32),
+                    ..Default::default()
+                },
+            };
+            rows.push(DecayRenderCompartment {
+                start_message: i * 3,
+                end_message: i * 3 + 2,
+                title: if i % 6 == 2 {
+                    String::new()
+                } else {
+                    format!("title {i}")
+                },
+                start_date: Some("2026-01-01".into()),
+                end_date: Some(format!("2026-01-{:02}", i % 28 + 1)),
+                ..row
+            });
+        }
+        let borrowed: Vec<&DecayRenderCompartment> =
+            rows.iter().filter(|c| !c.is_no_content()).collect();
+        let owned: Vec<DecayRenderCompartment> = borrowed.iter().map(|c| (*c).clone()).collect();
+        let mut current = PreparedDecay::new(&rows);
+        let mut reference = PreparedDecay::new(&rows);
+        for budget in [f64::NAN, 0.0, 1.0, 50.0, 400.0, 2_000.0, 8_000.0, 1e9] {
+            assert_eq!(
+                compute_tiers(&borrowed, budget),
+                compute_tiers(&owned, budget),
+                "tiers at budget={budget}"
+            );
+            assert_eq!(
+                current.render(budget),
+                cloning_prepared_render(&mut reference, budget),
+                "bytes at budget={budget}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a read-only live-store fixture"]
+    fn aft_live_compose_profile() {
+        let path = std::env::var("AFT_COMPOSE_FIXTURE").expect("fixture path");
+        let rows: Vec<DecayRenderCompartment> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let token_time = std::cell::Cell::new(std::time::Duration::ZERO);
+        let start = std::time::Instant::now();
+        let body = render_decayed_compartments(&rows, 60_000.0, |text| {
+            calls.set(calls.get() + 1);
+            let start = std::time::Instant::now();
+            let count = mc_tokenizer::estimate_tokens(text);
+            token_time.set(token_time.get() + start.elapsed());
+            count
+        });
+        let elapsed = start.elapsed();
+        let incremental_start = std::time::Instant::now();
+        let mut prepared = PreparedDecay::new(&rows);
+        let incremental = prepared.render(60_000.0);
+        assert_eq!(body, incremental);
+        tracing::debug!(
+            "aft-incremental total_ms={:.1} tier_tokenize_ms={:.1}",
+            incremental_start.elapsed().as_secs_f64() * 1000.0,
+            prepared.tokenize_ms
+        );
+        for row in &rows {
+            for tier in 1..5 {
+                let text = render_one_compartment(row, tier);
+                let joined = format!("{text}\n\n## next\n🙂 ");
+                assert_eq!(
+                    mc_tokenizer::estimate_tokens(&joined),
+                    mc_tokenizer::encode_ordinary(&joined).len()
+                );
+                let counts = mc_tokenizer::history_paragraph_counts(&text);
+                assert_eq!(
+                    counts.1 + mc_tokenizer::encode_ordinary("## next\n🙂 ").len(),
+                    mc_tokenizer::encode_ordinary(&joined).len()
+                );
+            }
+        }
+        use sha2::{Digest, Sha256};
+        tracing::debug!(
+            "aft-compose rows={} total_ms={:.1} tokenize_ms={:.1} calls={} sha256={:x}",
+            rows.len(),
+            elapsed.as_secs_f64() * 1000.0,
+            token_time.get().as_secs_f64() * 1000.0,
+            calls.get(),
+            Sha256::digest(body.as_bytes())
+        );
+    }
     use sha2::{Digest, Sha256};
 
     fn comp(
@@ -662,6 +957,13 @@ mod tests {
                 || render_decayed_compartments(&comps, case.budget, no_guard),
                 |tier| render_compartment_at_tier(&comps[0], tier),
             );
+            if case.forced_tier.is_none() {
+                assert_eq!(
+                    PreparedDecay::new(&comps).render(case.budget),
+                    got,
+                    "incremental loose golden case {n}"
+                );
+            }
             if let Some(expected_hex) = &case.body_utf16_hex {
                 let actual_hex = crate::transform::js_utf16_units_from_internal(&got)
                     .into_iter()
@@ -849,6 +1151,11 @@ mod tests {
                 "tight render mismatch in case {n} (budget {})",
                 case.budget
             );
+            assert_eq!(
+                PreparedDecay::new(&comps).render(case.budget),
+                got,
+                "incremental tight golden case {n}"
+            );
             // Confirm this case actually exercised the guard (the real estimator agrees the
             // body fits): either it demoted to fit, or it hit the floor (empty). A case
             // whose curve output already fit the tight budget wouldn't prove the guard.
@@ -868,5 +1175,35 @@ mod tests {
         let rendered = render_decayed_compartments(&fixture.compartments, 10_000.0, no_guard);
         assert!(rendered.contains("## 1-1 · Boundary"));
         assert!(fixture.handle_transform()["messages"].is_array());
+    }
+}
+
+/// Convert the real history allowance only at a materialization edge. Both the
+/// curve pressure and exact demotion loop consume the resulting local allowance.
+pub fn history_local_budget(provider_tokens: f64, model_key: Option<&str>) -> f64 {
+    let ratio = crate::decision_calibration::DecisionCalibration::for_model(model_key).prose_ratio;
+    if ratio == 1.0 {
+        provider_tokens
+    } else {
+        crate::decision_calibration::local_budget(provider_tokens, ratio)
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    #[test]
+    fn fable_history_budget_is_provider_tokens() {
+        assert_eq!(
+            super::history_local_budget(60_000.0, Some("anthropic/claude-fable-5-1")),
+            38173.0
+        );
+        assert_eq!(
+            super::history_local_budget(60_000.0, Some("anthropic/claude-fable-5-2")),
+            38173.0
+        );
+        assert_eq!(
+            super::history_local_budget(60_000.0, Some("unknown/model")),
+            60000.0
+        );
     }
 }

@@ -30,14 +30,18 @@ function registerResponder(
 			typeof request.expiresAt !== "number" ||
 			!Number.isFinite(request.expiresAt) ||
 			typeof request.report !== "function"
-		) return;
+		) {
+			return;
+		}
 		const result = state.control(
 			request.action as "probe" | "pause" | "resume" | "seal",
 			request.ownerId,
 			request.expiresAt,
 		);
 		request.report({
-			participant: "magic-context", instanceId, ...result,
+			participant: "magic-context",
+			instanceId,
+			...result,
 			closed: status.retired && result.blockers.length === 0,
 		});
 	});
@@ -54,13 +58,26 @@ export function withPiMaintenance(
 		status.active = ctx.mode === "rpc";
 	});
 	pi.on("session_shutdown", () => {
-		// Shutdown can return after a bounded wait while accepted work is still
-		// persisting. The responder remains live until its EventBus is collected.
+		// Accepted work can still be persisting after bounded shutdown.
 		status.retired = true;
 	});
 
-	// Do not replace the loader-owned API's methods. This local facade keeps
-	// full command/tool lifetimes counted, including non-model invocations.
+	// Do not mutate loader-owned methods. Preserve on's public overloads and
+	// its unsubscribe return value without an as-never SDK boundary bridge.
+	const on = new Proxy(pi.on, {
+		apply(target, _receiver, [name, handler]) {
+			const counted = new Proxy(handler, {
+				apply(callback, receiver, args) {
+					return state.runValue(
+						"hook",
+						() => Reflect.apply(callback, receiver, args),
+						name === "session_shutdown",
+					);
+				},
+			});
+			return Reflect.apply(target, pi, [name, counted]);
+		},
+	});
 	const registerCommand: ExtensionAPI["registerCommand"] = (name, options) =>
 		pi.registerCommand(name, {
 			...options,
@@ -72,10 +89,6 @@ export function withPiMaintenance(
 			...tool,
 			execute: (...args) => state.run("tool", () => tool.execute(...args)),
 		});
-	const on = ((name: string, handler: (...args: unknown[]) => unknown) =>
-		pi.on(name as never, ((...args: unknown[]) =>
-			state.runValue("hook", () => handler(...args), name === "session_shutdown")
-		) as never)) as ExtensionAPI["on"];
 	return new Proxy(pi, {
 		get(target, key, receiver) {
 			if (key === "on") return on;

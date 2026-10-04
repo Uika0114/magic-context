@@ -1,18 +1,23 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	isPiMaintenancePaused,
 	withPiMaintenanceWork,
 } from "@magic-context/core/features/magic-context/pi-maintenance";
 import {
 	embedSessionCompartmentChunks,
+	getAutoEmbeddingSessionCoverage,
 	getEmbeddingCoverageStatus,
+	getProjectEmbeddingSnapshot,
 	type SessionChunkBackfillProgress,
 } from "@magic-context/core/features/magic-context/project-embedding-registry";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
 	autoEmbedAttemptedBySession,
+	autoEmbedIdentityBySession,
 	embedPauseBySession,
 	embedRunStateBySession,
+	invalidateAutoEmbedSession,
 } from "@magic-context/core/hooks/magic-context/embed-session-state";
 import { formatEmbedFailureSummary } from "@magic-context/core/hooks/magic-context/format-embed-failure";
 import { formatEmbedStatusText } from "@magic-context/core/hooks/magic-context/format-embed-status";
@@ -31,16 +36,10 @@ export function clearPiEmbedSessionState(sessionId: string): void {
 		ctrl.abort();
 		embedRunStateBySession.delete(sessionId);
 	}
-	autoEmbedAttemptedBySession.delete(sessionId);
+	invalidateAutoEmbedSession(sessionId);
 }
 
 export async function runEmbedDrain(
-	...args: Parameters<typeof runEmbedDrainImpl>
-): ReturnType<typeof runEmbedDrainImpl> {
-	return withPiMaintenanceWork("embedding", () => runEmbedDrainImpl(...args));
-}
-
-async function runEmbedDrainImpl(
 	db: ContextDatabase,
 	projectIdentity: string,
 	sessionId: string,
@@ -49,6 +48,17 @@ async function runEmbedDrainImpl(
 		now?: () => number;
 		batchSize?: number;
 	} = {},
+): Promise<EmbedDrainStatus> {
+	return withPiMaintenanceWork("embedding", () =>
+		runEmbedDrainAccepted(db, projectIdentity, sessionId, options),
+	);
+}
+
+async function runEmbedDrainAccepted(
+	db: ContextDatabase,
+	projectIdentity: string,
+	sessionId: string,
+	options: Parameters<typeof runEmbedDrain>[3] = {},
 ): Promise<EmbedDrainStatus> {
 	// Idempotent start: a drain already running for this session means a second
 	// start would abort it then race the just-released lease to "busy" — killing
@@ -145,6 +155,7 @@ async function runEmbedDrainImpl(
 					outcome.embedded,
 					outcome.remaining,
 					outcome.failure,
+					"plain",
 				)}`,
 				level: "info",
 			};
@@ -162,8 +173,6 @@ export function registerCtxEmbedCommand(
 		db: ContextDatabase;
 		projectDir: string;
 		projectIdentity: string;
-		memoryEnabled?: boolean;
-		resolveMemoryEnabled?: (ctx: { cwd: string }) => boolean | undefined;
 		resolveProject?: (ctx: { cwd: string }) => {
 			projectDir: string;
 			projectIdentity: string;
@@ -188,8 +197,6 @@ export function registerCtxEmbedCommand(
 				projectDir: deps.projectDir,
 				projectIdentity: deps.projectIdentity,
 			};
-			const memoryEnabled =
-				deps.resolveMemoryEnabled?.(ctx) ?? deps.memoryEnabled;
 			const sub = args.trim().toLowerCase();
 
 			if (sub === "pause") {
@@ -209,15 +216,8 @@ export function registerCtxEmbedCommand(
 				return;
 			}
 
-			if (memoryEnabled === false) {
-				sendStatus({
-					title: "/ctx-embed",
-					text: "## /ctx-embed\n\nMemory is disabled for this project, so there is no semantic embedding to backfill.",
-					level: "info",
-				});
-				return;
-			}
-
+			// History embedding does not depend on `memory.enabled`; with no
+			// provider the drain reports that there is nothing to embed.
 			await ensureProjectRegisteredFromPiDirectory(project.projectDir, deps.db);
 
 			if (sub === "start") {
@@ -262,55 +262,70 @@ export function registerCtxEmbedCommand(
 	});
 }
 
-/** Fire-and-forget auto-drain for the active Pi session (once per process). */
+/**
+ * Fire-and-forget auto-drain for the active Pi session (once per process).
+ *
+ * Runs whenever an embedding provider is configured and not `off`, whatever
+ * `memory.enabled` says. It is silent by construction: it takes no status
+ * callback and passes no `onStatus` to the drain, so nothing reaches the
+ * timeline. Only the manual `/ctx-embed` command reports progress.
+ */
 export function maybeAutoEmbedPiSession(
 	deps: {
 		db: ContextDatabase;
 		projectDir: string;
 		projectIdentity: string;
-		memoryEnabled?: boolean;
 	},
 	sessionId: string,
 	projectDir: string,
 	projectIdentity: string,
-	notify: (text: string) => void,
 ): void {
 	if (isPiMaintenancePaused()) return;
+	// Embeddings are stored per project; a session outside any project (empty
+	// identity) has nothing to embed under.
+	if (!isUsableProjectIdentity(projectIdentity)) return;
+	const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
+	const embedIdentity = snapshot
+		? JSON.stringify([
+				snapshot.providerIdentity,
+				snapshot.chunkModelId,
+				snapshot.runtimeFingerprint,
+			])
+		: "off";
+	if (autoEmbedIdentityBySession.get(sessionId) !== embedIdentity)
+		invalidateAutoEmbedSession(sessionId);
 	if (autoEmbedAttemptedBySession.has(sessionId)) return;
 	if (embedPauseBySession.has(sessionId)) return;
-	if (deps.memoryEnabled === false) return;
 	autoEmbedAttemptedBySession.add(sessionId);
+	autoEmbedIdentityBySession.set(sessionId, embedIdentity);
 	void withPiMaintenanceWork("auto_embedding", async () => {
-		let completedDrainWithWork = false;
 		try {
 			// Defer off the context-handler thread before any DB/config work:
 			// ensureProjectRegisteredFromPiDirectory does its config load + stale
 			// wipe synchronously, so awaiting it first would run on the hot path.
 			await new Promise((resolve) => setTimeout(resolve, 0));
 			await ensureProjectRegisteredFromPiDirectory(projectDir, deps.db);
-			const coverage = getEmbeddingCoverageStatus(
+			const coverage = await getAutoEmbeddingSessionCoverage(
 				deps.db,
 				projectIdentity,
 				sessionId,
 			);
-			if (!coverage.enabled) return;
-			const remaining = coverage.session.total - coverage.session.embedded;
+			if (!coverage.enabled) {
+				invalidateAutoEmbedSession(sessionId);
+				return;
+			}
+			const remaining = coverage.total - coverage.embedded;
 			if (remaining <= 0) return;
-			notify(
-				`Embedding ${remaining} compartment${remaining === 1 ? "" : "s"} of history in the background…`,
-			);
-			const { text, level } = await runEmbedDrain(
-				deps.db,
-				projectIdentity,
-				sessionId,
-			);
-			completedDrainWithWork = level === "success";
-			notify(text.replace(/^## \/ctx-embed\n\n/, ""));
+			// Silent bootstrap trigger: no pre-announce, no busy/zero-work
+			// chatter, and the once-per-process latch never resets. The
+			// announce-then-drain shape looped every turn on large backlogs:
+			// the project-level passive backfill holds the drain lock during
+			// its (bounded) catch-up, so this drain returned "busy" each pass,
+			// reset its own latch, and re-announced the same count. Retries
+			// belong to the passive backfill; progress lives in /ctx-embed.
+			await runEmbedDrain(deps.db, projectIdentity, sessionId);
 		} catch {
 			// best-effort background drain
-		} finally {
-			if (!completedDrainWithWork)
-				autoEmbedAttemptedBySession.delete(sessionId);
 		}
 	});
 }

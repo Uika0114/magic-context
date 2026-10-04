@@ -1,4 +1,6 @@
+import { formatSynapseLaneDescriptor } from "../../features/magic-context/memory/embedding-synapse";
 import type { EmbeddingCoverageStatus } from "../../features/magic-context/project-embedding-registry";
+import { describeShadowBackfillWriteRefusal } from "../../features/magic-context/shadow-backfill-state";
 import type { EmbedDrainUiStatus } from "./embed-session-state";
 
 export function formatEmbedStatusText(
@@ -11,11 +13,16 @@ export function formatEmbedStatusText(
 
     const lines: string[] = [];
     lines.push(`Embedding — model: ${coverage.model} (${coverage.provider})`);
+    if (coverage.synapseDescriptor) {
+        lines.push(`Synapse — ${formatSynapseLaneDescriptor(coverage.synapseDescriptor)}`);
+    }
     lines.push(
         `This session:  ${coverage.session.embedded} / ${coverage.session.total} compartments embedded`,
     );
     lines.push(
-        `Project memories:  ${coverage.memories.embedded} / ${coverage.memories.total} embedded`,
+        coverage.memories.memoryEnabled === false
+            ? "Project memories:  off (memory disabled)"
+            : `Project memories:  ${coverage.memories.embedded} / ${coverage.memories.total} embedded`,
     );
     if (coverage.commits.gitEnabled) {
         lines.push(`Git commits:  ${coverage.commits.embedded} / ${coverage.commits.total}`);
@@ -46,5 +53,10 @@ export function formatEmbedStatusText(
             drainLine = "Drain: idle";
     }
     lines.push(drainLine);
+    for (const stall of coverage.shadowBackfillStalls) {
+        lines.push(
+            `Shadow ${stall.scope}: stalled_no_progress — ${describeShadowBackfillWriteRefusal(stall.writeRefusalReason)}.`,
+        );
+    }
     return lines.join("\n");
 }

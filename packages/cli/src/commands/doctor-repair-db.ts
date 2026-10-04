@@ -70,7 +70,7 @@ interface SalvageResult {
     schemaVersionAfter?: number;
 }
 
-function defaultInspectHolders(storageDir: string): DatabaseHolderInspection {
+export function defaultInspectHolders(storageDir: string): DatabaseHolderInspection {
     const rpc = inspectRpcServerDiscovery(storageDir);
     if (rpc.state === "unreadable") {
         const arm = rpc.unreadableArm === "parse" ? "could not be parsed" : "could not be read";
@@ -84,11 +84,14 @@ function defaultInspectHolders(storageDir: string): DatabaseHolderInspection {
     const blockers =
         rpc.state === "live" ? rpc.serverPids.map((pid) => `OpenCode server (PID ${pid})`) : [];
     const pi = inspectLivePiProcesses();
-    if (pi.state === "unreadable") {
+    if (pi.state === "unreadable" || pi.state === "inconclusive") {
         return {
             safe: false,
             blockers,
-            uncertainty: `Pi/OMP process liveness could not be determined: ${pi.error ?? "process list unavailable"}`,
+            uncertainty:
+                pi.state === "inconclusive"
+                    ? `Pi/OMP process image or command line was ambiguous (PID ${(pi.inconclusivePids ?? []).join(", ")})`
+                    : `Pi/OMP process liveness could not be determined: ${pi.error ?? "process list unavailable"}`,
         };
     }
     blockers.push(...pi.processIds.map((pid) => `Pi/OMP harness (PID ${pid})`));
@@ -125,7 +128,7 @@ function copyBackupBundle(dbPath: string, stamp: string): BackupBundle {
     return { basePath, copiedPaths };
 }
 
-function copyDatabaseBundle(sourceBase: string, destinationBase: string): string[] {
+export function copyDatabaseBundle(sourceBase: string, destinationBase: string): string[] {
     const copiedPaths: string[] = [];
     for (const suffix of DATABASE_SUFFIXES) {
         const source = `${sourceBase}${suffix}`;

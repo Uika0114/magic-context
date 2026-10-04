@@ -1,20 +1,29 @@
 import { For, Show } from "solid-js";
+import { ompModelIdToCanonical, piModelIdToCanonical } from "../../lib/model-ids";
+import LiveBadge from "./LiveBadge";
 import ModelSelect from "./ModelSelect";
 
-export type Harness = "opencode" | "pi";
+export type Harness = "opencode" | "pi" | "omp";
 
 export function modelCatalogForHarness(
-  catalogs: { opencode: string[]; pi: string[] },
+  catalogs: Record<Harness, string[]>,
   harness: Harness,
 ): string[] {
-  return catalogs[harness];
+  const canonicalize =
+    harness === "pi" ? piModelIdToCanonical : harness === "omp" ? ompModelIdToCanonical : undefined;
+  return [...new Set(canonicalize ? catalogs[harness].map(canonicalize) : catalogs[harness])];
 }
 
 export type OpenCodeModelEntry = string | { model: string; variant?: string };
 export type PiModelEntry = string | { model: string; thinking_level?: string };
 export type ModelEntry = OpenCodeModelEntry | PiModelEntry;
 
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const OMP_THINKING_LEVELS = [...PI_THINKING_LEVELS, "inherit", "auto"] as const;
+
+export function thinkingLevelsForHarness(harness: Harness): readonly string[] {
+  return harness === "omp" ? OMP_THINKING_LEVELS : PI_THINKING_LEVELS;
+}
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -66,6 +75,7 @@ function QualifierControl(props: {
   harness: Harness;
   label: string;
   description: string;
+  path: string;
   value: string | undefined;
   onChange: (value: string | undefined) => void;
 }) {
@@ -75,6 +85,7 @@ function QualifierControl(props: {
     <div class="config-field">
       <div class="config-field-header">
         <span class="config-field-label">{props.label}</span>
+        <LiveBadge path={props.path} />
         <span class="config-field-key">{qualifier()}</span>
       </div>
       <span class="config-field-desc">{props.description}</span>
@@ -87,7 +98,9 @@ function QualifierControl(props: {
             onChange={(event) => props.onChange(event.currentTarget.value || undefined)}
           >
             <option value="">Use harness default</option>
-            <For each={THINKING_LEVELS}>{(level) => <option value={level}>{level}</option>}</For>
+            <For each={thinkingLevelsForHarness(props.harness)}>
+              {(level) => <option value={level}>{level}</option>}
+            </For>
           </select>
         }
       >
@@ -136,6 +149,7 @@ export default function HarnessModelFields(props: HarnessModelFieldsProps) {
       <div class="config-field">
         <div class="config-field-header">
           <span class="config-field-label">Model</span>
+          <LiveBadge path={`${props.agent}.${props.harness}.model`} />
           <span class="config-field-key">
             {props.agent}.{props.harness}.model
           </span>
@@ -159,6 +173,7 @@ export default function HarnessModelFields(props: HarnessModelFieldsProps) {
         harness={props.harness}
         label={`Primary ${label().toLowerCase()}`}
         description="Stored on this model entry and used only by this harness."
+        path={`${props.agent}.${props.harness}.model`}
         value={modelQualifier(block().model, props.harness)}
         onChange={(next) =>
           updateBlock({ model: modelEntryWithQualifier(block().model, props.harness, next) })
@@ -169,6 +184,7 @@ export default function HarnessModelFields(props: HarnessModelFieldsProps) {
         harness={props.harness}
         label={`Default ${label().toLowerCase()}`}
         description="Used when the primary entry does not specify its own qualifier."
+        path={`${props.agent}.${props.harness}.${qualifierKey()}`}
         value={
           typeof block()[qualifierKey()] === "string"
             ? (block()[qualifierKey()] as string)
@@ -180,6 +196,7 @@ export default function HarnessModelFields(props: HarnessModelFieldsProps) {
       <div class="config-field">
         <div class="config-field-header">
           <span class="config-field-label">Fallback Models</span>
+          <LiveBadge path={`${props.agent}.${props.harness}.fallback_models`} />
           <span class="config-field-key">
             {props.agent}.{props.harness}.fallback_models
           </span>
@@ -212,6 +229,7 @@ export default function HarnessModelFields(props: HarnessModelFieldsProps) {
                       harness={props.harness}
                       label={`Fallback ${label().toLowerCase()}`}
                       description="Optional qualifier for this fallback entry."
+                      path={`${props.agent}.${props.harness}.fallback_models`}
                       value={modelQualifier(entry, props.harness)}
                       onChange={(next) =>
                         updateFallback(index(), modelEntryWithQualifier(entry, props.harness, next))

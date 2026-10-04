@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveLimit, resolveOutputReserve } from "./models-dev-cache";
 import {
+    applyProvenInputFloor,
     deriveWindowGeometry,
+    formatCompactTokens,
     formatWindowDerivationLine,
     parseWindowOverlay,
     placeholderFilteredOutput,
@@ -298,6 +300,49 @@ describe("window geometry", () => {
         expect(hooked?.derivation.reserve).toBe(30_000);
     });
 
+    test("keeps shared-upfront emergency headroom below the separate absolute wall", () => {
+        const result = deriveWindowGeometry(
+            "openai-codex",
+            "gpt-5.6-sol",
+            { context: 272_000, output: 128_000 },
+            { providerLimit: { context: 272_000 }, harness: "pi" },
+        );
+
+        expect(result?.usableSoft).toBe(204_000);
+        expect(result?.usableHard).toBe(204_000);
+        expect(result?.usableHard).toBeLessThan(result?.derivation.absoluteWall ?? 0);
+        expect(result?.derivation.absoluteWall).toBe(272_000);
+        expect((result?.derivation.absoluteWall ?? 0) - (result?.usableHard ?? 0)).toBe(
+            result?.derivation.reserve,
+        );
+        expect(result?.derivation.windowSource).toBe("provider");
+    });
+
+    test("bounds proof at trusted absolute walls but retains the static-catalog escape hatch", () => {
+        const trusted = deriveWindowGeometry(
+            "openai-codex",
+            "gpt-5.6-sol",
+            { context: 272_000, output: 128_000 },
+            { providerLimit: { context: 272_000 }, harness: "pi" },
+        );
+        expect(trusted).toBeDefined();
+        const raisedWithinWall = applyProvenInputFloor(trusted!, 255_834);
+        expect(raisedWithinWall.geometry.usableSoft).toBe(255_834);
+        expect(raisedWithinWall.geometry.usableHard).toBe(204_000);
+        const refused = applyProvenInputFloor(trusted!, 593_717);
+        expect(refused.refused).toEqual({ reading: 593_717, absoluteWall: 272_000 });
+        expect(refused.geometry.usableSoft).toBe(204_000);
+        expect(refused.geometry.usableHard).toBe(204_000);
+
+        const staticFallback = deriveWindowGeometry("custom", "model", { context: 30_000 });
+        expect(staticFallback).toBeDefined();
+        const escaped = applyProvenInputFloor(staticFallback!, 90_000);
+        expect(escaped.refused).toBeUndefined();
+        expect(escaped.geometry.usableSoft).toBe(90_000);
+        expect(escaped.geometry.usableHard).toBe(90_000);
+        expect(escaped.geometry.derivation.absoluteWall).toBe(90_000);
+    });
+
     test("clamps an inversion and logs it", () => {
         const logs: string[] = [];
         const result = deriveWindowGeometry(
@@ -328,15 +373,32 @@ describe("window geometry", () => {
         }
     });
 
-    test("display percentage uses the same usableSoft scheduler base", () => {
+    test("prints one line without the internal geometry tag or a second percentage", () => {
         const result = deriveWindowGeometry("openai", "model", {
             context: 204_000,
             output: 30_600,
         }) as NonNullable<ReturnType<typeof deriveWindowGeometry>>;
-        const input = 105_900;
-        const schedulerPercentage = (input / result.usableSoft) * 100;
-        expect(formatWindowDerivationLine(input, result)).toContain(
-            `(${schedulerPercentage.toFixed(1)}%)`,
+        const line = formatWindowDerivationLine(105_900, result);
+        // The headline row above this line already carries the percentage, and
+        // the bracketed geometry mode is window-geometry's own vocabulary.
+        expect(line).not.toContain("%");
+        expect(line).not.toContain("[");
+        expect(line).not.toContain("—");
+        expect(line).toBe(
+            `105.9k / ${formatCompactTokens(result.usableSoft)} usable · window ${formatCompactTokens(result.derivation.window)} · ${formatCompactTokens(result.derivation.reserve)} output reserve`,
         );
+    });
+
+    test("fits one line at the dialog's narrowest content width", () => {
+        // The narrowest dialog content width is 56 columns (an 88-column dialog
+        // less its padding); a longer line wraps onto a second row. The 1m
+        // window with a 128k output reserve is the shape the dialog shows.
+        const result = deriveWindowGeometry("openai", "model", {
+            context: 1_000_000,
+            output: 128_000,
+        }) as NonNullable<ReturnType<typeof deriveWindowGeometry>>;
+        const line = formatWindowDerivationLine(533_700, result);
+        expect(line).toBe("533.7k / 872k usable · window 1m · 128k output reserve");
+        expect(line.length).toBeLessThanOrEqual(56);
     });
 });

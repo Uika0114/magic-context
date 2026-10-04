@@ -47,9 +47,10 @@ describe("resolveIsSubagentFromOpenCodeDb", () => {
         openCodeDb?.close();
         openCodeDb = null;
         if (originalXdg === undefined) {
-            process.env.XDG_DATA_HOME = undefined;
+            process.env.XDG_DATA_HOME = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
         } else {
-            process.env.XDG_DATA_HOME = originalXdg;
+            if (originalXdg === undefined) delete process.env.XDG_DATA_HOME;
+            else process.env.XDG_DATA_HOME = originalXdg;
         }
         try {
             rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

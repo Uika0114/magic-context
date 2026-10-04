@@ -10,11 +10,13 @@ import { getDirtyIndexFloor } from "./message-index";
 import {
     __resetMessageIndexAsyncForTests,
     clearSessionTracking,
+    getMessageIndexQueueHeapStats,
     isSessionReconciled,
     scheduleClearAndReindex,
     scheduleIncrementalIndex,
     scheduleReconciliation,
 } from "./message-index-async";
+import { piMaintenance } from "./pi-maintenance";
 import { initializeDatabase } from "./storage-db";
 
 function createTestDb(): Database {
@@ -118,6 +120,7 @@ describe("message-index-async", () => {
     let db: Database;
 
     beforeEach(() => {
+        setBootQuietPeriodForTests(null);
         __resetMessageIndexAsyncForTests();
         db = createTestDb();
     });
@@ -218,7 +221,7 @@ describe("message-index-async", () => {
         const original = message("m-retry-edit", 1, "stale before retry", 1);
         const edited = message("m-retry-edit", 1, "fresh after retry", 2);
         scheduleReconciliation(db, "ses-retry-edit", () => [original]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-retry-edit"));
 
         const originalExec = db.exec.bind(db);
         let failCommit = true;
@@ -231,14 +234,16 @@ describe("message-index-async", () => {
         }) as typeof db.exec;
 
         scheduleIncrementalIndex(db, "ses-retry-edit", edited.id, edited);
-        await wait(140);
+        // The failed commit records a dirty floor asynchronously; wait for that
+        // transition instead of a fixed delay, which loses under CI load.
+        await waitUntil(() => getDirtyIndexFloor(db, "ses-retry-edit") === 1);
         expect(getDirtyIndexFloor(db, "ses-retry-edit")).toBe(1);
         expect(searchMessageIds(db, "ses-retry-edit", "stale")).toEqual(["m-retry-edit"]);
         expect(searchMessageIds(db, "ses-retry-edit", "fresh")).toEqual([]);
 
         (db as unknown as { exec: typeof db.exec }).exec = originalExec;
         scheduleReconciliation(db, "ses-retry-edit", () => [edited]);
-        await wait(20);
+        await waitUntil(() => getDirtyIndexFloor(db, "ses-retry-edit") === null);
 
         expect(getDirtyIndexFloor(db, "ses-retry-edit")).toBeNull();
         expect(searchMessageIds(db, "ses-retry-edit", "stale")).toEqual([]);
@@ -268,7 +273,7 @@ describe("message-index-async", () => {
             message("m-3", 3, "gamma later incremental succeeds"),
         ];
         scheduleReconciliation(db, "ses-hole", () => [fullHistory[0]!]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-hole"));
         expect(isSessionReconciled("ses-hole")).toBe(true);
 
         scheduleIncrementalIndex(db, "ses-hole", "m-2", () => fullHistory[1] ?? null);
@@ -294,18 +299,39 @@ describe("message-index-async", () => {
         const messages = Array.from({ length: 201 }, (_, index) =>
             message(`m-${index + 1}`, index + 1, `message ${index + 1}`),
         );
-        let timerRan = false;
+        // The product yields between pages with setImmediate, and a zero-delay timer
+        // armed during page 1 is not guaranteed to run before page 2 (immediates run
+        // ahead of timers whose 1ms has not elapsed). Record the page each callback
+        // observed at fire time and assert the timer ran before the LAST page: that is
+        // the yield property, and it does not depend on immediate-vs-timer ordering.
+        // An assertion inside the reader would abort reconciliation and surface as
+        // an unrelated timeout, so the check happens after the run.
+        let timerPage: number | null = null;
+        let observedBufferBytes = 0;
+        let observedBufferMessages = 0;
         let pageCount = 0;
         const reader = pagedReader(messages, () => {
             pageCount += 1;
-            if (pageCount === 1) setTimeout(() => (timerRan = true), 0);
-            if (pageCount === 2) expect(timerRan).toBe(true);
+            if (pageCount === 1) {
+                setTimeout(() => {
+                    timerPage = pageCount;
+                    const stats = getMessageIndexQueueHeapStats();
+                    observedBufferBytes = stats.activeBufferBytes;
+                    observedBufferMessages = stats.activeBufferMessages;
+                }, 0);
+            }
         });
 
         scheduleReconciliation(db, "ses-pages", reader);
         await waitUntil(() => isSessionReconciled("ses-pages"));
 
         expect(pageCount).toBe(3);
+        expect(timerPage).not.toBeNull();
+        expect(timerPage as number).toBeLessThan(3);
+        expect(observedBufferBytes).toBeGreaterThan(0);
+        expect(observedBufferMessages).toBeGreaterThan(0);
+        expect(observedBufferMessages).toBeLessThanOrEqual(100);
+        expect(getMessageIndexQueueHeapStats().activeBufferBytes).toBe(0);
         expect(countRows(db, "ses-pages")).toBe(201);
         expect(isSessionReconciled("ses-pages")).toBe(true);
     });
@@ -316,7 +342,7 @@ describe("message-index-async", () => {
             message("m-2", 2, "recovered after marker failure"),
         ];
         scheduleReconciliation(db, "ses-marker-failure", () => [history[0]!]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-marker-failure"));
         expect(isSessionReconciled("ses-marker-failure")).toBe(true);
 
         const originalPrepare = db.prepare.bind(db);
@@ -331,13 +357,15 @@ describe("message-index-async", () => {
         }) as typeof db.prepare;
 
         scheduleIncrementalIndex(db, "ses-marker-failure", "m-2", () => history[1] ?? null);
-        await wait(140);
+        // The failed marker write must clear the reconciled latch; poll for that
+        // transition instead of assuming the async write lands inside a fixed sleep.
+        await waitUntil(() => !isSessionReconciled("ses-marker-failure"));
         expect(isSessionReconciled("ses-marker-failure")).toBe(false);
         expect(countMessageRows(db, "ses-marker-failure", "m-2")).toBe(0);
 
         (db as unknown as { prepare: typeof db.prepare }).prepare = originalPrepare;
         scheduleReconciliation(db, "ses-marker-failure", () => history);
-        await wait(20);
+        await waitUntil(() => countMessageRows(db, "ses-marker-failure", "m-2") === 1);
         expect(countMessageRows(db, "ses-marker-failure", "m-2")).toBe(1);
     });
 
@@ -351,11 +379,11 @@ describe("message-index-async", () => {
         scheduleIncrementalIndex(db, "ses-out-of-order", "m-3", history[2]!);
         scheduleIncrementalIndex(db, "ses-out-of-order", "m-1", history[0]!);
         scheduleIncrementalIndex(db, "ses-out-of-order", "m-2", history[1]!);
-        await wait(140);
+        await waitUntil(() => countMessageRows(db, "ses-out-of-order", "m-2") === 1);
 
         expect(countMessageRows(db, "ses-out-of-order", "m-3")).toBe(0);
         scheduleReconciliation(db, "ses-out-of-order", () => history);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-out-of-order"));
 
         expect(countRows(db, "ses-out-of-order")).toBe(3);
         expect(isSessionReconciled("ses-out-of-order")).toBe(true);
@@ -389,16 +417,26 @@ describe("message-index-async", () => {
         scheduleClearAndReindex(db, sessionId, readSurviving);
         expect(isSessionReconciled(sessionId)).toBe(false);
 
-        // Wait for the observable outcome rather than a fixed wall-clock budget.
-        // Both the boot-quiet reconciliation and the clear-and-reindex must have
-        // run (reads === 2) and the rebuild must have re-marked the session
-        // reconciled. A fixed `await wait(80)` made the verdict a function of
-        // how fast the runner closed two scheduling hops plus two DB cycles
-        // inside one window, which flips under CI load. Waiting for the state
-        // (with a generous ceiling) makes a slow runner slow rather than red.
-        await waitUntil(() => reads === 2 && isSessionReconciled(sessionId));
+        // Wait for the observable outcome, not a scheduling order. Both queued
+        // callbacks fire after the same boot-quiet deadline and may run in
+        // either order, and both interleaves are correct by design:
+        //   reconcile -> clear+rebuild: the clear invalidates the finished
+        //     reconciliation under the session lock and rebuilds (reads = 2);
+        //   clear+rebuild -> reconcile: the rebuild marks the session
+        //     reconciled and the stale reconciliation hits the idempotency
+        //     guard and skips (reads = 1).
+        // Pinning reads === 2 encoded the first order only, so the second
+        // (legal) interleave timed out with a perfectly correct index. The
+        // contract is the end state: the survivor row is indexed and the
+        // session is re-marked reconciled.
+        await waitUntil(
+            () =>
+                isSessionReconciled(sessionId) &&
+                countMessageRows(db, sessionId, "m-survivor") === 1,
+        );
 
-        expect(reads).toBe(2);
+        expect(reads).toBeGreaterThanOrEqual(1);
+        expect(reads).toBeLessThanOrEqual(2);
         expect(countMessageRows(db, sessionId, "m-survivor")).toBe(1);
         expect(isSessionReconciled(sessionId)).toBe(true);
     });
@@ -416,11 +454,127 @@ describe("message-index-async", () => {
 
     it("clearSessionTracking releases module state", async () => {
         scheduleReconciliation(db, "ses-track", () => [message("m-1", 1, "alpha")]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-track"));
         expect(isSessionReconciled("ses-track")).toBe(true);
 
         clearSessionTracking("ses-track");
 
         expect(isSessionReconciled("ses-track")).toBe(false);
+    });
+
+    it("maintenance rejects new index roots before changing queues or reconciliation state", async () => {
+        const sessionId = "ses-maintenance-guard";
+        const messages = [message("m-1", 1, "kept searchable bytes")];
+        scheduleReconciliation(db, sessionId, () => messages);
+        await waitUntil(() => isSessionReconciled(sessionId));
+        let reads = 0;
+        const read = () => {
+            reads++;
+            return messages;
+        };
+        try {
+            piMaintenance.control("pause", "index-test", Date.now() + 10_000);
+            scheduleClearAndReindex(db, sessionId, read);
+            scheduleReconciliation(db, "new-index-session", read);
+            scheduleIncrementalIndex(db, "new-index-session", "m-1", () => {
+                reads++;
+                return messages[0] ?? null;
+            });
+            expect(isSessionReconciled(sessionId)).toBe(true);
+            expect(getMessageIndexQueueHeapStats().queueLength).toBe(0);
+            expect(reads).toBe(0);
+            expect(countRows(db, sessionId)).toBe(1);
+        } finally {
+            __resetMessageIndexAsyncForTests();
+            await wait(50);
+            piMaintenance.control("resume", "index-test", 0);
+        }
+    });
+
+    it("maintenance counts quiet-window reconciliation through its final bounded page", async () => {
+        const sessionId = "ses-maintenance-accepted";
+        const messages = Array.from({ length: 201 }, (_, index) =>
+            message(`m-${index + 1}`, index + 1, `accepted page ${index + 1}`),
+        );
+        let lastPageBusy = false;
+        const reader = pagedReader(messages, (afterOrdinal) => {
+            if (afterOrdinal >= 200) {
+                lastPageBusy = piMaintenance
+                    .control("probe", "index-test", 0)
+                    .blockers.includes("message_index");
+            }
+        });
+        setBootQuietPeriodForTests(Date.now() - BOOT_QUIET_MS + 40);
+        scheduleReconciliation(db, sessionId, reader);
+        try {
+            expect(piMaintenance.control("probe", "index-test", 0).blockers).toContain(
+                "message_index",
+            );
+            piMaintenance.control("pause", "index-test", Date.now() + 10_000);
+            expect(piMaintenance.control("seal", "index-test", 0).blockers).toContain(
+                "maintenance_busy",
+            );
+            await waitUntil(() => isSessionReconciled(sessionId));
+            await waitUntil(
+                () => piMaintenance.control("probe", "index-test", 0).blockers.length === 0,
+            );
+            expect(countRows(db, sessionId)).toBe(201);
+            expect(lastPageBusy).toBe(true);
+        } finally {
+            await waitUntil(() => isSessionReconciled(sessionId));
+            piMaintenance.control("resume", "index-test", 0);
+        }
+    });
+
+    it("maintenance releases a replaced or cancelled incremental debounce reservation", async () => {
+        const sessionId = "ses-maintenance-debounce";
+        let reads = 0;
+        const read = () => {
+            reads++;
+            return message("m-1", 1, "latest accepted revision", 2);
+        };
+        try {
+            scheduleIncrementalIndex(db, sessionId, "m-1", read);
+            expect(piMaintenance.control("probe", "index-test", 0).blockers).toContain(
+                "message_index",
+            );
+            scheduleIncrementalIndex(db, sessionId, "m-1", read);
+            expect(getMessageIndexQueueHeapStats().incrementalTimers).toBe(1);
+            clearSessionTracking(sessionId);
+            await wait(0);
+            expect(piMaintenance.control("probe", "index-test", 0).blockers).toEqual([]);
+            expect(reads).toBe(0);
+        } finally {
+            clearSessionTracking(sessionId);
+            await wait(0);
+            piMaintenance.control("resume", "index-test", 0);
+        }
+    });
+
+    it("maintenance releases failed accepted reconciliation without consuming future admission", async () => {
+        const sessionId = "ses-maintenance-failure";
+        let attempted = false;
+        scheduleReconciliation(db, sessionId, () => {
+            attempted = true;
+            throw new Error("synthetic accepted source read failure");
+        });
+        try {
+            expect(piMaintenance.control("probe", "index-test", 0).blockers).toContain(
+                "message_index",
+            );
+            piMaintenance.control("pause", "index-test", Date.now() + 10_000);
+            await waitUntil(() => attempted);
+            await waitUntil(
+                () => piMaintenance.control("probe", "index-test", 0).blockers.length === 0,
+            );
+            expect(isSessionReconciled(sessionId)).toBe(false);
+            piMaintenance.control("resume", "index-test", 0);
+            scheduleReconciliation(db, sessionId, () => [message("m-1", 1, "healthy retry")]);
+            await waitUntil(() => isSessionReconciled(sessionId));
+            expect(countRows(db, sessionId)).toBe(1);
+        } finally {
+            await waitUntil(() => attempted);
+            piMaintenance.control("resume", "index-test", 0);
+        }
     });
 });

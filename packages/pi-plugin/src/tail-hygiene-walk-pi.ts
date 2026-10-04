@@ -2,13 +2,17 @@ import type { TagEntry } from "@magic-context/core/features/magic-context/types"
 import { estimateImageTokensFromDataUrl } from "@magic-context/core/hooks/magic-context/image-token-estimate";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import {
+	compareMeasuredTailPrefix,
+	freezeTailHygieneMeasurement,
 	stripChannel1ReminderSpans,
 	type TailHygieneBaseline,
 	type TailHygieneMeasurement,
 	type TailHygienePartKind,
 	type TailHygienePartMeasurement,
+	type TailHygienePrefixMismatch,
 } from "@magic-context/core/hooks/magic-context/tail-hygiene-walk";
 import { PI_CTX_REDUCE_KEEP } from "./heuristic-cleanup-pi";
+import { isPiSystemEntry } from "./system-entry-pi";
 
 const TAG_PREFIX = /^§(\d+)§\s*/;
 const SYNTHETIC_TODO_PREFIX = "mc_synthetic_todo_";
@@ -16,16 +20,31 @@ const MAX_CONTENT_MEMO_ENTRIES = 100_000;
 const MAX_CONTENT_MEMO_BYTES = 64 * 1024 * 1024;
 const contentMemo = new Map<
 	string,
-	{ hash: string; tokens: number; keyBytes: number }
+	{ hash: string; tokens: number | undefined; keyBytes: number }
 >();
 let contentMemoBytes = 0;
+
+/**
+ * Forget every memoized token count. The memo is process-global, so a test that
+ * stubs the token estimator must clear it first, or it reads counts an earlier
+ * test cached with the real estimator for the same content.
+ */
+export function clearPiTailHygieneContentMemo(): void {
+	contentMemo.clear();
+	contentMemoBytes = 0;
+}
+
 const FNV1A_32_OFFSET = 0x811c9dc5;
 const FNV1A_32_PRIME = 0x01000193;
 
 export interface PiTailHygieneWalkInput {
 	messages: readonly unknown[];
 	tags: readonly TagEntry[];
-	protectedTags: number;
+	/**
+	 * Canonical protection-window membership derived from persisted row mass and the
+	 * snapshotted floor. Coordinate space: tag-number. An empty set is an empty window.
+	 */
+	protectedTagNumbers: ReadonlySet<number>;
 	/** Active tags whose drop is queued but has not yet changed the rendered Pi entries. */
 	pendingDropTagNumbers?: ReadonlySet<number>;
 	stableId?: (message: unknown, index: number) => string | undefined;
@@ -88,13 +107,13 @@ function safeStableStringify(value: unknown): string {
 function memoizedContent(
 	kind: TailHygienePartKind,
 	content: string,
-): { hash: string; tokens: number } {
+): { hash: string; tokens: number | undefined } {
 	const key = `${kind}\0${content}`;
 	const cached = contentMemo.get(key);
 	if (cached) return cached;
 	const measured = {
 		hash: fnv1a32(key),
-		tokens: kind === "excluded" ? 0 : estimateTokens(content),
+		tokens: kind === "excluded" ? 0 : undefined,
 		keyBytes: key.length * 2 + 32,
 	};
 	contentMemo.set(key, measured);
@@ -113,7 +132,11 @@ function memoizedContent(
 }
 
 function memoizedTokens(kind: TailHygienePartKind, content: string): number {
-	return memoizedContent(kind, content).tokens;
+	const measured = memoizedContent(kind, content);
+	if (measured.tokens === undefined) {
+		measured.tokens = estimateTokens(content);
+	}
+	return measured.tokens;
 }
 
 function partHash(kind: TailHygienePartKind, content: string): string {
@@ -171,7 +194,11 @@ function isSyntheticMessage(
 	if (input.syntheticMessages?.has(message)) return true;
 	if (message.syntheticTodoMarker === true) return true;
 	const role = typeof message.role === "string" ? message.role : "";
-	return role === "system" || role === "custom" || role === "compactionSummary";
+	return (
+		isPiSystemEntry(message) ||
+		role === "custom" ||
+		role === "compactionSummary"
+	);
 }
 
 /**
@@ -431,19 +458,16 @@ function excludedDraft(key: string, value: unknown): DraftPart {
 
 function finalizeParts(
 	drafts: readonly DraftPart[],
-	protectedTags: number,
 	pendingDropTagNumbers: ReadonlySet<number>,
+	protectedTagNumbers: ReadonlySet<number>,
+	newestMessagePartStart: number,
 ): TailHygieneMeasurement {
 	const visibleTags = new Map<number, TagEntry>();
 	for (const part of drafts) {
 		if (part.kind !== "excluded" && part.tag)
 			visibleTags.set(part.tag.tagNumber, part.tag);
 	}
-	const protectedNumbers = new Set(
-		[...visibleTags.keys()]
-			.sort((left, right) => right - left)
-			.slice(0, Math.max(0, protectedTags)),
-	);
+	const protectedNumbers = new Set(protectedTagNumbers);
 	const exemplarNumbers = [...visibleTags.values()]
 		.filter((tag) => tag.type === "tool" && tag.toolName === "ctx_reduce")
 		.sort((left, right) => right.tagNumber - left.tagNumber)
@@ -462,7 +486,10 @@ function finalizeParts(
 			? pendingDropTagNumbers.has(draft.tag.tagNumber)
 			: false;
 		const uTokens =
-			draft.tag && !protectedPart && !queuedForDrop && draft.kind !== "excluded"
+			draft.tag?.status === "active" &&
+			!protectedPart &&
+			!queuedForDrop &&
+			draft.kind !== "excluded"
 				? tokens
 				: 0;
 		t += tokens;
@@ -474,9 +501,7 @@ function finalizeParts(
 			tokens,
 			uTokens,
 			tagNumber: draft.tag?.tagNumber ?? null,
-			// Pi derives liveness from rendered sentinels. A visible attributed part is
-			// active for baseline/delta purposes regardless of the durable row's status.
-			tagStatus: draft.tag ? "active" : null,
+			tagStatus: draft.tag?.status ?? null,
 			protected: protectedPart,
 			queuedForDrop,
 		};
@@ -489,6 +514,10 @@ function finalizeParts(
 			parts.map((part) => `${part.key}:${part.contentHash}`).join("\0"),
 		),
 		parts,
+		newestMessagePartStart: Math.min(
+			Math.max(0, newestMessagePartStart),
+			parts.length,
+		),
 	};
 }
 
@@ -498,6 +527,7 @@ export function measurePiTailHygiene(
 	const { arcs, arcByPart, messageIds } = collectToolArcs(input);
 	const { messageTags, tagsByNumber } = attributeTags(input, arcs, messageIds);
 	const drafts: DraftPart[] = [];
+	let newestMessagePartStart = 0;
 
 	for (
 		let messageIndex = 0;
@@ -505,6 +535,8 @@ export function measurePiTailHygiene(
 		messageIndex += 1
 	) {
 		const raw = input.messages[messageIndex];
+		if (messageIndex === input.messages.length - 1)
+			newestMessagePartStart = drafts.length;
 		const messageKey = messageIds[messageIndex] ?? `pi-message:${messageIndex}`;
 		if (!isRecord(raw)) {
 			drafts.push(excludedDraft(`${messageKey}\0excluded`, raw));
@@ -568,7 +600,7 @@ export function measurePiTailHygiene(
 					const arc = arcByPart.get(part);
 					const content = stripChannel1ReminderSpans(part.text);
 					const tag = parseVisibleTag(content, tagsByNumber) ?? arc?.tag;
-					if (arc?.sentinel || !content || isDropSentinel(content)) {
+					if (!content) {
 						drafts.push(excludedDraft(`${key}\0toolOutput`, content));
 					} else {
 						drafts.push({
@@ -576,7 +608,7 @@ export function measurePiTailHygiene(
 							kind: "toolOutput",
 							content,
 							tokens: memoizedTokens("toolOutput", content),
-							tag,
+							tag: arc?.sentinel ? undefined : tag,
 						});
 					}
 					continue;
@@ -622,8 +654,7 @@ export function measurePiTailHygiene(
 				const callId = typeof part.id === "string" ? part.id : "";
 				if (
 					part.syntheticTodoMarker === true ||
-					callId.startsWith(SYNTHETIC_TODO_PREFIX) ||
-					arc?.sentinel
+					callId.startsWith(SYNTHETIC_TODO_PREFIX)
 				) {
 					drafts.push(excludedDraft(`${key}\0toolInput`, part));
 					continue;
@@ -637,7 +668,7 @@ export function measurePiTailHygiene(
 						kind: "toolInput",
 						content,
 						tokens: memoizedTokens("toolInput", content),
-						tag: arc?.tag,
+						tag: arc?.sentinel ? undefined : arc?.tag,
 					});
 				}
 				continue;
@@ -647,88 +678,77 @@ export function measurePiTailHygiene(
 	}
 	return finalizeParts(
 		drafts,
-		input.protectedTags,
 		input.pendingDropTagNumbers ?? new Set<number>(),
+		input.protectedTagNumbers,
+		newestMessagePartStart,
 	);
-}
-
-function sameMeasuredPrefix(
-	baseline: readonly TailHygienePartMeasurement[],
-	current: readonly TailHygienePartMeasurement[],
-): { valid: boolean; boundaryAdvanceU: number; queuedDropDeltaU: number } {
-	if (current.length < baseline.length)
-		return { valid: false, boundaryAdvanceU: 0, queuedDropDeltaU: 0 };
-	let boundaryAdvanceU = 0;
-	let queuedDropDeltaU = 0;
-	for (let index = 0; index < baseline.length; index += 1) {
-		const before = baseline[index];
-		const after = current[index];
-		if (
-			before.key !== after.key ||
-			before.contentHash !== after.contentHash ||
-			before.kind !== after.kind ||
-			before.tokens !== after.tokens ||
-			before.tagNumber !== after.tagNumber ||
-			before.tagStatus !== after.tagStatus
-		) {
-			return { valid: false, boundaryAdvanceU: 0, queuedDropDeltaU: 0 };
-		}
-		if (!before.protected && after.protected)
-			return { valid: false, boundaryAdvanceU: 0, queuedDropDeltaU: 0 };
-		if (before.protected && !after.protected) {
-			if (after.tagStatus !== "active")
-				return { valid: false, boundaryAdvanceU: 0, queuedDropDeltaU: 0 };
-			boundaryAdvanceU += after.uTokens;
-		} else if (before.queuedForDrop !== after.queuedForDrop) {
-			if (before.tagStatus !== "active" || after.tagStatus !== "active")
-				return { valid: false, boundaryAdvanceU: 0, queuedDropDeltaU: 0 };
-			queuedDropDeltaU += after.uTokens - before.uTokens;
-		} else if (before.uTokens !== after.uTokens) {
-			return { valid: false, boundaryAdvanceU: 0, queuedDropDeltaU: 0 };
-		}
-	}
-	return { valid: true, boundaryAdvanceU, queuedDropDeltaU };
 }
 
 export function refreshPiTailHygieneBaseline(
 	input: PiTailHygieneWalkInput & {
 		cacheBusting: boolean;
 		previous?: TailHygieneBaseline;
+		calibration?: { toolsRatio: number; proseRatio: number };
+		hygieneUnitsVersion?: number;
 		now?: number;
 	},
 ): TailHygieneBaseline {
-	const measured = measurePiTailHygiene(input);
+	const rawMeasured = measurePiTailHygiene(input);
+	const frozenCalibration =
+		!input.cacheBusting && input.previous
+			? {
+					toolsRatio: input.previous.toolsRatio,
+					proseRatio: input.previous.proseRatio,
+					hygieneUnitsVersion: input.previous.hygieneUnitsVersion,
+				}
+			: {
+					toolsRatio: input.calibration?.toolsRatio ?? 1,
+					proseRatio: input.calibration?.proseRatio ?? 1,
+					hygieneUnitsVersion: input.hygieneUnitsVersion ?? 1,
+				};
+	const measured: TailHygieneMeasurement = {
+		...rawMeasured,
+		parts: rawMeasured.parts.map((part) => {
+			const ratio =
+				part.kind === "toolInput" || part.kind === "toolOutput"
+					? frozenCalibration.toolsRatio
+					: part.kind === "text" || part.kind === "file"
+						? frozenCalibration.proseRatio
+						: 1;
+			return {
+				...part,
+				tokens: part.tokens * ratio,
+				uTokens: part.uTokens * ratio,
+			};
+		}),
+	};
 	const now = input.now ?? Date.now();
-	if (!input.cacheBusting && input.previous?.generationInvalidated) {
-		return { ...input.previous, contentSignature: measured.contentSignature };
-	}
-	if (input.cacheBusting || !input.previous) {
-		return {
-			baselineU: measured.u,
-			baselineT: measured.t,
-			turnDeltaU: 0,
-			turnDeltaT: 0,
-			baselineGeneration: (input.previous?.baselineGeneration ?? 0) + 1,
-			computedAt: now,
-			evaluable: true,
-			generationInvalidated: false,
-			baselineParts: measured.parts,
-			contentSignature: measured.contentSignature,
-		};
-	}
+	const refrozen = (
+		mismatch?: TailHygienePrefixMismatch,
+	): TailHygieneBaseline => ({
+		...freezeTailHygieneMeasurement(measured),
+		hygieneUnitsVersion: frozenCalibration.hygieneUnitsVersion,
+		toolsRatio: frozenCalibration.toolsRatio,
+		proseRatio: frozenCalibration.proseRatio,
+		baselineGeneration: (input.previous?.baselineGeneration ?? 0) + 1,
+		computedAt: now,
+		evaluable: true,
+		generationInvalidated: false,
+		contentSignature: measured.contentSignature,
+		channel1PostReduceGrace: input.previous?.channel1PostReduceGrace,
+		lastPrefixMismatch: mismatch,
+	});
+	if (input.cacheBusting || !input.previous) return refrozen();
 
-	const prefix = sameMeasuredPrefix(
+	const prefix = compareMeasuredTailPrefix(
 		input.previous.baselineParts,
 		measured.parts,
 	);
-	if (!prefix.valid) {
-		return {
-			...input.previous,
-			evaluable: false,
-			generationInvalidated: true,
-			contentSignature: measured.contentSignature,
-		};
-	}
+	// A defer pass cannot attribute this change to an append, and this walk measures
+	// the rendered tail rather than producing wire bytes, so re-measure instead of
+	// holding the stale baseline until the next cache-busting pass. Holding left the
+	// reclaim reminders unevaluable for as long as the session went without a bust.
+	if (!prefix.valid) return refrozen(prefix.mismatch);
 	let turnDeltaT = 0;
 	// Queue membership is an action-state delta: it reduces the actionable token
 	// backlog while the frozen baseline and still-rendered token total remain unchanged.
@@ -740,7 +760,10 @@ export function refreshPiTailHygieneBaseline(
 	) {
 		const part = measured.parts[index];
 		turnDeltaT += part.tokens;
-		if (part.kind !== "toolOutput") turnDeltaU += part.uTokens;
+		// Tool-output tokens are not reclaimable while their parts are protected. As new
+		// outputs extend the measured tail, include outputs that have aged out of protection.
+		if (part.kind !== "toolOutput" || !part.protected)
+			turnDeltaU += part.uTokens;
 	}
 	return {
 		...input.previous,
@@ -749,6 +772,7 @@ export function refreshPiTailHygieneBaseline(
 		evaluable: true,
 		generationInvalidated: false,
 		contentSignature: measured.contentSignature,
+		lastPrefixMismatch: undefined,
 	};
 }
 
@@ -758,8 +782,11 @@ export function effectivePiTailHygiene(
 		"baselineU" | "baselineT" | "turnDeltaU" | "turnDeltaT"
 	>,
 ): { u: number; t: number } {
-	const t = Math.max(0, baseline.baselineT + baseline.turnDeltaT);
-	const u = Math.min(t, Math.max(0, baseline.baselineU + baseline.turnDeltaU));
+	const t = Math.ceil(Math.max(0, baseline.baselineT + baseline.turnDeltaT));
+	const u = Math.min(
+		t,
+		Math.ceil(Math.max(0, baseline.baselineU + baseline.turnDeltaU)),
+	);
 	return { u, t };
 }
 

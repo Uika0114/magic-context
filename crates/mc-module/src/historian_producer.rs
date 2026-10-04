@@ -12,10 +12,11 @@ use std::{
     time::Duration,
 };
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use subc_control::{ClientControlRequest, ClientControlResponse, ConsumerIdentity};
 use subc_protocol::{
-    BindIdentity, ErrorBody, Flags, Frame, FrameBuildError, FrameType, Priority, RouteTarget,
+    BindIdentity, ErrorBody, Flags, Frame, FrameBuildError, FrameType, Priority,
     SUBC_LAUNCH_NONCE_ENV, SUBC_MODULE_ID_ENV,
 };
 use subc_transport::{
@@ -24,25 +25,20 @@ use subc_transport::{
 };
 use tokio::net::TcpStream;
 
-/// The owned-leg runner module the historian producer opens routes to. Renamed
-/// llm-runner -> broca in the fleet cut; this binary ships in the same deploy
-/// beat as the daemon's module-key rename, so the default flips with it
-/// atomically (a full daemon kickstart bounces every module in that window).
-const DEFAULT_RUNNER_MODULE_ID: &str = "broca";
+use crate::route_targets::{RegisteredRoute, RouteTargetConfig};
 
 /// Output budget for a historian summarization pass. llm-runner's default (4k) truncated
 /// a real 50k-input chunk mid-XML on the rig: a tiered compartment doc for a full chunk
 /// legitimately needs five figures. The provider clamps to its own per-model limit, so a
 /// generous request costs nothing unless the model actually generates that much.
-const HISTORIAN_MAX_OUTPUT_TOKENS: u32 = 32_000;
+pub(crate) const HISTORIAN_MAX_OUTPUT_TOKENS: u32 = 32_000;
 
-/// Sampling temperature for historian runs. The prompt and this value were calibrated
-/// TOGETHER: at provider-default temperature (1.0) flash-class models drift past the
-/// prompt's exclusion rules and copy the format template and rotating-seed reference
-/// compartments into their output (observed live on the rig with the calibration model
-/// itself), while at 0.1 the same prompt extracts cleanly. Sending the prompt without
-/// the temperature is running half the calibration.
-const HISTORIAN_TEMPERATURE: f64 = 0.1;
+#[derive(Serialize)]
+struct GenerationRequest {
+    max_output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+}
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for a summarization run to finish. A historian pass legitimately
@@ -65,6 +61,81 @@ pub const ERROR_CLASS_WIRE_SET: [&str; 4] = [
     "auth_required",
     "context_overflow",
 ];
+
+/// Runner route-open contract. The received text remains authoritative; these literals only
+/// identify the stage that produced it.
+pub const RUNNER_REFUSAL_OPEN_CODES: [&str; 1] = ["open_failed"];
+pub const RUNNER_REFUSAL_OPEN_MESSAGE_LITERALS: [&str; 4] = [
+    "run resolution failed",
+    "no apikey credential for provider",
+    "unknown provider",
+    "unknown model",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerRefusalStage {
+    Credential,
+    Provider,
+    Model,
+    /// The runner refused route resolution without a more specific credential/catalog literal.
+    Resolution,
+}
+
+impl RunnerRefusalStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Credential => "credential",
+            Self::Provider => "provider",
+            Self::Model => "model",
+            Self::Resolution => "resolution",
+        }
+    }
+
+    pub const fn canonical_cause(self) -> &'static str {
+        match self {
+            Self::Credential => "credential_unavailable",
+            Self::Provider => "provider_unknown",
+            Self::Model => "model_unknown",
+            Self::Resolution => "runner_resolution_failed",
+        }
+    }
+
+    pub const fn is_durable(self) -> bool {
+        matches!(self, Self::Provider | Self::Model)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerRefusal {
+    pub stage: RunnerRefusalStage,
+    pub received_code: String,
+    pub received_message: String,
+}
+
+impl RunnerRefusal {
+    fn from_open_body(body: &ProducerErrorBody) -> Option<Self> {
+        if !RUNNER_REFUSAL_OPEN_CODES.contains(&body.code.as_str()) {
+            return None;
+        }
+        let message = body.message.to_ascii_lowercase();
+        // Specific stages take precedence because the credential/provider/model messages are
+        // commonly nested below the generic "run resolution failed" text.
+        let stage = if message.contains(RUNNER_REFUSAL_OPEN_MESSAGE_LITERALS[1]) {
+            RunnerRefusalStage::Credential
+        } else if message.contains(RUNNER_REFUSAL_OPEN_MESSAGE_LITERALS[2]) {
+            RunnerRefusalStage::Provider
+        } else if message.contains(RUNNER_REFUSAL_OPEN_MESSAGE_LITERALS[3]) {
+            RunnerRefusalStage::Model
+        } else {
+            RunnerRefusalStage::Resolution
+        };
+        Some(Self {
+            stage,
+            received_code: body.code.clone(),
+            received_message: body.message.clone(),
+        })
+    }
+}
 
 static DEPRECATED_HEURISTIC_USES: AtomicU64 = AtomicU64::new(0);
 
@@ -109,6 +180,7 @@ pub struct ProducerErrorBody {
     pub message: String,
     classification: Option<ErrorClassification>,
     class_field_present: bool,
+    retry_metadata: Option<Value>,
 }
 
 impl ProducerErrorBody {
@@ -118,6 +190,7 @@ impl ProducerErrorBody {
             message: message.into(),
             classification: None,
             class_field_present: false,
+            retry_metadata: None,
         }
     }
 
@@ -135,6 +208,7 @@ impl ProducerErrorBody {
                 retry_after_secs,
             }),
             class_field_present: true,
+            retry_metadata: None,
         }
     }
 
@@ -163,6 +237,7 @@ impl ProducerErrorBody {
             message,
             classification,
             class_field_present,
+            retry_metadata: Some(value),
         }
     }
 }
@@ -200,6 +275,60 @@ pub struct ProducerOutput {
     /// terminal can still say completed while a model step hit its output ceiling and
     /// cut the text mid-document, so validation failures need this to self-diagnose.
     pub length_capped: bool,
+    /// Provider token spend for the run, when the runner reported any. `None` means
+    /// nothing was reported, not a zero-cost run.
+    pub usage: Option<ProducerUsage>,
+}
+
+/// Token spend for one producer run, summed over its model steps. Field meanings follow
+/// the runner's usage record: `input` is fresh (non-cached) input, `cache_read` and
+/// `cache_write` are the cached-input hit and cache-creation counts, and `output`
+/// already includes any reasoning tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProducerUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+pub(crate) fn producer_token_log(
+    usage: Option<ProducerUsage>,
+    max_tokens: Option<u32>,
+    length_capped: bool,
+) -> Value {
+    serde_json::json!({
+        "input": usage.map(|value| value.input),
+        "output": usage.map(|value| value.output),
+        "reasoning": None::<u64>,
+        "cache_read": usage.map(|value| value.cache_read),
+        "cache_write": usage.map(|value| value.cache_write),
+        "max_tokens": max_tokens,
+        "finish_reason": if length_capped { Some("length") } else { None },
+    })
+}
+
+impl ProducerUsage {
+    /// Reads a runner usage object (`input_tokens`, `output_tokens`,
+    /// `cached_input_tokens`, `cache_write_tokens`; each optional). Returns `None` when
+    /// the value is not an object.
+    fn from_runner_usage(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let field = |name: &str| object.get(name).and_then(Value::as_u64).unwrap_or(0);
+        Some(Self {
+            input: field("input_tokens"),
+            output: field("output_tokens"),
+            cache_read: field("cached_input_tokens"),
+            cache_write: field("cache_write_tokens"),
+        })
+    }
+
+    fn add(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,7 +343,7 @@ pub struct HistorianProducerConfig {
     pub connection_file: PathBuf,
     pub project_root: PathBuf,
     pub harness: String,
-    pub module_id: String,
+    pub route_targets: RouteTargetConfig,
     pub handshake_timeout: Duration,
     pub request_timeout: Duration,
     pub await_timeout: Duration,
@@ -230,7 +359,7 @@ impl HistorianProducerConfig {
             connection_file: connection_file.into(),
             project_root: project_root.into(),
             harness: harness.into(),
-            module_id: DEFAULT_RUNNER_MODULE_ID.to_string(),
+            route_targets: RouteTargetConfig::default(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             await_timeout: DEFAULT_AWAIT_TIMEOUT,
@@ -258,7 +387,16 @@ pub enum HistorianProducerError {
     Subc(ProducerErrorBody),
     UnexpectedControlResponse,
     MissingRunId,
+    /// The send was accepted but did not start a run: the lineage already had an active
+    /// run, so the prompt was durably queued behind it under `submission_id`.
+    SendQueued {
+        submission_id: String,
+        /// Whether the queued submission was withdrawn again. A submission left standing
+        /// eventually runs a model call whose output no one is waiting for.
+        retracted: bool,
+    },
     MissingSession,
+    HostRunnerRequiresHostTransport,
     UnexpectedStreamEnd,
     TimedOut,
     RunFailed {
@@ -280,6 +418,28 @@ pub enum HistorianProducerError {
 }
 
 impl HistorianProducerError {
+    /// Provider reset metadata is a retry hint, never an error-class override.
+    pub(crate) fn provider_retry_at_ms(&self, now_ms: i64) -> Option<i64> {
+        let (metadata, text) = match self {
+            Self::Subc(body) => (body.retry_metadata.as_ref(), body.message.as_str()),
+            Self::RunFailed { detail, .. } => (None, detail.as_str()),
+            Self::RunPaused { reason, .. } => (None, reason.as_deref().unwrap_or("")),
+            _ => return None,
+        };
+        metadata
+            .and_then(|value| provider_retry_at_ms(value, now_ms, 0))
+            .or_else(|| provider_retry_at_ms(&Value::String(text.to_string()), now_ms, 0))
+            .or_else(|| {
+                let seconds = self.classification()?.retry_after_secs?;
+                let delay_ms = seconds.saturating_mul(1000).min(i64::MAX as u64) as i64;
+                Some(
+                    now_ms.saturating_add(
+                        delay_ms.max(crate::historian::HISTORIAN_FAILURE_BACKOFF_MS),
+                    ),
+                )
+            })
+    }
+
     pub fn retryable_model_failure(message: impl Into<String>) -> Self {
         HistorianProducerError::Subc(ProducerErrorBody::untagged(
             "retryable_model_failure",
@@ -314,6 +474,12 @@ impl HistorianProducerError {
             HistorianProducerError::Subc(body) => body.classification(),
             HistorianProducerError::RunFailed { classification, .. }
             | HistorianProducerError::RunPaused { classification, .. } => *classification,
+            // A busy lineage clears once its active run ends, so a queued send is always
+            // worth retrying. This is a fact about the response, not a parsed hint.
+            HistorianProducerError::SendQueued { .. } => Some(ErrorClassification {
+                class: ErrorClass::Transient,
+                retry_after_secs: None,
+            }),
             _ => None,
         }
     }
@@ -365,6 +531,14 @@ impl HistorianProducerError {
         )
     }
 
+    /// Parse a route-open refusal while preserving the runner's code and message verbatim.
+    pub fn runner_refusal(&self) -> Option<RunnerRefusal> {
+        let HistorianProducerError::Subc(body) = self else {
+            return None;
+        };
+        RunnerRefusal::from_open_body(body)
+    }
+
     fn heuristic_decision(&self) -> DeprecatedHeuristicDecision {
         match self {
             HistorianProducerError::Subc(body) => DeprecatedHeuristicDecision {
@@ -389,6 +563,7 @@ impl HistorianProducerError {
             HistorianProducerError::Subc(body) => &body.code,
             HistorianProducerError::RunFailed { .. } => "run_failed",
             HistorianProducerError::RunPaused { .. } => "run_paused",
+            HistorianProducerError::SendQueued { .. } => "send_queued",
             HistorianProducerError::TimedOut => "timed_out",
             _ => "producer_error",
         }
@@ -397,7 +572,7 @@ impl HistorianProducerError {
 
 fn record_deprecated_heuristic_use(code: &str) {
     DEPRECATED_HEURISTIC_USES.fetch_add(1, Ordering::Relaxed);
-    eprintln!("[mc-module] untagged producer error (deprecated heuristic used): code={code}");
+    tracing::error!("[mc-module] untagged producer error (deprecated heuristic used): code={code}");
 }
 
 fn retryable_code(s: &str) -> bool {
@@ -405,6 +580,8 @@ fn retryable_code(s: &str) -> bool {
     s.contains("retry")
         || s.contains("transient")
         || s.contains("rate_limit")
+        || s.contains("quota_exhausted")
+        || s.trim() == "429"
         || s.contains("provider_unavailable")
         || s.contains("overloaded")
 }
@@ -442,8 +619,19 @@ impl fmt::Display for HistorianProducerError {
             HistorianProducerError::MissingRunId => {
                 write!(f, "session.send did not return an active run_id")
             }
+            HistorianProducerError::SendQueued {
+                submission_id,
+                retracted,
+            } => write!(
+                f,
+                "session.send queued this prompt behind the run already active on the session (submission {submission_id}, retracted: {})",
+                if *retracted { "yes" } else { "no" }
+            ),
             HistorianProducerError::MissingSession => {
                 write!(f, "historian producer has no bound session")
+            }
+            HistorianProducerError::HostRunnerRequiresHostTransport => {
+                write!(f, "host historian runner does not use a subc module route")
             }
             HistorianProducerError::UnexpectedStreamEnd => write!(
                 f,
@@ -484,7 +672,9 @@ impl Error for HistorianProducerError {
             | HistorianProducerError::Subc(_)
             | HistorianProducerError::UnexpectedControlResponse
             | HistorianProducerError::MissingRunId
+            | HistorianProducerError::SendQueued { .. }
             | HistorianProducerError::MissingSession
+            | HistorianProducerError::HostRunnerRequiresHostTransport
             | HistorianProducerError::UnexpectedStreamEnd
             | HistorianProducerError::TimedOut
             | HistorianProducerError::RunFailed { .. }
@@ -585,7 +775,26 @@ impl HistorianProducer {
             prompt,
             model,
             HISTORIAN_MAX_OUTPUT_TOKENS,
-            HISTORIAN_TEMPERATURE,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_with_temperature(
+        &mut self,
+        session_id: &str,
+        system: &str,
+        prompt: &str,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> Result<RunHandle, HistorianProducerError> {
+        self.start_with_generation(
+            session_id,
+            system,
+            prompt,
+            model,
+            HISTORIAN_MAX_OUTPUT_TOKENS,
+            temperature,
         )
         .await
     }
@@ -597,7 +806,7 @@ impl HistorianProducer {
         prompt: &str,
         model: &str,
         max_output_tokens: u32,
-        temperature: f64,
+        temperature: Option<f64>,
     ) -> Result<RunHandle, HistorianProducerError> {
         self.bind_session(session_id.to_string());
         let route = self.ensure_command_route().await?;
@@ -631,9 +840,9 @@ impl HistorianProducer {
         params.insert("tools".into(), json!([]));
         params.insert(
             "generation".into(),
-            json!({
-                "max_output_tokens": max_output_tokens,
-                "temperature": temperature,
+            json!(GenerationRequest {
+                max_output_tokens,
+                temperature,
             }),
         );
         if !system.is_empty() {
@@ -644,19 +853,40 @@ impl HistorianProducer {
             "params": params
         });
         let response = self.unary_json(route, body).await?;
-        let run_id = response
-            .get("run_id")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                response
-                    .get("result")
-                    .and_then(|r| r.get("run_id"))
-                    .and_then(Value::as_str)
-            })
-            .ok_or(HistorianProducerError::MissingRunId)?;
-        Ok(RunHandle {
-            run_id: run_id.to_string(),
-        })
+        match send_outcome(&response) {
+            SendOutcome::Active(run_id) => Ok(RunHandle { run_id }),
+            SendOutcome::Queued(submission_id) => {
+                // The prompt was ACCEPTED, not rejected: the run this producer wanted is
+                // sitting in the lineage's queue. Nothing here will ever drain it — this
+                // producer only subscribes to a run it started — so withdraw it rather
+                // than leave a model call to fire for output no one is waiting for.
+                let retracted = self.retract(route, &submission_id).await.is_ok();
+                Err(HistorianProducerError::SendQueued {
+                    submission_id,
+                    retracted,
+                })
+            }
+            SendOutcome::Unrecognized => Err(HistorianProducerError::MissingRunId),
+        }
+    }
+
+    /// Withdraw a queued submission. Best effort: a submission the server has already
+    /// consumed, or a server without the operation, is reported by the caller as such.
+    async fn retract(
+        &mut self,
+        route: OpenedRoute,
+        submission_id: &str,
+    ) -> Result<(), HistorianProducerError> {
+        let _ = self
+            .unary_json(
+                route,
+                json!({
+                    "method": "session.retract",
+                    "params": { "submission_id": submission_id }
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn await_output(
@@ -775,15 +1005,18 @@ impl HistorianProducer {
             .session_id
             .clone()
             .ok_or(HistorianProducerError::MissingSession)?;
+        let target = self
+            .config
+            .route_targets
+            .target(RegisteredRoute::HistorianRunner)
+            .ok_or(HistorianProducerError::HostRunnerRequiresHostTransport)?;
         let request = ClientControlRequest::RouteOpen {
-            target: RouteTarget::ManagementSurface {
-                module_id: self.config.module_id.clone(),
-            },
-            identity: BindIdentity {
-                project_root: self.config.project_root.clone(),
-                harness: self.config.harness.clone(),
+            target,
+            identity: BindIdentity::new(
+                self.config.project_root.clone(),
+                self.config.harness.clone(),
                 session,
-            },
+            ),
             consumer_identity: consumer_identity_from_env(),
             consumer_capabilities: None,
             admission_facts: None,
@@ -861,6 +1094,10 @@ impl HistorianProducer {
         let mut text = String::new();
         let mut last_run_started: Option<String> = None;
         let mut length_capped = false;
+        // The runner reports each model step's usage on its `step_finished` unit, never
+        // a running total, so the run's spend is their sum. The terminal's own `usage`
+        // is only used when no step unit carried any (for example an older runner).
+        let mut step_usage: Option<ProducerUsage> = None;
         loop {
             let Some(frame) = read_frame(&mut self.stream).await? else {
                 return Err(HistorianProducerError::UnexpectedStreamEnd);
@@ -902,6 +1139,15 @@ impl HistorianProducer {
                     if unit_is_length_capped(unit) {
                         length_capped = true;
                     }
+                    if is_step_finished_unit(unit) {
+                        if let Some(usage) =
+                            unit.get("usage").and_then(ProducerUsage::from_runner_usage)
+                        {
+                            step_usage
+                                .get_or_insert_with(ProducerUsage::default)
+                                .add(usage);
+                        }
+                    }
                     if terminal {
                         if last_run_started.as_deref() != Some(run_id) {
                             return Err(HistorianProducerError::TerminalRunMismatch {
@@ -920,9 +1166,13 @@ impl HistorianProducer {
                         }
                         // The run terminal control unit is authoritative. StreamEnd is only
                         // route mechanics and can appear on detach/resubscribe without ending a run.
+                        let usage = step_usage.or_else(|| {
+                            unit.get("usage").and_then(ProducerUsage::from_runner_usage)
+                        });
                         return Ok(ProducerOutput {
                             text,
                             length_capped,
+                            usage,
                         });
                     }
                 }
@@ -1004,6 +1254,42 @@ impl HistorianProducer {
 impl Drop for HistorianProducer {
     fn drop(&mut self) {
         // Async close is preferred by callers; drop only releases the TCP socket.
+    }
+}
+
+/// What a `session.send` reply actually said.
+#[derive(Debug, PartialEq, Eq)]
+enum SendOutcome {
+    /// The session was idle and this run started.
+    Active(String),
+    /// The session was busy; the prompt is durably queued under this submission id.
+    Queued(String),
+    /// Neither shape — the reply carries no run and names no submission.
+    Unrecognized,
+}
+
+/// Decode a `session.send` reply.
+///
+/// The runner answers with a `state`-tagged result inside a `result` envelope: `active`
+/// carries the run that started, `pending` means the session already had an active run and
+/// this prompt was durably QUEUED behind it under a submission id. Reading only `run_id`
+/// collapses those two into "no run id", which reports a queued (accepted) prompt as a
+/// malformed reply and hides the one fact that explains it — the session was busy.
+fn send_outcome(response: &Value) -> SendOutcome {
+    let body = match response.get("result") {
+        Some(result) if result.is_object() => result,
+        _ => response,
+    };
+    if let Some(run_id) = body.get("run_id").and_then(Value::as_str) {
+        return SendOutcome::Active(run_id.to_string());
+    }
+    let pending = body
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|state| state.eq_ignore_ascii_case("pending"));
+    match body.get("submission_id").and_then(Value::as_str) {
+        Some(submission_id) if pending => SendOutcome::Queued(submission_id.to_string()),
+        _ => SendOutcome::Unrecognized,
     }
 }
 
@@ -1118,6 +1404,12 @@ fn is_run_started_unit(unit: &Value) -> bool {
         .is_some_and(|ty| ty == "run_started" || ty == "runstarted")
 }
 
+fn is_step_finished_unit(unit: &Value) -> bool {
+    unit_type(unit)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ty| ty == "step_finished" || ty == "stepfinished")
+}
+
 /// A length-class finish reason on ANY unit (step or terminal): providers spell it
 /// "length", "max_tokens", or "max_output_tokens" depending on the wire family.
 fn unit_is_length_capped(unit: &Value) -> bool {
@@ -1166,6 +1458,12 @@ fn unit_error_info(unit: &Value) -> UnitErrorInfo {
             .map(ToString::to_string)
             .or_else(|| error.as_str().map(ToString::to_string))
             .or_else(|| Some(error.to_string()));
+        // Keep reset siblings that would otherwise disappear when only message is retained.
+        let detail = if provider_retry_at_ms(error, 0, 0).is_some() {
+            Some(error.to_string())
+        } else {
+            detail
+        };
         return UnitErrorInfo {
             detail,
             classification,
@@ -1202,6 +1500,82 @@ fn error_body(body: &[u8]) -> ProducerErrorBody {
     match serde_json::from_slice::<Value>(body) {
         Ok(value) => ProducerErrorBody::from_value(value),
         Err(e) => ProducerErrorBody::untagged("invalid_error_body", e.to_string()),
+    }
+}
+
+fn retry_delay_seconds(text: &str) -> Option<f64> {
+    if let Ok(seconds) = text.parse::<f64>() {
+        return Some(seconds);
+    }
+    let mut total = 0.0;
+    let mut start = 0;
+    for (index, unit) in text.char_indices() {
+        if unit.is_ascii_digit() || unit == '.' {
+            continue;
+        }
+        let scale = match unit {
+            'h' => 3600.0,
+            'm' => 60.0,
+            's' => 1.0,
+            _ => return None,
+        };
+        total += text[start..index].parse::<f64>().ok()? * scale;
+        start = index + unit.len_utf8();
+    }
+    (start == text.len() && start > 0).then_some(total)
+}
+
+/// Walk only structured retry fields, including JSON carried inside provider messages.
+/// Absolute resets take precedence over relative delays in the same object.
+fn provider_retry_at_ms(value: &Value, now_ms: i64, depth: usize) -> Option<i64> {
+    if depth > 12 {
+        return None;
+    }
+    match value {
+        Value::Object(fields) => {
+            let absolute = ["quotaResetTimeStamp", "quotaResetTimestamp", "retry_at"]
+                .into_iter()
+                .filter_map(|key| fields.get(key).and_then(Value::as_str))
+                .filter_map(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                .map(|time| time.timestamp_millis())
+                .min();
+            if absolute.is_some() {
+                return absolute;
+            }
+            let relative = ["quotaResetDelay", "retryDelay", "retry_after"]
+                .into_iter()
+                .filter_map(|key| fields.get(key))
+                .filter_map(|value| {
+                    let seconds = value
+                        .as_f64()
+                        .or_else(|| value.as_str().and_then(retry_delay_seconds))?;
+                    (seconds.is_finite() && seconds >= 0.0)
+                        .then_some(now_ms.saturating_add((seconds * 1000.0).ceil() as i64))
+                })
+                .min();
+            relative.or_else(|| {
+                fields
+                    .values()
+                    .filter_map(|child| provider_retry_at_ms(child, now_ms, depth + 1))
+                    .min()
+            })
+        }
+        Value::Array(values) => values
+            .iter()
+            .filter_map(|child| provider_retry_at_ms(child, now_ms, depth + 1))
+            .min(),
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .ok()
+            .or_else(|| {
+                let start = text.find('{')?;
+                let end = text.rfind('}')?;
+                if end < start {
+                    return None;
+                }
+                serde_json::from_str::<Value>(&text[start..=end]).ok()
+            })
+            .and_then(|nested| provider_retry_at_ms(&nested, now_ms, depth + 1)),
+        _ => None,
     }
 }
 
@@ -1253,6 +1627,105 @@ mod tests {
     };
     use tempfile::TempDir;
     use tokio::{net::TcpListener, sync::Mutex};
+
+    #[test]
+    fn producer_token_log_distinguishes_missing_usage_from_zero_and_reports_cap() {
+        assert_eq!(
+            producer_token_log(None, None, false),
+            json!({"input":null,"output":null,"reasoning":null,"cache_read":null,"cache_write":null,"max_tokens":null,"finish_reason":null})
+        );
+        let usage = ProducerUsage::from_runner_usage(&json!({"input_tokens":4,"output_tokens":32,"cached_input_tokens":0,"cache_write_tokens":2})).unwrap();
+        assert_eq!(
+            producer_token_log(Some(usage), Some(32), true),
+            json!({"input":4,"output":32,"reasoning":null,"cache_read":0,"cache_write":2,"max_tokens":32,"finish_reason":"length"})
+        );
+    }
+
+    #[test]
+    fn provider_reset_metadata_survives_open_and_terminal_errors() {
+        let reset = chrono::DateTime::parse_from_rfc3339("2026-09-11T20:34:51Z")
+            .unwrap()
+            .timestamp_millis();
+        let value = json!({"code":"429", "message":"quota exhausted", "class":"transient", "metadata":{"quotaResetTimeStamp":"2026-09-11T20:34:51Z", "quotaResetDelay":"1h36m"}});
+        let error = HistorianProducerError::Subc(ProducerErrorBody::from_value(value.clone()));
+        assert_eq!(error.provider_retry_at_ms(1000), Some(reset));
+        let info = unit_error_info(&json!({"error":value}));
+        let error = HistorianProducerError::RunFailed {
+            run_id: "r".into(),
+            detail: info.detail.unwrap(),
+            classification: info.classification,
+            class_field_present: info.class_field_present,
+        };
+        assert_eq!(error.provider_retry_at_ms(1000), Some(reset));
+        let delay =
+            HistorianProducerError::retryable_model_failure(r#"{"quotaResetDelay":"1h36m0.5s"}"#);
+        assert_eq!(delay.provider_retry_at_ms(1000), Some(5_761_500));
+        let invalid = HistorianProducerError::retryable_model_failure(
+            r#"{"quotaResetTimeStamp":"invalid","quotaResetDelay":"-1s"}"#,
+        );
+        assert_eq!(invalid.provider_retry_at_ms(1000), None);
+        let quota =
+            HistorianProducerError::Subc(ProducerErrorBody::untagged("429", "QUOTA_EXHAUSTED"));
+        assert!(quota.is_retryable_model_failure());
+    }
+
+    #[test]
+    fn runner_refusal_literals_map_to_the_reporting_stage() {
+        assert_eq!(RUNNER_REFUSAL_OPEN_CODES, ["open_failed"]);
+        assert_eq!(
+            RUNNER_REFUSAL_OPEN_MESSAGE_LITERALS,
+            [
+                "run resolution failed",
+                "no apikey credential for provider",
+                "unknown provider",
+                "unknown model",
+            ]
+        );
+
+        let cases = [
+            (
+                "open failed: run resolution failed: no apikey credential for provider 'google'",
+                RunnerRefusalStage::Credential,
+            ),
+            (
+                "open failed: run resolution failed: unknown provider 'missing'",
+                RunnerRefusalStage::Provider,
+            ),
+            (
+                "open failed: run resolution failed: unknown model 'missing'",
+                RunnerRefusalStage::Model,
+            ),
+            (
+                "open failed: run resolution failed: malformed runner selection",
+                RunnerRefusalStage::Resolution,
+            ),
+        ];
+        for (message, expected_stage) in cases {
+            let error =
+                HistorianProducerError::Subc(ProducerErrorBody::untagged("open_failed", message));
+            let refusal = error.runner_refusal().expect("runner refusal");
+            assert_eq!(refusal.stage, expected_stage);
+            assert_eq!(refusal.received_code, "open_failed");
+            assert_eq!(refusal.received_message, message);
+        }
+
+        let unmatched = HistorianProducerError::Subc(ProducerErrorBody::untagged(
+            "open_failed",
+            "open failed: route closed before bind completed",
+        ));
+        assert_eq!(
+            unmatched
+                .runner_refusal()
+                .expect("unmatched open refusal")
+                .stage,
+            RunnerRefusalStage::Resolution
+        );
+        let wrong_outer_code = HistorianProducerError::Subc(ProducerErrorBody::untagged(
+            "route_rejected",
+            "run resolution failed: unknown provider 'opencode'",
+        ));
+        assert!(wrong_outer_code.runner_refusal().is_none());
+    }
 
     #[test]
     fn error_class_wire_strings_match_pinned_contract_set() {
@@ -1323,11 +1796,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn send_outcome_reads_the_runner_send_contract() {
+        // Both shapes ride a `result` envelope and are tagged by `state`.
+        assert_eq!(
+            send_outcome(&json!({"result":{"state":"active","run_id":"run-9"}})),
+            SendOutcome::Active("run-9".to_string())
+        );
+        assert_eq!(
+            send_outcome(&json!({"result":{"state":"pending","submission_id":"sub-3"}})),
+            SendOutcome::Queued("sub-3".to_string()),
+            "a queued prompt was ACCEPTED behind a busy session, not malformed"
+        );
+        // An un-enveloped reply carrying the run directly stays readable.
+        assert_eq!(
+            send_outcome(&json!({"state":"active","run_id":"run-flat"})),
+            SendOutcome::Active("run-flat".to_string())
+        );
+        // A submission id without the pending state is not a queue acknowledgement.
+        assert_eq!(
+            send_outcome(&json!({"result":{"submission_id":"sub-4"}})),
+            SendOutcome::Unrecognized
+        );
+        assert_eq!(send_outcome(&json!({})), SendOutcome::Unrecognized);
+        assert_eq!(send_outcome(&Value::Null), SendOutcome::Unrecognized);
+    }
+
     #[derive(Debug, Default)]
     struct ServerLog {
         route_sessions: Vec<String>,
         sends: Vec<Value>,
         subscribes: Vec<Value>,
+        retracts: Vec<Value>,
         goodbyes: Vec<u16>,
     }
 
@@ -1463,6 +1963,17 @@ mod tests {
                                 )
                                 .await;
                             }
+                            Some("session.retract") => {
+                                log_task.lock().await.retracts.push(req["params"].clone());
+                                send_response_frame(
+                                    &mut stream,
+                                    frame.header.channel,
+                                    frame.header.epoch,
+                                    frame.header.corr,
+                                    serde_json::to_vec(&json!({"result":"retracted"})).unwrap(),
+                                )
+                                .await;
+                            }
                             other => panic!(
                                 "unexpected request {other:?} on route {:?}",
                                 route_sessions.get(&frame.header.channel)
@@ -1536,7 +2047,7 @@ mod tests {
             connection_file: server.connection_file.clone(),
             project_root: std::env::current_dir().unwrap(),
             harness: "mc-test".to_string(),
-            module_id: "llm-runner".to_string(),
+            route_targets: RouteTargetConfig::runner_module("llm-runner"),
             handshake_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(2),
             await_timeout: Duration::from_secs(2),
@@ -1580,10 +2091,9 @@ mod tests {
             json!(HISTORIAN_MAX_OUTPUT_TOKENS),
             "an explicit output budget rides every send: llm-runner's default truncated a real summarization pass"
         );
-        assert_eq!(
-            log.sends[0]["generation"]["temperature"],
-            json!(HISTORIAN_TEMPERATURE),
-            "the calibrated temperature rides every send: prompt and sampling were calibrated together"
+        assert!(
+            log.sends[0]["generation"].get("temperature").is_none(),
+            "an omitted historian temperature must not become a provider instruction"
         );
         assert_eq!(
             log.sends[0]["system"],
@@ -1591,6 +2101,75 @@ mod tests {
             "system rides the role-scoped SendParams field, byte-exact"
         );
         assert_eq!(log.goodbyes, vec![10]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_send_is_named_as_such_and_its_submission_is_withdrawn() {
+        let server = fake_server(
+            json!({"result":{"state":"pending","submission_id":"sub-77"}}),
+            Vec::new(),
+        )
+        .await;
+        let mut client = client(&server).await;
+        let error = client
+            .start("mc-dreamer:classify:abc", "role", "prompt", "prov/model-a")
+            .await
+            .expect_err("a queued send starts no run");
+
+        match &error {
+            HistorianProducerError::SendQueued {
+                submission_id,
+                retracted,
+            } => {
+                assert_eq!(submission_id, "sub-77");
+                assert!(retracted, "the queued submission must be withdrawn");
+            }
+            other => panic!("expected a queued send, got {other:?}"),
+        }
+        assert!(
+            error.to_string().contains("already active on the session"),
+            "the message must name the busy session, not a missing field: {error}"
+        );
+        assert!(
+            error.is_retryable_model_failure(),
+            "a busy session clears; the caller should try again"
+        );
+        client.close().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let log = server.log.lock().await;
+        assert_eq!(log.retracts.len(), 1);
+        assert_eq!(log.retracts[0]["submission_id"], json!("sub-77"));
+    }
+
+    #[tokio::test]
+    async fn start_with_explicit_temperature_serializes_it() {
+        for temperature in [0.1, 0.0] {
+            let server = fake_server(
+                json!({"state":"active","run_id":"run-temperature"}),
+                Vec::new(),
+            )
+            .await;
+            let mut client = client(&server).await;
+            client
+                .start_with_temperature(
+                    "mc-historian:proj:1",
+                    "role guidance",
+                    "prompt",
+                    "prov/model-a",
+                    Some(temperature),
+                )
+                .await
+                .unwrap();
+            client.close().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let log = server.log.lock().await;
+            assert_eq!(
+                log.sends[0]["generation"]["temperature"],
+                json!(temperature)
+            );
+        }
     }
 
     #[tokio::test]
@@ -1674,6 +2253,61 @@ mod tests {
             log.goodbyes,
             vec![11, 10],
             "close releases subscribe and command routes"
+        );
+    }
+
+    /// Run spend is the sum of every step's usage (each step is billed separately); the
+    /// terminal's own usage is used only when no step reported any.
+    #[tokio::test]
+    async fn await_output_sums_step_usage_and_falls_back_to_terminal_usage() {
+        let with_steps = vec![
+            json!({"kind":"control","unit":{"type":"run_started","run_id":"run-1"}}),
+            json!({"kind":"control","unit":{"type":"step_finished","step_id":"s1","finish_reason":"tool_calls",
+                "usage":{"input_tokens":10_000,"output_tokens":2_000,"cached_input_tokens":7,"cache_write_tokens":1}}}),
+            json!({"kind":"control","unit":{"type":"step_finished","step_id":"s2","finish_reason":"stop",
+                "usage":{"input_tokens":4_039,"output_tokens":4_125,"cached_input_tokens":5}}}),
+            json!({"kind":"control","unit":{"type":"run_finished","reason":"completed",
+                "usage":{"input_tokens":1,"output_tokens":1}}}),
+        ];
+        let server = fake_server(json!({"state":"active","run_id":"run-1"}), with_steps).await;
+        let mut first = client(&server).await;
+        first
+            .start("mc-historian:proj:4", "", "prompt", "prov/model-a")
+            .await
+            .unwrap();
+        let output = first.await_output("run-1").await.unwrap();
+        first.close().await;
+        assert_eq!(
+            output.usage,
+            Some(ProducerUsage {
+                input: 14_039,
+                output: 6_125,
+                cache_read: 12,
+                cache_write: 1,
+            })
+        );
+
+        let terminal_only = vec![
+            json!({"kind":"control","unit":{"type":"run_started","run_id":"run-1"}}),
+            json!({"kind":"control","unit":{"type":"run_finished","reason":"completed",
+                "usage":{"input_tokens":30,"output_tokens":40}}}),
+        ];
+        let server = fake_server(json!({"state":"active","run_id":"run-1"}), terminal_only).await;
+        let mut second = client(&server).await;
+        second
+            .start("mc-historian:proj:5", "", "prompt", "prov/model-a")
+            .await
+            .unwrap();
+        let output = second.await_output("run-1").await.unwrap();
+        second.close().await;
+        assert_eq!(
+            output.usage,
+            Some(ProducerUsage {
+                input: 30,
+                output: 40,
+                cache_read: 0,
+                cache_write: 0,
+            })
         );
     }
 

@@ -18,49 +18,154 @@ type LoggerScenarioResult = {
     };
 };
 
+type RotationScenarioResult = {
+    firstCurrent: string;
+    firstPredecessorFirstByte: number;
+    current: string;
+    predecessorFirstByte: number;
+    predecessorSize: number;
+    currentSize: number;
+    currentMode: number;
+    predecessorMode: number;
+    files: string[];
+};
+
+type RetryScenarioResult = { content: string; failed: number };
+
+type HotPathScenarioResult = {
+    statCalls: number;
+};
+
 const loggerScenario = `
-import { existsSync, readFileSync } from "node:fs";
+import fs from "node:fs";
 import * as path from "node:path";
+import { mock } from "bun:test";
 
 const root = process.env.LOGGER_SCENARIO_ROOT;
 const loggerModuleUrl = process.env.LOGGER_MODULE_URL;
-if (!root || !loggerModuleUrl) throw new Error("logger scenario environment is incomplete");
-
-const logger = await import(loggerModuleUrl);
-const logPath = path.join(root, "nested", "magic-context.log");
-process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
-logger.log("first");
-logger.log(
-    "tokens.input=45000 api_key=sk-proj-abcdefghijklmnopqrstuvwxyzABCDEFGH",
-    { authorization: "Bearer abcdefghijklmnop", totalInputTokens: 132000 },
-);
-logger.flushLogger();
-const healthyDiagnostics = logger.getLoggerDiagnostics();
-
-const logDirectory = path.dirname(logPath);
-if (process.env.LOGGER_SCENARIO === "recovery") {
-    const { rmSync } = await import("node:fs");
-    rmSync(logDirectory, { recursive: true, force: true });
-    logger.log("second");
-    logger.flushLogger();
+const scenario = process.env.LOGGER_SCENARIO;
+if (!root || !loggerModuleUrl || !scenario) {
+    throw new Error("logger scenario environment is incomplete");
 }
 
-// A directory used as the file target makes append fail deterministically on every platform.
-const failedPath = path.join(root, "unwritable-log-target");
-const { mkdirSync } = await import("node:fs");
-mkdirSync(failedPath, { recursive: true });
-process.env.MAGIC_CONTEXT_LOG_PATH = failedPath;
-logger.log("failed write");
-logger.flushLogger();
-const failedDiagnostics = logger.getLoggerDiagnostics();
+const logPath = path.join(root, "nested", "magic-context.log");
+process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
+let statCalls = 0;
+if (scenario === "retry") {
+    let attempts = 0;
+    mock.module("node:fs", () => ({
+        ...fs,
+        appendFileSync: (...args) => {
+            if (attempts++ === 0) throw new Error("injected transient write failure");
+            return fs.appendFileSync(...args);
+        },
+    }));
+}
+if (scenario === "hot-path") {
+    mock.module("node:fs", () => ({
+        ...fs,
+        statSync: (...args) => {
+            statCalls++;
+            return fs.statSync(...args);
+        },
+    }));
+}
 
-const content = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
-console.log(JSON.stringify({
-    exists: existsSync(logPath),
-    content,
-    healthyDiagnostics,
-    failedDiagnostics,
-}));
+const logger = await import(loggerModuleUrl);
+
+if (scenario === "retry") {
+    logger.log("first buffered line");
+    logger.log("second buffered line");
+    logger.flushLogger();
+    const failed = logger.getLoggerDiagnostics().swallowedWriteCount;
+    logger.log("third buffered line");
+    logger.flushLogger();
+    console.log(JSON.stringify({ content: fs.readFileSync(logPath, "utf8"), failed }));
+} else if (scenario === "oversized") {
+    logger.log("x".repeat(2_000_000));
+    logger.flushLogger();
+    console.log(JSON.stringify({ content: fs.readFileSync(logPath, "utf8"), failed: logger.getLoggerDiagnostics().swallowedWriteCount }));
+} else if (scenario === "bounded") {
+    const failedPath = path.join(root, "unwritable-target");
+    fs.mkdirSync(failedPath);
+    process.env.MAGIC_CONTEXT_LOG_PATH = failedPath;
+    for (let i = 0; i < 100; i++) logger.log("line-" + i + "-" + "x".repeat(20_000));
+    logger.flushLogger();
+    process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
+    logger.flushLogger();
+    console.log(JSON.stringify({ content: fs.readFileSync(logPath, "utf8"), failed: logger.getLoggerDiagnostics().swallowedWriteCount }));
+} else if (scenario === "rotation") {
+    const maxLogBytes = 32 * 1024 * 1024;
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.writeFileSync(logPath, Buffer.alloc(maxLogBytes, "o"));
+    fs.chmodSync(logPath, 0o600);
+    fs.writeFileSync(logPath + ".1", "prior predecessor");
+
+    logger.log("after first rotation");
+    logger.flushLogger();
+    const firstCurrent = fs.readFileSync(logPath, "utf8");
+    const firstPredecessorFirstByte = fs.readFileSync(logPath + ".1")[0];
+
+    // Switch paths once so the logger rechecks the primary path after this
+    // external replacement, as a different plugin process would require.
+    fs.writeFileSync(logPath, Buffer.alloc(maxLogBytes, "n"));
+    process.env.MAGIC_CONTEXT_LOG_PATH = path.join(root, "alternate.log");
+    logger.log("alternate path");
+    logger.flushLogger();
+    process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
+    logger.log("after second rotation");
+    logger.flushLogger();
+
+    const predecessorPath = logPath + ".1";
+    console.log(JSON.stringify({
+        firstCurrent,
+        firstPredecessorFirstByte,
+        current: fs.readFileSync(logPath, "utf8"),
+        predecessorFirstByte: fs.readFileSync(predecessorPath)[0],
+        predecessorSize: fs.statSync(predecessorPath).size,
+        currentSize: fs.statSync(logPath).size,
+        currentMode: fs.statSync(logPath).mode & 0o777,
+        predecessorMode: fs.statSync(predecessorPath).mode & 0o777,
+        files: fs.readdirSync(path.dirname(logPath)).filter((name) => name.startsWith("magic-context.log")).sort(),
+    }));
+} else if (scenario === "hot-path") {
+    for (let index = 0; index < 20; index++) {
+        logger.log("hot-path-" + index);
+        logger.flushLogger();
+    }
+    console.log(JSON.stringify({ statCalls }));
+} else {
+    logger.log("first");
+    logger.log(
+        "tokens.input=45000 api_key=sk-proj-abcdefghijklmnopqrstuvwxyzABCDEFGH",
+        { authorization: "Bearer abcdefghijklmnop", totalInputTokens: 132000 },
+    );
+    logger.flushLogger();
+    const healthyDiagnostics = logger.getLoggerDiagnostics();
+
+    const logDirectory = path.dirname(logPath);
+    if (scenario === "recovery") {
+        fs.rmSync(logDirectory, { recursive: true, force: true });
+        logger.log("second");
+        logger.flushLogger();
+    }
+
+    // A directory used as the file target makes append fail deterministically on every platform.
+    const failedPath = path.join(root, "unwritable-log-target");
+    fs.mkdirSync(failedPath, { recursive: true });
+    process.env.MAGIC_CONTEXT_LOG_PATH = failedPath;
+    logger.log("failed write");
+    logger.flushLogger();
+    const failedDiagnostics = logger.getLoggerDiagnostics();
+
+    const content = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+    console.log(JSON.stringify({
+        exists: fs.existsSync(logPath),
+        content,
+        healthyDiagnostics,
+        failedDiagnostics,
+    }));
+}
 `;
 
 const scenarioRoots: string[] = [];
@@ -71,12 +176,20 @@ afterEach(() => {
     }
 });
 
-async function runLoggerScenario(
-    scenario: "recovery" | "diagnostics",
-): Promise<LoggerScenarioResult> {
+async function runLoggerScenario<T>(
+    scenario:
+        | "recovery"
+        | "diagnostics"
+        | "rotation"
+        | "hot-path"
+        | "retry"
+        | "bounded"
+        | "oversized",
+): Promise<T> {
     const root = mkdtempSync(path.join(os.tmpdir(), "magic-context-logger-test-"));
     scenarioRoots.push(root);
     const child = Bun.spawn({
+        windowsHide: true,
         cmd: ["bun", "--eval", loggerScenario],
         cwd: import.meta.dir,
         env: {
@@ -95,19 +208,40 @@ async function runLoggerScenario(
         new Response(child.stderr).text(),
     ]);
     expect(exitCode, stderr).toBe(0);
-    return JSON.parse(stdout.trim()) as LoggerScenarioResult;
+    return JSON.parse(stdout.trim()) as T;
 }
 
 describe("logger", () => {
+    test("retries the whole buffered batch after a transient append failure", async () => {
+        const result = await runLoggerScenario<RetryScenarioResult>("retry");
+        expect(result.failed).toBe(1);
+        expect(result.content).toContain("first buffered line");
+        expect(result.content).toContain("second buffered line");
+        expect(result.content).toContain("third buffered line");
+    });
+    test("reports a single oversized line even if no payload remains buffered", async () => {
+        const result = await runLoggerScenario<RetryScenarioResult>("oversized");
+        expect(result.content).toMatch(/logger dropped 1 line: buffer exceeded/);
+        expect(Buffer.byteLength(result.content)).toBeLessThan(1000);
+    });
+
+    test("bounds failed batches and reports the number of discarded lines", async () => {
+        const result = await runLoggerScenario<RetryScenarioResult>("bounded");
+        expect(result.failed).toBeGreaterThan(0);
+        expect(Buffer.byteLength(result.content)).toBeLessThan(1_100_000);
+        expect(result.content).toMatch(/logger dropped \d+ lines: buffer exceeded/);
+        expect(result.content).toContain("line-99-");
+    });
+
     test("recreates a log directory removed while the process is running", async () => {
-        const result = await runLoggerScenario("recovery");
+        const result = await runLoggerScenario<LoggerScenarioResult>("recovery");
 
         expect(result.exists).toBe(true);
         expect(result.content).toContain("second");
     });
 
     test("redacts secrets while preserving numeric diagnostics", async () => {
-        const result = await runLoggerScenario("diagnostics");
+        const result = await runLoggerScenario<LoggerScenarioResult>("diagnostics");
 
         expect(result.content).toContain("tokens.input=45000");
         expect(result.content).toContain('"totalInputTokens":132000');
@@ -117,8 +251,31 @@ describe("logger", () => {
         expect(result.content).not.toContain("abcdefghijklmnop");
     });
 
+    test("rotates at the 32 MiB bound with one private predecessor", async () => {
+        const result = await runLoggerScenario<RotationScenarioResult>("rotation");
+        const maxLogBytes = 32 * 1024 * 1024;
+
+        expect(result.firstCurrent).toContain("after first rotation");
+        expect(result.firstPredecessorFirstByte).toBe("o".charCodeAt(0));
+        expect(result.current).toContain("after second rotation");
+        expect(result.predecessorFirstByte).toBe("n".charCodeAt(0));
+        expect(result.predecessorSize).toBeLessThanOrEqual(maxLogBytes);
+        expect(result.currentSize).toBeLessThanOrEqual(maxLogBytes);
+        expect(result.files).toEqual(["magic-context.log", "magic-context.log.1"]);
+        if (process.platform !== "win32") {
+            expect(result.currentMode).toBe(0o600);
+            expect(result.predecessorMode).toBe(0o600);
+        }
+    });
+
+    test("uses cached size between periodic rotation checks", async () => {
+        const result = await runLoggerScenario<HotPathScenarioResult>("hot-path");
+
+        expect(result.statCalls).toBeLessThanOrEqual(1);
+    });
+
     test("reports swallowed writes while healthy writes leave the counter at zero", async () => {
-        const result = await runLoggerScenario("diagnostics");
+        const result = await runLoggerScenario<LoggerScenarioResult>("diagnostics");
 
         expect(result.healthyDiagnostics).toEqual({
             swallowedWriteCount: 0,

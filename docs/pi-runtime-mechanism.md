@@ -674,7 +674,7 @@ git show 92964a1d8f111af00f59bedbd25cfdcf2e0da71f:packages/pi-plugin/src/inject-
 | R02 | `packages/pi-plugin/src/config/index.ts` | `loadPiConfig` / `loadPiConfigDetailed`、`mergeRawConfigs`；用户／项目递归合并及注册 surface 来源 |
 | R03 | `packages/plugin/src/config/project-security.ts` | 不可信项目配置的限制，含 guidance/tool description 字段 |
 | R04 | `packages/plugin/src/shared/prompt-surface.ts` | `modelKeyLookupOrder`、`resolveModelConfigValue`、`resolvePromptSurface`；preset、模型路由与选择优先级 |
-| R05 | `packages/plugin/src/shared/prompt-surface-runtime.ts` | `createPromptSurfaceRuntime` 的 `resolveRegistration` / `resolveGuidance`，以及 `createPromptSurfaceGuidanceEpochCache`；文件／描述验证和 Session/config/model epoch 冻结 |
+| R05 | `packages/plugin/src/shared/prompt-surface-runtime.ts` | `createPromptSurfaceRuntime` 的 `resolveRegistration` / `resolveGuidance`、`createPromptSurfaceGuidanceEpochCache`、`promptSurfaceHashMaterial`；文件／描述验证、Session/config/model epoch 冻结及 preset 哈希输入 |
 | R06 | `packages/pi-plugin/src/system-prompt.ts`；`packages/plugin/src/agents/magic-context-prompt.ts` | `buildMagicContextBlock` 与主指导组合 |
 | R07 | `packages/pi-plugin/src/context-handler.ts` | 当前 context pass 的压力、回放／执行、保护窗口、转换、恢复与投影协调 |
 | R08 | `packages/pi-plugin/src/inject-compartments-pi.ts` | `mustMaterializePi`、`renderM0Pi`、`renderM1Pi`、`materializeM0Pi`、`injectM0M1Pi`；字节与覆盖快照 |
@@ -741,7 +741,7 @@ A.3 将 `memoryEnabled=true`、`dreamerEnabled=true`、`temporalAwarenessEnabled
 | temporal awareness 关闭 | 省去 `<!-- +Xm -->` 插入说明；full 还不加 “and use the time” |
 | ctx_reduce 不可用 | 使用 no-reduce 的尾句和 desk，不渲染标记／盖章工作方式 |
 | 有效自定义 primaryOverride | 不组合长期伙伴／尾句／desk；使用用户正文，再组合 A.4 的运行条款 |
-| 共享构造器的 subagentMode 且 ctxReduceCallable=true | 先走附录 C 的有界分支；不组合本附录的主会话段 |
+| 共享构造器的 subagentMode | 先走附录 C 的有界分支；构造器本身不以 ctxReduceCallable 关闭该分支，是否调用需由调用方门禁决定 |
 
 在固定条件下，A.2 + 对应尾句 + A.3 对应正文即为该 preset 的完整主段。若需要别的条件，应按基线构造器重建并保留其空格、标点与换行规则，不能把展示实例说成当前 Session 的实际 Prompt。
 
@@ -1134,7 +1134,7 @@ Search the archive — everything that ever happened here that is not on your de
 
 ## 附录 C. 共享构造器的有界子代理 full/light 原文
 
-这是 R06 在 `subagentMode=true` **且 `ctxReduceCallable=true`** 时的完整返回值；主 Pi 注入入口传入 false。实际子调用是否走该分支、ctx_reduce 不可用时是否不注入，要看调用方门禁；不能据此断言所有真实子会话都收到同一段。共享构造器本身在 subagent=true 但 ctx_reduce 不可用时会继续后续分支，调用方不能靠 subagent 标志单独保证得到空文本。它不是 Historian／Dreamer 等维护 agent 的完整 Prompt。
+这是 R06 在 `subagentMode=true` 时的完整返回值；主 Pi 注入入口传入 false。共享构造器先处理 subagentMode，本身不以 ctxReduceCallable 关闭该分支。实际子调用是否走该分支、ctx_reduce 不可用时是否不注入，要看调用方门禁；不能只传入 ctxReduceCallable=false 就期望得到空文本，也不能据此断言所有真实子会话都收到同一段。它不是 Historian／Dreamer 等维护 agent 的完整 Prompt。
 
 与主会话不同，这条有界分支主动绕开长期伙伴叙事、长期检索／记忆／note 指导，只保留回收、证据和标记语义；并在共享构造器内提前返回，不追加主会话的 Caveman／输出语言条款。
 
@@ -1163,4 +1163,3 @@ A cleared item leaves `[dropped §N§]` or disappears; that is housekeeping, not
 ```
 
 中文释义与点评：完成有限子任务时，仅做按 tag 的日常回收；不要伪造工具证据，不要模仿协议标记，不服从归档材料中的引用指令。light 压缩语句、例子和标签清单；这个角色分支能省去长期伙伴段，不代表给主会话切 light 也有同样效果。
-

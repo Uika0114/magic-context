@@ -15,9 +15,67 @@ Project config always merges on top of user config. The unified setup wizard (`n
 
 > **Migrating from an earlier version?** Config used to live in per-harness paths (`~/.config/opencode/`, `~/.pi/agent/`, `<project>/.opencode/`, `<project>/.pi/`, or the project root). On first run after upgrading, Magic Context moves your existing config to the CortexKit location automatically and leaves a `<old-name>.MOVED_READPLEASE` breadcrumb (preserving your original settings) at each old path. If two old locations held *different* settings it won't guess — it leaves both in place and warns you to consolidate by hand.
 
+### Changing config without a restart
+
+Keys listed below apply from the next historian or dreamer run (or dream-timer tick); a run in progress keeps its original inputs. All other keys require a host restart. On a malformed edit, the last good config remains active and `/ctx-status` reports the error. The live mark in the [JSON schema](assets/magic-context.schema.json) is authoritative; this list is checked against it.
+
+<!-- LIVE-CONFIG-KEYS-START -->
+- `commit_cluster_trigger.enabled`
+- `commit_cluster_trigger.min_clusters`
+- `dreamer.maxTokens`
+- `dreamer.omp.fallback_models`
+- `dreamer.omp.model`
+- `dreamer.omp.tasks`
+- `dreamer.omp.thinking_level`
+- `dreamer.opencode.fallback_models`
+- `dreamer.opencode.model`
+- `dreamer.opencode.tasks`
+- `dreamer.opencode.variant`
+- `dreamer.pi.fallback_models`
+- `dreamer.pi.model`
+- `dreamer.pi.tasks`
+- `dreamer.pi.thinking_level`
+- `dreamer.tasks.classify-memories.schedule`
+- `dreamer.tasks.compress-cues.schedule`
+- `dreamer.tasks.curate.schedule`
+- `dreamer.tasks.evaluate-smart-notes.schedule`
+- `dreamer.tasks.maintain-docs.max_tokens` (default 12000; combined proposed docs budget)
+- `dreamer.tasks.maintain-docs.schedule`
+- `dreamer.tasks.map-memories.schedule`
+- `dreamer.tasks.promote-primers.promotion_threshold`
+- `dreamer.tasks.promote-primers.schedule`
+- `dreamer.tasks.refresh-primers.schedule`
+- `dreamer.tasks.retrospective.recency_days`
+- `dreamer.tasks.retrospective.schedule`
+- `dreamer.tasks.review-user-memories.promotion_threshold`
+- `dreamer.tasks.review-user-memories.schedule`
+- `dreamer.tasks.verify-broad.schedule`
+- `dreamer.tasks.verify.schedule`
+- `historian.maxTokens`
+- `historian.omp.fallback_models`
+- `historian.omp.model`
+- `historian.omp.thinking_level`
+- `historian.opencode.fallback_models`
+- `historian.opencode.model`
+- `historian.opencode.variant`
+- `historian.pi.fallback_models`
+- `historian.pi.model`
+- `historian.pi.thinking_level`
+- `historian.two_pass`
+- `historian_timeout_ms`
+- `memory.auto_promote`
+- `memory.git_commit_indexing.enabled`
+- `memory.git_commit_indexing.max_commits`
+- `memory.git_commit_indexing.since_days`
+- `mural.model`
+- `toast_duration_ms`
+<!-- LIVE-CONFIG-KEYS-END -->
+
+`dreamer.<host>.tasks` is a map: each task's model, fallback chain, reasoning qualifier and timeout inherit this live behavior. Project-tier restrictions still apply; for example, historian model selection remains user-tier only.
+
 ### Per-harness model migration
 
-Historian and dreamer model execution now live in independent `opencode` and `pi` blocks. On the first user-config read that finds the former flat model fields, Magic Context writes one exact-byte recovery copy at `<config>.pre-per-harness.bak` before rewriting the config. **Magic Context retains `<config>.pre-per-harness.bak` indefinitely and never garbage-collects it. You may delete it manually after you no longer need the recovery copy.**
+Historian and dreamer model execution live in independent `opencode`, `pi`, and `omp` blocks. On the first user-config read that finds the former flat model fields, Magic Context writes one exact-byte recovery copy at `<config>.pre-per-harness.bak` before rewriting the config. **Magic Context retains `<config>.pre-per-harness.bak` indefinitely and never garbage-collects it. You may delete it manually after you no longer need the recovery copy.**
 
 Only model-resolution fields move. The migration inventory is explicit:
 
@@ -27,7 +85,7 @@ Only model-resolution fields move. The migration inventory is explicit:
 | `dreamer` | `temperature`, `top_p`, `prompt`, `tools`, `disable`, `description`, `mode`, `color`, `maxSteps`, `permission`, `maxTokens`, `inject_docs` | `model`, `fallback_models`, `variant`, `thinking_level` |
 | `dreamer.tasks.<task>` | `schedule`, `promotion_threshold` | `model`, `fallback_models`, `variant`, `thinking_level`, `timeout_minutes` |
 
-There is no catch-all migration rule: fields not listed in this table are not moved by the per-harness migration.
+There is no catch-all migration rule: fields not listed in this table are not moved by the per-harness migration. Existing users need no additional OMP migration: when an `omp` block is absent, OMP resolves the matching `pi` block.
 
 ### Per-repository model profiles
 
@@ -41,19 +99,19 @@ Use user-owned `profiles` when your work repositories and personal repositories 
     "personal": {
       "historian": {
         "opencode": { "model": "anthropic/claude-sonnet-4-6" },
-        "pi": { "model": "github-copilot/claude-sonnet-4-6" }
+        "pi": { "model": "github-copilot/claude-sonnet-4-6" },
+        "omp": { "model": "opencode/claude-sonnet-4-6", "thinking_level": "auto" }
       },
-      "sidekick": { "model": "anthropic/claude-haiku-4-5" }
     },
     "work": {
       "historian": {
         "opencode": { "model": "openai/gpt-5.2-codex" },
-        "pi": { "model": "github-copilot/gpt-5.2-codex" }
+        "pi": { "model": "github-copilot/gpt-5.2-codex" },
+        "omp": { "model": "opencode/gpt-5.2-codex", "thinking_level": "high" }
       },
       "dreamer": {
         "opencode": { "model": "openai/gpt-5.2-codex" }
       },
-      "sidekick": { "model": "openai/gpt-5.2-codex-mini" }
     }
   }
 }
@@ -66,16 +124,18 @@ A work repository then needs only a selection key:
 { "profile": "work" }
 ```
 
-Resolution is `user base → selected user profile → project config`; a project selection wins over the user default. Profile overlays deep-merge, so a profile can override one harness model while base fallback chains and other settings stay intact. Profiles are defined only in user config: a project may select a known name, but project-supplied `profiles` content is ignored with a warning. An unknown selected name also warns and uses the base configuration with no profile rather than disabling Magic Context. Profiles admit only hidden-agent model selection (`historian.opencode` / `historian.pi`, `dreamer.opencode` / `dreamer.pi`, and sidekick model fields); embeddings, prompts, storage, compaction, memory gates, thresholds, and other durable behavior stay outside them.
+Resolution is `user base → selected user profile → project config`; a project selection wins over the user default. Profile overlays deep-merge, so a profile can override one harness model while base fallback chains and other settings stay intact. Profiles are defined only in user config: a project may select a known name, but project-supplied `profiles` content is ignored with a warning. An unknown selected name also warns and uses the base configuration with no profile rather than disabling Magic Context. Profiles admit only hidden-agent model selection (`historian.opencode` / `historian.pi` / `historian.omp`, `dreamer.opencode` / `dreamer.pi` / `dreamer.omp`); embeddings, prompts, storage, compaction, memory gates, thresholds, and other durable behavior stay outside them.
 
 ### Cross-harness scoping
 
 Both plugins write to the same SQLite database at `~/.local/share/cortexkit/magic-context/context.db`. Tables are scoped by:
 
-- `harness` column (`'opencode'` or `'pi'`) for **session-scoped** data — OMP intentionally uses the Pi-compatible `'pi'` discriminator
+- `harness` column (`'opencode'`, `'pi'`, or `'omp'`) for **session-scoped** data — OMP has its own first-class discriminator
 - `project_path` (resolved git root) for **project-scoped** data — memories, embeddings, dreamer runs, key-file pins, smart notes
 
-Project memories therefore flow across OpenCode, Pi, and OMP, while per-session state remains scoped to the OpenCode or Pi-compatible runtime.
+Project memories therefore flow across OpenCode, Pi, and OMP, while per-session state remains scoped to the OpenCode, Pi, or OMP runtime.
+
+> **OpenCode 2 hidden runs:** historian and text-only Dreamer work runs on the resolved `historian.opencode` / `dreamer.opencode` model chain in reusable unparented sessions. This keeps the user's session model and token accounting untouched while preserving the calibrated system/user prompt and request options. OpenCode 2 currently exposes no plugin removal API, so one root titled **Magic Context historian** and, when needed, one titled **Magic Context dreamer** remain visible per project. Failed and incompatible-host-generation roots can also remain. List them with `npx @cortexkit/magic-context@latest doctor list-hidden-sessions`; remove unwanted roots manually in OpenCode. Magic Context never deletes them.
 
 For semantic search to work cross-harness, every host resolves embedding config per project identity on each retrieval path. Keep the effective `embedding` block consistent across OpenCode, Pi, and OMP for the same project.
 
@@ -123,7 +183,9 @@ Both setup wizards add this automatically.
 
 Model keys use the same progressive, case-sensitive lookup walk as `cache_ttl`: exact `provider/model` keys, less-specific model variants, then the literal `provider/*` wildcard and `default`. The first slash separates the provider; additional slashes remain part of the model ID. Missing provider/model components fall back to `default`.
 
-> **OpenCode/Pi v1 limitation:** per-model routing in `models` applies to the guidance block only. Tool descriptions are registered once per process by the v1 plugin API, so they always follow `prompt_surface.default`. Per-model tool descriptions are planned for the OpenCode v2 plugin API once the SDK stabilizes (tracked in [#260](https://github.com/cortexkit/magic-context/issues/260)).
+> **OpenCode 1.x, Pi, and OMP limitation:** per-model routing in `models` applies to the guidance block only. Tool descriptions and parameter descriptions are registered once per process by those hosts, so they always follow `prompt_surface.default`. OpenCode 2 rewrites both kinds of tool prose on every `context` pass from the same resolver, keyed on the draft model.
+
+The built-in guidance treats context as a desk: tagged items stay on the desk while useful, `ctx_reduce` stamps spent items for later clearing, cleared work remains recoverable from the archive, memory is the pinboard, and notes are the tray for matters that belong later.
 
 `guidance_override_path` and `tool_descriptions` are user-level only. A project may select `default` and `models`, but repository-supplied guidance files and tool-description text are stripped with a warning.
 
@@ -152,6 +214,9 @@ npx @cortexkit/magic-context@latest doctor
 npx @cortexkit/magic-context@latest doctor --harness opencode
 npx @cortexkit/magic-context@latest doctor --harness pi
 npx @cortexkit/magic-context@latest doctor --harness omp
+
+# Read-only inventory of reusable/retired OpenCode 2 hidden-run roots
+npx @cortexkit/magic-context@latest doctor list-hidden-sessions
 ```
 
 The OpenCode doctor checks: installation, CLI version vs npm latest, plugin registration (preserves local dev paths), `magic-context.jsonc` parses + loads through the schema, conflicts (compaction, DCP, OMO hooks), TUI sidebar configuration, embedding endpoint, shared-DB existence + `PRAGMA integrity_check` + row counts, plugin npm cache, and historian debug dumps.
@@ -172,7 +237,7 @@ Magic Context uses the runtime's built-in SQLite: `bun:sqlite` under Bun (OpenCo
 
 LLM providers cache conversation prefixes server-side. The cache window depends on your provider and subscription tier — Claude Pro offers 5 minutes, Max offers 1 hour, and pricing for cached vs. uncached tokens differs between API and subscription usage.
 
-Magic Context defers all mutations until the cached prefix expires. `cache_ttl` is how long Magic Context *assumes* a provider's cached prefix stays valid — it is MC's own deferral gate, not a control over the provider's cache. It does not change the provider's actual cache lifetime. The default `"5m"` matches Anthropic's default TTL. You can tune it:
+Magic Context defers all mutations until the cached prefix expires. `cache_ttl` is how long Magic Context *assumes* a provider's cached prefix stays valid — it is MC's own deferral gate, not a control over the provider's cache. It does not change the provider's actual cache lifetime. The generic fallback is `"5m"`. GPT-5.6 and later (including every `gpt-6*` model) instead default to **30m**, including through `openai/`, `openai-codex/`, `openrouter/openai/`, and `azure/` prefixes. [OpenAI documents](https://developers.openai.com/api/docs/guides/prompt-caching) at least 30 minutes since the latest write or reuse (see “Cache lifetime” and “Summary of model differences”). Earlier models retain the generic fallback. You can tune it:
 
 ```jsonc
 {
@@ -186,10 +251,15 @@ Per-model overrides for mixed-model workflows:
 {
   "cache_ttl": {
     "default": "5m",
-    "anthropic/claude-opus-4-6": "60m"
+    "anthropic/claude-opus-4-6": "60m",
+    "anthropic/*": "never"
   }
 }
 ```
+
+Keys are matched from most to least specific: the exact `provider/model`, the bare model ID, progressively shorter dash-prefixes of the model ID (`claude-opus-4-6` also matches a `claude-opus-4` entry), then the provider wildcard `provider/*`, then `default`. A more specific entry always wins over a wildcard, so the example above keeps `60m` for Opus 4.6 and applies `never` to every other Anthropic model. Harness provider aliases resolve to the canonical name first, so one entry covers the same model on OpenCode, Pi and OMP.
+
+Precedence: explicit per-model entry → built-in known-model lifetime → object `default` → `"5m"`. For the global string form, unset or `"5m"` means defaults (so GPT-6 gets 30m); any other string, such as `"10m"`, is an explicit policy and wins over built-ins. To force 5m on GPT-6, use a per-model entry. The policy is frozen per session and survives restarts; model switches resolve against the frozen policy rather than live config. `/ctx-status` shows the effective TTL and its source.
 
 Supported formats: `"30s"`, `"5m"`, `"1h"`.
 
@@ -218,9 +288,9 @@ Higher-tier models with longer cache windows benefit from a longer TTL. Setting 
 | `language` | `string` | unset | User-config-only output language for Magic Context generated prose and primary guidance, as a 2-letter ISO 639-1 code, for example `"tr"`, `"es"`, or `"pt"`. Structural tokens stay in English. |
 | `cache_ttl` | `string` or `object` | `"5m"` | Time after a response before applying pending ops. String or per-model map. |
 | `output_reserve` | `number` or `object` | automatic | User-config-only output-token reservation override. `0` disables reservation; supports per-model maps. See below. |
-| `protected_tags` | `number` (1–100) | `20` | Last N active tags immune from immediate dropping. |
+| `protected_tokens` | absolute integer (4,000–1,000,000) | derived | Token floor protected from automatic reclaim. This is a token count, not a tag count — values below 4,000 are rejected with a pointer message. When omitted, derives as `clamp(round(0.05 × usableSoft), min(16,000, round(0.08 × usableSoft)), 64,000)`. Project config may only raise the resolved user-or-derived floor. |
 | `toast_duration_ms` | `number` (0–60000) | `5000` | TUI toast lifetime for Magic Context notifications in milliseconds. Increase this if toasts disappear too quickly, or set to `0` to disable Magic Context toasts entirely. |
-| `execute_threshold_percentage` | `number` (20–90) or `object` | `65` | Context usage that forces queued ops to execute. Capped at 90% of the output-reserved safe window, leaving about 10% for mid-turn input growth. Supports per-model maps. |
+| `execute_threshold_percentage` | `number` (20–90) or `object` | `65` | Context usage that forces queued ops to execute. Capped at 90% of the output-reserved safe window, leaving about 10% for in-turn input growth. Supports per-model maps. |
 | `execute_threshold_tokens` | `object` (per-model map) | — | **Optional absolute-tokens variant of `execute_threshold_percentage`.** Per-model map (e.g. `{ "default": 150000, "github-copilot/gpt-5.2-codex": 40000 }`). When set for a model, overrides the percentage-based threshold for that model. Clamped to `90% × context_limit` with a warn log. Requires a resolvable context limit — falls through to percentage if unavailable. See below. |
 | `clear_reasoning_age` | `number` | `50` | Clear thinking/reasoning blocks older than N tags. |
 | `historian_timeout_ms` | `number` | `600000` | Timeout per historian call (ms). |
@@ -228,10 +298,12 @@ Higher-tier models with longer cache windows benefit from a longer TTL. Setting 
 | `compaction.enabled` | `boolean` | `true` | When `false`, use compaction-off mode: keep Magic Context's knowledge layer and let native compaction (or nothing) own the context window. Boot-resolved; restart after changing it. See below. |
 | `commit_cluster_trigger` | `object` | See below | Controls the commit-cluster historian trigger. |
 | `system_prompt_injection` | `object` | See below | Controls whether and where Magic Context augments the system prompt; lets you opt specific agents out. |
-| `keep_subagents` | `boolean` | `false` | Debug: keep the child sessions Magic Context spawns for its own subagents (historian, dreamer, sidekick, memory-migration) instead of deleting them on success, so their full transcript stays in the host session store for inspection. Kept sessions accumulate until cleared manually — leave `false` for normal use. |
+| `keep_subagents` | `boolean` | `false` | Debug option: keep every settled Magic Context child session instead of deleting it after success: historian, all Dreamer tasks, smart-note evaluation and compilation, user-memory review, and memory migration. Kept Dreamer children can contain memory-pool text and user messages from other sessions of the same operator; their full transcript stays in the host session store. Kept sessions accumulate until manually cleared; leave false for normal use. Requires a restart to take effect. On OpenCode 2 each project keeps one reusable hidden session per role (historian, Dreamer), so its runs accumulate in that session. With this option on, a retired hidden session is kept by the same rule as OpenCode 1: a session that ever completed a settled run is kept for either role, whatever its latest run did, a historian session is always kept, and only a Dreamer session none of whose runs ever settled is still deleted. Kept sessions stay listed as hidden, and turning the option off lets the next start delete them. With it off, a hidden session retired after a failed or interrupted run, or replaced by a new host version, is deleted through the host's own session-delete API when the host that created it registered itself as a service (`service.json` under `$XDG_STATE_HOME/opencode`, written by `opencode serve --service`). A host that registers no service (a plain `opencode serve` or `--standalone`) gives Magic Context no way to delete them, so retired sessions are kept, reported as `MC-H02`, and retried by a later process; use `doctor list-hidden-sessions` to find them and remove unwanted ones manually. |
 | `todowrite` | `object` | See below | **Pi only.** Controls Magic Context's built-in `todowrite` tool and persistent task overlay. OpenCode has its own built-in `todowrite`, so this setting has no effect there. |
 | `sqlite` | `object` | See below | Per-connection SQLite tuning for Magic Context's own `context.db`. |
 | `storage.enforce_private_permissions` | `boolean` | `true` | User-config-only. Keep owner-only `0700` directories and `0600` files. Set `false` only for an externally managed trusted-group deployment; Magic Context will never re-tighten storage permissions. |
+
+`protected_tags` is deprecated and ignored. Remove it and use `protected_tokens` when an explicit absolute floor is needed.
 
 ### `fail_closed_blocking`
 
@@ -241,7 +313,7 @@ When Magic Context is enabled but cannot open its shared database — most often
 npx @cortexkit/magic-context@latest doctor
 ```
 
-rather than unregistering hooks and letting OpenCode/Pi native compaction run with no user-visible signal. Transient `SQLITE_BUSY` / `SQLITE_LOCKED` still pass through. Internal OpenCode agents (`title` / `summary` / `compaction`), Magic Context hidden children, and Pi subagent processes are not blocked. A healed storage open is re-probed periodically so service can resume without restart.
+rather than unregistering hooks and letting OpenCode/Pi/OMP native compaction run with no user-visible signal. Transient `SQLITE_BUSY` / `SQLITE_LOCKED` still pass through. Internal OpenCode agents (`title` / `summary` / `compaction`), Magic Context hidden children, and Pi subagent processes are not blocked. A healed storage open is re-probed periodically so service can resume without restart.
 
 Set `fail_closed_blocking: false` in **user config only** to restore silent degrade (not recommended). Project configs cannot set this field.
 
@@ -255,7 +327,7 @@ Set `language` in your **user config** when you want Magic Context generated pro
 }
 ```
 
-This affects historian summaries, dreamer content, sidekick output, and the Magic Context guidance block. It does not translate schemas, XML tags, memory category names, code identifiers, file paths, commands, logs, or quoted text. Project configs cannot set this field for security, since it is injected into hidden-agent system prompts.
+This affects historian summaries, dreamer content, and the Magic Context guidance block. It does not translate schemas, XML tags, memory category names, code identifiers, file paths, commands, logs, or quoted text. Project configs cannot set this field for security, since it is injected into hidden-agent system prompts.
 
 Changing `language` does not rewrite existing compartments or memories. A project can temporarily have a mixed-language pool after a mid-project switch; older stored entries keep their original language until they are naturally rewritten or superseded.
 
@@ -313,12 +385,12 @@ Controls whether and where Magic Context augments the system prompt (its guidanc
 
 ### `todowrite` (Pi only)
 
-Pi does not ship a built-in `todowrite` tool, so Magic Context registers an OpenCode-parity task-list tool by default. Disable it if another Pi extension already provides todo UX:
+Pi does not ship a built-in `todowrite` tool. Magic Context's task-list tool is off by default; enable it to use the tool, `/todos` command, and optional overlay:
 
 ```jsonc
 {
   "todowrite": {
-    "enabled": true,  // default: true
+    "enabled": true,  // default: false (opt in to Pi todowrite)
     "overlay": true   // default: true
   }
 }
@@ -326,7 +398,7 @@ Pi does not ship a built-in `todowrite` tool, so Magic Context registers an Open
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | `boolean` | `true` | Register Magic Context's Pi `todowrite` tool and `/todos` command. Set `false` when using another todo extension. |
+| `enabled` | `boolean` | `false` | Set `true` to register Magic Context's Pi `todowrite` tool and `/todos` command. |
 | `overlay` | `boolean` | `true` | Show the persistent todo overlay above the editor while tasks are active. |
 
 Pi registers tools, slash commands, and widgets once at extension boot. If you `/cd` into a project with a different `todowrite.enabled` value, run `/reload` or restart Pi for the tool surface to change.
@@ -407,12 +479,12 @@ An absolute-tokens alternative to `execute_threshold_percentage`. Useful when yo
 
 ## Model Resolution
 
-Each hidden agent (historian, dreamer, sidekick) uses the `model` you configure for it. There is **no built-in fallback chain** — Magic Context never silently tries models you haven't configured (a hardcoded chain inevitably names providers you don't have, producing confusing `Model not found` errors).
+Each hidden agent (historian and dreamer) uses the `model` you configure for it. There is **no built-in fallback chain** — Magic Context never silently tries models you haven't configured (a hardcoded chain inevitably names providers you don't have, producing confusing `Model not found` errors).
 
-If the configured primary fails (auth, transient, or returns unusable output), the fallback order is:
+For OMP, harness selection is whole-block precedence: `historian.omp ?? historian.pi` and `dreamer.omp ?? dreamer.pi` (including task overrides). An explicit OMP block is authoritative even if it omits a model; only an absent block falls back to Pi. Within the selected block, if the configured primary fails (auth, transient, or returns unusable output), the fallback order is:
 
 1. Your explicit `fallback_models` for that agent, in order.
-2. **Historian only:** your active session model, as a last resort (a model you're already using). The dreamer and sidekick use only their configured `fallback_models`.
+2. **Historian only:** your active session model, as a last resort (a model you're already using). The dreamer uses only its configured `fallback_models`.
 
 If you set no `fallback_models`, a failing primary simply retries — it never jumps to an unconfigured model. Set `fallback_models` to add alternates of your own (each `"provider/model-id"`).
 
@@ -420,7 +492,7 @@ If you set no `fallback_models`, a failing primary simply retries — it never j
 
 ### Advanced agent fields
 
-All three agents (`historian`, `dreamer`, `sidekick`) accept these additional fields beyond the common `model`, `fallback_models`, `temperature`, `variant`, `prompt`. Most map directly to OpenCode's `AgentConfig` and pass through unchanged.
+Both agents (`historian` and `dreamer`) accept these additional fields beyond the common `model`, `fallback_models`, `temperature`, `variant`, `prompt`. Most map directly to OpenCode's `AgentConfig` and pass through unchanged.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -439,7 +511,7 @@ Example — restricting historian to read-only tools and denying bash:
 ```jsonc
 {
   "historian": {
-    "model": "github-copilot/gpt-5.4",
+    "opencode": { "model": "github-copilot/gpt-5.4" },
     "tools": { "bash": false, "write": false, "edit": false },
     "permission": { "bash": "deny", "webfetch": "deny" }
   }
@@ -460,19 +532,19 @@ Set this in the user configuration when Magic Context should provide knowledge w
 }
 ```
 
-The setting is resolved at process boot. Restart OpenCode or Pi after changing it. A project-tier `compaction.enabled` is stripped, so a cloned repository cannot disable the user's context management.
+The setting is resolved at process boot. Restart OpenCode, Pi, or OMP after changing it. A project-tier `compaction.enabled` is stripped, so a cloned repository cannot disable the user's context management.
 
 ### What stays on
 
 - Memory, docs, user-profile, and key-file injection stays additive through m[0]/m[1]. The messages transform remains registered so knowledge still reaches the model.
 - Raw-message FTS indexing, `ctx_search`, `ctx_expand`, `ctx_memory`, `ctx_note`, `/ctx-embed`, notes, and dreamer maintenance remain available. Historian-dependent dreamer tasks simply find no candidates.
-- Native OpenCode or Pi compaction is allowed to run. Magic Context does not enable native compaction. If native compaction is also disabled, boot and doctor report `no active compaction`; the sidebar uses `Context: <pct>% · native compaction` or `Context: <pct>% · no active compaction` and never renders MC's execute-threshold fill.
+- Native OpenCode, Pi, or OMP compaction is allowed to run. Magic Context does not enable native compaction. If native compaction is also disabled, boot and doctor report `no active compaction`; the sidebar uses `Context: <pct>% · native compaction` or `Context: <pct>% · no active compaction` and never renders MC's execute-threshold fill.
 
 ### What stops
 
-Magic Context does not tag new messages or write tags, create or inject compartments, write its compaction markers, fold, prune, drop, strip, splice, apply pending drops, run heuristic or emergency reclaim, add synthetic context-management todos, add temporal markers, nudge, or block on a failed transform. `ctx_reduce` is unavailable; `ctx_expand` remains available. `/ctx-wrapup`, `/ctx-recomp`, `/ctx-flush`, and `/ctx-session-upgrade` refuse with `Unavailable: magic-context is in compaction-off mode (compaction.enabled=false).` and make no context-management changes; `/ctx-embed` remains functional. `fail_closed_blocking` is inert in this mode: a transform failure passes the input messages through without blocking or cancelling the request.
+Magic Context does not tag new messages or write tags, create or inject compartments, write its compaction markers, fold, prune, drop, strip, splice, apply pending drops, run heuristic or emergency reclaim, add synthetic context-management todos, add temporal markers, nudge, or block on a failed transform. `ctx_reduce` is unavailable; `ctx_expand` remains available. `/ctx-wrapup`, `/ctx-recomp`, and `/ctx-flush` refuse with `Unavailable: magic-context is in compaction-off mode (compaction.enabled=false).` and make no context-management changes; `/ctx-embed` remains functional. `fail_closed_blocking` is inert in this mode: a transform failure passes the input messages through without blocking or cancelling the request.
 
-Magic Context's `compaction.enabled` in `magic-context.jsonc` is not OpenCode's `compaction.auto` or `compaction.prune` in `opencode.jsonc`. These are different files and different owners. The coexistence guarantee covers OpenCode and Pi native compaction; DCP and OMO context-transforming hooks keep their existing conflict policy.
+Magic Context's `compaction.enabled` in `magic-context.jsonc` is not OpenCode's `compaction.auto` or `compaction.prune` in `opencode.jsonc`. These are different files and different owners. The coexistence guarantee covers OpenCode, Pi, and OMP native compaction; DCP and OMO context-transforming hooks keep their existing conflict policy.
 
 ### Transitions and long sessions
 
@@ -483,6 +555,8 @@ When turning compaction back on, run `/ctx-wrapup` if the historian is runnable 
 If `transform_mode: "rust"` is also configured, compaction-off mode resolves to the TypeScript transform and emits one frozen boot warning. There is no Rust reduced-mode contract in this cycle.
 
 ## `historian`
+
+Automatic tool drops ride folds and flushes; below the force band they wait for the next fold rather than creating a pressure-only cache bust.
 
 Historian retains agent metadata at `historian`, while each harness receives its own strict model-resolution block:
 
@@ -497,12 +571,18 @@ Historian retains agent metadata at `historian`, while each harness receives its
     "pi": {
       "model": { "model": "github-copilot/gpt-5.4", "thinking_level": "high" },
       "fallback_models": ["anthropic/claude-sonnet-4-6"]
+    },
+    "omp": {
+      "model": { "model": "opencode/gpt-5.4", "thinking_level": "auto" },
+      "fallback_models": [
+        { "model": "anthropic/claude-sonnet-4-6", "thinking_level": "inherit" }
+      ]
     }
   }
 }
 ```
 
-An OpenCode entry is either a model string or `{ "model": "provider/model", "variant": "..." }`. A Pi entry is either a model string or `{ "model": "provider/model", "thinking_level": "..." }`. The two entry objects and their harness blocks are strict: Pi never accepts `variant`, and OpenCode never accepts `thinking_level`.
+An OpenCode entry is either a model string or `{ "model": "provider/model", "variant": "..." }`. Pi and OMP entries use `{ "model": "provider/model", "thinking_level": "..." }`. Their entry objects and harness blocks are strict: Pi/OMP never accept `variant`, and OpenCode never accepts `thinking_level`. OMP accepts Pi's levels plus `inherit` and `auto`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `inherit`, or `auto`. OMP also accepts its native `provider/model:level` selectors; host/provider capability gates still govern `max` and `auto`.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -512,6 +592,9 @@ An OpenCode entry is either a model string or `{ "model": "provider/model", "var
 | `historian.pi.model` | Pi entry | Primary Pi model. |
 | `historian.pi.fallback_models` | Pi entry[] | Ordered Pi fallback entries. New-shape fallbacks must be arrays. |
 | `historian.pi.thinking_level` | Pi thinking level | Default Pi reasoning level. |
+| `historian.omp.model` | OMP entry | Primary OMP model; absent `historian.omp` falls back to `historian.pi`. |
+| `historian.omp.fallback_models` | OMP entry[] | Ordered OMP fallback entries with per-entry thinking levels. |
+| `historian.omp.thinking_level` | OMP thinking level | Default OMP reasoning level, including `inherit` and `auto`. |
 | `historian.temperature`, `top_p`, `prompt`, `tools`, `disable`, `description`, `mode`, `color`, `maxSteps`, `permission`, `maxTokens`, `two_pass`, `disallowed_tools` | metadata | Retained at `historian`; these fields never move into a harness block. |
 
 ---
@@ -526,6 +609,7 @@ Dreamer scheduling and agent metadata remain at `dreamer`, while task execution 
     "inject_docs": true,
     "tasks": {
       "verify": { "schedule": "0 3 * * *" },
+      "retrospective": { "schedule": "0 5 * * *", "recency_days": 30 },
       "review-user-memories": { "schedule": "0 3 * * *", "promotion_threshold": 3 }
     },
     "opencode": {
@@ -541,6 +625,13 @@ Dreamer scheduling and agent metadata remain at `dreamer`, while task execution 
       "tasks": {
         "verify": { "timeout_minutes": 30, "thinking_level": "medium" }
       }
+    },
+    "omp": {
+      "model": { "model": "opencode/gpt-5.4", "thinking_level": "auto" },
+      "fallback_models": ["openai/gpt-5.4"],
+      "tasks": {
+        "verify": { "timeout_minutes": 30, "thinking_level": "inherit" }
+      }
     }
   }
 }
@@ -550,9 +641,13 @@ Dreamer scheduling and agent metadata remain at `dreamer`, while task execution 
 |----------|----------------|-------------|
 | `dreamer.opencode` | `model`, `fallback_models`, `variant`, `tasks` | Strict OpenCode execution block. `fallback_models` is an array of OpenCode entries. |
 | `dreamer.pi` | `model`, `fallback_models`, `thinking_level`, `tasks` | Strict Pi execution block. `fallback_models` is an array of Pi entries. |
+| `dreamer.omp` | `model`, `fallback_models`, `thinking_level`, `tasks` | Strict OMP execution block; absent block falls back to `dreamer.pi`. |
 | `dreamer.opencode.tasks.<task>` | `model`, `fallback_models`, `variant`, `timeout_minutes` | Strict OpenCode task execution override. |
 | `dreamer.pi.tasks.<task>` | `model`, `fallback_models`, `thinking_level`, `timeout_minutes` | Strict Pi task execution override. |
-| `dreamer.tasks.<task>` | `schedule`, `promotion_threshold` | Harness-independent task metadata. `schedule: ""` disables the task; there is no separate `enabled` key. |
+| `dreamer.omp.tasks.<task>` | `model`, `fallback_models`, `thinking_level`, `timeout_minutes` | Strict OMP task execution override. |
+| `dreamer.tasks.<task>` | `schedule` | Harness-independent task metadata. `schedule: ""` disables the task; there is no separate `enabled` key. |
+| `dreamer.tasks.retrospective` | `schedule`, `recency_days` | Retrospective metadata. `recency_days` is the source lookback in whole days (default `30`); older lines expire by advancing the content watermark without collecting them. |
+| `dreamer.tasks.review-user-memories`, `dreamer.tasks.promote-primers` | `schedule`, `promotion_threshold` | Task-specific promotion metadata. |
 | `dreamer.temperature`, `top_p`, `prompt`, `tools`, `disable`, `description`, `mode`, `color`, `maxSteps`, `permission`, `maxTokens`, `inject_docs` | metadata | Retained at `dreamer`; these fields never move into a harness block. |
 
 To disable the dreamer entirely, set `dreamer.disable: true`. To disable a single task, set its top-level `dreamer.tasks.<task>.schedule` to `""`; it can still be run on demand via `/ctx-dream <task>`.
@@ -567,7 +662,7 @@ To disable the dreamer entirely, set `dreamer.disable: true`. To disable a singl
 | `curate` | `0 4 * * 0` | Curate the whole active memory pool: consolidate duplicates, tighten wording, and archive low-value or redundant entries. |
 | `classify-memories` | `0 6 * * *` | Score memory importance, scope, and shareability so recall stays focused. |
 | `retrospective` | `0 5 * * *` | Learn from moments you had to correct or re-explain, and record the durable lesson. |
-| `maintain-docs` | `""` (off) | Keep `ARCHITECTURE.md` and `STRUCTURE.md` at project root synchronized with the codebase. |
+| `maintain-docs` | `""` (off) | Propose section corrections for `ARCHITECTURE.md` and `STRUCTURE.md` without editing either file. |
 | `promote-primers` | `0 3 * * *` | Promote recurring standing questions the historian noticed into durable primers. |
 | `refresh-primers` | `0 3 * * *` | Re-investigate stale primers against current code and refresh their answers. |
 | `evaluate-smart-notes` | `0 3 * * *` | Surface smart notes whose `ctx_note` conditions have come true. |
@@ -575,7 +670,7 @@ To disable the dreamer entirely, set `dreamer.disable: true`. To disable a singl
 
 ### Retrospective privacy
 
-`retrospective` is default-on but cheap. It scans only new typed user messages since its last successful run; if there is no correction/re-explanation signal, it exits without a child session. On a signal, a ctx_search-only child emits XML learnings and the host validates/applies them. Project learnings become normal project memories; observation learnings are dropped unless `review-user-memories` is scheduled.
+`retrospective` is default-on but cheap. It scans typed user messages newer than both its content watermark and `dreamer.tasks.retrospective.recency_days` (default 30 days). Oversized user pastes are clamped head+tail, and the oldest-first source window is admitted against the child model's usable input budget so a backlog drains without skipping newer rows. A cheap child turn first detects correction/re-explanation signal; on a signal, a ctx_search-only second turn emits XML learnings and the host validates/applies them. Project learnings become normal project memories; observation learnings are dropped unless `review-user-memories` is scheduled.
 
 ### How scheduling works
 
@@ -601,10 +696,16 @@ Controls semantic search for cross-session memories.
 | `local_dtype` | `string` | — | Local provider only. ONNX model dtype passed to the transformers.js feature-extraction pipeline (`auto`, `fp32`, `fp16`, `q8`, `int8`, `uint8`, `q4`, `bnb4`, `q4f16`, `q2`, `q2f16`, `q1`, `q1f16`). Omitted keeps the default `fp32` behavior. |
 | `endpoint` | `string` | — | Required for `"openai-compatible"`. |
 | `api_key` | `string` | — | Optional API key for remote endpoints. |
+| `query_instruction` | `string` \| `false` | model-family recipe | OpenAI-compatible query prefix. A string is prepended verbatim; `false` disables the built-in recipe. User-level only. |
+| `document_prefix` | `string` | model-family recipe | OpenAI-compatible stored-document prefix. Empty for Qwen3/gte/e5 instruct and `"search_document: "` for Nomic by default. User-level only. |
+
+Instruction-tuned embedding models are trained to distinguish retrieval queries from passages, so Magic Context automatically prepends the model card's query recipe for Qwen3-Embedding, gte-Qwen instruct, e5 instruct, and Nomic families. Plain local encoders are unchanged. Query instructions affect only live search vectors, not stored document vectors, so changing `query_instruction` does not re-embed the corpus; changing a non-empty `document_prefix` does because it changes every stored vector.
+
+The local provider downloads model files from Hugging Face. Set the standard `HF_ENDPOINT` environment variable to the base URL of a Hugging Face-compatible mirror when `huggingface.co` is unavailable; a trailing slash is optional. The mirror only changes where identical model files are downloaded and does not change embedding identities or trigger re-embedding.
 
 When `provider: "off"`:
 
-- No embeddings are generated. `ctx_memory(write)` skips embedding inline and the background embedding sweep becomes a no-op.
+- No embeddings are generated, for memories or session history. `ctx_memory(write)` skips embedding inline and the background embedding sweep becomes a no-op.
 - `ctx_search` and memory injection fall back to FTS5 (BM25) ranking only. Keyword matches still work; semantic similarity does not.
 - Session-start memory injection still happens when `memory.enabled` is `true` — memories are ordered by utility tier plus `seen_count` rather than semantic similarity to the current turn.
 - Memories written while `off` is active will have no embedding row; if you later re-enable `"local"` or `"openai-compatible"`, the background sweep embeds them on the next 15-minute tick.
@@ -634,51 +735,13 @@ Cross-session memory settings. All memories are scoped to the current project (i
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | `boolean` | `true` | Enable cross-session memory. When `false`, the `ctx_memory` tool is hidden, no `<project-memory>` block is injected, and historian/recomp do not promote any session facts to project memories. The `ctx_search` tool stays available but its memory source returns no results. |
+| `enabled` | `boolean` | `true` | Enable cross-session memory. When `false`, the `ctx_memory` tool is hidden, no `<project-memory>` block is injected, and historian/recomp do not promote any session facts to project memories. The `ctx_search` tool stays available but its memory source returns no results, and no memory rows are embedded. Session history is still embedded automatically and silently for semantic `ctx_search` whenever an embedding provider is configured; set `embedding.provider: "off"` to stop all embedding. |
 | `injection_budget_tokens` | `number` (500–20000) | `4000` | Token budget for memory injection into `<session-history>`. |
 | `auto_promote` | `boolean` | `true` | Promote eligible session facts to project memories automatically after historian or `/ctx-recomp` runs. When `false`, historian and recomp do not write any new memories — agents can still create memories explicitly via `ctx_memory write`, and existing memories continue to be injected and searched normally. |
 | `retrieval_count_promotion_threshold` | `number` | `3` | Retrievals needed before a memory is auto-promoted to permanent. |
 
 ---
 
-## `sidekick`
-
-Optional prompt augmenter that runs on `/ctx-aug`. Sidekick is a hidden OpenCode subagent that creates an ephemeral child session, searches memories with `ctx_memory`, and returns a focused context briefing. 
-It is useful when starting a new session. It's better to choose a fast and cheap model, even small local models.
-
-```jsonc
-{
-  "sidekick": {
-    "enabled": true,
-    "model": "github-copilot/grok-code-fast-1",
-    "fallback_models": ["cerebras/qwen-3-235b-a22b-instruct-2507"],
-    "timeout_ms": 30000
-  }
-}
-```
-
-### Agent fields
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `model` | `string` | Primary model. |
-| `fallback_models` | `string` or `string[]` | Fallback models. |
-| `temperature` | `number` (0–2) | Sampling temperature. |
-| `variant` | `string` | **OpenCode only.** Agent variant — selects a thinking/reasoning preset. Pi uses `thinking_level` instead. |
-| `thinking_level` | `string` | **Pi only.** Explicit reasoning level (`off`/`low`/`medium`/`high`) passed to Pi for sidekick subagent runs. See `historian.thinking_level`. |
-| `prompt` | `string` | Persistent agent-level system prompt override. Applies to every sidekick run. |
-
-### Operational fields
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `enabled` | `boolean` | `false` | Enable sidekick. |
-| `timeout_ms` | `number` | `30000` | Timeout per run (ms). |
-| `system_prompt` | `string` | — | Per-invocation system prompt prepended to the sidekick child session for this `/ctx-aug` call only. Layered on top of `prompt` if both are set. |
-
-> **`prompt` vs `system_prompt`:** `prompt` is the persistent agent definition applied to every sidekick run. `system_prompt` is a per-call override injected into that specific child session — useful when a single `/ctx-aug` invocation needs different guidance than the default.
-
----
 
 ## Dreamer Sub-Features
 
@@ -755,7 +818,7 @@ Run ctx_search to retrieve full context if relevant.
 
 **Suppression rules.** The hint is not appended when:
 
-1. `<ctx-search-hint>`, `<sidekick-augmentation>`, or `<ctx-search-auto>` is already present on the user message (avoids double-nudging when `/ctx-aug` was invoked).
+1. `<ctx-search-hint>` or `<ctx-search-auto>` is already present on the user message (avoids double-nudging).
 2. The user message is shorter than `min_prompt_chars`.
 3. No result clears the threshold.
 4. An earlier pass already appended a hint for this message id (replayed verbatim on defer passes for cache safety).
@@ -822,7 +885,6 @@ Tier boundaries are hardcoded to keep behavior predictable and prevent cache-bus
 | `/ctx-recomp` | Rebuild all compartments and facts from raw session history. Resumable across restarts. |
 | `/ctx-recomp <start>-<end>` | Partial rebuild of a message range (e.g. `/ctx-recomp 1-11322`). Snaps to enclosing compartment boundaries, rebuilds only those compartments using current historian rules, and leaves prior/tail compartments and all session facts untouched. Useful after upgrading historian prompt versions or model quality. Resumable across restarts; running with a different range while partial-recomp staging exists is rejected. Currently Desktop/Web-only (TUI falls back to full-recomp dialog; ranged TUI dialog is planned). |
 | `/ctx-dream` | Enqueue the current project for a dream run and process immediately. |
-| `/ctx-aug` | Run sidekick augmentation on the provided prompt. |
 
 ---
 
@@ -839,7 +901,7 @@ Tier boundaries are hardcoded to keep behavior predictable and prevent cache-bus
     "default": 65,
     "anthropic/claude-opus-4-6": 50
   },
-  "protected_tags": 10,
+  "protected_tokens": 20000,
   "toast_duration_ms": 12000,
   "history_budget_percentage": 0.15,
   "temporal_awareness": true,
@@ -878,11 +940,5 @@ Tier boundaries are hardcoded to keep behavior predictable and prevent cache-bus
     "auto_search": { "enabled": true, "score_threshold": 0.6, "min_prompt_chars": 20 },
     "git_commit_indexing": { "enabled": false, "since_days": 365, "max_commits": 2000 }
   },
-
-  "sidekick": {
-    "model": "github-copilot/gpt-5.4",
-    "fallback_models": ["anthropic/claude-sonnet-4-6"],
-    "timeout_ms": 30000
-  }
 }
 ```

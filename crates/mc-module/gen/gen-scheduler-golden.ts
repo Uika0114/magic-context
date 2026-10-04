@@ -30,16 +30,7 @@ const { resolveExecuteThreshold } = eventResolvers as {
     ) => number;
 };
 const { detectOverflow, extractErrorMessage, parseReportedLimit, OVERFLOW_PATTERNS } =
-    overflowMod as {
-        detectOverflow: (error: unknown) => {
-            isOverflow: boolean;
-            reportedLimit?: number;
-            matchedPattern?: string;
-        };
-        extractErrorMessage: (error: unknown) => string;
-        parseReportedLimit: (message: string) => number | undefined;
-        OVERFLOW_PATTERNS: ReadonlyArray<RegExp>;
-    };
+    overflowMod as typeof import("../../../packages/plugin/src/features/magic-context/overflow-detection");
 
 interface Scheduler {
     shouldExecute(
@@ -107,6 +98,18 @@ const thresholdCases = [
         label: "per-model derived bare model fallback",
         percentage_config: { default: 65, "gpt-5.4": 58 },
         model_key: "openai/gpt-5.4-fast",
+        fallback: 65,
+    },
+    {
+        label: "provider wildcard keys are not threshold candidates",
+        percentage_config: { default: 75, "openai/*": 30 },
+        model_key: "openai/gpt-6-astra",
+        fallback: 65,
+    },
+    {
+        label: "OMP provider spelling resolves from canonical threshold identity",
+        percentage_config: { default: 75, "opencode-zen/test-model": 70 },
+        model_key: "opencode/test-model",
         fallback: 65,
     },
     {
@@ -309,6 +312,9 @@ const overflowInputs: Array<[string, unknown]> = [
     ["mistral", "Prompt too large for model with 32768 maximum context length"],
     ["zai", "model_context_window_exceeded"],
     ["lemonade", "Context size has been exceeded"],
+    ["ninfer", "AI_APICallError: prepared prompt exceeds Engine max_context 262144"],
+    ["rate-limit", "Rate limit exceeded"],
+    ["auth", "Invalid API key"],
     ["nested-provider-error", { error: { message: "Input token count 200000 exceeds the maximum of 128000" } }],
     ["top-level-message", { message: "prompt is too long" }],
     ["response-body", { responseBody: "413 payload too large" }],
@@ -333,6 +339,7 @@ const overflow_cases = overflowInputs.map(([label, input]) => {
 const limitMessages = [
     ["maximum prompt length", "the maximum prompt length is 256000 tokens"],
     ["maximum context length", "maximum context length is 32768 tokens"],
+    ["ninfer max context", "AI_APICallError: prepared prompt exceeds Engine max_context 262144"],
     ["maximum model length", "maximum model length is 8192 tokens"],
     ["context length is only", "context length is only 4096 tokens"],
     ["exceeds limit", "Prompt exceeds the limit of 64000 tokens"],

@@ -9,7 +9,8 @@
  * dotted path, type, default, and the `.describe()` text.
  *
  * Run: bun packages/plugin/scripts/build-config-docs.ts
- * Output: packages/docs/src/content/docs/reference/configuration.md
+ * Output: packages/docs/src/content/docs/reference/configuration.md and the
+ * live-key block in CONFIGURATION.md
  */
 
 import * as path from "node:path";
@@ -18,6 +19,7 @@ import { buildSchema } from "./build-schema";
 type JsonSchema = {
     type?: string | string[];
     description?: string;
+    "x-mc-live-reload"?: boolean;
     default?: unknown;
     enum?: unknown[];
     properties?: Record<string, JsonSchema>;
@@ -34,20 +36,26 @@ interface LeafRow {
     type: string;
     def: string;
     description: string;
+    live?: boolean;
 }
 
+// Type labels use a bare " | " between union members; the table renderer
+// escapes cells exactly once (escapeCell). Escaping here as well produced
+// "\\|" in the markdown, which renders as a literal backslash followed by a
+// cell separator and silently pushed every union-typed row's description out
+// of the table on the published site.
 function typeLabel(s: JsonSchema): string {
-    if (s.enum) return s.enum.map((v) => `\`${JSON.stringify(v)}\``).join(" \\| ");
+    if (s.enum) return s.enum.map((v) => `\`${JSON.stringify(v)}\``).join(" | ");
     const variants = s.anyOf ?? s.oneOf;
     if (variants) {
         const labels = variants.map(typeLabel);
-        return [...new Set(labels)].join(" \\| ");
+        return [...new Set(labels)].join(" | ");
     }
     if (s.type === "array") return `${s.items ? typeLabel(s.items) : "unknown"}[]`;
     if (s.type === "object" && s.additionalProperties && s.additionalProperties !== true) {
         return `map<string, ${typeLabel(s.additionalProperties as JsonSchema)}>`;
     }
-    if (Array.isArray(s.type)) return s.type.join(" \\| ");
+    if (Array.isArray(s.type)) return s.type.join(" | ");
     let label = s.type ?? "unknown";
     if (s.minimum !== undefined || s.maximum !== undefined) {
         const lo = s.minimum !== undefined ? `${s.minimum}` : "";
@@ -62,8 +70,11 @@ function defaultLabel(s: JsonSchema): string {
     return `\`${JSON.stringify(s.default)}\``;
 }
 
+// Descriptions are prose, not code spans, so a pair of asterisks (two
+// `provider/*` mentions in one sentence) renders as emphasis and the
+// asterisks vanish from the published table.
 function escapeCell(text: string): string {
-    return text.replaceAll("|", "\\|").replaceAll("\n", " ").trim();
+    return text.replaceAll("|", "\\|").replaceAll("*", "\\*").replaceAll("\n", " ").trim();
 }
 
 /** Flattens nested object properties into dotted-path leaf rows. */
@@ -75,6 +86,7 @@ function collectLeaves(schema: JsonSchema, prefix: string, rows: LeafRow[]): voi
             type: typeLabel(schema),
             def: defaultLabel(schema),
             description: schema.description ?? "",
+            live: schema["x-mc-live-reload"] === true,
         });
         return;
     }
@@ -98,6 +110,7 @@ function collectLeaves(schema: JsonSchema, prefix: string, rows: LeafRow[]): voi
                 type: typeLabel(child),
                 def: defaultLabel(child),
                 description: child.description ?? "",
+                live: child["x-mc-live-reload"] === true,
             });
         }
     }
@@ -128,6 +141,7 @@ const SECTION_ORDER: Array<{ keys: string[]; title: string; intro: string }> = [
             "output_reserve",
             "execute_threshold_percentage",
             "execute_threshold_tokens",
+            "protected_tokens",
             "protected_tags",
             "clear_reasoning_age",
             "history_budget_percentage",
@@ -148,12 +162,12 @@ const SECTION_ORDER: Array<{ keys: string[]; title: string; intro: string }> = [
     {
         keys: ["memory", "embedding"],
         title: "Memory & recall",
-        intro: "Durable project memory, semantic search, and recall features.",
+        intro: "Durable project memory, semantic search, and recall features. OpenAI-compatible instruction-tuned embedding families receive their documented query instruction automatically because those models were trained to distinguish retrieval queries from passages; plain local encoders remain unchanged. Query instructions affect only live search vectors, not stored vectors, so changing `embedding.query_instruction` does not re-embed the corpus. A non-empty `embedding.document_prefix` does affect stored vectors and therefore changes the embedding identity.",
     },
     {
-        keys: ["dreamer", "sidekick"],
+        keys: ["dreamer"],
         title: "Background agents",
-        intro: "Off-hours maintenance (Dreamer) and on-demand prompt augmentation (Sidekick).",
+        intro: "Off-hours maintenance through Dreamer.",
     },
     {
         keys: [
@@ -173,7 +187,7 @@ function renderTable(rows: LeafRow[]): string {
     const body = rows
         .map(
             (r) =>
-                `| \`${r.path}\` | ${escapeCell(r.type)} | ${escapeCell(r.def)} | ${escapeCell(r.description)} |`,
+                 `| \`${r.path}\`${r.live ? " **Live**" : ""} | ${escapeCell(r.type)} | ${escapeCell(r.def)} | ${escapeCell(r.description)} |`,
         )
         .join("\n");
     return `${header}\n${body}`;
@@ -220,6 +234,7 @@ export function buildConfigDocs(): string {
                     type: typeLabel(child),
                     def: defaultLabel(child),
                     description: child.description ?? "",
+                    live: child["x-mc-live-reload"] === true,
                 });
             }
         }
@@ -256,6 +271,10 @@ Magic Context reads \`magic-context.jsonc\` (or \`.json\`) from one shared Corte
 
 Upgrading from an earlier version moves your existing config here automatically on first run (a \`.MOVED_READPLEASE\` breadcrumb is left at the old per-harness path).
 
+## Changing config without a restart
+
+Keys marked **Live** apply from the next historian or dreamer run (or dream-timer tick); a run already in progress keeps its original settings. Everything else requires a host restart. If a changed file is malformed, the last good configuration stays active and /ctx-status reports the error.
+
 Add the schema line for editor validation and autocomplete:
 
 \`\`\`jsonc
@@ -265,11 +284,35 @@ Add the schema line for editor validation and autocomplete:
 \`\`\`
 
 :::note
-Project-level configs cannot use \`{env:VAR}\` / \`{file:path}\` expansion. A cloned repository also cannot set \`output_reserve\`, \`sqlite.*\`, \`storage.enforce_private_permissions\`, hidden-agent prompts/permissions, \`historian.model\`, or \`historian.fallback_models\`. Profile definitions in \`profiles\` are user-level only; a project may set only \`profile\` to choose a named user profile. Project \`execute_threshold_percentage\` / \`execute_threshold_tokens\` may only RAISE thresholds relative to the user's effective settings (a repo may delay compaction, not make it happen earlier). Dreamer model/schedule/task tuning and \`memory.enabled\` remain allowed project overrides.
+Project-level configs cannot use \`{env:VAR}\` / \`{file:path}\` expansion. A cloned repository also cannot set \`output_reserve\`, \`sqlite.*\`, \`storage.enforce_private_permissions\`, \`embedding.query_instruction\`, \`embedding.document_prefix\`, hidden-agent prompts/permissions, \`historian.model\`, or \`historian.fallback_models\`. Profile definitions in \`profiles\` are user-level only; a project may set only \`profile\` to choose a named user profile. Project \`execute_threshold_percentage\` / \`execute_threshold_tokens\` may only RAISE thresholds relative to the user's effective settings (a repo may delay compaction, not make it happen earlier). Project \`protected_tokens\` may likewise only raise the effective user/default protection floor. Dreamer model/schedule/task tuning and \`memory.enabled\` remain allowed project overrides.
 :::
 
 ${sections.join("\n\n")}
 `;
+}
+
+export function buildGitHubLiveKeys(current: string): string {
+    const schema = buildSchema() as JsonSchema;
+    const rows: LeafRow[] = [];
+    collectLeaves(schema, "", rows);
+    const lines = rows
+        .filter((row) => row.live)
+        .map((row) => `- \`${row.path}\``);
+    const start = "<!-- LIVE-CONFIG-KEYS-START -->";
+    const end = "<!-- LIVE-CONFIG-KEYS-END -->";
+    const before = current.indexOf(start);
+    const after = current.indexOf(end, before + start.length);
+    if (before < 0 || after < 0) throw new Error("GitHub live-key block is missing");
+    const existing = current.slice(before + start.length, after);
+    // Keep explanatory rows that are not bare live-key bullets alongside generated keys.
+    const annotated = existing.split("\n").filter((line) => /^- `[^`]+` \S/.test(line));
+    return (
+        current.slice(0, before + start.length) +
+        "\n" +
+        [...lines, ...annotated].sort().join("\n") +
+        "\n" +
+        current.slice(after)
+    );
 }
 
 async function main() {
@@ -286,6 +329,9 @@ async function main() {
     );
     await Bun.write(outputPath, buildConfigDocs());
     console.log(`✓ Config reference generated: ${outputPath}`);
+    const githubPath = path.join(rootDir, "CONFIGURATION.md");
+    await Bun.write(githubPath, buildGitHubLiveKeys(await Bun.file(githubPath).text()));
+    console.log(`✓ GitHub live keys generated: ${githubPath}`);
 }
 
 if (import.meta.main) {

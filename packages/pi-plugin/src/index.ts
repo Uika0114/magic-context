@@ -4,7 +4,7 @@
  * Loaded once per Pi session via `pi.extensions` in package.json. Boots
  * Magic Context's shared SQLite store and registers session lifecycle
  * hooks: tools, transform pipeline (tagging + drops), historian trigger,
- * /ctx-aug command, system-prompt injection, dreamer scheduling, and
+ * system-prompt injection, dreamer scheduling, and
  * agent_end cleanup.
  *
  * Storage: shares one SQLite database with the OpenCode plugin at
@@ -20,8 +20,6 @@
  *   Falls back to schema defaults when neither file exists.
  */
 
-import { withPiMaintenanceWork } from "@magic-context/core/features/magic-context/pi-maintenance";
-import { withPiMaintenance } from "./maintenance";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -30,14 +28,21 @@ import {
 	isCompactionEnabled,
 	isDreamerRunnable,
 } from "@magic-context/core/config/agent-disable";
+import {
+	changedLiveKeys,
+	dreamerRunConfig,
+	historianRunConfig,
+} from "@magic-context/core/config/live-run-config";
+import { LiveConfigReader } from "@magic-context/core/config/live-snapshot";
 import { migrateMagicContextConfigLocations } from "@magic-context/core/config/migrate-config-location";
+import { getProtectedTokensTierOverrides } from "@magic-context/core/config/project-security";
 import type {
 	DreamerConfig,
 	HistorianConfig,
 	MagicContextConfig,
-	SidekickConfig,
 } from "@magic-context/core/config/schema/magic-context";
 import {
+	buildDreamTaskRuntimeConfigs,
 	summarizeDreamSchedule,
 	userMemoryCollectionEnabled,
 } from "@magic-context/core/features/magic-context/dreamer/task-config";
@@ -45,9 +50,18 @@ import {
 	type FailClosedReason,
 	formatFailClosedBlockingMessage,
 } from "@magic-context/core/features/magic-context/fail-closed-block";
-import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
+import {
+	isUsableProjectIdentity,
+	resolveProjectIdentityForSession,
+	setHomeProjectPermission,
+} from "@magic-context/core/features/magic-context/memory/project-identity";
 import { scheduleIncrementalIndex } from "@magic-context/core/features/magic-context/message-index-async";
 import { detectOverflow } from "@magic-context/core/features/magic-context/overflow-detection";
+import {
+	isPiMaintenancePaused,
+	withPiMaintenanceWork,
+} from "@magic-context/core/features/magic-context/pi-maintenance";
+import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
 import { runSessionProjectBackfill } from "@magic-context/core/features/magic-context/session-project-backfill";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
@@ -59,29 +73,28 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import {
 	applySqliteTuningPragmas,
-	getMigrationOnOpenRefusal,
-	getSchemaFenceRejection,
+	closeDatabase,
 	openDatabaseAsync,
 	setSqlitePragmaConfig,
 } from "@magic-context/core/features/magic-context/storage-db";
 import {
+	clearDetectedContextLimit,
 	getOverflowState,
-	recordOverflowDetected,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
+import { describeStorageUnavailability } from "@magic-context/core/features/magic-context/storage-unavailable-reason";
 import { runDeferredV22Backfill } from "@magic-context/core/features/magic-context/v22-deferred-backfill";
 import { setCtxReduceRegisteredGlobally } from "@magic-context/core/hooks/magic-context/ctx-reduce-availability";
 import {
 	deriveHistorianChunkTokens,
 	resolveHistorianContextLimit,
+	resolveKnownHistorianContextLimit,
 } from "@magic-context/core/hooks/magic-context/derive-budgets";
-import { resolveCacheTtl } from "@magic-context/core/hooks/magic-context/event-resolvers";
 import {
 	clearNoteNudgeTriggerAndCooldown,
 	onNoteTrigger,
 } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { preloadTokenizer } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { normalizeTodoStateJson } from "@magic-context/core/hooks/magic-context/todo-view";
-import { maybeSendUpgradeReminder } from "@magic-context/core/hooks/magic-context/upgrade-reminder";
 import {
 	beginBootQuietPeriod,
 	scheduleAfterBootQuiet,
@@ -93,24 +106,27 @@ import {
 	markAnnouncementSeen,
 	shouldShowAnnouncement,
 } from "@magic-context/core/shared/announcement";
+import { seedSessionCacheTtlIfUnsynced } from "@magic-context/core/shared/cache-ttl-seed";
+import {
+	claimConfigParseFailuresOnce,
+	formatConfigParseNotice,
+} from "@magic-context/core/shared/config-diagnostics";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import { setHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { setKeepSubagents } from "@magic-context/core/shared/keep-subagents";
-import { log } from "@magic-context/core/shared/logger";
+import { flushLogger, log } from "@magic-context/core/shared/logger";
 import { resolveHistorianModel } from "@magic-context/core/shared/model-resolution";
 import {
 	createPromptSurfaceGuidanceEpochCache,
 	createPromptSurfaceRuntime,
 } from "@magic-context/core/shared/prompt-surface-runtime";
-import { resolveFallbackChain } from "@magic-context/core/shared/resolve-fallbacks";
 import { setStoragePrivatePermissionEnforcement } from "@magic-context/core/shared/storage-permissions";
-
-import { handlePiCloneSessionStart } from "./clone-inheritance";
 import {
-	type PiSidekickConfig,
-	registerCtxAugCommand,
-} from "./commands/ctx-aug";
+	hasTrustedAbsoluteWall,
+	reloadWindowOverlay,
+} from "@magic-context/core/shared/window-geometry";
+import { handlePiCloneSessionStart } from "./clone-inheritance";
 import { registerCtxDreamCommand } from "./commands/ctx-dream";
 import {
 	maybeAutoEmbedPiSession,
@@ -118,17 +134,16 @@ import {
 } from "./commands/ctx-embed";
 import { registerCtxFlushCommand } from "./commands/ctx-flush";
 import { registerCtxRecompCommand } from "./commands/ctx-recomp";
-import { registerCtxSessionUpgradeCommand } from "./commands/ctx-session-upgrade";
 import { registerCtxStatusCommand } from "./commands/ctx-status";
 import { registerCtxWrapupCommand } from "./commands/ctx-wrapup";
 import {
 	registerCtxStatusEntryRenderer,
 	registerCtxStatusLifecycleSignal,
 	resolveSessionId,
-	sendCtxStatusMessage,
 } from "./commands/pi-command-utils";
-import { loadPiConfig } from "./config";
+import { loadPiConfig, loadPiConfigDetailed } from "./config";
 import {
+	abortInFlightHistorians,
 	awaitInFlightHistorians,
 	clearContextHandlerSession,
 	clearPiM0Cache,
@@ -152,17 +167,44 @@ import {
 	maybeChannel1ReminderForToolResult,
 	maybeDeliverChannel2Pi,
 } from "./ctx-reduce-nudge-pi";
+import { stopStatusDialogRefresh } from "./dialogs/status-dialog";
 import {
+	abortInFlightDreamers,
 	awaitInFlightDreamers,
 	registerPiDreamerProject,
 	unregisterPiDreamerProject,
+	validatePiDreamerModels,
 } from "./dreamer";
 import { loadDefaultPiSessionApi } from "./dreamer/pi-session-api";
-import { ensureProjectRegisteredFromPiDirectory } from "./embedding-bootstrap";
+import {
+	backfillPiSessionActivity,
+	observePiMessageActivity,
+} from "./dreamer/session-activity-pi";
+import { registerPiDroppedInputGuard } from "./dropped-input-guard-pi";
+import {
+	ensureProjectRegisteredFromPiDirectory,
+	unregisterPiProjectEmbeddings,
+} from "./embedding-bootstrap";
 import { registerPiFailClosedSurface } from "./fail-closed-pi";
-import { resolvePiUsableContextLimit } from "./pi-context-limit";
-import { computePiPressure, extractAssistantUsage } from "./pi-pressure";
+import { withPiMaintenance } from "./maintenance";
+import { bootPiRuntimeWithDeadline } from "./pi-boot-deadline";
+import {
+	resolvePiUsableContextLimit,
+	resolvePiWindowGeometry,
+} from "./pi-context-limit";
+import {
+	type PiHarnessKind,
+	resolvePiHarnessDetection,
+} from "./pi-harness-kind";
+import {
+	computePiPressure,
+	extractAssistantUsage,
+	isPiLiveUsageRawBranchEstimate,
+	notePiUsageReadingUsed,
+	noteRawBranchEstimateSetAside,
+} from "./pi-pressure";
 import { abortInFlightRecomps, awaitInFlightRecomps } from "./pi-recomp-runner";
+import { handlePiProviderFailure } from "./provider-error-recovery-pi";
 import { readPiSessionMessages } from "./read-session-pi";
 import { registerStatusLine, updateStatusLine } from "./status-line";
 import { stripTagPrefixFromAssistantMessage } from "./strip-tag-prefix";
@@ -178,7 +220,7 @@ import {
 	processSystemPromptForCache,
 } from "./system-prompt";
 import { withTimeout } from "./timeout";
-import { registerMagicContextTools } from "./tools";
+import { registerMagicContextTools, syncCtxMemoryToolEnabled } from "./tools";
 import {
 	parseTodos,
 	registerTodoOverlay,
@@ -187,15 +229,12 @@ import {
 	setTodoSnapshot,
 } from "./tools/todo-view-pi";
 
-const PREFIX = "[magic-context][pi]";
-
-function schedulePiStartupWork(work: () => unknown | Promise<unknown>): void {
-	void withPiMaintenanceWork("startup", () => new Promise<void>((resolve, reject) => {
-		scheduleAfterBootQuiet(() => {
-			void Promise.resolve().then(work).then(() => resolve(), reject);
-		}, 0);
-	})).catch((error) => warn("startup work failed:", error));
-}
+const PI_HARNESS_DETECTION = await resolvePiHarnessDetection();
+const PI_HARNESS_KIND = PI_HARNESS_DETECTION.kind;
+const PREFIX = `[magic-context][${PI_HARNESS_KIND}]`;
+let databaseExitHookRegistered = false;
+const activePiRuntimes = new Set<object>();
+const PI_BOOT_DEADLINE_MS = 15_000;
 
 // ---------------------------------------------------------------------------
 // In-process child guard (issue #247)
@@ -296,15 +335,19 @@ export function signalPiDeferredCompactionMarkerDrain(sessionId: string): void {
 }
 
 /**
- * Pi native compaction invalidates MC's cached m[0]/m[1] bytes. In normal mode
- * MC still owns compaction and cancels this event; compaction-off mode clears
- * only that cache and deliberately returns no cancellation result.
+ * Only an allowed native compaction invalidates MC's cached m[0]/m[1].
+ * A cancelled attempt changes no history; clearing its cache would manufacture
+ * a first_render HARD fold on the next context pass.
  */
 export async function handlePiSessionBeforeCompact(args: {
 	db: ContextDatabase;
 	compactionOff: boolean;
 	ctx: { sessionManager?: { getSessionId?: () => string | undefined } };
 }): Promise<{ cancel: true } | undefined> {
+	if (!args.compactionOff) {
+		info("session_before_compact: cancelling — magic-context owns compaction");
+		return { cancel: true };
+	}
 	try {
 		const sessionId = args.ctx.sessionManager?.getSessionId?.();
 		if (typeof sessionId === "string" && sessionId.length > 0) {
@@ -313,14 +356,9 @@ export async function handlePiSessionBeforeCompact(args: {
 	} catch {
 		// Cache invalidation is best-effort; it must not suppress Pi's native path.
 	}
-	if (args.compactionOff) {
-		info(
-			"session_before_compact: native Pi compaction proceeds (compaction-off mode)",
-		);
-		return;
-	}
-	info("session_before_compact: cancelling — magic-context owns compaction");
-	return { cancel: true };
+	info(
+		"session_before_compact: native Pi compaction proceeds (compaction-off mode)",
+	);
 }
 
 export function canonicalPiModelKey(provider: string, model: string): string {
@@ -338,6 +376,7 @@ export function persistPiMessageEndModelMeta(args: {
 		role?: string;
 		provider?: string;
 		model?: string;
+		timestamp?: number;
 	};
 	if (
 		msg.role !== "assistant" ||
@@ -349,12 +388,18 @@ export function persistPiMessageEndModelMeta(args: {
 		return;
 	}
 	const modelKey = canonicalPiModelKey(msg.provider, msg.model);
-	recordPiLiveModel(args.sessionId, modelKey);
-	const cacheTtl = resolveCacheTtl(args.cacheTtlConfig, modelKey);
+	if (!recordPiLiveModel(args.sessionId, modelKey, msg.timestamp)) return;
+	const cacheTtl = resolveSessionCacheTtl(
+		args.db,
+		args.sessionId,
+		args.cacheTtlConfig,
+		modelKey,
+	).value;
 	const currentMeta = getOrCreateSessionMeta(args.db, args.sessionId);
-	if (currentMeta.cacheTtl !== cacheTtl) {
-		updateSessionMeta(args.db, args.sessionId, { cacheTtl });
-	}
+	updateSessionMeta(args.db, args.sessionId, {
+		...(currentMeta.cacheTtl === cacheTtl ? {} : { cacheTtl }),
+		lastObservedModelKey: modelKey,
+	});
 }
 
 type TodoOverlayUpdater = { update: (sessionId?: string) => void };
@@ -464,6 +509,24 @@ function warn(message: string, data?: unknown): void {
 	log(`${PREFIX} WARN ${message}`, data);
 }
 
+const loggedNoProjectIdentityDirs = new Set<string>();
+
+/**
+ * Say once per directory that it has no project identity. The resolver refuses
+ * the home directory (and folders inside a dotfiles repository rooted at home)
+ * unless `allow_home_project` is set; such a directory gets no memory, search,
+ * embeddings, or dreamer, and nothing is keyed by an empty project name.
+ */
+function logNoProjectIdentityOnce(directory: string): void {
+	if (loggedNoProjectIdentityDirs.has(directory)) return;
+	loggedNoProjectIdentityDirs.add(directory);
+	info(
+		`no project identity for ${directory}: it is not treated as a project, so memory, search, ` +
+			"embeddings and the dreamer stay off here. Start Pi inside a project folder, or set " +
+			"`allow_home_project: true` in the user-level magic-context.jsonc to give home sessions their own project.",
+	);
+}
+
 // Migrate config from the legacy per-harness locations to the shared CortexKit
 // location BEFORE any loadPiConfig. The loader prefers the shared CortexKit
 // paths and only falls back to Pi-owned legacy files when that base is absent.
@@ -503,6 +566,39 @@ function logPiConfigLoad(args: {
 	}
 }
 
+export function formatProtectedTagsDeprecationNotice(): string {
+	return '⚠️ Magic Context: The "protected_tags" setting is deprecated and ignored. Use "protected_tokens" instead.';
+}
+
+let protectedTagsDeprecationClaimed = false;
+
+export function claimProtectedTagsDeprecationNoticeOnce(): boolean {
+	if (protectedTagsDeprecationClaimed) return false;
+	protectedTagsDeprecationClaimed = true;
+	return true;
+}
+
+export function resetClaimedProtectedTagsDeprecationNoticeForTesting(): void {
+	protectedTagsDeprecationClaimed = false;
+}
+
+export function registerConfiguredTodoLifecycle(
+	pi: ExtensionAPI,
+	options: {
+		configured: boolean;
+		overlay: boolean;
+		readLastTodoState: (sessionId: string) => string | null | undefined;
+	},
+): TodoOverlayUpdater | undefined {
+	if (!options.configured) return undefined;
+	registerTodoStateLifecycle(pi, {
+		readLastTodoState: options.readLastTodoState,
+	});
+	return options.overlay
+		? registerTodoOverlay(pi, { readLastTodoState: options.readLastTodoState })
+		: undefined;
+}
+
 export const __test = {
 	logPiConfigLoad,
 	resetLoggedPiConfigDirs(): void {
@@ -511,6 +607,9 @@ export const __test = {
 	clearPiInProcessSubagentInitContext,
 	claimPiStartupMaintenance,
 	clearPiStartupMaintenanceClaim,
+	formatProtectedTagsDeprecationNotice,
+	claimProtectedTagsDeprecationNoticeOnce,
+	resetClaimedProtectedTagsDeprecationNoticeForTesting,
 };
 
 function formatTokens(value: number): string {
@@ -531,11 +630,42 @@ function getPiMessageModel(message: unknown): {
 	};
 }
 
+const piUsageBoundLogSeen = new Set<string>();
+
+function logPiUsageBoundOnce(
+	sessionId: string,
+	reading: number,
+	absoluteWall: number,
+	reason: "current reading" | "persisted floor",
+): void {
+	const key = `${sessionId}|${reason}`;
+	if (piUsageBoundLogSeen.has(key)) return;
+	piUsageBoundLogSeen.add(key);
+	info(
+		`message_end: session=${sessionId} bounded ${reason} ${reading} at trusted absolute wall ${absoluteWall}; pressure_proof_not_capacity`,
+	);
+}
+
+function logPiUsageAboveWindowOnce(
+	sessionId: string,
+	reading: number,
+	absoluteWall: number,
+): void {
+	const key = `${sessionId}|accepted above window`;
+	if (piUsageBoundLogSeen.has(key)) return;
+	piUsageBoundLogSeen.add(key);
+	info(
+		`message_end: session=${sessionId} provider usage ${reading} exceeds configured window ${absoluteWall}; counted as real pressure against the configured limit`,
+	);
+}
+
 function resolvePiPressureContextLimit(args: {
 	db: ContextDatabase;
 	sessionId: string;
 	piContextWindow: number;
+	piContextWindowSource?: "observed" | "catalog";
 	model?: { provider?: string; id?: string; maxTokens?: number };
+	provenInputTokens?: number;
 }): number {
 	// Pi reports the model's context window directly (ctx.getContextUsage() /
 	// ctx.model.contextWindow) — its own authoritative source. We no longer
@@ -543,7 +673,11 @@ function resolvePiPressureContextLimit(args: {
 	// garbage window can't poison pressure (mirrors OpenCode's SDK sane bound).
 	let detectedContextLimit: number | undefined;
 	try {
-		const overflowState = getOverflowState(args.db, args.sessionId);
+		const modelKey =
+			args.model?.provider && args.model.id
+				? piModelRefToCanonical(`${args.model.provider}/${args.model.id}`)
+				: undefined;
+		const overflowState = getOverflowState(args.db, args.sessionId, modelKey);
 		if (overflowState.detectedContextLimit > 0) {
 			detectedContextLimit = overflowState.detectedContextLimit;
 		}
@@ -553,8 +687,10 @@ function resolvePiPressureContextLimit(args: {
 	return (
 		resolvePiUsableContextLimit({
 			rawContextWindow: args.piContextWindow,
+			rawContextWindowSource: args.piContextWindowSource,
 			model: args.model,
 			detectedContextLimit,
+			provenInputTokens: args.provenInputTokens,
 		}) ?? 0
 	);
 }
@@ -564,19 +700,35 @@ export async function persistPiPressureFromMessageEnd(args: {
 	sessionId: string;
 	message: unknown;
 	piContextWindow: number;
-	piModel?: { provider?: string; id?: string; maxTokens?: number };
+	piContextWindowSource?: "observed" | "catalog";
+	piModel?: {
+		provider?: string;
+		id?: string;
+		maxTokens?: number;
+		contextWindow?: number;
+	};
 	piTokens?: number;
+	/** `piTokens` is Pi's raw-branch estimate (see isPiLiveUsageRawBranchEstimate). */
+	piTokensIsRawBranchEstimate?: boolean;
 	notifyIssue?: (message: string) => unknown | Promise<unknown>;
 }): Promise<void> {
 	const { provider, model } = getPiMessageModel(args.message);
-	const effectiveContextLimit = resolvePiPressureContextLimit({
-		db: args.db,
-		sessionId: args.sessionId,
-		piContextWindow: args.piContextWindow,
-		model: args.piModel ?? { provider, id: model },
-	});
+	const activeModel = args.piModel ?? { provider, id: model };
+	const modelKey =
+		activeModel.provider && activeModel.id
+			? piModelRefToCanonical(`${activeModel.provider}/${activeModel.id}`)
+			: undefined;
 	const usage = extractAssistantUsage(args.message);
-	const pressure = computePiPressure(usage, effectiveContextLimit);
+	const reportedGeometry = resolvePiWindowGeometry({
+		rawContextWindow: args.piContextWindow,
+		rawContextWindowSource: args.piContextWindowSource,
+		model: activeModel,
+	});
+	const trustedAbsoluteWall =
+		reportedGeometry && hasTrustedAbsoluteWall(reportedGeometry)
+			? reportedGeometry.derivation.absoluteWall
+			: undefined;
+	const unboundedPressure = computePiPressure(usage, args.piContextWindow);
 	const msg =
 		args.message && typeof args.message === "object"
 			? (args.message as { errorMessage?: unknown })
@@ -584,59 +736,188 @@ export async function persistPiPressureFromMessageEnd(args: {
 	const messageHadOverflowError =
 		typeof msg?.errorMessage === "string" &&
 		detectOverflow(msg.errorMessage).isOverflow;
+	const readingAboveTrustedWall =
+		unboundedPressure !== null &&
+		trustedAbsoluteWall !== undefined &&
+		unboundedPressure.inputTokens > trustedAbsoluteWall;
+	// Provider usage on a request the provider accepted is the real prompt
+	// size, so it counts in full whatever its size. The trusted window is a
+	// configured figure that can be smaller than what the model serves; a
+	// reading past it is real overflow of the user's limit. Only after an
+	// overflow error (no accepted request) is the reading clamped at the wall.
+	const requestAccepted = !messageHadOverflowError;
+	if (readingAboveTrustedWall && unboundedPressure && trustedAbsoluteWall) {
+		if (requestAccepted) {
+			logPiUsageAboveWindowOnce(
+				args.sessionId,
+				unboundedPressure.inputTokens,
+				trustedAbsoluteWall,
+			);
+		} else {
+			logPiUsageBoundOnce(
+				args.sessionId,
+				unboundedPressure.inputTokens,
+				trustedAbsoluteWall,
+				"current reading",
+			);
+		}
+	}
+	// Only a reading within the configured window proves capacity: one past it
+	// is pressure, and recording it as proven would widen the configured window.
+	const requestSucceeded = requestAccepted && !readingAboveTrustedWall;
+	// A limit learned from an earlier overflow error is stale once the provider
+	// accepts a larger request, whatever the configured window says.
+	if (requestAccepted && unboundedPressure) {
+		const rawOverflow = getOverflowState(args.db, args.sessionId);
+		const detectedLimitMatchesModel =
+			rawOverflow.detectedContextLimitModelKey === null ||
+			(modelKey !== undefined &&
+				rawOverflow.detectedContextLimitModelKey === modelKey);
+		if (
+			rawOverflow.detectedContextLimit > 0 &&
+			detectedLimitMatchesModel &&
+			unboundedPressure.inputTokens > rawOverflow.detectedContextLimit
+		) {
+			clearDetectedContextLimit(args.db, args.sessionId);
+			info(
+				`message_end: detected limit ${rawOverflow.detectedContextLimit} invalidated by a successful ${unboundedPressure.inputTokens}-token request; using Pi contextWindow`,
+			);
+		}
+	}
+
+	const meta = getOrCreateSessionMeta(args.db, args.sessionId);
+	let observedSafeInputTokens = meta.observedSafeInputTokens ?? 0;
 	const updates: Partial<{
 		lastResponseTime: number;
 		lastContextPercentage: number;
 		lastInputTokens: number;
+		lastUsageContextLimit: number;
 		observedSafeInputTokens: number;
 		cacheAlertSent: boolean;
-	}> = { lastResponseTime: Date.now() };
+	}> = {};
+	// last_response_time is the idle clock for the provider cache: the
+	// scheduler's TTL execute and the ttl_idle HARD fold both measure from it.
+	// Only a request the provider served refreshes that cache, and only such a
+	// request reports usage, so only an assistant message with provider usage
+	// moves the clock (the same rule as OpenCode's message.updated handler).
+	// Pi also emits message_end for the user's own prompt (before that
+	// prompt's context pass), for tool results, and for failed requests (a
+	// quota error arrives as an assistant message with zero usage). Stamping
+	// on those made a pass after a long idle look like it followed a fresh
+	// response, so it deferred and queued drops never applied.
+	if (unboundedPressure !== null) {
+		updates.lastResponseTime = Date.now();
+	}
 
+	if (
+		trustedAbsoluteWall !== undefined &&
+		observedSafeInputTokens > trustedAbsoluteWall
+	) {
+		logPiUsageBoundOnce(
+			args.sessionId,
+			observedSafeInputTokens,
+			trustedAbsoluteWall,
+			"persisted floor",
+		);
+		observedSafeInputTokens = 0;
+		updates.observedSafeInputTokens = 0;
+		updates.cacheAlertSent = false;
+		updates.lastUsageContextLimit = reportedGeometry?.usableSoft ?? 0;
+		if (meta.lastInputTokens > trustedAbsoluteWall) {
+			updates.lastInputTokens = trustedAbsoluteWall;
+			updates.lastContextPercentage =
+				reportedGeometry && reportedGeometry.usableSoft > 0
+					? (trustedAbsoluteWall / reportedGeometry.usableSoft) * 100
+					: 0;
+		}
+	}
+
+	const effectiveContextLimit = resolvePiPressureContextLimit({
+		db: args.db,
+		sessionId: args.sessionId,
+		piContextWindow: args.piContextWindow,
+		piContextWindowSource: args.piContextWindowSource,
+		model: activeModel,
+		provenInputTokens: observedSafeInputTokens,
+	});
+	const reportedContextLimit = reportedGeometry?.usableSoft ?? 0;
+	const pressure = computePiPressure(
+		usage,
+		effectiveContextLimit,
+		requestAccepted ? undefined : trustedAbsoluteWall,
+	);
+
+	// Sent only after the reading is stored below, so a slow notification
+	// cannot hold the reading back from the next context pass.
+	let cacheAlert: string | undefined;
 	if (pressure) {
-		const percentage = pressure.percentage;
-		const contextLimit = effectiveContextLimit;
-		const meta = getOrCreateSessionMeta(args.db, args.sessionId);
-		const observedSafeInputTokens = meta.observedSafeInputTokens ?? 0;
+		notePiUsageReadingUsed(args.sessionId);
+		const provenSafeInputTokens = requestSucceeded
+			? Math.max(observedSafeInputTokens, pressure.inputTokens)
+			: observedSafeInputTokens;
+		const contextLimit = requestSucceeded
+			? resolvePiPressureContextLimit({
+					db: args.db,
+					sessionId: args.sessionId,
+					piContextWindow: args.piContextWindow,
+					piContextWindowSource: args.piContextWindowSource,
+					model: activeModel,
+					provenInputTokens: provenSafeInputTokens,
+				})
+			: effectiveContextLimit;
+		const percentage =
+			contextLimit > 0 ? (pressure.inputTokens / contextLimit) * 100 : 0;
 		if (
-			percentage > 100 &&
-			observedSafeInputTokens > 0 &&
-			pressure.inputTokens <= observedSafeInputTokens * 2
+			requestSucceeded &&
+			reportedContextLimit > 0 &&
+			reportedContextLimit < provenSafeInputTokens &&
+			!meta.cacheAlertSent
 		) {
-			// Pi resolves the window from its own runtime, not a cache we could
-			// reload — so a >100% reading with a known-good safe baseline means
-			// Pi's reported contextWindow is genuinely wrong. There's nothing to
-			// re-fetch; surface the alert (overflow detection still captures a
-			// real lower cap separately).
-			if (!meta.cacheAlertSent) {
-				updates.cacheAlertSent = true;
-				const safeTokens = Math.max(
-					observedSafeInputTokens,
-					pressure.inputTokens,
-				);
-				const modelLabel =
-					provider && model ? `${provider}/${model}` : "the active model";
-				await args.notifyIssue?.(
-					`⚠️ Magic Context: Pi reports a context limit of ${formatTokens(contextLimit)} tokens for ${modelLabel} but you've successfully sent ${formatTokens(safeTokens)} tokens in this session — the reported limit looks wrong. Restart Pi if you suspect this is incorrect.`,
-				);
-			}
+			updates.cacheAlertSent = true;
+			const modelLabel =
+				activeModel.provider && activeModel.id
+					? `${activeModel.provider}/${activeModel.id}`
+					: "the active model";
+			cacheAlert = `⚠️ Magic Context: Pi reports a context limit of ${formatTokens(reportedContextLimit)} tokens for ${modelLabel}, but this session has sent ${formatTokens(provenSafeInputTokens)} tokens successfully. Magic Context will keep using the larger proven value for its pressure math. If Pi's model metadata is wrong for your provider, set contextWindow for that model in Pi's model configuration.`;
 		}
 		updates.lastContextPercentage = percentage;
 		updates.lastInputTokens = pressure.inputTokens;
-		if (!messageHadOverflowError) {
-			updates.observedSafeInputTokens = Math.max(
-				observedSafeInputTokens,
-				pressure.inputTokens,
-			);
+		updates.lastUsageContextLimit = contextLimit;
+		if (requestSucceeded) {
+			updates.observedSafeInputTokens = provenSafeInputTokens;
 		}
-	} else if (typeof args.piTokens === "number") {
-		updates.lastInputTokens = args.piTokens;
-		if (effectiveContextLimit > 0) {
-			updates.lastContextPercentage =
-				(args.piTokens / effectiveContextLimit) * 100;
+	} else if (
+		usage === null &&
+		typeof args.piTokens === "number" &&
+		(trustedAbsoluteWall === undefined || args.piTokens <= trustedAbsoluteWall)
+	) {
+		// Non-assistant message_end events (tool results, user messages) carry
+		// no provider usage, so Pi's own figure stands in. Normally it is the
+		// last provider usage plus an estimate of the messages added since. After
+		// a retried request, though, Pi re-estimates the whole raw, unreduced
+		// branch: that figure is blind to the reductions in the served request,
+		// so at any size it never replaces the last provider reading.
+		if (args.piTokensIsRawBranchEstimate === true) {
+			noteRawBranchEstimateSetAside(
+				args.sessionId,
+				args.piTokens,
+				"message_end estimate",
+			);
+		} else {
+			notePiUsageReadingUsed(args.sessionId);
+			updates.lastInputTokens = args.piTokens;
+			if (effectiveContextLimit > 0) {
+				updates.lastContextPercentage =
+					(args.piTokens / effectiveContextLimit) * 100;
+				updates.lastUsageContextLimit = effectiveContextLimit;
+			}
 		}
 	}
 
 	updateSessionMeta(args.db, args.sessionId, updates);
+	if (cacheAlert !== undefined) {
+		await args.notifyIssue?.(cacheAlert);
+	}
 }
 
 /** Plugin version from package.json. */
@@ -651,7 +932,7 @@ const PLUGIN_VERSION: string = (() => {
 
 /** Lock the harness at module load. Safe to import this file in tests; the
  * lock is idempotent and will throw only on a conflicting reset. */
-setHarness("pi");
+setHarness(PI_HARNESS_KIND);
 
 // ---------------------------------------------------------------------------
 // Config-driven resolvers
@@ -667,34 +948,39 @@ setHarness("pi");
 // in config, so the registration helpers can short-circuit cleanly.
 // ---------------------------------------------------------------------------
 
-export function resolveSidekickFromConfig(
-	config: MagicContextConfig,
-): PiSidekickConfig | undefined {
-	const sidekick = config.sidekick as SidekickConfig | undefined;
-	if (!sidekick || sidekick.disable === true) return undefined;
-	const model = sidekick.model?.trim();
-	if (!model || model.length === 0) return undefined;
-	return {
-		model,
-		systemPrompt: sidekick.system_prompt,
-		timeoutMs: sidekick.timeout_ms,
-		thinking_level: sidekick.thinking_level,
-		fallbackModels: resolveFallbackChain(sidekick.fallback_models),
-		language: config.language,
-		allowHomeProject: config.allow_home_project,
-	};
-}
-
 export function resolveHistorianFromConfig(
 	config: MagicContextConfig,
+	harness: PiHarnessKind = PI_HARNESS_KIND,
+	modelRegistry?: { find(provider: string, modelId: string): unknown },
 ): PiHistorianOptions | undefined {
 	// Defensive: schema declares `historian` required with default {}, but the
 	// runtime config can come from a malformed JSONC merge that drops the
 	// field. Fall back to undefined-safe access so plugin load never crashes.
 	const historian = config.historian as HistorianConfig | undefined;
 	if (historian?.disable === true) return undefined;
-	const resolved = resolveHistorianModel(config, "pi");
-	const model = resolved.primary?.model;
+	const resolved = resolveHistorianModel(config, harness);
+	const validated =
+		modelRegistry && resolved.primary
+			? validatePiDreamerModels(
+					[
+						{
+							task: "classify-memories",
+							schedule: "",
+							timeoutMinutes: 20,
+							model: resolved.primary,
+							fallbackModels: resolved.fallbacks,
+						},
+					],
+					modelRegistry,
+					harness,
+				)[0]
+			: undefined;
+	const primary = validated
+		? typeof validated.model === "string"
+			? { model: validated.model }
+			: validated.model
+		: resolved.primary;
+	const model = primary?.model;
 	if (!model) return undefined;
 
 	// The historian chunk budget is anchored to the HISTORIAN model because
@@ -706,16 +992,17 @@ export function resolveHistorianFromConfig(
 		historianContextLimit,
 	);
 
-	const fallbackModels = resolved.fallbacks;
+	const fallbackModels = validated?.fallbackModels ?? resolved.fallbacks;
 
 	return {
 		runner: new PiSubagentRunner(),
 		model,
 		fallbackModels,
 		historianChunkTokens,
+		historianContextLimit: resolveKnownHistorianContextLimit(model),
 		timeoutMs: config.historian_timeout_ms,
-		temperature: historian?.temperature ?? 0.1,
-		maxOutputTokens: historian?.maxTokens ?? 32_000,
+		temperature: historian?.temperature,
+		maxOutputTokens: historian?.maxTokens,
 		// `historian.two_pass` runs an editor pass after a successful
 		// first pass to clean low-signal U: lines and cross-compartment
 		// duplicates. Mirrors OpenCode's config flag — defaults to false
@@ -723,10 +1010,10 @@ export function resolveHistorianFromConfig(
 		// historian round-trip's latency and token cost. Enable for
 		// long sessions where chunk dedupe matters more than speed.
 		twoPass: historian?.two_pass === true,
-		// Pi only: explicit thinking level for historian subagent invocations.
+		// Pi and OMP: explicit thinking level for historian subagent invocations.
 		// When set, passed as --thinking <level> to Pi subprocess.
 		// Required for providers like GitHub Copilot that apply bad defaults.
-		thinkingLevel: resolved.primary?.qualifier,
+		thinkingLevel: primary?.qualifier,
 		executeThresholdPercentage: config.execute_threshold_percentage,
 		executeThresholdTokens: config.execute_threshold_tokens,
 		commitClusterTrigger: config.commit_cluster_trigger,
@@ -764,11 +1051,10 @@ export function resolveDreamerFromConfig(
  *
  * Registers the full Magic Context Pi runtime: tools, transform pipeline
  * (tagging + drops), historian trigger, nudges, auto-search hint,
- * /ctx-aug command, system-prompt injection, and dreamer scheduling.
+ * system-prompt injection and dreamer scheduling.
  * All driven by the user's `magic-context.jsonc` (Pi convention paths).
  */
 export default async function (pi: ExtensionAPI): Promise<void> {
-	pi = withPiMaintenance(pi);
 	if (process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV] === "1") {
 		log(
 			`${PREFIX} subagent child detected (${MAGIC_CONTEXT_PI_SUBAGENT_ENV}=1); skipping full extension registration`,
@@ -787,8 +1073,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		);
 		return;
 	}
+	pi = withPiMaintenance(pi);
 	const unregisterPiSubagentInitContext = registerPiSubagentInitContext(pi);
 	registerPiSubagentInitContextCleanup(pi, unregisterPiSubagentInitContext);
+
+	// Flush before any filesystem or SQLite work. A boot lock that outlives the
+	// regular logger's batching interval must still leave a diagnostic breadcrumb.
+	log(`${PREFIX} boot: entering pid=${process.pid} dir=${process.cwd()}`);
+	flushLogger();
 	beginBootQuietPeriod();
 
 	// Resolve the user-tier storage policy before opening the shared database.
@@ -797,6 +1089,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const bootProjectDir = process.cwd();
 	ensureConfigLocationsMigrated(bootProjectDir);
 	const bootConfig = loadPiConfig({ cwd: bootProjectDir });
+	setHomeProjectPermission(bootConfig.config.allow_home_project);
+	if (!bootConfig.config.enabled) {
+		info("plugin DISABLED via config (enabled: false) — skipping registration");
+		return;
+	}
+	reloadWindowOverlay(bootConfig.config.models?.window_overlay_path);
 	setStoragePrivatePermissionEnforcement(
 		bootConfig.config.storage.enforce_private_permissions,
 	);
@@ -805,92 +1103,79 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		mmapSizeMb: bootConfig.config.sqlite.mmap_size_mb,
 	});
 
+	// The handle is shared by same-process sessions and /reload. Close it only
+	// when Pi actually exits, after extension shutdown has released its workers.
+	if (!databaseExitHookRegistered) {
+		process.once("exit", closeDatabase);
+		databaseExitHookRegistered = true;
+	}
 	const storageDir = getMagicContextStorageDir();
 	const dbPath = join(storageDir, "context.db");
-
-	let db: ContextDatabase | null | undefined;
 	let openFailureCause: string | null = null;
-	try {
-		db = await openDatabaseAsync();
-	} catch (err) {
-		openFailureCause = err instanceof Error ? err.message : String(err);
-		db = null;
-	}
-
-	// openDatabase() returns null on the schema fence (DB newer than this binary).
-	// Genuine open/migration exceptions are caught above. Either way Magic Context
-	// cannot operate — when fail_closed_blocking is on (default), register a loud
-	// blocking surface instead of silently skipping hooks (native compaction).
-	if (!db) {
-		const projectDirForConfig = process.cwd();
-		ensureConfigLocationsMigrated(projectDirForConfig);
-		const early = loadPiConfig({ cwd: projectDirForConfig });
-		if (!early.config.enabled) {
-			info(
-				"plugin DISABLED via config (enabled: false) — skipping registration",
-			);
-			return;
+	const openStorage = async (): Promise<ContextDatabase | null> => {
+		try {
+			return await openDatabaseAsync();
+		} catch (error) {
+			openFailureCause = error instanceof Error ? error.message : String(error);
+			return null;
 		}
-		const migration = getMigrationOnOpenRefusal();
-		const blockingProcesses =
-			migration?.blockingProcesses ??
-			migration?.serverPids.map((pid) => ({ kind: "process" as const, pid })) ??
-			[];
-		const fence = getSchemaFenceRejection();
-		const reason: FailClosedReason =
-			migration && blockingProcesses.length > 0
-				? {
-						kind: "migration_guard",
-						persistedVersion: migration.persistedVersion,
-						supportedVersion: migration.supportedVersion,
-						blockingProcesses,
-					}
-				: fence
-					? {
-							kind: "schema_fence",
-							persistedVersion: fence.persistedVersion,
-							supportedVersion: fence.supportedVersion,
-						}
-					: {
-							kind: "storage_failure",
-							cause: migration?.unreadableFile
-								? `migration guard could not read RPC discovery file ${migration.unreadableFile}`
-								: (openFailureCause ??
-									`storage unavailable at ${dbPath} (cache schema newer than this binary, or open failed)`),
-						};
-		if (
-			early.config.fail_closed_blocking === false ||
-			!isCompactionEnabled(early.config)
-		) {
-			warn(
-				`Magic Context (pi) storage unavailable at ${dbPath}: ${formatFailClosedBlockingMessage(reason)}. ` +
-					"fail_closed_blocking=false — degrading silently (hooks not registered).",
-			);
-			return;
-		}
-		warn(
-			`Magic Context (pi) storage unavailable at ${dbPath}: ${formatFailClosedBlockingMessage(reason)}`,
+	};
+	const unavailableReason = (): FailClosedReason =>
+		describeStorageUnavailability(
+			openFailureCause ??
+				`storage unavailable at ${dbPath} (cache schema newer than this binary, or open failed)`,
 		);
-		let fullRuntimeStarted = false;
-		registerPiFailClosedSurface(pi, {
-			reason,
-			tryReopen: async () => {
-				try {
-					return await openDatabaseAsync();
-				} catch {
-					return null;
-				}
-			},
-			onRecovered: async (recoveredDb) => {
-				if (fullRuntimeStarted) return;
-				fullRuntimeStarted = true;
-				await startPiMagicContextRuntime(pi, recoveredDb, dbPath);
-			},
-		});
-		return;
-	}
 
-	await startPiMagicContextRuntime(pi, db, dbPath);
+	const bootResult = await bootPiRuntimeWithDeadline<
+		ContextDatabase,
+		FailClosedReason
+	>({
+		deadlineMs: PI_BOOT_DEADLINE_MS,
+		openStorage,
+		startRuntime: (db) => startPiMagicContextRuntime(pi, db, dbPath),
+		unavailableReason,
+		deadlineReason: {
+			kind: "storage_failure",
+			cause: `Pi storage boot phase exceeded its ${PI_BOOT_DEADLINE_MS}ms deadline`,
+		},
+		registerFailClosed: (registration) => {
+			if (
+				bootConfig.config.fail_closed_blocking === false ||
+				!isCompactionEnabled(bootConfig.config)
+			) {
+				warn(
+					`Magic Context (${PI_HARNESS_KIND}) storage unavailable at ${dbPath}: ${formatFailClosedBlockingMessage(registration.reason)}. ` +
+						"fail_closed_blocking=false — degrading silently (hooks not registered).",
+				);
+				return {
+					adoptRecovered: async (recoveredDb) => {
+						try {
+							await registration.onRecovered(recoveredDb);
+							info(
+								"storage boot settled after its deadline; full Magic Context runtime installed",
+							);
+							return true;
+						} catch (error) {
+							warn(
+								`late storage adoption failed: ${error instanceof Error ? error.message : String(error)}`,
+							);
+							return false;
+						}
+					},
+				};
+			}
+			warn(
+				`Magic Context (${PI_HARNESS_KIND}) storage unavailable at ${dbPath}: ${formatFailClosedBlockingMessage(registration.reason)}`,
+			);
+			return registerPiFailClosedSurface(pi, registration);
+		},
+		report: log,
+	});
+
+	// The timed-out phase owns a caught late-adoption promise. Returning here is
+	// what releases the host extension loader; a healthy late open installs the
+	// runtime through the registered recovery surface.
+	if (bootResult.status !== "ready") return;
 }
 
 /**
@@ -909,65 +1194,104 @@ async function startPiMagicContextRuntime(
 	// run migrations; the runner is fire-and-forget and logs failures without
 	// blocking Pi startup. Multiple independent AgentSessions share one process, so
 	// only the first full runtime schedules process-wide startup maintenance.
-	if (claimPiStartupMaintenance()) {
-		schedulePiStartupWork(() =>
-			runDeferredV22Backfill(db).catch((err) => {
-				warn(`[v22-backfill] background runner failed: ${err}`);
-			}),
-		);
+	if (!isPiMaintenancePaused() && claimPiStartupMaintenance()) {
+		void withPiMaintenanceWork(
+			"startup_maintenance",
+			() =>
+				new Promise<void>((finish) => {
+					scheduleAfterBootQuiet(() => {
+						void runDeferredV22Backfill(db)
+							.catch((err) => {
+								warn(`[v22-backfill] background runner failed: ${err}`);
+							})
+							.finally(finish);
+					});
+				}),
+		).catch((err) => {
+			warn(`[v22-backfill] background runner failed: ${err}`);
+		});
 
-		schedulePiStartupWork(async () => {
-				try {
-					let sessions:
-						| Array<{ sessionId: string; directory: string }>
-						| undefined;
-					await runSessionProjectBackfill(
-						database,
-						async (afterSessionId, limit) => {
-							if (!sessions) {
+		void withPiMaintenanceWork(
+			"startup_maintenance",
+			() =>
+				new Promise<void>((finish) => {
+					scheduleAfterBootQuiet(() => {
+						void (async () => {
+							try {
+								let sessions:
+									| Array<{ sessionId: string; directory: string }>
+									| undefined;
+								await runSessionProjectBackfill(
+									database,
+									async (afterSessionId, limit) => {
+										if (!sessions) {
+											const api = await loadDefaultPiSessionApi();
+											const sessionsById = new Map<
+												string,
+												{ sessionId: string; directory: string }
+											>();
+											for (const session of (await api.listSessions()) as Array<{
+												id?: unknown;
+												cwd?: unknown;
+											}>) {
+												const sessionId =
+													typeof session?.id === "string" ? session.id : "";
+												const directory =
+													typeof session?.cwd === "string" ? session.cwd : "";
+												if (
+													sessionId &&
+													(!sessionsById.has(sessionId) || directory)
+												) {
+													sessionsById.set(sessionId, { sessionId, directory });
+												}
+											}
+											sessions = [...sessionsById.values()];
+										}
+										const offset =
+											afterSessionId === null
+												? 0
+												: sessions.findIndex(
+														(session) => session.sessionId === afterSessionId,
+													) + 1;
+										return sessions.slice(offset, offset + limit);
+									},
+								);
 								const api = await loadDefaultPiSessionApi();
-								const sessionsById = new Map<
-									string,
-									{ sessionId: string; directory: string }
-								>();
+								const paths = new Map<string, string>();
 								for (const session of (await api.listSessions()) as Array<{
 									id?: unknown;
-									cwd?: unknown;
+									path?: unknown;
 								}>) {
-									const sessionId =
-										typeof session?.id === "string" ? session.id : "";
-									const directory =
-										typeof session?.cwd === "string" ? session.cwd : "";
 									if (
-										sessionId &&
-										(!sessionsById.has(sessionId) || directory)
-									) {
-										sessionsById.set(sessionId, { sessionId, directory });
-									}
+										typeof session.id === "string" &&
+										typeof session.path === "string"
+									)
+										paths.set(session.id, session.path);
 								}
-								sessions = [...sessionsById.values()];
+								await backfillPiSessionActivity(
+									database,
+									PI_HARNESS_KIND,
+									paths,
+								);
+							} catch (err) {
+								warn(`[session-projects] background runner failed: ${err}`);
 							}
-							const offset =
-								afterSessionId === null
-									? 0
-									: sessions.findIndex(
-											(session) => session.sessionId === afterSessionId,
-										) + 1;
-							return sessions.slice(offset, offset + limit);
-						},
-					);
-				} catch (err) {
-					warn(`[session-projects] background runner failed: ${err}`);
-				}
+						})().finally(finish);
+					}, 0);
+				}),
+		).catch((err) => {
+			warn(`[session-projects] background runner failed: ${err}`);
 		});
 	}
 
 	// Capture boot project for initial config load and logging only. Runtime
 	// identity/path resolution uses ctx.cwd per hook/command so session cwd
-	// switches follow the active project without reloading config.
+	// switches follow the active project. Session starts invalidate their cwd's
+	// cached dependencies so changed project config is visible in the next session.
 	const projectDir = process.cwd();
 	const seenDreamerProjectIdentities = new Set<string>();
 	const dreamerRegistrationOwner = {};
+	activePiRuntimes.add(dreamerRegistrationOwner);
 	const commandLifecycleController = new AbortController();
 	registerCtxStatusLifecycleSignal(pi, commandLifecycleController.signal);
 	let sessionShuttingDown = false;
@@ -981,12 +1305,19 @@ async function startPiMagicContextRuntime(
 	// them in the magic-context log. Loading never throws — bad config
 	// gracefully degrades to defaults.
 	ensureConfigLocationsMigrated(projectDir);
-	const { config, warnings, loadedFromPaths, registrationPromptSurface } =
-		loadPiConfig({
-			cwd: projectDir,
-		});
+	const {
+		config,
+		warnings,
+		loadedFromPaths,
+		registrationPromptSurface,
+		configParseFailures,
+		cacheTtlConfigured,
+		hasDeprecatedProtectedTags,
+	} = loadPiConfig({
+		cwd: projectDir,
+	});
 	const promptSurfaceRuntime = createPromptSurfaceRuntime({
-		harness: "pi",
+		harness: PI_HARNESS_KIND,
 		directory: projectDir,
 		warn: (message) => warn(`config: ${message}`),
 	});
@@ -997,8 +1328,8 @@ async function startPiMagicContextRuntime(
 		"";
 	if (projectIdentity) seenDreamerProjectIdentities.add(projectIdentity);
 	info(
-		`loaded v${PLUGIN_VERSION} | harness=pi | db=${dbPath} | ` +
-			`project=${projectIdentity} | dir=${projectDir}`,
+		`loaded v${PLUGIN_VERSION} | harness=${PI_HARNESS_KIND} (via ${PI_HARNESS_DETECTION.via}) | db=${dbPath} | ` +
+			`project=${projectIdentity || "(none)"} | dir=${projectDir}`,
 	);
 	// Pi tools are registered once per process, so this mode is intentionally
 	// boot-resolved rather than following later /cd project config changes.
@@ -1015,13 +1346,15 @@ async function startPiMagicContextRuntime(
 					`${PREFIX} rehydrated ${pendingPiMarkerSessions.length} Pi deferred compaction marker session(s)`,
 				);
 			}
-			// Queued pending ops are durable intent: the process-local
-			// materialization signal that drains them is lost on restart and on
-			// RPC/multi-process hosts (pi-web) rebuilding a session runtime in a
-			// fresh process. Re-arm the flush-grade signal so the first pass of
-			// the new runtime materializes them — cache-free (a fresh runtime
-			// holds no provider prefix cache) — instead of waiting for the
-			// force-materialization band a low-pressure session may never reach.
+		} catch (err) {
+			warn(
+				`Magic Context (pi) failed to rehydrate deferred Pi compaction markers: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+		try {
+			// Restore durable pending-op Session ID signals on each runtime rebuild.
+			// This does not open sessions or run models; queued operations are still
+			// consumed by their next eligible context pass within the current harness.
 			const pendingOpsSessions = getSessionsWithPendingOps(db);
 			for (const sid of pendingOpsSessions) {
 				signalPiPendingMaterialization(sid);
@@ -1033,7 +1366,7 @@ async function startPiMagicContextRuntime(
 			}
 		} catch (err) {
 			warn(
-				`Magic Context (pi) failed to rehydrate deferred Pi signals: ${err instanceof Error ? err.message : String(err)}`,
+				`Magic Context (pi) failed to rehydrate pending operation signals: ${err instanceof Error ? err.message : String(err)}`,
 			);
 		}
 	}
@@ -1072,9 +1405,11 @@ async function startPiMagicContextRuntime(
 	}
 
 	await ensureProjectRegisteredFromPiDirectory(projectDir, db);
-	info(
-		`registered embedding config for project ${projectIdentity ?? "(no project identity; cwd is $HOME)"}`,
-	);
+	if (isUsableProjectIdentity(projectIdentity)) {
+		info(`registered embedding config for project ${projectIdentity}`);
+	} else {
+		logNoProjectIdentityOnce(projectDir);
+	}
 
 	type ResolvedPiProjectDeps = {
 		projectDir: string;
@@ -1083,9 +1418,11 @@ async function startPiMagicContextRuntime(
 		historianConfig: PiHistorianOptions | undefined;
 		autoSearchConfig: PiAutoSearchHandlerOptions;
 		contextOptions: PiContextHandlerOptions;
-		sidekickConfig: PiSidekickConfig | undefined;
 		dreamerConfig: DreamerConfig | undefined;
 		dreamerEnabled: boolean;
+		configParseFailures: typeof configParseFailures;
+		cacheTtlConfigured: boolean;
+		hasDeprecatedProtectedTags: boolean;
 	};
 
 	// Per-cwd runtime deps. Pi can switch projects mid-process (`/cd`,
@@ -1093,6 +1430,36 @@ async function startPiMagicContextRuntime(
 	// Resolve all project-sensitive config through this memoized accessor so
 	// every invocation reads the active cwd's config instead of the launch cwd's.
 	const projectDepsByDir = new Map<string, ResolvedPiProjectDeps>();
+	const liveReaders = new Map<string, LiveConfigReader<MagicContextConfig>>();
+	function liveReaderFor(dir: string, boot: MagicContextConfig) {
+		let reader = liveReaders.get(dir);
+		if (!reader) {
+			reader = new LiveConfigReader(
+				dir,
+				boot,
+				() => {
+					const loaded = loadPiConfigDetailed({ cwd: dir }, false);
+					if (
+						[
+							"project-file-parse-error",
+							"project-file-io-error",
+							"schema-recovery",
+						].includes(loaded.loadOutcome)
+					) {
+						throw new Error(
+							`invalid configuration: ${loaded.warnings.join("; ")}`,
+						);
+					}
+					return loaded.config;
+				},
+				warn,
+				changedLiveKeys,
+			);
+			reader.poll();
+			liveReaders.set(dir, reader);
+		}
+		return reader;
+	}
 
 	const buildContextOptions = (
 		cfg: MagicContextConfig,
@@ -1100,7 +1467,10 @@ async function startPiMagicContextRuntime(
 		auto: PiAutoSearchHandlerOptions,
 	): PiContextHandlerOptions => ({
 		db: database,
+		cacheTtlConfig: cfg.cache_ttl,
 		smartDrops: cfg.smart_drops === true,
+		protectedTokens: cfg.protected_tokens,
+		protectedTokenTierOverrides: getProtectedTokensTierOverrides(cfg) ?? {},
 		protectedTags: cfg.protected_tags ?? 20,
 		heuristics: {
 			caveman: cfg.caveman_text_compression
@@ -1126,26 +1496,21 @@ async function startPiMagicContextRuntime(
 		language: cfg.language,
 		autoSearch: auto,
 		resolveForProject: resolveContextOptionsForProject,
+		todowriteEnabled: cfg.todowrite.enabled,
 		compactionOff,
 		allowHomeProject: cfg.allow_home_project,
+		// Automatic history embedding: silent (no timeline messages) and not
+		// gated on `memory.enabled`; only the embedding provider decides.
 		maybeAutoEmbedSession: (sessionId, dir, identity) => {
 			maybeAutoEmbedPiSession(
 				{
 					db: database,
 					projectDir: dir,
 					projectIdentity: identity,
-					memoryEnabled: cfg.memory.enabled,
 				},
 				sessionId,
 				dir,
 				identity,
-				(text) => {
-					sendCtxStatusMessage(pi, {
-						title: "/ctx-embed",
-						text,
-						level: "info",
-					});
-				},
 			);
 		},
 	});
@@ -1154,8 +1519,14 @@ async function startPiMagicContextRuntime(
 		dir: string,
 		identity: string,
 		cfg: MagicContextConfig,
+		loadMetadata: {
+			configParseFailures: typeof configParseFailures;
+			cacheTtlConfigured: boolean;
+			hasDeprecatedProtectedTags?: boolean;
+		},
 	): ResolvedPiProjectDeps {
 		const hist = resolveHistorianFromConfig(cfg);
+		liveReaderFor(dir, cfg);
 		if (hist) {
 			hist.onStatusChange = (ctx) => {
 				updateStatusLine(ctx, {
@@ -1174,9 +1545,12 @@ async function startPiMagicContextRuntime(
 			historianConfig: hist,
 			autoSearchConfig: auto,
 			contextOptions: buildContextOptions(cfg, hist, auto),
-			sidekickConfig: resolveSidekickFromConfig(cfg),
 			dreamerConfig: resolveDreamerFromConfig(cfg),
 			dreamerEnabled: isDreamerRunnable(cfg),
+			configParseFailures: loadMetadata.configParseFailures,
+			cacheTtlConfigured: loadMetadata.cacheTtlConfigured,
+			hasDeprecatedProtectedTags:
+				loadMetadata.hasDeprecatedProtectedTags ?? false,
 		};
 	}
 
@@ -1202,7 +1576,11 @@ async function startPiMagicContextRuntime(
 				switchedConfig.allow_home_project,
 			) ??
 			"";
-		const built = buildProjectDeps(dir, switchedIdentity, switchedConfig);
+		const built = buildProjectDeps(dir, switchedIdentity, switchedConfig, {
+			configParseFailures: switchedLoad.configParseFailures,
+			cacheTtlConfigured: switchedLoad.cacheTtlConfigured,
+			hasDeprecatedProtectedTags: switchedLoad.hasDeprecatedProtectedTags,
+		});
 		projectDepsByDir.set(dir, built);
 		return built;
 	}
@@ -1213,19 +1591,48 @@ async function startPiMagicContextRuntime(
 		return resolveProjectDepsForDir(ctx.cwd);
 	}
 
+	let activeModelRegistry:
+		| { find(provider: string, modelId: string): unknown }
+		| undefined;
 	function resolveContextOptionsForProject(
 		dir: string,
 	): PiContextHandlerOptions {
-		return resolveProjectDepsForDir(dir).contextOptions;
+		const project = resolveProjectDepsForDir(dir);
+		const sampled = historianRunConfig(
+			project.config,
+			liveReaderFor(dir, project.config).poll().effective,
+		);
+		const historian = resolveHistorianFromConfig(
+			sampled,
+			PI_HARNESS_KIND,
+			activeModelRegistry,
+		);
+		return { ...project.contextOptions, historian };
 	}
 
-	const bootProjectDeps = buildProjectDeps(projectDir, projectIdentity, config);
+	const bootProjectDeps = buildProjectDeps(
+		projectDir,
+		projectIdentity,
+		config,
+		{
+			configParseFailures,
+			cacheTtlConfigured,
+			hasDeprecatedProtectedTags,
+		},
+	);
 	projectDepsByDir.set(projectDir, bootProjectDeps);
 
 	function syncDreamerProjectRegistration(
 		current: ResolvedPiProjectDeps,
+		modelRegistry?: { find(provider: string, modelId: string): unknown },
 	): void {
 		if (sessionShuttingDown) return;
+		// No identity means this directory is not a project (for example the home
+		// directory). Nothing is registered for it, so there is nothing to track.
+		if (!isUsableProjectIdentity(current.projectIdentity)) {
+			logNoProjectIdentityOnce(current.projectDir);
+			return;
+		}
 		seenDreamerProjectIdentities.add(current.projectIdentity);
 		if (!current.dreamerConfig) {
 			unregisterPiDreamerProject({
@@ -1240,6 +1647,18 @@ async function startPiMagicContextRuntime(
 			projectIdentity: current.projectIdentity,
 			registrationOwner: dreamerRegistrationOwner,
 			config: current.dreamerConfig,
+			modelRegistry,
+			sampleDreamRun: () => {
+				const fresh = liveReaderFor(current.projectDir, current.config).poll()
+					.effective;
+				const sampled = dreamerRunConfig(current.config, fresh);
+				return {
+					dreamerConfig: sampled.dreamer,
+					mural: sampled.mural,
+					gitCommitIndexing: sampled.memory.git_commit_indexing,
+				};
+			},
+			harness: PI_HARNESS_KIND,
 			// Council finding #7: thread real embedding + memory config so
 			// dreamer can do semantic dedup AND can write memory updates.
 			// Previously hardcoded to off/false, making most dreamer tasks
@@ -1253,9 +1672,10 @@ async function startPiMagicContextRuntime(
 			onAdjunctsRefreshNeeded: signalPiSystemPromptRefreshForProject,
 		});
 	}
-	const todowriteEnabled = bootProjectDeps.config.todowrite.enabled !== false;
+	registerPiDroppedInputGuard(pi);
+	const todowriteEnabled = bootProjectDeps.config.todowrite.enabled;
 	const todowriteOverlayEnabled =
-		todowriteEnabled && bootProjectDeps.config.todowrite.overlay !== false;
+		todowriteEnabled && bootProjectDeps.config.todowrite.overlay;
 
 	// Register the agent-facing tools. Reuses the same business logic
 	// the OpenCode plugin uses (insertMemory, unifiedSearch, addNote, …)
@@ -1274,16 +1694,11 @@ async function startPiMagicContextRuntime(
 		// loaded via subagent-entry.ts with the
 		// `--magic-context-dreamer-actions` flag.
 		allowDreamerActions: false,
-		// ALWAYS register ctx_memory in the main entry. Pi is a single REPL that
-		// can `/cd` between projects, but tool registration happens once at boot,
-		// so gating registration on the BOOT project's memory.enabled would
-		// mismatch the per-project prompt (which re-resolves memory.enabled each
-		// pass): start in a memory-off project and switch to a memory-on one and
-		// the tool would be absent while the prompt advertises it. The tool's
-		// own per-call guard (ctx-memory.ts, getProjectEmbeddingSnapshot) refuses
-		// when the CURRENT project has memory off, so always-register is correct.
-		// (The subagent entry still uses memoryToolEnabled to keep ctx_memory off
-		// the retrieval-only sidekick, a separate security concern.)
+		// Keep the definition registered so Pi can activate it in a later session
+		// after a project config flip. session_start below removes it from the
+		// active tool set when the resolved project disables memory. (The subagent
+		// entry still uses memoryToolEnabled to keep ctx_memory off read-only
+		// Dreamer tasks, a separate security concern.)
 		memoryToolEnabled: true,
 		protectedTags: config.protected_tags ?? 20,
 		resolveProtectedTags: (ctx) =>
@@ -1312,6 +1727,41 @@ async function startPiMagicContextRuntime(
 	);
 
 	pi.on("session_start", async (event, ctx) => {
+		// Pi emits session_start for new, resumed, and reloaded sessions. Re-read
+		// this cwd's config before setting the active tools so a memory.enabled
+		// change takes effect at the next session without restarting Pi.
+		projectDepsByDir.delete(ctx.cwd);
+		const current = resolveCurrentProjectDeps(ctx);
+		activeModelRegistry = ctx.modelRegistry;
+		if (ctx.hasUI) syncDreamerProjectRegistration(current, ctx.modelRegistry);
+		syncCtxMemoryToolEnabled(pi, current.config.memory.enabled);
+
+		const failuresToShow = claimConfigParseFailuresOnce(
+			"pi",
+			current.configParseFailures,
+		);
+		if (ctx.hasUI && failuresToShow.length > 0) {
+			ctx.ui.notify(formatConfigParseNotice(failuresToShow), "error");
+		}
+		if (
+			ctx.hasUI &&
+			current.hasDeprecatedProtectedTags &&
+			claimProtectedTagsDeprecationNoticeOnce()
+		) {
+			ctx.ui.notify(formatProtectedTagsDeprecationNotice(), "warning");
+		}
+
+		const sessionId = resolveSessionId(ctx);
+		const model = ctx.model;
+		if (sessionId && model?.provider && model.id) {
+			seedSessionCacheTtlIfUnsynced({
+				db,
+				sessionId,
+				configured: current.config.cache_ttl,
+				modelKey: canonicalPiModelKey(model.provider, model.id),
+			});
+		}
+
 		await handlePiCloneSessionStart(event, ctx, {
 			db,
 			signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
@@ -1320,14 +1770,11 @@ async function startPiMagicContextRuntime(
 
 	const readLastTodoState = (sessionId: string) =>
 		getOrCreateSessionMeta(db, sessionId).lastTodoState;
-	if (todowriteEnabled) {
-		registerTodoStateLifecycle(pi, { readLastTodoState });
-	}
-	const todoOverlay = todowriteOverlayEnabled
-		? registerTodoOverlay(pi, {
-				readLastTodoState,
-			})
-		: undefined;
+	const todoOverlay = registerConfiguredTodoLifecycle(pi, {
+		configured: todowriteEnabled,
+		overlay: bootProjectDeps.config.todowrite.overlay,
+		readLastTodoState,
+	});
 	info(
 		todowriteOverlayEnabled
 			? "registered todowrite overlay"
@@ -1341,24 +1788,12 @@ async function startPiMagicContextRuntime(
 	info(
 		bootProjectDeps.historianConfig
 			? `registered historian trigger (model=${bootProjectDeps.historianConfig.model}, executeThreshold=${formatExecuteThresholdForLog(bootProjectDeps.historianConfig.executeThresholdPercentage)})`
-			: "registered historian trigger: DISABLED (set historian.model in magic-context.jsonc)",
+			: "registered historian trigger: DISABLED (configure the active harness's historian model in magic-context.jsonc)",
 	);
 	info(
 		bootProjectDeps.autoSearchConfig.enabled
 			? `registered auto-search hint (threshold=${bootProjectDeps.autoSearchConfig.scoreThreshold}, minChars=${bootProjectDeps.autoSearchConfig.minPromptChars})`
 			: "registered auto-search hint: DISABLED (memory.auto_search.enabled=false)",
-	);
-
-	// Register /ctx-aug once, but resolve sidekick config from the active cwd
-	// every invocation so `/cd` follows the current project's model/language.
-	registerCtxAugCommand(
-		pi,
-		(ctx) => resolveCurrentProjectDeps(ctx).sidekickConfig,
-	);
-	info(
-		bootProjectDeps.sidekickConfig
-			? `registered /ctx-aug (sidekick model=${bootProjectDeps.sidekickConfig.model})`
-			: "registered /ctx-aug (sidekick disabled — set sidekick.disable=false and sidekick.model in config)",
 	);
 
 	// Register the shared renderer before any command can append a status entry.
@@ -1375,7 +1810,6 @@ async function startPiMagicContextRuntime(
 	// uses model-invisible custom entries when the runtime can render them.
 	const recompRunner = new PiSubagentRunner();
 	const wrapupRunner = new PiSubagentRunner();
-	const upgradeRunner = new PiSubagentRunner();
 	registerCtxStatusCommand(pi, {
 		db,
 		projectIdentity,
@@ -1393,9 +1827,21 @@ async function startPiMagicContextRuntime(
 			scheduleSummary: summarizeDreamSchedule(bootProjectDeps.config.dreamer),
 		},
 		activeProfile: bootProjectDeps.config.profile,
+		cacheTtlConfig: bootProjectDeps.config.cache_ttl,
+		cacheTtlConfigured: bootProjectDeps.cacheTtlConfigured,
+		configParseFailures: bootProjectDeps.configParseFailures,
+		hasDeprecatedProtectedTags: bootProjectDeps.hasDeprecatedProtectedTags,
+		compactionEnabled: isCompactionEnabled(bootProjectDeps.config),
 		resolveStatusDeps: (ctx) => {
 			const current = resolveCurrentProjectDeps(ctx);
+			const live = liveReaderFor(current.projectDir, current.config);
+			const failure = live.lastFailure();
 			return {
+				configGeneration: live.current().generation,
+				configAdoptedAt: live.current().adoptedAt,
+				configReloadFailure: failure
+					? { path: failure.path, message: failure.message }
+					: undefined,
 				db,
 				projectIdentity: current.projectIdentity,
 				protectedTags: current.config.protected_tags,
@@ -1408,7 +1854,41 @@ async function startPiMagicContextRuntime(
 					runnable: current.dreamerEnabled,
 					scheduleSummary: summarizeDreamSchedule(current.config.dreamer),
 				},
+				modelChainWarning: (() => {
+					const registry = activeModelRegistry;
+					if (!registry) return undefined;
+					const tasks = validatePiDreamerModels(
+						buildDreamTaskRuntimeConfigs(
+							current.config.dreamer,
+							PI_HARNESS_KIND,
+							current.config.language,
+							current.config.mural.model,
+						),
+						registry,
+						PI_HARNESS_KIND,
+					);
+					const empty: string[] = tasks
+						.filter((task) => task.modelChainUnavailable)
+						.map((task) => task.task);
+					if (
+						!resolveHistorianFromConfig(
+							current.config,
+							PI_HARNESS_KIND,
+							registry,
+						) &&
+						current.historianConfig
+					)
+						empty.push("historian");
+					return empty.length
+						? `Pi model chain empty (no model found): ${empty.join(", ")}`
+						: undefined;
+				})(),
 				activeProfile: current.config.profile,
+				cacheTtlConfig: current.config.cache_ttl,
+				cacheTtlConfigured: current.cacheTtlConfigured,
+				configParseFailures: current.configParseFailures,
+				hasDeprecatedProtectedTags: current.hasDeprecatedProtectedTags,
+				compactionEnabled: isCompactionEnabled(current.config),
 			};
 		},
 	});
@@ -1438,19 +1918,31 @@ async function startPiMagicContextRuntime(
 		compactionOff,
 		resolveRuntimeDeps: (ctx) => {
 			const current = resolveCurrentProjectDeps(ctx);
+			const fresh = historianRunConfig(
+				current.config,
+				liveReaderFor(current.projectDir, current.config).poll().effective,
+			);
+			const historian = resolveHistorianFromConfig(
+				fresh,
+				PI_HARNESS_KIND,
+				activeModelRegistry,
+			);
 			return {
 				db,
 				runner: recompRunner,
-				historianModel: current.historianConfig?.model,
-				historianChunkTokens: deriveHistorianChunkTokens(
-					resolveHistorianContextLimit(current.historianConfig?.model),
-				),
-				historianFallbacks: current.historianConfig?.fallbackModels,
-				historianTimeoutMs: current.config.historian_timeout_ms,
-				historianThinkingLevel: current.historianConfig?.thinkingLevel,
+				historianModel: historian?.model,
+				historianChunkTokens:
+					historian?.historianChunkTokens ??
+					deriveHistorianChunkTokens(
+						resolveHistorianContextLimit(historian?.model),
+					),
+				historianFallbacks: historian?.fallbackModels,
+				historianTimeoutMs:
+					historian?.timeoutMs ?? current.config.historian_timeout_ms,
+				historianThinkingLevel: historian?.thinkingLevel,
 				language: current.config.language,
 				memoryEnabled: current.config.memory.enabled,
-				autoPromote: current.config.memory.auto_promote,
+				autoPromote: fresh.memory.auto_promote,
 				compactionOff,
 			};
 		},
@@ -1458,6 +1950,7 @@ async function startPiMagicContextRuntime(
 	info("registered /ctx-recomp");
 
 	registerCtxWrapupCommand(pi, {
+		shutdownSignal: commandLifecycleController.signal,
 		db,
 		runner: wrapupRunner,
 		historianModel: bootProjectDeps.historianConfig?.model,
@@ -1467,7 +1960,7 @@ async function startPiMagicContextRuntime(
 		historianFallbacks: bootProjectDeps.historianConfig?.fallbackModels,
 		historianTimeoutMs: bootProjectDeps.config.historian_timeout_ms,
 		historianThinkingLevel: bootProjectDeps.historianConfig?.thinkingLevel,
-		twoPass: bootProjectDeps.config.historian?.two_pass === true,
+		historianTwoPass: bootProjectDeps.historianConfig?.twoPass,
 		language: bootProjectDeps.config.language,
 		memoryEnabled: bootProjectDeps.config.memory.enabled,
 		autoPromote: bootProjectDeps.config.memory.auto_promote,
@@ -1480,20 +1973,32 @@ async function startPiMagicContextRuntime(
 		executeThresholdTokens: bootProjectDeps.config.execute_threshold_tokens,
 		resolveRuntimeDeps: (ctx) => {
 			const current = resolveCurrentProjectDeps(ctx);
+			const fresh = historianRunConfig(
+				current.config,
+				liveReaderFor(current.projectDir, current.config).poll().effective,
+			);
+			const historian = resolveHistorianFromConfig(
+				fresh,
+				PI_HARNESS_KIND,
+				activeModelRegistry,
+			);
 			return {
 				db,
 				runner: wrapupRunner,
-				historianModel: current.historianConfig?.model,
-				historianChunkTokens: deriveHistorianChunkTokens(
-					resolveHistorianContextLimit(current.historianConfig?.model),
-				),
-				historianFallbacks: current.historianConfig?.fallbackModels,
-				historianTimeoutMs: current.config.historian_timeout_ms,
-				historianThinkingLevel: current.historianConfig?.thinkingLevel,
-				twoPass: current.config.historian?.two_pass === true,
+				historianModel: historian?.model,
+				historianChunkTokens:
+					historian?.historianChunkTokens ??
+					deriveHistorianChunkTokens(
+						resolveHistorianContextLimit(historian?.model),
+					),
+				historianFallbacks: historian?.fallbackModels,
+				historianTimeoutMs:
+					historian?.timeoutMs ?? current.config.historian_timeout_ms,
+				historianThinkingLevel: historian?.thinkingLevel,
+				historianTwoPass: historian?.twoPass,
 				language: current.config.language,
 				memoryEnabled: current.config.memory.enabled,
-				autoPromote: current.config.memory.auto_promote,
+				autoPromote: fresh.memory.auto_promote,
 				compactionOff,
 				userMemoriesEnabled: userMemoryCollectionEnabled(
 					current.config.dreamer,
@@ -1504,52 +2009,6 @@ async function startPiMagicContextRuntime(
 		},
 	});
 	info("registered /ctx-wrapup");
-
-	// E6b/E6c: /ctx-session-upgrade — full recomp (legacy→v2 tiered) + once-per-
-	// project memory migration into the 5-category taxonomy. Own runner instance
-	// for the same isolation reasons as /ctx-recomp.
-	registerCtxSessionUpgradeCommand(pi, {
-		db,
-		runner: upgradeRunner,
-		historianModel: bootProjectDeps.historianConfig?.model,
-		historianChunkTokens: deriveHistorianChunkTokens(
-			resolveHistorianContextLimit(bootProjectDeps.historianConfig?.model),
-		),
-		historianFallbacks: bootProjectDeps.historianConfig?.fallbackModels,
-		historianTimeoutMs: bootProjectDeps.config.historian_timeout_ms,
-		historianThinkingLevel: bootProjectDeps.historianConfig?.thinkingLevel,
-		language: bootProjectDeps.config.language,
-		memoryEnabled: bootProjectDeps.config.memory.enabled,
-		allowHomeProject: bootProjectDeps.config.allow_home_project,
-		autoPromote: bootProjectDeps.config.memory.auto_promote,
-		compactionOff,
-		userMemoriesEnabled: userMemoryCollectionEnabled(
-			bootProjectDeps.config.dreamer,
-		),
-		resolveRuntimeDeps: (ctx) => {
-			const current = resolveCurrentProjectDeps(ctx);
-			return {
-				db,
-				runner: upgradeRunner,
-				historianModel: current.historianConfig?.model,
-				historianChunkTokens: deriveHistorianChunkTokens(
-					resolveHistorianContextLimit(current.historianConfig?.model),
-				),
-				historianFallbacks: current.historianConfig?.fallbackModels,
-				historianTimeoutMs: current.config.historian_timeout_ms,
-				historianThinkingLevel: current.historianConfig?.thinkingLevel,
-				language: current.config.language,
-				memoryEnabled: current.config.memory.enabled,
-				allowHomeProject: current.config.allow_home_project,
-				autoPromote: current.config.memory.auto_promote,
-				compactionOff,
-				userMemoriesEnabled: userMemoryCollectionEnabled(
-					current.config.dreamer,
-				),
-			};
-		},
-	});
-	info("registered /ctx-session-upgrade");
 
 	registerCtxDreamCommand(pi, {
 		db,
@@ -1566,8 +2025,13 @@ async function startPiMagicContextRuntime(
 		resolveDreamerEnabled: (ctx) =>
 			resolveCurrentProjectDeps(ctx).dreamerEnabled,
 		onProjectSeen: (identity) => seenDreamerProjectIdentities.add(identity),
-		ensureRegistered: (ctx) =>
-			syncDreamerProjectRegistration(resolveCurrentProjectDeps(ctx)),
+		ensureRegistered: (ctx) => {
+			if ((ctx as typeof ctx & { hasUI?: boolean }).hasUI)
+				syncDreamerProjectRegistration(
+					resolveCurrentProjectDeps(ctx),
+					ctx.modelRegistry,
+				);
+		},
 		registrationOwner: dreamerRegistrationOwner,
 	});
 	info("registered /ctx-dream");
@@ -1576,9 +2040,6 @@ async function startPiMagicContextRuntime(
 		db,
 		projectDir,
 		projectIdentity,
-		memoryEnabled: bootProjectDeps.config.memory.enabled,
-		resolveMemoryEnabled: (ctx) =>
-			resolveCurrentProjectDeps(ctx).config.memory.enabled,
 		resolveProject: (ctx) => {
 			const current = resolveCurrentProjectDeps(ctx);
 			return {
@@ -1595,7 +2056,6 @@ async function startPiMagicContextRuntime(
 	// PiSubagentRunner to spawn child sessions for each task.
 	const dreamerConfig = bootProjectDeps.dreamerConfig;
 	if (dreamerConfig) {
-		syncDreamerProjectRegistration(bootProjectDeps);
 		info(`registered dreamer (${summarizeDreamSchedule(dreamerConfig)})`);
 	} else {
 		info(
@@ -1688,7 +2148,12 @@ async function startPiMagicContextRuntime(
 			// registration created while another checkout's config was active, so the
 			// shared helper releases that ownership explicitly.
 			try {
-				syncDreamerProjectRegistration(effectiveProjectDeps);
+				activeModelRegistry = ctx.modelRegistry;
+				if (ctx.hasUI)
+					syncDreamerProjectRegistration(
+						effectiveProjectDeps,
+						ctx.modelRegistry,
+					);
 			} catch (err) {
 				warn("before_agent_start: dreamer registration sync threw:", err);
 			}
@@ -1744,35 +2209,6 @@ async function startPiMagicContextRuntime(
 					}
 				} catch {
 					// Best-effort: a read failure must not block agent start.
-				}
-
-				// E6d: one-time upgrade reminder for sessions with legacy (pre-v2)
-				// compartments. Model-invisible (ctx.ui.notify), self-gating via the
-				// durable + per-process guards in the shared helper. Only when the
-				// historian can run (so /ctx-session-upgrade is actionable).
-				if (
-					!compactionOff &&
-					ctx.hasUI &&
-					effectiveProjectDeps.historianConfig?.model
-				) {
-					void withPiMaintenanceWork("upgrade_reminder", () => maybeSendUpgradeReminder(
-						{
-							client: null,
-							db,
-							sendIgnoredMessage: async (_client, _sid, text) => {
-								ctx.ui.notify(text, "info");
-								return "sent";
-							},
-							getNotificationParams: () => ({}),
-							// Pi's ctx.ui.notify is a TRANSIENT toast (no scrollback),
-							// so the durable stamp must not suppress after one missed
-							// toast — re-prompt each Pi start until the session upgrades.
-							deliveryPersists: false,
-						},
-						sessionId,
-					)).catch(() => {
-						// Never block agent start on reminder delivery.
-					});
 				}
 			}
 
@@ -1948,15 +2384,8 @@ async function startPiMagicContextRuntime(
 	//     next session start re-evaluates and either picks up where the
 	//     prior run left off or recovers from `historian_failure_count`.
 	//
-	// `pi --print` (single-turn, exits after agent_end) is the one mode
-	// where backgrounding is genuinely incompatible with subprocess
-	// lifetime — Pi's process exits and SIGKILLs the still-running
-	// historian. That tradeoff is intentional: print mode is for
-	// scripting / one-shot tasks where blocking the user's interactive
-	// shell on a 30s historian is also wrong, just in a different way.
-	// We let print mode skip the wait too. Users who want guaranteed
-	// historian completion in print mode should run interactive Pi
-	// instead.
+	// Headless Pi exits after agent_end. The context handler leaves eligible
+	// history queued rather than launching a child that would outlive Pi.
 	pi.on("agent_end", (event, ctx) => {
 		// Synchronous return — DO NOT await background work here.
 		// awaitInFlightHistorians()/awaitInFlightDreamers() are still
@@ -1969,9 +2398,9 @@ async function startPiMagicContextRuntime(
 
 		// Channel 2 (ceiling) nudge delivery — the Pi analog of OpenCode's
 		// event-handler delivery on terminal message.updated. The pipeline
-		// records a `pending` intent near the threshold; deliver it here at the
-		// turn boundary via sendMessage(nextTurn). The synthetic message rides
-		// with the next real user turn instead of starting a competing turn.
+		// records a `pending` intent near the threshold; deliver it here as a
+		// steer. On a busy run the host appends it at the next model boundary;
+		// on a clean idle stop triggerTurn starts the continuation immediately.
 		// Internally CAS-gated to one delivery per tail-reset cycle and no-ops
 		// unless `pending`.
 		// Fire-and-forget; never block agent_end.
@@ -1996,6 +2425,9 @@ async function startPiMagicContextRuntime(
 		} catch (err) {
 			log(`agent_end: channel2 delivery skipped: ${String(err)}`);
 		}
+		// Print mode never receives session_shutdown. Flush the buffered log now
+		// so its 500 ms logger timer does not keep a completed one-shot Pi alive.
+		if (!ctx.hasUI) flushLogger();
 	});
 
 	// Tool-execution-start hook: detect note-nudge triggers from
@@ -2108,10 +2540,12 @@ async function startPiMagicContextRuntime(
 		try {
 			const sessionId = ctx.sessionManager.getSessionId();
 			if (typeof sessionId !== "string" || sessionId.length === 0) return;
-			// Channel 2 mid-turn delivery: queue a pending ceiling intent for the
-			// next real user turn. It must not steer the active turn or spawn a
-			// follow-up that races an external prompt. No-ops unless pending and
-			// revalidated; agent_end stays as the fallback delivery site.
+			// Channel 2 mid-turn delivery: steer a pending ceiling intent into the
+			// active run. The host finishes ordinary tools in this step before
+			// appending the nudge ahead of the next model call. Under oh-my-pi (OMP),
+			// an explicitly interruptible wait that is cancelled gets a paired
+			// synthetic result. No-ops unless pending and revalidated; agent_end stays
+			// as the fallback delivery site.
 			if (compactionOff) return;
 			const block = maybeChannel1ReminderForToolResult({
 				db,
@@ -2129,9 +2563,11 @@ async function startPiMagicContextRuntime(
 		}
 	});
 
-	// In normal mode MC owns compaction and cancels Pi's native hook. In
-	// compaction-off mode the same hook must return nothing: native Pi compaction
-	// is the selected context manager and cancelling it would leave no manager.
+	// In normal mode MC owns compaction and cancels Pi's native hook. Pi's
+	// ExtensionRunner checks session-before handlers in registration order, ignores
+	// undefined, and short-circuits on the first truthy `cancel`; listener order
+	// therefore cannot undo this veto. In compaction-off mode the same hook must
+	// return nothing because native Pi compaction is the selected context manager.
 	pi.on("session_before_compact", async (_event, ctx) =>
 		handlePiSessionBeforeCompact({ db, compactionOff, ctx }),
 	);
@@ -2180,7 +2616,9 @@ async function startPiMagicContextRuntime(
 			const endedMsg = event.message as unknown as {
 				id?: string;
 				role?: string;
+				timestamp?: number;
 			};
+			observePiMessageActivity(db, sessionId, endedMsg?.timestamp);
 			if (
 				endedMsg?.role === "assistant" &&
 				typeof endedMsg.id === "string" &&
@@ -2201,31 +2639,46 @@ async function startPiMagicContextRuntime(
 				cacheTtlConfig: resolveCurrentProjectDeps(ctx).config.cache_ttl,
 			});
 			// Compute pressure with OpenCode-equivalent semantics: pull
-			// the assistant's `usage` field and use
-			// `input + cacheRead + cacheWrite` (NOT output) divided by
-			// the effective context limit. The window comes from Pi's own
+			// the assistant's `usage` field, normalize inclusive OpenAI
+			// cached-input shapes against `totalTokens - output`, and reject
+			// impossible prompt readings above the observed hard wall. The
+			// accepted prompt count is divided by the effective context limit.
+			// The window comes from Pi's own
 			// runtime — `getContextUsage().contextWindow`, falling back to
 			// `ctx.model.contextWindow` if usage hasn't populated — NOT
 			// models.dev. `session_meta.detected_context_limit` still overrides
 			// it (in persistPiPressureFromMessageEnd) so post-overflow pressure
 			// reflects the real, lower limit. See `pi-pressure.ts` for rationale.
 			const piUsage = ctx.getContextUsage?.();
-			const piContextWindow =
+			const hasObservedContextWindow =
 				piUsage &&
 				typeof piUsage.contextWindow === "number" &&
-				piUsage.contextWindow > 0
-					? piUsage.contextWindow
-					: (ctx.model?.contextWindow ?? 0);
+				piUsage.contextWindow > 0;
+			const piContextWindow = hasObservedContextWindow
+				? piUsage.contextWindow
+				: (ctx.model?.contextWindow ?? 0);
 			await persistPiPressureFromMessageEnd({
 				db,
 				sessionId,
 				message: event.message,
 				piContextWindow,
+				// Both Pi hosts report the configured model window here, not a provider-observed limit.
+				piContextWindowSource: "catalog",
 				piModel: ctx.model,
 				piTokens:
 					piUsage && typeof piUsage.tokens === "number"
 						? piUsage.tokens
 						: undefined,
+				piTokensIsRawBranchEstimate: (() => {
+					try {
+						const branch = (
+							ctx.sessionManager as { getBranch?: () => unknown[] }
+						).getBranch?.();
+						return isPiLiveUsageRawBranchEstimate(branch);
+					} catch {
+						return false;
+					}
+				})(),
 				notifyIssue: async (message) => {
 					const uiNotify = (
 						ctx as { ui?: { notify?: (message: string) => unknown } }
@@ -2276,67 +2729,30 @@ async function startPiMagicContextRuntime(
 			warn("message_end: persist session_meta usage failed:", err);
 		}
 
-		// Overflow recovery: if Pi's assistant message ended with a
-		// provider context-overflow error (`message.errorMessage` matches
-		// a known overflow pattern), record the recovery flag in
-		// session_meta so the next transform pass treats this session as
-		// "needs emergency recovery" — historian fires immediately, drop-
-		// all-tools applies, and pressure math uses the real
-		// detected_context_limit if the error reported one.
-		//
-		// Pi populates `errorMessage` on the assistant message when the
-		// underlying API call fails (we saw exactly this pattern in the
-		// Codex `context_length_exceeded` failure that motivated this
-		// work). The provider-agnostic `detectOverflow` helper from
-		// shared core matches Anthropic, OpenAI, Codex/OpenAI, xAI,
-		// Cerebras, GitHub Copilot, OpenRouter, Ollama, vLLM, Mistral,
-		// MiniMax, Kimi, Gemini, and a generic fallback.
+		// Pi has no `session.error` event. Provider failures arrive on the assistant
+		// `message_end` payload, so classify both overflow and Fable thinking-binding
+		// failures here and persist the decision for the next context pass.
 		try {
-			if (compactionOff) return;
 			const sm = ctx.sessionManager as
 				| { getSessionId?: () => string | undefined }
 				| undefined;
 			const sessionId = sm?.getSessionId?.();
 			if (typeof sessionId !== "string" || sessionId.length === 0) return;
-			const msgRaw = event.message as unknown;
-			if (!msgRaw || typeof msgRaw !== "object") return;
-			const msg = msgRaw as {
-				role?: string;
-				errorMessage?: string;
-				provider?: string;
-				model?: string;
-			};
-			if (msg.role !== "assistant") return;
-			if (
-				typeof msg.errorMessage !== "string" ||
-				msg.errorMessage.length === 0
-			) {
-				return;
-			}
-			const detection = detectOverflow(msg.errorMessage);
-			if (!detection.isOverflow) return;
-			const modelKey =
-				typeof msg.provider === "string" &&
-				typeof msg.model === "string" &&
-				msg.provider.length > 0 &&
-				msg.model.length > 0
-					? `${msg.provider}/${msg.model}`
-					: undefined;
-			recordOverflowDetected(
+			const recovery = handlePiProviderFailure({
 				db,
 				sessionId,
-				detection.reportedLimit,
-				modelKey,
-				"provider_overflow",
-				detection.reportedLimitProvenance,
-			);
-			log(
-				`[magic-context][${sessionId}] overflow detected: reportedLimit=${
-					detection.reportedLimit ?? "?"
-				} provenance=${detection.reportedLimitProvenance ?? "?"} pattern=${detection.matchedPattern ?? "?"}`,
-			);
+				message: event.message,
+				compactionOff,
+			});
+			if (recovery.kind === "overflow") {
+				log(
+					`[magic-context][${sessionId}] overflow detected: reportedLimit=${
+						recovery.reportedLimit ?? "?"
+					} provenance=${recovery.reportedLimitProvenance ?? "?"} pattern=${recovery.matchedPattern ?? "?"}`,
+				);
+			}
 		} catch (err) {
-			warn("message_end: overflow detection failed:", err);
+			warn("message_end: provider failure classification failed:", err);
 		}
 	});
 
@@ -2345,17 +2761,12 @@ async function startPiMagicContextRuntime(
 	// export — without releasing them, the dreamer timer would hold a
 	// stale reference to the previous extension instance.
 	//
-	// IMPORTANT: We do NOT close the SQLite handle here. `openDatabase()`
-	// caches handles in a process-lifetime Map keyed by path; closing
-	// the handle invalidates the cache entry, but the Map still returns
-	// the closed handle on the next `openDatabase()` call after reload,
-	// causing every tool/hook to fail with "database is not open". The
-	// DB handle is intentionally process-lifetime — Pi's `/reload`
-	// re-runs the extension code but keeps the host process alive, so
-	// the cached handle is still valid across reload boundaries.
+	// Other sessions and /reload share the SQLite handle. The process exit
+	// hook closes it after every extension has finished shutdown.
 	pi.on("session_shutdown", async (_event, ctx) => {
 		sessionShuttingDown = true;
 		commandLifecycleController.abort();
+		stopStatusDialogRefresh();
 		// Bounded drain of in-flight historian / dreamer runs that were
 		// kicked off by recent turns. We moved the drain here from
 		// `agent_end` because Pi awaits agent_end handlers and was
@@ -2365,11 +2776,8 @@ async function startPiMagicContextRuntime(
 		// JSONL session state reach a consistent compartment boundary
 		// before that session's cleanup completes.
 		//
-		// 5-second cap per drain protects interactive shutdown from a hung
-		// subagent. In `pi --print` mode the process exits after
-		// agent_end before this handler fires anyway, so the cap
-		// doesn't help that mode (and we don't pretend it does — see
-		// the comment block on the agent_end handler above).
+		// A five-second cap protects interactive shutdown from a hung child.
+		// Headless runs do not launch background maintenance.
 		const SHUTDOWN_DRAIN_MS = 5_000;
 		const sessionId = resolveSessionId(ctx);
 		// Stop this owner from admitting new Dreamer runs before snapshotting its
@@ -2386,6 +2794,8 @@ async function startPiMagicContextRuntime(
 			warn("shutdown: unregisterPiDreamerProject threw:", err);
 		}
 		if (sessionId) {
+			abortInFlightHistorians(sessionId);
+			abortInFlightRecomps(sessionId);
 			try {
 				await withTimeout(
 					awaitInFlightHistorians(sessionId),
@@ -2399,10 +2809,10 @@ async function startPiMagicContextRuntime(
 			} catch (err) {
 				warn("shutdown: recomp drain threw:", err);
 			}
-			// Timeout only stops waiting. Fence and cancel any run still alive before
-			// this handler returns and Pi disposes its command context.
+			// Keep the cancellation idempotent if the drain timed out.
 			abortInFlightRecomps(sessionId);
 		}
+		abortInFlightDreamers(dreamerRegistrationOwner);
 		try {
 			await withTimeout(
 				awaitInFlightDreamers(dreamerRegistrationOwner),
@@ -2437,6 +2847,8 @@ async function startPiMagicContextRuntime(
 		} catch {
 			// best-effort cleanup
 		}
+		activePiRuntimes.delete(dreamerRegistrationOwner);
+		if (activePiRuntimes.size === 0) unregisterPiProjectEmbeddings(db);
 	});
 
 	// Pi has no `session_deleted` event, but `session_before_switch`

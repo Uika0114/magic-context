@@ -5,7 +5,7 @@ import packageJson from "../../../package.json"
 import { badgeTextColor } from '../badge-contrast';
 import { loadSidebarSnapshot, type SidebarSnapshot } from "../data/context-db"
 import { formatThresholdPercent } from "../../shared/format-threshold"
-import { formatTailHygiene } from "../../shared/tail-hygiene-status"
+import { renderUserFacingFailure } from "../../shared/user-facing-codes"
 import { compactionOffSidebarRows, nativeCompactionContextLabel } from "../compaction-off"
 import {
     computeEffectiveOrder,
@@ -103,7 +103,20 @@ function createSidebarController(initialPrefs: MagicContextTuiPrefs): SidebarCon
 function compactTokens(value: number): string {
     if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
     if (value >= 1_000) return `${(value / 1_000).toFixed(0)}K`
-    return String(value)
+    // Token counts are whole numbers to the reader even when the tokenizer
+    // calibration leaves them fractional; a raw `522.4` beside a `63K` reads as
+    // a measurement error rather than as precision.
+    return String(Math.round(value))
+}
+
+/**
+ * Sidebar form of the tail-hygiene reading: the reclaimable share and the
+ * two masses it is computed from, in the same compact token unit as the
+ * breakdown rows so the value fits beside its label at sidebar width. The
+ * long, unit-spelled form stays in the status dialog.
+ */
+function hygieneValue(status: { severity: number; u: number; t: number }): string {
+    return `${(status.severity * 100).toFixed(1)}% · ${compactTokens(status.u)}/${compactTokens(status.t)}`
 }
 
 function relativeTime(ms: number): string {
@@ -240,7 +253,7 @@ const TokenBreakdown = (props: {
             key: "conv",
             tokens: s.conversationTokens,
             color: COLORS.conversation,
-            label: "Conversation*",
+                label: "Conversation",
         })
 
         // Tool Calls = tool_use/tool_result/tool/tool-invocation parts in messages
@@ -321,7 +334,6 @@ const TokenBreakdown = (props: {
                             </box>
                         )
                     })}
-                    <text fg={props.theme.textMuted}>* includes Reasoning; hygiene excludes it</text>
                 </box>
             )}
         </box>
@@ -361,9 +373,9 @@ const SectionHeader = (props: { theme: TuiThemeCurrent; title: string }) => (
     </box>
 )
 
-// Live recomp / session-upgrade progress. Renders while an upgrade runs (and
-// briefly after it finishes) so a multi-minute rebuild is visible instead of a
-// single missed toast (dogfood 2026-05-30).
+// Live recomp progress. Renders while a rebuild runs (and briefly after it
+// finishes) so a multi-minute rebuild is visible instead of a single missed
+// toast (dogfood 2026-05-30).
 const RecompProgressSection = (props: {
     theme: TuiThemeCurrent
     progress: NonNullable<SidebarSnapshot["recompProgress"]>
@@ -765,6 +777,18 @@ const SidebarContent = (props: {
                 </box>
             )}
 
+            {/* Named limitations of the host itself (for example an experimental
+                mode this OpenCode version cannot run). They stay for as long as
+                the process runs, so they are drawn like the transform error
+                rather than as a one-shot toast. */}
+            <For each={s()?.hostLimitations ?? []}>
+                {(limitation) => (
+                    <box marginTop={1} width="100%">
+                        <text fg={props.theme.warning}>⚠ {renderUserFacingFailure(limitation, "plain")}</text>
+                    </box>
+                )}
+            </For>
+
             {s()?.dreamerProgress && (
                 <box marginTop={1} width="100%">
                     <text fg={props.theme.warning}>
@@ -798,14 +822,11 @@ const SidebarContent = (props: {
                         </box>
                     )}
                     <TokenBreakdown theme={props.theme} snapshot={s()!} collapsed={collapsed()} />
-                    {!collapsed() && (
-                        <text fg={props.theme.textMuted}>Conversation includes reasoning estimates; hygiene excludes reasoning.</text>
-                    )}
                     {s()!.tailHygiene !== undefined && (
                         <StatRow
                             theme={props.theme}
                             label="Hygiene"
-                            value={formatTailHygiene(s()!.tailHygiene!)}
+                            value={hygieneValue(s()!.tailHygiene!)}
                             warning={!s()!.tailHygiene!.evaluable}
                         />
                     )}
@@ -893,7 +914,7 @@ const SidebarContent = (props: {
                 value={String(s()?.compartmentCount ?? 0)}
             />
 
-            {/* Recomp / session-upgrade live progress */}
+            {/* Recomp live progress */}
             <Show when={s()?.recompProgress}>
                 {(progress) => (
                     <RecompProgressSection theme={props.theme} progress={progress()} />

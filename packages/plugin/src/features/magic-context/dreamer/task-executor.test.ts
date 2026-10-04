@@ -2,9 +2,15 @@
 
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { createDreamTimerModuleClient } from "../../../plugin/dream-timer-module-client";
+import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
-import { applyMirrorPage, ensureContextStoreUuid } from "../context-authority";
+import { userFacingFailureCode } from "../../../shared/user-facing-codes";
+import {
+    applyMirrorPage,
+    ensureContextStoreUuid,
+    installAuthorityManagedMarker,
+} from "../context-authority";
 import {
     getMemoriesByProject,
     getUnclassifiedMemoryIds,
@@ -14,10 +20,15 @@ import {
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { ensureProjectState, getProjectState } from "../storage-project-state";
-import { getUserMemoryCandidates, insertUserMemory } from "../user-memory/storage-user-memory";
+import { getUserMemoryCandidates } from "../user-memory/storage-user-memory";
+import { recordCurateSafetyRefusal } from "./curate-memory-safety";
 import { acquireLease, acquireLeaseWithAcquisition, releaseLease } from "./lease";
 import { MAP_BATCH_FLOOR_MS } from "./map-memories";
 import { applyRetrospectiveLearnings } from "./retrospective-learnings";
+import {
+    PRIVACY_SENSITIVE_CHILD_TITLE_MATCHES,
+    sweepOrphanedRetrospectiveChildren,
+} from "./retrospective-orphan-sweep";
 import { getDreamRuns } from "./storage-dream-runs";
 import {
     getTaskScheduleState,
@@ -26,7 +37,11 @@ import {
 } from "./storage-task-schedule";
 import { createDreamTaskExecutor } from "./task-executor";
 import { type DreamTaskProgress, leaseKeyFor } from "./task-registry";
-import { type DreamTaskRuntimeConfig, runDueTasksForProject } from "./task-scheduler";
+import {
+    type DreamTaskRuntimeConfig,
+    runDueTasksForProject,
+    runManualDream,
+} from "./task-scheduler";
 
 let db: Database | null = null;
 
@@ -47,6 +62,49 @@ function assistantMessages(text: string) {
         {
             info: { role: "assistant", time: { created: Date.now() } },
             parts: [{ type: "text", text }],
+        },
+    ];
+}
+
+function curateToolMessages(
+    calls: Array<{
+        action: string;
+        status: "completed" | "pending" | "error";
+        output?: string;
+    }>,
+    text?: string,
+    finish = "stop",
+) {
+    return [
+        {
+            info: { role: "assistant", time: { created: Date.now() }, finish },
+            parts: [
+                ...calls.map((call, index) => ({
+                    type: "tool",
+                    callID: `curate-call-${index}`,
+                    tool: "ctx_memory",
+                    state: {
+                        status: call.status,
+                        input: { action: call.action },
+                        ...(call.status === "completed"
+                            ? {
+                                  output:
+                                      call.output ??
+                                      (
+                                          {
+                                              merge: "Merged memories [1, 2]",
+                                              archive: "Archived memory [ID: 1]",
+                                              update: "Updated memory [ID: 1]",
+                                          } as Record<string, string>
+                                      )[call.action] ??
+                                      "read memory",
+                              }
+                            : {}),
+                        ...(call.status === "error" ? { error: "tool failed" } : {}),
+                    },
+                })),
+                ...(text ? [{ type: "text", text }] : []),
+            ],
         },
     ];
 }
@@ -73,22 +131,191 @@ arguments:
 {"action":"archive","reason":"与全局用户画像重复","ids":[6]}`;
 
 describe("createDreamTaskExecutor — curate", () => {
-    test("runs whole-pool curation without verification gate or watermark patch", async () => {
+    test("drives separate children for category snapshot chunks", async () => {
+        db = freshDb();
+        const project = "/repo/chunked-curate";
+        for (let i = 0; i < 3; i++)
+            insertMemory(db, {
+                projectPath: project,
+                category: "PROJECT_RULES",
+                content: `Rule ${i}: ${"meaningful context ".repeat(170)}`,
+            });
+        const prompts: string[] = [];
+        let children = 0;
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: `child-${++children}` } })),
+                prompt: mock(async (args: { body: { parts: Array<{ text: string }> } }) => {
+                    prompts.push(args.body.parts[0].text);
+                    return {};
+                }),
+                messages: mock(async () => ({
+                    data: assistantMessages("No duplicates in this snapshot."),
+                })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+            resolveRetrospectiveUsableInputTokens: () => 2000,
+        });
+        const result = await executor(
+            { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            {
+                db,
+                projectIdentity: project,
+                holderId: "holder-chunk",
+                leaseKey: leaseKeyFor("curate", project),
+            },
+        );
+        expect(result.status).toBe("completed");
+        expect(children).toBe(3);
+        expect(prompts).toHaveLength(3);
+        expect(prompts.every((prompt) => (prompt.match(/Content: Rule/g) ?? []).length === 1)).toBe(
+            true,
+        );
+    });
+    test("archives an unsettled child through a detached final-part write, then the age gate sweeps it", async () => {
+        db = freshDb();
+        const project = "/repo/detached-writer";
+        insertMemory(db, {
+            projectPath: project,
+            category: "PROJECT_RULES",
+            content: "Keep internal child sessions until detached writers have drained.",
+        });
+
+        const opencodeDb = new Database(":memory:");
+        opencodeDb.exec(`
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                directory TEXT,
+                time_created INTEGER
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES session(id)
+            );
+        `);
+        let resolveWriter: (() => void) | undefined;
+        const writerSettled = new Promise<void>((resolve) => {
+            resolveWriter = resolve;
+        });
+        let writerError: unknown;
+        const deleted: string[] = [];
+        const archived: unknown[] = [];
+        const logSpy = spyOn(logger, "log").mockImplementation(() => {});
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => {
+                    opencodeDb
+                        .prepare(
+                            "INSERT INTO session (id, title, directory, time_created) VALUES (?, ?, ?, ?)",
+                        )
+                        .run("delayed-child", "magic-context-dream-curate", project, 1);
+                    return { data: { id: "delayed-child" } };
+                }),
+                prompt: mock(async () => {
+                    setTimeout(() => {
+                        try {
+                            opencodeDb
+                                .prepare("INSERT INTO part (id, session_id) VALUES (?, ?)")
+                                .run("final-part", "delayed-child");
+                        } catch (error) {
+                            writerError = error;
+                        } finally {
+                            resolveWriter?.();
+                        }
+                    }, 200);
+                    throw new Error("prompt timed out after 1200000ms");
+                }),
+                abort: mock(async () => ({})),
+                update: mock(async (input: unknown) => {
+                    archived.push(input);
+                    return {};
+                }),
+                messages: mock(async () => ({ data: assistantMessages("curation complete") })),
+                delete: mock(async ({ path }: { path: { id: string } }) => {
+                    deleted.push(path.id);
+                    opencodeDb.prepare("DELETE FROM part WHERE session_id = ?").run(path.id);
+                    opencodeDb.prepare("DELETE FROM session WHERE id = ?").run(path.id);
+                    return {};
+                }),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => opencodeDb,
+        });
+
+        try {
+            const result = await executor(
+                { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+                {
+                    db,
+                    projectIdentity: project,
+                    holderId: "holder-delayed-writer",
+                    leaseKey: leaseKeyFor("curate", project),
+                },
+            );
+            await writerSettled;
+
+            expect(result).toMatchObject({ status: "failed" });
+            expect(writerError).toBeUndefined();
+            expect(
+                opencodeDb.prepare("SELECT id FROM part WHERE id = ?").get("final-part"),
+            ).toEqual({ id: "final-part" });
+            expect(deleted).toEqual([]);
+            expect(archived).toEqual([
+                {
+                    path: { id: "delayed-child" },
+                    query: { directory: project },
+                    body: { time: { archived: expect.any(Number) } },
+                },
+            ]);
+            expect(
+                logSpy.mock.calls.some(
+                    ([message]) =>
+                        message ===
+                        "[dreamer] curate: prompt unsettled — session delayed-child left to the age-gated sweep",
+                ),
+            ).toBe(true);
+
+            const swept = await sweepOrphanedRetrospectiveChildren({
+                opencodeDb,
+                client: client as never,
+                sessionDirectory: project,
+                staleMs: 60_000,
+                titleMatches: PRIVACY_SENSITIVE_CHILD_TITLE_MATCHES,
+                now: 60_002,
+            });
+            expect(swept).toBe(1);
+            expect(deleted).toEqual(["delayed-child"]);
+        } finally {
+            closeQuietly(opencodeDb);
+        }
+    });
+
+    test("scopes curation to one category without verification data from another", async () => {
         db = freshDb();
         const project = "/repo/project";
-        const first = insertMemory(db, {
+        const architecture = insertMemory(db, {
             projectPath: project,
             category: "ARCHITECTURE",
             content: "First memory uses src/first.ts because it is load-bearing.",
         });
-        const second = insertMemory(db, {
+        const projectRule = insertMemory(db, {
             projectPath: project,
             category: "PROJECT_RULES",
             content: "Second memory is a project workflow rule.",
         });
-        recordMemoryVerifications(db, first.id, ["src/first.ts"], Date.now());
-        insertUserMemory(db, "Prefer concise answers globally.", []);
-
+        recordMemoryVerifications(db, architecture.id, ["src/first.ts"], Date.now());
         let capturedPrompt = "";
         const client = {
             session: {
@@ -120,15 +347,384 @@ describe("createDreamTaskExecutor — curate", () => {
             leaseKey: leaseKeyFor("curate", project),
         });
 
-        expect(result).toEqual({ status: "completed", schedulePatch: undefined });
+        expect(result.status).toBe("completed");
         expect(capturedPrompt).toContain("## Task: Curate Project Memory Pool (hygiene)");
-        expect(capturedPrompt).toContain(first.content);
-        expect(capturedPrompt).toContain(second.content);
-        expect(capturedPrompt).toContain("Mapped files: src/first.ts");
-        expect(capturedPrompt).toContain("### Global user profile (for the redundancy check)");
-        expect(capturedPrompt).toContain("Prefer concise answers globally.");
+        expect(capturedPrompt).toContain(
+            "whole of the `PROJECT_RULES` category (the other categories run in later windows)",
+        );
+        expect(capturedPrompt).toContain(`[${projectRule.id}] PROJECT_RULES`);
+        expect(capturedPrompt).not.toContain(`[${architecture.id}] ARCHITECTURE`);
+        expect(capturedPrompt).not.toContain("Mapped files: src/first.ts");
+        expect(capturedPrompt).toContain(
+            "global user profile describes the operator and is never a substitute",
+        );
+        expect(capturedPrompt).not.toContain("### Global user profile");
         expect(capturedPrompt).not.toContain('ctx_memory(action="verified"');
         expect(capturedPrompt).not.toContain("verified_files");
+    });
+
+    test("rotates five successful runs in taxonomy order and keeps each prompt ID-scoped", async () => {
+        db = freshDb();
+        const project = "/repo/curate-rotation";
+        const categories = [
+            "PROJECT_RULES",
+            "ARCHITECTURE",
+            "CONSTRAINTS",
+            "CONFIG_VALUES",
+            "NAMING",
+        ] as const;
+        const expectedIds = new Map<string, number[]>();
+        for (const category of categories) {
+            const first = insertMemory(db, {
+                projectPath: project,
+                category,
+                content: `${category} first scoped fixture.`,
+            });
+            const second = insertMemory(db, {
+                projectPath: project,
+                category,
+                content: `${category} second scoped fixture.`,
+            });
+            expectedIds.set(category, [first.id, second.id]);
+        }
+
+        const prompts: string[] = [];
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: `rotation-${prompts.length}` } })),
+                prompt: mock(async (args: { body?: { parts?: Array<{ text?: string }> } }) => {
+                    prompts.push(args.body?.parts?.[0]?.text ?? "");
+                    return {};
+                }),
+                messages: mock(async () => ({ data: assistantMessages("curation complete") })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+        const config: DreamTaskRuntimeConfig = {
+            task: "curate",
+            schedule: "0 4 * * 0",
+            timeoutMinutes: 20,
+        };
+
+        for (const category of categories) {
+            const result = await runManualDream({
+                db,
+                projectIdentity: project,
+                tasks: [config],
+                executor,
+                task: "curate",
+            });
+            expect(result.failed).toEqual([]);
+            const prompt = prompts.at(-1) ?? "";
+            const promptIds = [...prompt.matchAll(/^\[(\d+)\]/gm)].map((match) => Number(match[1]));
+            expect(prompt).toContain(`whole of the \`${category}\` category`);
+            expect(promptIds.sort((left, right) => left - right)).toEqual(
+                [...(expectedIds.get(category) ?? [])].sort((left, right) => left - right),
+            );
+        }
+        expect(prompts).toHaveLength(5);
+    });
+
+    test("retries the failed category and skips an empty category in the same window", async () => {
+        db = freshDb();
+        const project = "/repo/curate-retry-skip";
+        const architecture = insertMemory(db, {
+            projectPath: project,
+            category: "ARCHITECTURE",
+            content: "Architecture remains the retry scope.",
+        });
+        const prompts: string[] = [];
+        let attempts = 0;
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: `retry-${attempts}` } })),
+                prompt: mock(async (args: { body?: { parts?: Array<{ text?: string }> } }) => {
+                    prompts.push(args.body?.parts?.[0]?.text ?? "");
+                    attempts += 1;
+                    if (attempts === 1) throw new Error("provider request timed out");
+                    return {};
+                }),
+                messages: mock(async () => ({ data: assistantMessages("curation complete") })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+        const config: DreamTaskRuntimeConfig = {
+            task: "curate",
+            schedule: "0 4 * * 0",
+            timeoutMinutes: 20,
+        };
+
+        const failed = await runManualDream({
+            db,
+            projectIdentity: project,
+            tasks: [config],
+            executor,
+            task: "curate",
+        });
+        const retried = await runManualDream({
+            db,
+            projectIdentity: project,
+            tasks: [config],
+            executor,
+            task: "curate",
+        });
+
+        expect(failed.failed).toEqual(["curate"]);
+        expect(retried.ran).toEqual(["curate"]);
+        expect(prompts).toHaveLength(2);
+        for (const prompt of prompts) {
+            expect(prompt).toContain("whole of the `ARCHITECTURE` category");
+            expect([...prompt.matchAll(/^\[(\d+)\]/gm)].map((match) => Number(match[1]))).toEqual([
+                architecture.id,
+            ]);
+        }
+    });
+
+    test("archives expired active memories before curation without expiring permanent rows", async () => {
+        db = freshDb();
+        const project = "/repo/expired-curate";
+        const now = Date.now();
+        const expired = insertMemory(db, {
+            projectPath: project,
+            category: "KNOWN_ISSUES",
+            content: "This legacy issue has reached its TTL.",
+            expiresAt: now - 1,
+        });
+        const permanent = insertMemory(db, {
+            projectPath: project,
+            category: "PROJECT_RULES",
+            content: "Permanent memories are never expired.",
+            expiresAt: now - 1,
+        });
+        db.prepare("UPDATE memories SET status = 'permanent' WHERE id = ?").run(permanent.id);
+        const create = mock(async () => ({ data: { id: "must-not-create" } }));
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create,
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+
+        const result = await executor(
+            { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            {
+                db,
+                projectIdentity: project,
+                holderId: "holder-expired-curate",
+                leaseKey: leaseKeyFor("curate", project),
+            },
+        );
+
+        expect(result).toMatchObject({
+            status: "completed",
+            detail: "curate: archived 1 expired memory",
+        });
+        expect(create).not.toHaveBeenCalled();
+        expect(
+            db.prepare("SELECT status, metadata_json FROM memories WHERE id = ?").get(expired.id),
+        ).toEqual({
+            status: "archived",
+            metadata_json: JSON.stringify({ archive_reason: "expired" }),
+        });
+        expect(db.prepare("SELECT status FROM memories WHERE id = ?").get(permanent.id)).toEqual({
+            status: "permanent",
+        });
+        expect(
+            db
+                .prepare(
+                    "SELECT mutation_type, target_memory_id FROM memory_mutation_log WHERE project_path = ?",
+                )
+                .all(project),
+        ).toEqual([{ mutation_type: "archive", target_memory_id: expired.id }]);
+        expect(
+            JSON.parse(getDreamRuns(db, project)[0]?.memory_changes_json ?? "null"),
+        ).toMatchObject({
+            archived: 1,
+            archivedIds: [expired.id],
+        });
+    });
+
+    test("accepts tool-only curate output after completed ctx_memory operations", async () => {
+        db = freshDb();
+        const project = "/repo/curate-tool-only";
+        insertMemory(db, {
+            projectPath: project,
+            category: "PROJECT_RULES",
+            content: "Keep the memory pool concise.",
+        });
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: "dream-child-tool-only" } })),
+                prompt: mock(async () => ({})),
+                messages: mock(async () => ({
+                    data: curateToolMessages([
+                        { action: "merge", status: "completed" },
+                        { action: "archive", status: "completed" },
+                        { action: "get", status: "completed" },
+                        { action: "list", status: "completed" },
+                        { action: "update", status: "completed", output: "Error: unsafe" },
+                    ]),
+                })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+
+        const result = await executor(
+            { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            {
+                db,
+                projectIdentity: project,
+                holderId: "holder-curate-tool-only",
+                leaseKey: leaseKeyFor("curate", project),
+            },
+        );
+
+        expect(result).toMatchObject({
+            status: "completed",
+            detail: expect.stringContaining("curate: 2 memory operations applied"),
+        });
+        const task = JSON.parse(getDreamRuns(db, project)[0]?.tasks_json ?? "[]")[0] as {
+            progress?: string;
+        };
+        expect(task.progress).toContain("curate: 2 memory operations applied");
+        expect(task.progress).toContain("merge");
+        expect(task.progress).toContain("archive");
+    });
+
+    test("rejects curate output when its ctx_memory call never completed", async () => {
+        db = freshDb();
+        const project = "/repo/curate-pending-tool";
+        insertMemory(db, {
+            projectPath: project,
+            category: "PROJECT_RULES",
+            content: "Keep the memory pool concise.",
+        });
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: "dream-child-pending-tool" } })),
+                prompt: mock(async () => ({})),
+                messages: mock(async () => ({
+                    data: curateToolMessages(
+                        [{ action: "archive", status: "pending" }],
+                        undefined,
+                        "aborted",
+                    ),
+                })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+
+        const result = await executor(
+            { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            {
+                db,
+                projectIdentity: project,
+                holderId: "holder-curate-pending-tool",
+                leaseKey: leaseKeyFor("curate", project),
+            },
+        );
+
+        expect(result.status).toBe("failed");
+        expect(result.failureDetail).toContain("(MC-D03)");
+        const task = JSON.parse(getDreamRuns(db, project)[0]?.tasks_json ?? "[]")[0] as {
+            failure?: { failure_class?: string };
+        };
+        expect(task.failure?.failure_class).toBe("empty_completion");
+    });
+
+    test("reports host-side curate refusal progress without failing the task", async () => {
+        db = freshDb();
+        const project = "/repo/curate-refusal-progress";
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "ARCHITECTURE",
+            content: "The registry owns startup ordering.",
+        });
+        const progress: DreamTaskProgress[] = [];
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: "dream-child-refusal" } })),
+                prompt: mock(async () => {
+                    recordCurateSafetyRefusal("dream-child-refusal", {
+                        memoryId: memory.id,
+                        verdict: "archive",
+                        reason: "missing-active-same-category-successor",
+                    });
+                    return {};
+                }),
+                messages: mock(async () => ({ data: assistantMessages("curation complete") })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+            onProgress: (update) => {
+                if (update) progress.push(update);
+            },
+        });
+
+        const result = await executor(
+            { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            {
+                db,
+                projectIdentity: project,
+                holderId: "holder-curate-refusal",
+                leaseKey: leaseKeyFor("curate", project),
+            },
+        );
+
+        expect(result).toMatchObject({
+            status: "completed",
+            detail: "curate: ARCHITECTURE (1); curate: refused 1 unsafe mutation(s)",
+            backlog: { category: "ARCHITECTURE", pending: 1, total: 1 },
+        });
+        expect(progress).toContainEqual(
+            expect.objectContaining({
+                task: "curate",
+                category: "ARCHITECTURE",
+                total: 1,
+                processed: 1,
+                refused: 1,
+            }),
+        );
+        const tasks = JSON.parse(getDreamRuns(db, project)[0]?.tasks_json ?? "[]") as Array<{
+            progress?: string;
+        }>;
+        expect(tasks[0]?.progress).toBe(
+            "curate: ARCHITECTURE (1); curate: refused 1 unsafe mutation(s)",
+        );
     });
 
     test("rejects a textual pseudo-tool-call and retries with the fallback model", async () => {
@@ -150,7 +746,8 @@ describe("createDreamTaskExecutor — curate", () => {
                     return {};
                 }),
                 messages: mock(async () => ({
-                    data: assistantMessages(
+                    data: curateToolMessages(
+                        [{ action: "archive", status: "completed" }],
                         promptCalls === 1 ? CURATE_PSEUDO_TOOL_CALL : "curation complete",
                     ),
                 })),
@@ -179,7 +776,11 @@ describe("createDreamTaskExecutor — curate", () => {
         );
 
         expect(promptCalls).toBe(2);
-        expect(result).toEqual({ status: "completed", schedulePatch: undefined });
+        expect(result).toMatchObject({
+            status: "completed",
+            detail: "curate: PROJECT_RULES (1); curate: 1 memory operation applied (archive)",
+            backlog: { category: "PROJECT_RULES", pending: 1, total: 1 },
+        });
     });
 
     test("adds the content language directive to curated prose tasks", async () => {
@@ -228,7 +829,315 @@ describe("createDreamTaskExecutor — curate", () => {
     });
 });
 
+describe("createDreamTaskExecutor — structured failure telemetry", () => {
+    test("distinguishes provider errors, executor timeouts, and empty completions", async () => {
+        db = freshDb();
+
+        const drive = async (
+            suffix: string,
+            mode: "provider_error" | "provider_timeout" | "empty_completion",
+        ) => {
+            const project = `/repo/failure-${suffix}`;
+            insertMemory(db as Database, {
+                projectPath: project,
+                category: "PROJECT_RULES",
+                content: `Failure telemetry fixture ${suffix}.`,
+            });
+            const childId = `failure-child-${suffix}`;
+            const client = {
+                session: {
+                    list: mock(async () => ({ data: [] })),
+                    create: mock(async () => ({ data: { id: childId } })),
+                    prompt: mock(async (args: { signal?: AbortSignal }) => {
+                        if (mode === "provider_error") {
+                            throw new Error(`HTTP 429 provider rate limit ${"x".repeat(600)}`);
+                        }
+                        if (mode === "provider_timeout") {
+                            await new Promise<never>((_resolve, reject) => {
+                                args.signal?.addEventListener("abort", () =>
+                                    reject(new Error("provider request aborted")),
+                                );
+                            });
+                        }
+                        return {};
+                    }),
+                    messages: mock(async () => ({ data: [] })),
+                    abort: mock(async () => ({})),
+                    delete: mock(async () => ({})),
+                },
+            };
+            const executor = createDreamTaskExecutor({
+                client: client as never,
+                sessionDirectory: project,
+                openOpenCodeDb: () => null,
+            });
+            const result = await executor(
+                {
+                    task: "curate",
+                    schedule: "0 4 * * 0",
+                    model: "provider/primary",
+                    timeoutMinutes: mode === "provider_timeout" ? 0.001 : 20,
+                },
+                {
+                    db: db as Database,
+                    projectIdentity: project,
+                    holderId: `holder-${suffix}`,
+                    leaseKey: leaseKeyFor("curate", project),
+                },
+            );
+            const row = getDreamRuns(db as Database, project)[0];
+            const task = JSON.parse(row?.tasks_json ?? "[]")[0] as {
+                error?: string;
+                failure?: {
+                    failure_class: string;
+                    model_attempted: string | null;
+                    models_tried: string[];
+                    provider_error: string | null;
+                    timeout_ms: number | null;
+                    child_session_id: string | null;
+                };
+            };
+            return { result, task, childId };
+        };
+
+        const provider = await drive("provider", "provider_error");
+        const timeout = await drive("timeout", "provider_timeout");
+        const empty = await drive("empty", "empty_completion");
+
+        expect([
+            provider.task.failure?.failure_class,
+            timeout.task.failure?.failure_class,
+            empty.task.failure?.failure_class,
+        ]).toEqual(["provider_error", "provider_timeout", "empty_completion"]);
+        expect(
+            new Set([
+                provider.task.failure?.failure_class,
+                timeout.task.failure?.failure_class,
+                empty.task.failure?.failure_class,
+            ]).size,
+        ).toBe(3);
+        expect(provider.task.failure).toMatchObject({
+            model_attempted: "provider/primary",
+            models_tried: ["provider/primary"],
+            timeout_ms: null,
+            child_session_id: provider.childId,
+        });
+        expect(
+            provider.task.failure?.provider_error?.startsWith("HTTP 429 provider rate limit"),
+        ).toBe(true);
+        expect(provider.task.failure?.provider_error?.length).toBe(500);
+        expect(timeout.task.failure).toMatchObject({
+            failure_class: "provider_timeout",
+            child_session_id: timeout.childId,
+        });
+        expect(timeout.task.failure?.timeout_ms).toBeGreaterThan(0);
+        expect(timeout.task.failure?.timeout_ms).toBeLessThanOrEqual(60);
+        expect(empty.task.failure).toMatchObject({
+            failure_class: "empty_completion",
+            provider_error: null,
+            child_session_id: empty.childId,
+        });
+        expect(provider.result.failureDetail).toContain("(MC-D02)");
+        expect(timeout.result.failureDetail).toContain("(MC-D01)");
+        expect(empty.result.failureDetail).toContain("(MC-D03)");
+        expect(empty.task.error).toContain("Dreamer returned no assistant output.");
+    });
+});
+
 describe("createDreamTaskExecutor — verify-broad disposition", () => {
+    test("keeps a textless assistant completion without a row error as empty_completion", async () => {
+        db = freshDb();
+        const project = "/repo/verify-plain-empty";
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "ARCHITECTURE",
+            content: "Mapped fact with a plain empty completion.",
+        });
+        recordMemoryVerifications(db, memory.id, ["src/fact.ts"], 1_000);
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: "verify-plain-empty" } })),
+                prompt: mock(async () => ({})),
+                messages: mock(async () => ({
+                    data: [
+                        {
+                            info: {
+                                role: "assistant",
+                                time: { created: 1 },
+                                finish: "stop",
+                                error: null,
+                                tokens: { output: 0, reasoning: 0 },
+                            },
+                            parts: [],
+                        },
+                    ],
+                })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+        const leaseKey = leaseKeyFor("verify", project);
+        expect(acquireLease(db, "holder-plain-empty", leaseKey)).toBe(true);
+
+        await executor(
+            { task: "verify", schedule: "0 3 * * *", model: "synthetic/model", timeoutMinutes: 20 },
+            { db, projectIdentity: project, holderId: "holder-plain-empty", leaseKey },
+        );
+
+        const task = JSON.parse(getDreamRuns(db, project)[0]?.tasks_json ?? "[]")[0] as {
+            failure?: { failure_class: string; provider_error: string | null };
+        };
+        expect(task.failure).toMatchObject({
+            failure_class: "empty_completion",
+            provider_error: null,
+        });
+    });
+    test("records a host-recorded provider refusal on an empty assistant row", async () => {
+        db = freshDb();
+        const project = "/repo/verify-host-refusal";
+        seedTaskScheduleState(db, project, "verify", null, null, "0 3 * * *");
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "ARCHITECTURE",
+            content: "Mapped fact refused by provider.",
+        });
+        recordMemoryVerifications(db, memory.id, ["src/fact.ts"], 1_000);
+        const providerText =
+            "UnknownError: custody accounts exhausted: provider=synthetic accounts=main:cooldown";
+        const messages = [
+            {
+                info: {
+                    role: "assistant",
+                    time: { created: 1 },
+                    finish: "stop",
+                    error: null,
+                    tokens: { output: 0, reasoning: 0 },
+                },
+                parts: [],
+            },
+            {
+                info: { role: "assistant", time: { created: 2 }, error: providerText },
+                parts: [],
+            },
+        ];
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: "verify-host-refusal" } })),
+                prompt: mock(async () => ({})),
+                messages: mock(async () => ({ data: messages })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+        const now = Date.now();
+        writeTaskScheduleState(db, {
+            projectPath: project,
+            task: "verify",
+            lastRunAt: null,
+            nextDueAt: now - 1_000,
+            schedule: "0 3 * * *",
+            lastStatus: null,
+            lastError: null,
+            retryCount: 0,
+        });
+        await runDueTasksForProject({
+            db,
+            projectIdentity: project,
+            tasks: [
+                {
+                    task: "verify",
+                    schedule: "0 3 * * *",
+                    model: "synthetic/model",
+                    timeoutMinutes: 20,
+                },
+            ],
+            executor,
+            now,
+        });
+        const scheduled = getTaskScheduleState(db, project, "verify");
+        expect(scheduled?.retryCount).toBe(1);
+        expect(scheduled?.lastRunAt).toBeNull();
+        expect(scheduled?.nextDueAt).toBeLessThan(now);
+        const run = getDreamRuns(db, project)[0];
+        const task = JSON.parse(run?.tasks_json ?? "[]")[0] as {
+            failure?: { failure_class: string; provider_error: string | null };
+        };
+        expect(task.failure?.failure_class).toBe("provider_error");
+        expect(task.failure?.provider_error).toContain("custody accounts exhausted");
+        expect(task.failure?.provider_error).toContain("provider=synthetic");
+    });
+    test("a verify batch timeout waits for the next scheduled run instead of hot-retrying", async () => {
+        db = freshDb();
+        const project = "/repo/verify-batch-timeout";
+        seedTaskScheduleState(db, project, "verify", null, null, "0 3 * * *");
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "ARCHITECTURE",
+            content: "Mapped fact whose batch times out.",
+        });
+        recordMemoryVerifications(db, memory.id, ["src/fact.ts"], 1_000);
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: "verify-batch-timeout" } })),
+                // Bun's fetch rejects this way when the host client's request timer fires.
+                prompt: mock(async () => {
+                    throw new DOMException("The operation timed out.", "TimeoutError");
+                }),
+                abort: mock(async () => ({})),
+                messages: mock(async () => ({ data: [] })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+        });
+        const now = Date.now();
+        writeTaskScheduleState(db, {
+            projectPath: project,
+            task: "verify",
+            lastRunAt: null,
+            nextDueAt: now - 1_000,
+            schedule: "0 3 * * *",
+            lastStatus: null,
+            lastError: null,
+            retryCount: 0,
+        });
+        await runDueTasksForProject({
+            db,
+            projectIdentity: project,
+            tasks: [
+                {
+                    task: "verify",
+                    schedule: "0 3 * * *",
+                    model: "synthetic/model",
+                    timeoutMinutes: 20,
+                },
+            ],
+            executor,
+            now,
+        });
+        const scheduled = getTaskScheduleState(db, project, "verify");
+        // Retrying in fifteen minutes would split the deadline into the same
+        // too-short batch slices, so the batch would time out again.
+        expect(scheduled?.retryCount).toBe(0);
+        expect(scheduled?.nextDueAt).toBeGreaterThan(now);
+        expect(scheduled?.lastStatus).toBe("failed");
+        expect(scheduled?.lastError).toContain("timed out");
+        expect(client.session.abort).toHaveBeenCalledTimes(1);
+    });
     test("records cycle progress as a completed run result instead of an error status", async () => {
         db = freshDb();
         const project = "/repo/verify-broad-result";
@@ -411,7 +1320,7 @@ describe("createDreamTaskExecutor — verify-broad disposition", () => {
 });
 
 describe("createDreamTaskExecutor — parent session resolution", () => {
-    test("concurrent task runs all create children under the resolved parentID (no race-NULL)", async () => {
+    test("concurrent tasks share parent resolution while docs without a git repo skip model invocation", async () => {
         db = freshDb();
         const project = "/repo/project";
         for (let i = 0; i < 3; i += 1) {
@@ -465,10 +1374,10 @@ describe("createDreamTaskExecutor — parent session resolution", () => {
             ),
         ]);
 
-        // The list runs once (shared promise), and BOTH children carry the real
-        // parent — none created with an undefined parentID.
+        // Without a Git repository, maintain-docs skips its child session;
+        // curation still receives the resolved parent session.
         expect(listCalls).toBe(1);
-        expect(createParentIds.length).toBe(2);
+        expect(createParentIds.length).toBe(1);
         expect(createParentIds.every((id) => id === "real-parent-session")).toBe(true);
     });
 });
@@ -594,8 +1503,15 @@ describe("createDreamTaskExecutor — map-memories disposition", () => {
             });
 
             expect(promptCalls).toBe(1);
-            expect(getTaskScheduleState(db, project, task.task)).toMatchObject({
-                lastRunAt: startedAt + MAP_BATCH_FLOOR_MS - 60_000,
+            const scheduleState = getTaskScheduleState(db, project, task.task);
+            // last_run_at records the START of the last successful run — the
+            // "changed since" cutoff the scheduler's gates compare against — not
+            // the completion moment. The banked deadline is therefore later than
+            // the recorded value, and the recorded value is no earlier than the
+            // run start (`now`, the clock the scheduler was invoked with).
+            expect(scheduleState?.lastRunAt).toBeGreaterThanOrEqual(startedAt);
+            expect(scheduleState?.lastRunAt).toBeLessThan(startedAt + MAP_BATCH_FLOOR_MS - 60_000);
+            expect(scheduleState).toMatchObject({
                 lastStatus: "completed",
                 retryCount: 0,
             });
@@ -667,6 +1583,42 @@ describe("createDreamTaskExecutor — map-memories disposition", () => {
 });
 
 describe("createDreamTaskExecutor — classify-memories", () => {
+    test("module-managed memory on a TS host returns completed without a prompt or error row", async () => {
+        db = freshDb();
+        const project = "git:ts-not-owner";
+        for (let i = 0; i < 10; i++)
+            insertMemory(db, {
+                projectPath: project,
+                category: "ARCHITECTURE",
+                content: `Fact ${i}`,
+            });
+        installAuthorityManagedMarker(db, project);
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => {
+                    throw new Error("must not prompt");
+                }),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: process.cwd(),
+            openOpenCodeDb: () => null,
+            transformMode: "ts",
+        });
+        const leaseKey = leaseKeyFor("classify-memories", project);
+        expect(acquireLease(db, "ts-holder", leaseKey)).toBe(true);
+        const outcome = await executor(
+            { task: "classify-memories", schedule: "0 6 * * *", timeoutMinutes: 20 },
+            { db, projectIdentity: project, holderId: "ts-holder", leaseKey },
+        );
+        expect(outcome.status).toBe("completed");
+        expect(outcome.detail).toContain("not owner");
+        expect(client.session.create).not.toHaveBeenCalled();
+        expect(client.session.list).not.toHaveBeenCalled();
+        expect(getDreamRuns(db, project)).toHaveLength(0);
+    });
     test("runs the non-agentic XML transform and applies the manifest host-side", async () => {
         db = freshDb();
         const project = "/repo/project";
@@ -1209,6 +2161,112 @@ describe("createDreamTaskExecutor — compress-cues", () => {
 });
 
 describe("createDreamTaskExecutor — retrospective", () => {
+    test("two size rejections persist recovery and make the third source window disjoint", async () => {
+        db = freshDb();
+        const project = "/repo/retrospective-overflow";
+        const start = Date.now() - 10_000;
+        const rows = Array.from({ length: 20 }, (_, index) => ({
+            sessionId: "s1",
+            ordinal: index + 1,
+            role: "user" as const,
+            text: `line-${index + 1} ${"diagnostic payload ".repeat(80)}`,
+            ts: start + index * 10,
+        }));
+        db.prepare(
+            "INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, ?, ?, ?)",
+        ).run("s1", "opencode", project, rows.at(-1)?.ts ?? start);
+        const provider = {
+            listProjectSessions: mock(() => [{ sessionId: "s1", updatedAt: rows.at(-1)?.ts }]),
+            readUserMessagesSince: mock((_sessionId: string, sinceMs: number, cap: number) => {
+                const eligible = rows.filter((row) => row.ts > sinceMs);
+                return { messages: eligible.slice(0, cap), truncated: eligible.length > cap };
+            }),
+            readOldestMessageTimesSince: mock((_ids: readonly string[], sinceMs: number) => {
+                const oldest = rows.find((row) => row.ts > sinceMs);
+                return oldest ? new Map([["s1", oldest.ts]]) : new Map<string, number>();
+            }),
+            readUserMessagesBefore: mock(() => []),
+        };
+        const promptedWindows: string[][] = [];
+        let promptAttempts = 0;
+        const client = {
+            session: {
+                list: mock(async () => ({ data: [] })),
+                create: mock(async () => ({ data: { id: `retro-overflow-${promptAttempts}` } })),
+                prompt: mock(async (args: { body?: { parts?: Array<{ text?: string }> } }) => {
+                    promptedWindows.push(args.body?.parts?.[0]?.text?.match(/line-\d+/g) ?? []);
+                    promptAttempts += 1;
+                    if (promptAttempts <= 2) {
+                        throw new Error(
+                            "maximum context length is 2000 tokens; prompt exceeds the context window",
+                        );
+                    }
+                    return {};
+                }),
+                messages: mock(async () => ({ data: assistantMessages("n") })),
+                delete: mock(async () => ({})),
+            },
+        };
+        const executor = createDreamTaskExecutor({
+            client: client as never,
+            sessionDirectory: project,
+            openOpenCodeDb: () => null,
+            retrospectiveRawProvider: provider,
+            resolveRetrospectiveUsableInputTokens: () => 2_000,
+        });
+        const task: DreamTaskRuntimeConfig = {
+            task: "retrospective",
+            schedule: "",
+            timeoutMinutes: 20,
+            retrospectiveRecencyDays: 30,
+        };
+
+        const first = await runManualDream({
+            db,
+            projectIdentity: project,
+            tasks: [task],
+            executor,
+            task: "retrospective",
+        });
+        const afterFirst = getTaskScheduleState(db, project, "retrospective");
+        expect(first.failed).toEqual(["retrospective"]);
+        // lastRunAt and the content watermark do not move on the first rejected run:
+        // neither field may claim source was processed. Only the smaller retry budget persists.
+        expect(afterFirst?.lastRunAt).toBeNull();
+        expect(afterFirst?.retrospectiveWatermarkMs).toBeNull();
+        expect(afterFirst?.taskStateJson).toContain("retrospectiveOverflow");
+
+        const second = await runManualDream({
+            db,
+            projectIdentity: project,
+            tasks: [task],
+            executor,
+            task: "retrospective",
+        });
+        expect(second.failed).toEqual(["retrospective"]);
+        expect(
+            getTaskScheduleState(db, project, "retrospective")?.retrospectiveWatermarkMs,
+        ).toBeGreaterThan(start);
+
+        const third = await runManualDream({
+            db,
+            projectIdentity: project,
+            tasks: [task],
+            executor,
+            task: "retrospective",
+        });
+        expect(third.ran).toEqual(["retrospective"]);
+        const recordedTask = JSON.parse(getDreamRuns(db, project)[0]?.tasks_json ?? "[]")[0] as {
+            backlog?: { pendingAtEnd: number };
+        };
+        expect(recordedTask.backlog?.pendingAtEnd).toBe(0);
+        expect(promptedWindows).toHaveLength(3);
+        expect(promptedWindows[1]?.length).toBeLessThan(promptedWindows[0]?.length ?? 0);
+        expect(promptedWindows[2]?.filter((line) => promptedWindows[0]?.includes(line))).toEqual(
+            [],
+        );
+    });
+
     test("retrospective memory insert leaves project memory epoch unchanged", () => {
         db = freshDb();
         const project = "/repo/project";
@@ -1235,7 +2293,7 @@ describe("createDreamTaskExecutor — retrospective", () => {
         expect(getProjectState(db, project)?.projectMemoryEpoch).toBe(epochBefore);
     });
 
-    test("gate returns 'n' → one gate turn, child created+deleted, watermark advances, no deepen", async () => {
+    test("gate returns 'n' → one settled gate turn deletes inline, advances the watermark, and does not deepen", async () => {
         db = freshDb();
         const project = "/repo/project";
         const provider = {
@@ -1277,7 +2335,12 @@ describe("createDreamTaskExecutor — retrospective", () => {
         });
 
         const result = await executor(
-            { task: "retrospective", schedule: "0 5 * * *", timeoutMinutes: 20 },
+            {
+                task: "retrospective",
+                schedule: "0 5 * * *",
+                timeoutMinutes: 20,
+                retrospectiveRecencyDays: 100_000,
+            },
             {
                 db,
                 projectIdentity: project,
@@ -1293,7 +2356,11 @@ describe("createDreamTaskExecutor — retrospective", () => {
         });
         expect(client.session.create).toHaveBeenCalled();
         expect(prompts).toBe(1); // gate only — no deepen turn
-        expect(client.session.delete).toHaveBeenCalled(); // child always cleaned up
+        const { delete: deleteSession } = client.session;
+        expect(deleteSession).toHaveBeenCalledWith({
+            path: { id: "retro-child" },
+            query: { directory: project },
+        });
         expect(getMemoriesByProject(db, project)).toHaveLength(0);
     });
 
@@ -1382,7 +2449,12 @@ describe("createDreamTaskExecutor — retrospective", () => {
         });
 
         const result = await executor(
-            { task: "retrospective", schedule: "0 5 * * *", timeoutMinutes: 20 },
+            {
+                task: "retrospective",
+                schedule: "0 5 * * *",
+                timeoutMinutes: 20,
+                retrospectiveRecencyDays: 100_000,
+            },
             {
                 db,
                 projectIdentity: project,
@@ -1468,7 +2540,12 @@ describe("createDreamTaskExecutor — retrospective", () => {
         });
 
         await executor(
-            { task: "retrospective", schedule: "0 5 * * *", timeoutMinutes: 20 },
+            {
+                task: "retrospective",
+                schedule: "0 5 * * *",
+                timeoutMinutes: 20,
+                retrospectiveRecencyDays: 100_000,
+            },
             {
                 db,
                 projectIdentity: project,
@@ -1532,3 +2609,51 @@ test("createDreamTaskExecutor surfaces host-refused verify counts", async () => 
     };
     expect(task.progress).toContain("refused 1");
 });
+
+for (const task of ["curate", "map-memories", "verify", "verify-broad"] as const) {
+    test(`tools:false refuses ${task} before dispatch and records a failed dream run`, async () => {
+        db = freshDb();
+        const project = `/repo/hidden-${task}`;
+        const open = mock(async () => {
+            throw new Error("unexpected hidden dispatch");
+        });
+        const executor = createDreamTaskExecutor({
+            sessionDirectory: project,
+            parentSessionId: "existing-user-session",
+            openOpenCodeDb: () => null,
+            hiddenCompletionExecutor: {
+                capabilities: { tools: false, harness: "opencode2" },
+                open,
+                async attempt() {
+                    throw new Error("unexpected prompt");
+                },
+                async collect() {
+                    throw new Error("unexpected read");
+                },
+                async close() {},
+            },
+        });
+        const result = await executor(
+            { task, schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            {
+                db,
+                projectIdentity: project,
+                holderId: `holder-${task}`,
+                leaseKey: leaseKeyFor(task, project),
+            },
+        );
+        expect(result).toMatchObject({ status: "failed", transient: false });
+        expect(open).toHaveBeenCalledTimes(0);
+        const rows = getDreamRuns(db, project);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.tasks_failed).toBe(1);
+        expect(rows[0]!.tasks_succeeded).toBe(0);
+        // The recorded refusal must name the task and carry the stable code, so a
+        // reader of dreamer history can tell WHICH task this host cannot run and
+        // why, rather than finding one anonymous capability error.
+        const recorded = JSON.stringify(rows[0]);
+        expect(recorded).toContain(task);
+        expect(recorded).toContain("unavailable on this host");
+        expect(recorded).toContain(userFacingFailureCode("dream_task_needs_tool_loop"));
+    });
+}

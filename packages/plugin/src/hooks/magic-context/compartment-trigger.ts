@@ -2,6 +2,7 @@ import {
     getLastCompartmentEndMessage,
     getLastCompartmentEndMessageId,
 } from "../../features/magic-context/compartment-storage";
+import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     deriveTagLoadFloor,
     getActiveTagsBySession,
@@ -13,6 +14,7 @@ import type { ContextUsage, SessionMeta, TagEntry } from "../../features/magic-c
 import { escalationBands } from "../../shared/escalation-bands";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
+import { hasReclaimRide, type ReclaimRideSignals, reclaimRideLabel } from "./cache-busting-signals";
 import {
     createDefaultBoundarySnapshotForTests,
     getRawHistoryEligibility,
@@ -380,9 +382,13 @@ function getUnsummarizedTailInfo(
                 };
             }
 
-            const scanBudget = Math.max(
-                MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE,
-                triggerBudget * TAIL_SIZE_TRIGGER_MULTIPLIER,
+            const seed = sessionDecisionCalibration(db, sessionId);
+            const sourceRatio = Math.max(seed.proseRatio, seed.toolsRatio);
+            const scanBudget = Math.floor(
+                Math.max(
+                    MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE,
+                    triggerBudget * TAIL_SIZE_TRIGGER_MULTIPLIER,
+                ) / sourceRatio,
             );
             const chunk = readSessionChunk(
                 sessionId,
@@ -393,7 +399,7 @@ function getUnsummarizedTailInfo(
             const isMeaningful =
                 chunk.hasMore ||
                 boundary.trueRawEligibleTokens >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
-                chunk.tokenEstimate >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
+                Math.ceil(chunk.tokenEstimate * sourceRatio) >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
                 chunk.messageCount >= MIN_PROACTIVE_TAIL_MESSAGE_COUNT;
 
             return {
@@ -401,7 +407,7 @@ function getUnsummarizedTailInfo(
                 hasNewRawHistory: true,
                 hasProtectedEligibleHead,
                 isMeaningful,
-                tokenEstimate: chunk.tokenEstimate,
+                tokenEstimate: Math.ceil(chunk.tokenEstimate * sourceRatio),
                 chunkHasMore: chunk.hasMore,
                 trueRawEligibleTokens: boundary.trueRawEligibleTokens,
                 commitClusterCount: chunk.commitClusterCount,
@@ -412,6 +418,10 @@ function getUnsummarizedTailInfo(
             return TAIL_INFO_DEFAULTS;
         }
     });
+}
+
+export function formatProjectedPostDropPercentage(value: number | null): string {
+    return value === null ? "none" : `${value.toFixed(1)}%`;
 }
 
 export function checkCompartmentTrigger(
@@ -429,6 +439,7 @@ export function checkCompartmentTrigger(
     inMemoryTail?: InMemoryTailSource | LazyInMemoryTailSource,
     taggerFloorOverride?: number,
     reasoningProjection?: ReasoningProjectionCapability,
+    reclaimRide?: ReclaimRideSignals,
 ): CompartmentTriggerResult {
     if (sessionMeta.compartmentInProgress) {
         sessionLog(
@@ -532,7 +543,11 @@ export function checkCompartmentTrigger(
                           taggerFloor,
                       )
                     : 0;
-                const eligibleUpperBound = persistedBound + untaggedUpperBound;
+                const seed = sessionDecisionCalibration(db, sessionId);
+                const eligibleUpperBound = Math.ceil(
+                    (persistedBound + untaggedUpperBound) *
+                        Math.max(1, seed.proseRatio, seed.toolsRatio, seed.systemRatio),
+                );
                 // Smallest token floor any size trigger needs is triggerBudget
                 // (commit_clusters). tail_size needs even more. Equality falls
                 // through to preserve the existing conservative < semantics.
@@ -616,6 +631,10 @@ export function checkCompartmentTrigger(
         canClearReasoning,
     );
     const relativePostDropTarget = executeThresholdPercentage * POST_DROP_TARGET_RATIO;
+    // Queued drops need an existing cache-busting event to apply. A future history
+    // publication cannot justify skipping the historian that would produce it.
+    const rideLabel = reclaimRide ? reclaimRideLabel(reclaimRide) : "ride=none";
+    const dropsCanLand = reclaimRide !== undefined && hasReclaimRide(reclaimRide);
 
     const forceMaterializationPercentage = escalationBands(
         executeThresholdPercentage,
@@ -623,19 +642,20 @@ export function checkCompartmentTrigger(
     // Force only at the threshold-derived band; below it the proactive path retains precedence.
     if (usage.percentage >= forceMaterializationPercentage) {
         if (
+            dropsCanLand &&
             projectedPostDropPercentage !== null &&
             projectedPostDropPercentage <= relativePostDropTarget
         ) {
             sessionLog(
                 sessionId,
-                `compartment trigger: skipping force band ${forceMaterializationPercentage}% because projected post-drop usage is ${projectedPostDropPercentage.toFixed(1)}% (target ${relativePostDropTarget.toFixed(1)}%)`,
+                `historian redundancy skip: summarizer not needed this pass — force band is ${forceMaterializationPercentage}%; queued/automatic drops are projected to reclaim to ${projectedPostDropPercentage.toFixed(1)}% (target ${relativePostDropTarget.toFixed(1)}%) on this pass (${rideLabel})`,
             );
             return { shouldFire: false };
         }
 
         sessionLog(
             sessionId,
-            `compartment trigger: force-firing at ${usage.percentage.toFixed(1)}% (projected post-drop ${projectedPostDropPercentage?.toFixed(1) ?? "none"}%)`,
+            `compartment trigger: force-firing at ${usage.percentage.toFixed(1)}% (projected post-drop ${formatProjectedPostDropPercentage(projectedPostDropPercentage)})`,
         );
         if (tailInfo.boundarySnapshot && hasRunnableCompartmentWindow(tailInfo.boundarySnapshot)) {
             return {
@@ -742,12 +762,13 @@ export function checkCompartmentTrigger(
     }
 
     if (
+        dropsCanLand &&
         projectedPostDropPercentage !== null &&
         projectedPostDropPercentage <= relativePostDropTarget
     ) {
         sessionLog(
             sessionId,
-            `compartment trigger: not firing at ${usage.percentage.toFixed(1)}% because projected post-drop usage is ${projectedPostDropPercentage.toFixed(1)}% (target ${relativePostDropTarget.toFixed(1)}%)`,
+            `historian redundancy skip: summarizer not needed this pass — usage is ${usage.percentage.toFixed(1)}%; queued/automatic drops are projected to reclaim to ${projectedPostDropPercentage.toFixed(1)}% (target ${relativePostDropTarget.toFixed(1)}%) on this pass (${rideLabel})`,
         );
         return { shouldFire: false };
     }
@@ -762,7 +783,7 @@ export function checkCompartmentTrigger(
 
     sessionLog(
         sessionId,
-        `compartment trigger: proactive fire at ${usage.percentage.toFixed(1)}% (floor=${proactiveTriggerPercentage}% projected post-drop=${projectedPostDropPercentage?.toFixed(1) ?? "none"}% target=${relativePostDropTarget.toFixed(1)}%)`,
+        `compartment trigger: proactive fire at ${usage.percentage.toFixed(1)}% (floor=${proactiveTriggerPercentage}% projected post-drop=${formatProjectedPostDropPercentage(projectedPostDropPercentage)} target=${relativePostDropTarget.toFixed(1)}%)`,
     );
     return {
         shouldFire: true,

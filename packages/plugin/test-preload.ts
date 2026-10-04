@@ -1,6 +1,6 @@
 // Test-isolation guard — runs ONCE before any test file is imported (wired via
-// bunfig.toml `[test] preload`). It forces XDG_DATA_HOME to a throwaway temp dir
-// for the whole test process.
+// bunfig.toml `[test] preload`). It forces XDG data and config homes to one
+// throwaway temp tree for the whole test process.
 //
 // WHY THIS EXISTS: `openDatabase()` with no explicit path resolves the shared
 // cortexkit DB through `getDataDir()` = `XDG_DATA_HOME ?? ~/.local/share`. Any
@@ -11,19 +11,29 @@
 // moment LATEST advances, that test runs the new migration on the user's LIVE
 // DB. 2026-06-01 incident: a long-dormant unisolated test migrated the
 // production DB to v26 the instant LATEST hit 26, tripping the schema fence and
-// fail-closing every running v25 binary.
+// fail-closing every running v25 binary. Separately, #388 found that a
+// fixture-scoped test could resolve the user's real embedding endpoint and
+// model through the user config tier.
 //
-// Redirecting the data home here makes it STRUCTURALLY impossible for any test —
-// current or future, isolated or not — to read or migrate production storage.
-// Tests that set their own XDG_DATA_HOME still work (they override per-test).
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+// Redirecting both homes here makes it STRUCTURALLY impossible for any test —
+// current or future, isolated or not — to read production storage or user-tier
+// config. Tests that set their own XDG_DATA_HOME or XDG_CONFIG_HOME still work
+// because they override the preload root per test.
+import { afterAll } from "bun:test";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
+import {
+    createTestTempDir,
+    installTestTempDirCleanup,
+    sweepStaleTestTempDirs,
+} from "./src/shared/test-temp-dir";
 
-// `bun test --parallel` launches separate worker processes. Include the PID so the
-// storage root remains visibly process-scoped even if a future Bun version changes
-// preload timing or environment inheritance.
-const isolatedDataHome = mkdtempSync(join(tmpdir(), `mc-plugin-test-xdg-pid-${process.pid}-`));
+// Retry cleanup from interrupted earlier runs before creating this process's root.
+// `bun test --parallel` launches separate worker processes, so include the PID to
+// keep each live storage root visibly process-scoped.
+sweepStaleTestTempDirs();
+installTestTempDirCleanup(afterAll);
+const { dir: isolatedDataHome } = createTestTempDir("mc-plugin-test-xdg-pid-", `${process.pid}-`);
 
 // MAGIC_CONTEXT_TEST_DATA_DIR is the BULLETPROOF guard: resolveDatabasePath()
 // (storage-db.ts) resolves the DB inside it with top priority. Unlike
@@ -37,3 +47,28 @@ process.env.MAGIC_CONTEXT_TEST_DATA_DIR = isolatedDataHome;
 // XDG_DATA_HOME redirects everything ELSE (logs, embedding cache, etc.) for
 // tests that don't manipulate it themselves.
 process.env.XDG_DATA_HOME = isolatedDataHome;
+// Config resolution reads <XDG_CONFIG_HOME>/cortexkit/magic-context.jsonc.
+// Keep it in the same throwaway tree so fixture-scoped loads cannot inherit a
+// developer's embedding destination or credentials from the real user tier.
+process.env.XDG_CONFIG_HOME = isolatedDataHome;
+
+afterAll(() => {
+    const packageDir = process.cwd();
+    const violations: string[] = [];
+    const scan = (directory: string): void => {
+        for (const entry of readdirSync(directory, { withFileTypes: true })) {
+            const path = join(directory, entry.name);
+            if (entry.isDirectory()) {
+                if (entry.name === "node_modules" || entry.name === ".git") continue;
+                if (entry.name === "undefined") violations.push(path);
+                scan(path);
+            } else if (entry.isFile() && entry.name === "context.db") {
+                violations.push(path);
+            }
+        }
+    };
+    scan(packageDir);
+    if (violations.length > 0) {
+        throw new Error(`Test storage leaked into the package directory:\n${violations.join("\n")}`);
+    }
+});

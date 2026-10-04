@@ -1,13 +1,14 @@
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import type { MagicContextPluginConfig } from "../config";
 import { isCompactionEnabled, isDreamerRunnable } from "../config/agent-disable";
-import { DEFAULT_PROTECTED_TAGS } from "../features/magic-context/defaults";
 import { resolveProjectIdentityForSession } from "../features/magic-context/memory/project-identity";
+import { getProtectionWindowForSession } from "../features/magic-context/protection-window";
 import {
     getDatabasePersistenceError,
     isDatabasePersisted,
     openDatabase,
 } from "../features/magic-context/storage";
+import { getObservedEpochFloor } from "../features/magic-context/storage-meta-persisted";
 import { setCtxReduceRegisteredGlobally } from "../hooks/magic-context/ctx-reduce-availability";
 import { getErrorMessage } from "../shared/error-message";
 import { log } from "../shared/logger";
@@ -16,10 +17,15 @@ import type { PromptSurfaceRuntime } from "../shared/prompt-surface-runtime";
 import { createPromptSurfaceRuntime } from "../shared/prompt-surface-runtime";
 import type { Database } from "../shared/sqlite";
 import { createCtxExpandTools } from "../tools/ctx-expand";
-import { CTX_MEMORY_ACTIONS, createCtxMemoryTools } from "../tools/ctx-memory";
+import {
+    CTX_MEMORY_ACTIONS,
+    createCtxMemoryListTools,
+    createCtxMemoryTools,
+} from "../tools/ctx-memory";
 import { createCtxNoteTools } from "../tools/ctx-note";
 import { createCtxReduceTools } from "../tools/ctx-reduce";
 import { createCtxSearchTools } from "../tools/ctx-search";
+import { parameterDescriptionsFor } from "../tools/parameter-descriptions";
 import { ensureProjectRegisteredFromOpenCodeDirectory } from "./embedding-bootstrap";
 import { normalizeToolArgSchemas } from "./normalize-tool-arg-schemas";
 import type { RustToolBackends } from "./rust-tool-backends";
@@ -57,6 +63,7 @@ export function createToolRegistry(args: {
     rustToolBackends?: RustToolBackends;
     promptSurfaceRuntime?: PromptSurfaceRuntime;
     registrationPromptSurface?: PromptSurfaceConfig;
+    includeDreamerOnlyTools?: boolean;
 }): Record<string, ToolDefinition> {
     const { ctx, pluginConfig, rustToolBackends } = args;
 
@@ -135,7 +142,12 @@ export function createToolRegistry(args: {
             ? {}
             : createCtxReduceTools({
                   db,
-                  protectedTags: pluginConfig.protected_tags ?? DEFAULT_PROTECTED_TAGS,
+                  getProtectionWindow: (sessionId) =>
+                      getProtectionWindowForSession(
+                          db,
+                          sessionId,
+                          getObservedEpochFloor(db, sessionId),
+                      ),
                   rustToolBackends,
               })),
         ...createCtxExpandTools({ db }),
@@ -164,6 +176,14 @@ export function createToolRegistry(args: {
                   rustToolBackends,
               })
             : {}),
+        ...(memoryEnabled && args.includeDreamerOnlyTools
+            ? createCtxMemoryListTools({
+                  db,
+                  resolveProjectPath,
+                  ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
+                  rustToolBackends,
+              })
+            : {}),
     };
 
     const promptSurfaceRuntime =
@@ -180,13 +200,31 @@ export function createToolRegistry(args: {
         args.registrationPromptSurface ?? pluginConfig.prompt_surface,
     );
     const surfacedTools = Object.fromEntries(
-        Object.entries(allTools).map(([toolId, definition]) => [
-            toolId,
-            {
-                ...definition,
-                description: registration.descriptionFor(toolId, definition.description ?? ""),
-            },
-        ]),
+        Object.entries(allTools).map(([toolId, definition]) => {
+            const parameterDescriptions = parameterDescriptionsFor(toolId, registration.preset);
+            const argsWithPresetDescriptions = parameterDescriptions
+                ? Object.fromEntries(
+                      Object.entries(definition.args).map(([name, schema]) => [
+                          name,
+                          parameterDescriptions[name]
+                              ? (
+                                    schema as typeof schema & {
+                                        describe(description: string): typeof schema;
+                                    }
+                                ).describe(parameterDescriptions[name])
+                              : schema,
+                      ]),
+                  )
+                : definition.args;
+            return [
+                toolId,
+                {
+                    ...definition,
+                    args: argsWithPresetDescriptions,
+                    description: registration.descriptionFor(toolId, definition.description ?? ""),
+                },
+            ];
+        }),
     ) as Record<string, ToolDefinition>;
 
     // Patch arg schemas so property-level .describe() text survives JSON Schema serialization.

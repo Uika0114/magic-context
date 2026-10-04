@@ -24,7 +24,7 @@ historian / m[0]m[1] injection / nudges / auto-search behind `fullFeatureMode`
 (i.e. `!isSubagent`), and detects subagents via OpenCode's `session.parent_id`.
 
 **Pi:** Pi has **no native subagent concept**. The subagents Magic Context itself
-spawns (historian, dreamer, sidekick) each run as a **separate `pi --print` process**
+spawns (historian and dreamer) each run as a **separate `pi --print` process**
 loading only the lean `subagent-entry.js`, whose recursion guard **never wires
 `pi.on("context")`** (see `subagent-entry.ts` header). A Magic Context subagent
 therefore *cannot* reach the context-handler pipeline at all.
@@ -144,6 +144,39 @@ compartments that need upgrading.
 
 ---
 
+## 6b. `/ctx-status` is one view, built from one shared model
+
+`/ctx-status` takes no arguments on either harness and has no diagnostics mode:
+the summary/diagnostics split, the OpenCode dialog's `[ ] Diagnostics` checkbox
+and Pi's `[D]` toggle were all removed on 2026-09-20.
+
+**Shared:** `packages/plugin/src/shared/status-view.ts` owns the content — the
+title, the pressure headline, the window-derivation line, the coloured category
+breakdown, the `Hygiene` row, the seven sections (Tags, Reductions, Pending
+Queue, Context Details, Cache TTL, History Compression, Memory) in that order,
+and the warning block. Both harnesses build their view from it, so a row cannot
+exist on one and be missing on the other. Colours travel as semantic tones that
+each host resolves against its own theme; only the category palette is fixed
+hex, because it identifies a category across the status view and the sidebar.
+
+**OpenCode:** draws it with the Solid/OpenTUI dialog component
+(`src/tui/dialogs/status-dialog.tsx`), two columns when the terminal is at least
+76 columns wide and one column below that.
+
+**Pi:** draws the same model with its own line renderer, always in one column,
+and fills the breakdown bar with block characters in truecolor ANSI.
+
+Two live-run rows stay host-local because they report a run rather than status
+content, and each host has only its own: OpenCode keeps the recomp/upgrade
+progress block fed by its RPC progress snapshot, and Pi keeps a single `Upgrade`
+row (a detached run, or compartments awaiting `/ctx-session-upgrade`) because it
+has no sidebar to carry it. Pi's former `Work tokens`, `Counts`, `Historian`,
+`Active profile`, `Memory importance` and `Protected tokens` lines are gone;
+the protection-window value object behind the last one is unchanged and its
+protected-tag count is drawn as the shared `Protected tags` row.
+
+---
+
 ## 6a. Project-identity dubious-ownership warnings
 
 **OpenCode:** when git refuses a repository as dubious ownership, the shared
@@ -238,27 +271,49 @@ the harness I/O differs:
 
 - **Channel 2 (hidden ceiling nudge).** OpenCode MUST use a live-server
   `createOpencodeClient(serverUrl)` + `/session` probe to dodge the plugin
-  runner-split bug (anomalyco/opencode#28202); Pi just calls the native
-  `pi.sendMessage({ customType, content, display:false, details }, { deliverAs })`.
-  **Pi has no #28202 workaround, no live-server client, and no probe** — it is
-  single-process, so the message coalesces natively and lands at the tail after
-  the current turn. **Hidden-render divergence (same intent, different mechanism):**
-  OpenCode marks its promptAsync part `synthetic: true` (skips OC core's
-  queued-message wrapper + the #129 flip-bust, drops from the user-message render,
-  still model-visible); Pi has no such wrapper, so it achieves the same
-  "model-visible but not a literal user turn" via a `sendMessage` custom message
-  with `display:false` (Pi converts `role:"custom"`→user message for the model
-  via convertToLlm, renders only when `display:true`). Neither presents the nudge
-  as a user turn. The shared `channel2_nudge_state` lease
-  (pending→claimed→delivered, TTL-scoped stale-claim heal, revert only on send
-  failure) is used identically for the one-ceiling-per-lifetime cap; only the
-  delivery call differs. Delivery timing follows each host's safe queue surface:
-  OpenCode emits from `message.updated` (finish=tool-calls OR stop), and its
-  synthetic queued message drains at the next run-loop step. Pi calls the same
-  token-bound delivery helper from `tool_result`, with clean-stop `agent_end` as
-  the fallback, but always uses `deliverAs: "nextTurn"`. That queue joins the next
-  real user turn instead of steering the active turn or starting an autonomous
-  follow-up that could race an external prompt.
+  runner-split bug (anomalyco/opencode#28202); Pi calls native
+  `pi.sendMessage({ customType, content, display:false, details },
+  { deliverAs:"steer", triggerTurn:true })`. **Pi has no #28202 workaround,
+  live-server client, or probe** — it is single-process. **Hidden-render
+  divergence (same intent, different mechanism):** OpenCode marks its promptAsync
+  part `synthetic: true` (skips OC core's queued-message wrapper + the #129
+  flip-bust, drops from the user-message render, still model-visible); Pi has no
+  such wrapper, so `display:false` keeps the custom row out of the TUI while
+  `convertToLlm` presents it to the model. Neither presents the nudge as a literal
+  user turn.
+
+  `steer` is the shared Pi/oh-my-pi (OMP) boundary contract. During a busy Pi 0.83.0 run it
+  queues the custom row; the [parallel executor finishes every scheduled
+  tool](https://github.com/earendil-works/pi/blob/845d6ff1f6643aba440341cce877ce1c43ebbc39/packages/agent/src/agent-loop.ts#L489-L554),
+  then the [loop injects steering before the next model
+  call](https://github.com/earendil-works/pi/blob/845d6ff1f6643aba440341cce877ce1c43ebbc39/packages/agent/src/agent-loop.ts#L181-L193).
+  OMP 18.1.7 likewise awaits the current batch before its next model boundary
+  ([interrupt classification](https://github.com/can1357/oh-my-pi/blob/c4da0d08e8275659f3e09cf381c7df7018a19025/packages/agent/src/agent-loop.ts#L2478-L2517),
+  [result pairing and skip rules](https://github.com/can1357/oh-my-pi/blob/c4da0d08e8275659f3e09cf381c7df7018a19025/packages/agent/src/agent-loop.ts#L2560-L2579),
+  [await and injection boundary](https://github.com/can1357/oh-my-pi/blob/c4da0d08e8275659f3e09cf381c7df7018a19025/packages/agent/src/agent-loop.ts#L2781-L2889)).
+  Ordinary tools are never skipped. OMP may cancel only tools that explicitly opt
+  into interruption (currently pure waits such as `hub wait`/`vibe`), and emits
+  synthetic skipped results so every tool call remains paired. When idle,
+  `triggerTurn:true` starts a model turn with the nudge on both [Pi](https://github.com/earendil-works/pi/blob/845d6ff1f6643aba440341cce877ce1c43ebbc39/packages/coding-agent/src/core/agent-session.ts#L1450-L1462)
+  and [OMP](https://github.com/can1357/oh-my-pi/blob/c4da0d08e8275659f3e09cf381c7df7018a19025/packages/coding-agent/src/session/agent-session.ts#L7126-L7142),
+  matching OpenCode's idle `promptAsync` behavior.
+
+  Do not restore `nextTurn`: Pi stores it until the next explicit user prompt, so
+  a marathon turn never sees Channel 2. OMP's [public hook
+  type](https://github.com/can1357/oh-my-pi/blob/c4da0d08e8275659f3e09cf381c7df7018a19025/packages/coding-agent/src/extensibility/hooks/types.ts#L512-L532)
+  exposes only `steer | followUp`, even though the [session runtime has hidden
+  `nextTurn`/`aside` branches](https://github.com/can1357/oh-my-pi/blob/c4da0d08e8275659f3e09cf381c7df7018a19025/packages/coding-agent/src/session/agent-session.ts#L7019-L7073).
+  Hook forwarding performs no runtime validation: an unknown busy-run value falls
+  through to steer, while an idle one appends without starting a turn. That
+  coercion and the hidden modes are not a supported integration surface.
+
+  The shared `channel2_nudge_state` lease keeps its three-state
+  pending→claimed→delivered path, token-bound confirm/revert, ten-minute stale
+  claim reap, and one-ceiling-per-tail-cycle cap. Coverage-advancing HARD folds
+  and measured U collapse still re-arm the cycle; delivery mode does not alter
+  compliance grace. OpenCode emits at `message.updated` (finish=tool-calls OR
+  stop). Pi calls the token-bound helper from `tool_result`, with clean-stop
+  `agent_end` as fallback.
 
 - **Removed in this redesign (both harnesses):** the rolling/iteration nudge
   (`nudger`/`injectPiNudge`/`nudge-injector.ts`) and the tool-heavy sticky reminder
@@ -392,15 +447,15 @@ OpenCode gates m[1] recompute on `isCacheBustingPass` (`shouldApplyPendingOps ||
 
 ---
 
-## 11b. Recomp / upgrade run detached in the background (mechanism differs, behaviour matches)
+## 11b. Recomp runs detached in the background (mechanism differs, behaviour matches)
 
-`/ctx-recomp` and `/ctx-session-upgrade` run DETACHED on both harnesses — the
-REPL/TUI stays responsive while the multi-pass historian recomp runs — but the
-mechanism differs because the process models differ:
+`/ctx-recomp` runs DETACHED on both harnesses — the REPL/TUI stays responsive
+while the multi-pass historian recomp runs — but the mechanism differs because
+the process models differ:
 
-- **OpenCode** runs `void runManagedRecomp(...)` / `void runManagedUpgrade(...)`
-  in its separate server process; the TUI client keeps accepting input and shows
-  a live progress bar via RPC polling.
+- **OpenCode** runs `void runManagedRecomp(...)` in its separate server process;
+  the TUI client keeps accepting input and shows a live progress bar via RPC
+  polling.
 - **Pi** is a single-process REPL where the command handler IS the turn, so an
   inline `await` froze all input. Pi instead spawns the recomp via
   `spawnPiRecompRun` (mirroring `spawnPiHistorianRun`): the handler returns
@@ -414,8 +469,8 @@ post-publish signals are the DEFERRED variants (`signalPiDeferredHistoryRefresh`
 / `signalPiDeferredMaterialization`) and the compaction marker is STAGED (pending
 blob + deferred drain), never applied eagerly — exactly like the background
 historian's `onPublished`. Eager signals / eager marker apply would force a
-materialization (or mutate `getBranch()`) on whatever transform pass is running,
-possibly mid-turn, busting the cache.
+materialization (or mutate `getBranch()`) on a cache-stable transform pass,
+causing an otherwise avoidable cache bust.
 
 ## 11. Work-metrics: Pi folds the in-memory wire array; OpenCode computes lazily in RPC
 
@@ -447,10 +502,10 @@ from the presence of legacy compartments at render time
 (`current.upgradeState !== snapshotMarkers.upgradeState`).
 
 This is **parity**, not a divergence. (Earlier revisions of this doc described
-Pi's marker as a pinned constant — that is stale: Pi gained its own legacy→v2
-`/ctx-session-upgrade` flow and the marker was made dynamic to refold m[0] when a
-session crosses from legacy to upgraded. Pi's detached recomp/upgrade —
-divergence #11b — additionally re-signals materialization through its own path.)
+Pi's marker as a pinned constant — that is stale: the marker was made dynamic so
+m[0] refolds when a recomp rebuilds a session's legacy compartments into the
+current layout. Pi's detached recomp — divergence #11b — additionally re-signals
+materialization through its own path.)
 
 ---
 
@@ -567,7 +622,7 @@ Both also clear the flag on a successful `/ctx-recomp` (OpenCode runManagedRecom
 ## 17. Runaway hidden-agent loop: OpenCode needs an in-config step cap; Pi relies on subprocess-kill
 
 A weak local model (e.g. llama.cpp with poor instruction-following) can get a
-hidden agent (historian/dreamer/sidekick) stuck in an infinite tool-call loop
+hidden agent (historian/dreamer) stuck in an infinite tool-call loop
 (issue #154). The protection differs because the spawn model differs:
 
 - **OpenCode** spawns hidden agents as a child SESSION whose run loop is an
@@ -638,21 +693,6 @@ data, mimeType }` user and tool-result parts with the same empty-text sentinel.
 Both persist the frozen id before changing bytes, and clone inheritance copies
 `processed_image_stripped_ids`.
 
----
-
-## 19a. `/ctx-aug` skips empty sidekick augmentation blocks
-
-When sidekick returns the empty-result sentinel (for example, "No relevant
-memories found"), **Pi sends the original prompt without a
-`<sidekick-augmentation>` block**. This is intentional: a no-op augmentation
-block consumes tokens and adds noise while giving the main agent no useful
-context.
-
-OpenCode currently injects a `<sidekick-augmentation>` block containing the
-empty sentinel text. Pi's behavior is the desired target; OpenCode should
-eventually adopt the same skip-empty behavior.
-
----
 
 ## 20. Pi subagents discover extensions, then fail closed with per-agent tools
 
@@ -763,31 +803,28 @@ firmly outside this edge. If it ever surfaces, the clean Pi fix is
 
 ---
 
-## 24. `ctx_memory` registration: OpenCode gates on launch config; Pi always registers + relies on the per-call guard
+## 24. `ctx_memory` visibility: OpenCode omits registration; Pi enables it per session
 
 When `memory.enabled` is false, the `<project-memory>` block is never injected,
-so an agent's `ctx_memory` writes can never resurface. Both harnesses drop the
-ctx_memory PROMPT guidance for a memory-off project, but they register the TOOL
-differently:
+so an agent's `ctx_memory` writes can never resurface. Both harnesses remove
+`ctx_memory` guidance from the system prompt and keep the call-time memory gate,
+but they control model visibility through their host-specific tool lifecycle:
 
-- **OpenCode** gates tool registration on `memory.enabled` in
-  `tool-registry.ts`. This is consistent because the registry and the system
-  prompt both read the SAME launch-resolved config for a given session, so the
-  tool's presence always matches the prompt's guidance.
-- **Pi** must ALWAYS register `ctx_memory` in the main extension entry
-  (`index.ts`, `memoryToolEnabled: true`). Pi is a single long-lived REPL that
-  can `/cd` between projects: tool registration happens once at boot, but the
-  system prompt re-resolves `memory.enabled` per project every pass. Gating
-  registration on the boot project would mismatch after a switch (tool absent
-  while prompt advertises it, or vice-versa). Instead Pi leans on the tool's own
-  per-call guard (`ctx-memory.ts` → `getProjectEmbeddingSnapshot(projectIdentity)`),
-  which refuses with "Cross-session memory is disabled for this project" when the
-  CURRENT project has memory off. OpenCode's handler carries the identical guard,
-  so behavior matches; only the registration strategy differs.
+- **OpenCode** omits `ctx_memory` from registration in `tool-registry.ts` when
+  the launch-resolved project config disables memory. The registry and prompt
+  read the same session config, so the tool is absent with its guidance.
+- **Pi** registers the `ctx_memory` definition once, then calls Pi's
+  `getActiveTools()` / `setActiveTools()` at every `session_start` using that
+  session's resolved project config. A memory-off session removes it from the
+  enabled set; a memory-on session restores it. `session_start` also covers Pi
+  reloads, and its config cache is invalidated first, so a config flip applies
+  to the next session without restarting Pi. A `/cd` change inside an already
+  active session waits for the next session/reload; the existing call-time guard
+  still refuses a stale enabled tool in the meantime.
 
-Note: Pi's `memoryToolEnabled` flag still exists and is still used by the
-SUBAGENT entry (`subagent-entry.ts`) to keep `ctx_memory` off the retrieval-only
-sidekick, a separate security concern, unaffected by this divergence.
+Pi's `memoryToolEnabled` registration flag remains for the lean subagent entry
+(`subagent-entry.ts`) to keep `ctx_memory` off read-only Dreamer tasks, a separate
+security boundary unaffected by the main-session activation behavior.
 
 ---
 
@@ -798,6 +835,25 @@ copy compartments, tags, reductions, and deferred Pi marker state while filterin
 them to the copied prefix. OpenCode re-mints message ids during `/fork`, making
 entry-id-keyed migration unsafe there. OpenCode fork inheritance therefore needs
 a separate future design based on a stable cross-fork identity.
+
+---
+
+## 26. Last-known-good replay is shared across harnesses
+
+Both harnesses capture every successfully applied transform representation and
+persist it in the shared schema-v81 `lkg_slots` table. A transient
+`SQLITE_BUSY`/`SQLITE_LOCKED` failure replays that representation plus the raw
+new tail; schema-fence, migration-guard, and storage-open failures remain loud
+fail-closed startup refusals and never enter the replay lane.
+
+OpenCode keys the validated prefix with native message ids. Pi uses the stable
+`SessionEntry.id` values from its JSONL branch projection, requiring exact id
+sequence and content equality through the prior pass's anchor before appending
+the pristine native `AgentMessage[]` tail. Pi captures the served JSON bytes
+synchronously but defers SHA-256 digests and durable persistence with
+`setImmediate`, with the same synchronous next-pass re-arm after an async
+capture failure. Successful SOFT+ passes refresh the slot even when they did not
+perform a HARD cache bust, preventing a long-lived stale recovery prefix.
 
 ---
 
@@ -994,3 +1050,83 @@ Both harness twins now pre-execute a due fold off-wire and feed the shared `fold
 | `last_observed_model_key` | Write paths canonicalize it and OpenCode readers canonicalize both sides. Pi's pressure writer does not populate this OpenCode usage-attribution field, so an empty value on the incident session is expected; Pi HARD-fold identity comes from `liveModelBySession`, not this column. |
 
 Workspace fingerprints preserve the distinction between SQL `NULL` (not workspaced) and a non-empty hash. The compare normalizes only nullish values to `null`; it does not coerce `NULL` to `""`. A legacy zero-length fingerprint would therefore trigger one self-healing fold whose write stores the current `null`, not a per-pass loop.
+
+## 33. Dropped-input refusal is registered on Pi's event bus
+
+**OpenCode:** The adapter receives tool execution through the host tool hook and
+can reject copied `§N§` drop placeholders before the shell tool runs.
+
+**Pi / OMP:** The extension registers the equivalent refusal on Pi's event bus.
+The scenario asserts the same no-execution contract, but registration and error
+delivery are host-owned and therefore not byte-identical.
+
+**Contract:** `packages/e2e-tests/tests/dropped-input-guard.test.ts` runs one
+assertion set through the selected harness. The Pi-family registration carrier is
+an intentional divergence; accepting or executing the placeholder is not.
+
+## 34. Notice holding is OpenCode-only
+
+OpenCode's assistant-message transform can hold and release notice messages in
+its native run loop. Pi and OMP do not expose an equivalent notice-holding
+carrier: their notices are delivered through Pi UI/event surfaces instead.
+
+`packages/e2e-tests/tests/notice-loop-race.test.ts` therefore remains an
+OpenCode-only behavior scenario, and its manifest entry names the Pi/OMP
+omission explicitly rather than silently treating it as parity.
+
+## 35. OMP provider attestation prevents whole-system byte parity
+
+**HOST-IMPOSED, OMP 18.2.6:** the Anthropic adapter injects
+`x-anthropic-billing-header` into `system[0]` and replaces its `cch` value with
+an XXHash64-derived attestation of the entire outgoing body. Growing the message
+tail therefore changes the system bytes even when Magic Context's contribution
+is frozen. Source: [pi-ai anthropic.ts, createClaudeBillingHeader / patchCch / wrapFetchForCch](https://github.com/can1357/oh-my-pi/blob/v18.2.6/packages/ai/src/providers/anthropic.ts#L685-L759),
+also shipped in `@oh-my-pi/pi-ai@18.2.6/src/providers/anthropic.ts:685-759`.
+Real RPC requests reproduced changing `cch` values (`4527d`, `81d25`) with all
+other system bytes unchanged.
+
+The manifest declares OMP divergences for `cache-stability` and
+`long-running-session`, rather than stripping the header or weakening their
+whole-system identity assertions. The latter fails in phase 1; later OMP phases
+are **not claimed verified** by that scenario. The independent OMP cache-invariant,
+historian, todo, memory, and overflow scenarios remain enabled. Pi's long-session
+marker assertion reads either the pending SQL marker or the applied native JSONL
+marker for the exact published ordinal: Pi does not populate OpenCode's applied
+marker SQL column.
+
+## 36. OMP parity fixtures use native configuration and wire conventions
+
+| Scenarios | Classification and correction |
+| --- | --- |
+| Historian success, deferred marker, emergency blocking, slow historian, overflow recovery, conflict disable | HARNESS GAP: write OMP `config.yml` and Magic Context's shared `XDG_CONFIG_HOME/cortexkit/magic-context.jsonc`; the old Pi-only filenames did not configure OMP. Real OMP historian subprocesses publish without product spawn changes. |
+| Todo synthesis, memory injection | HARNESS GAP: disable OMP `tools.xdev` and `tools.intentTracing` for directly scripted tool replies, and recognize the actual `_todowrite` / `_ctx_memory` Anthropic wire names. IDs, payloads, replay bytes and memory content assertions remain intact. |
+| Cache invariants, compaction off | HARNESS GAP: non-git fixture memory identities must use OMP's exposed cwd, which removes `/private` on macOS, rather than a different realpath spelling. |
+| Short-context overflow | HARNESS GAP: replace exact 20-character repeated cycles with distinct same-sized records. OMP correctly rejected the old ballast as a thinking loop, so no reply mass accumulated. The real run now peaks at 93.6% of 128K, publishes historian work and drops 25 tags. |
+| Window overlay reload | PRODUCT BUG on both Pi hosts: `getContextUsage().contextWindow` is configured catalog metadata, not observed provider truth. Mark it catalog-sourced in pressure, scheduler, wrap-up and status consumers so the measured overlay wins. HARNESS GAP on OMP: add its mock model cell, and restart/resume for reload because OMP RPC leaves `ExtensionCommandContext.reload` unbound/no-op. |
+
+OMP source references, shipped in 18.2.6:
+`pi-coding-agent/src/config/settings.ts:181-194` (`config.yml`),
+`src/config/settings-schema.ts:4639-4646,4749-4778` (intent tracing and xd devices),
+`pi-ai/src/providers/anthropic.ts:886-900` (wire tool prefix),
+`pi-utils/src/dirs.ts:198-203` (`standardizeMacOSPath`), and
+`pi-coding-agent/src/extensibility/extensions/runner.ts:460,711,1261` (reload handler).
+The overlay test preserves exact 100K/160K denominators, the stale-before-reload
+assertion, and the same session ID through the OMP restart.
+
+## Static decision calibration
+
+Pi history rendering and the shared canonical protected-token walk use the same static seeds as OpenCode/Rust. Provider-reported SDK usage remains unscaled. The raw/replay fit helper recounts the supplied array and requires explicit system/tool observations; the storage-failure catch currently has no complete held observations and must refuse rather than admit on serialized byte size alone. Media and unsupported message shapes cannot establish fit. Historian fit uses assembled user/system text and independently resolves each selected model's window. Provider framing and subprocess-added prompt content remain outside MC's observed representation.
+
+Pi tail-hygiene uses the same session-frozen tools/prose ratios, provider-unit floors, cadence/grace arithmetic and reminder figures as OpenCode and Rust. The shared namespaced JSON stamps `hygieneUnitsVersion=2` on the first authorized bust, converts legacy U watermarks once and keeps defer/restart passes on the previously active unit epoch.
+
+Calibration is static-only (`seed` or `family-fallback`). Pi no longer logs returned-array learning observations and has no P/L sample, EMA, learned provenance, runtime adaptation or learned-state persistence.
+
+## Static calibration gate follow-up
+
+Pi storage-error fallback has no complete held system/tool observation at its admission boundary. A small valid LKG prefix is therefore still refused rather than admitted from its byte size. Durable LKG hydration and SOFT+ refresh continue to be tested; the complete-observation mapped-contraction control separately proves that calibrated fit can admit a genuinely observed request. An already oversized byte proxy now rejects before expensive tokenization.
+
+Historian admission reads primary/fallback windows from the live Pi/OMP model registry first and uses the cached model metadata when unavailable. A missing window sends unguarded with a once-per-model warning rather than permanently refusing; measured over-limit assembled prompts still refuse before transport. The old 1.02× source-clamping fixture intentionally refuses the assembled calibrated prompt and leaves coverage unchanged; a raw source allowance did not include all instructions/system mass. `/ctx-recomp` forwards its configured historian model to shared admission rather than relying on an unobservable agent default. Pi's actual child tool schemas and later host framing remain outside the observed system/user prompt representation; no exact provider-token claim is made for those components.
+
+The full Pi suite initially reported 1,193 pass / 3 skip / 31 fail. The affected 344-test groups subsequently reported 340 pass / 4 fail, and the four remaining nested-historian cases passed after their mock window observations were supplied. The environment-only OMP/home and smart-note checks passed without product changes. Pi typecheck passed. No second full suite was run, as requested. Exact commands and counts are committed under `docs/reports/tokenizer-calibration-gates/`.
+
+Tail-hygiene parity is active. Persisted `last_nudge_undropped` and `last_nudge_level.postReduceGraceBaselineU` convert once at the stamped bust; `growthThreshold` is derived from calibrated T. No SQL column, migration, sidecar or fence change was added.

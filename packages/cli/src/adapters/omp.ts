@@ -171,15 +171,13 @@ export class OmpAdapter implements HarnessAdapter {
         return "Install OMP: https://omp.sh (npm: @oh-my-pi/pi-coding-agent)";
     }
 
-    getPluginCacheInfo(): PluginCacheInfo {
+    getPluginCacheInfo(): PluginCacheInfo[] {
         const path = join(getOmpPluginsDir(), "cache");
-        return { path, exists: existsSync(path), sizeBytes: dirSizeBytes(path) };
+        return [{ path, exists: existsSync(path), sizeBytes: dirSizeBytes(path) }];
     }
 
     getLogPath(): string {
-        // OMP executes the Pi-compatible runtime, which intentionally keeps the
-        // existing `pi` DB/log discriminator for cross-host session semantics.
-        return getMagicContextLogPath("pi");
+        return getMagicContextLogPath("omp");
     }
 
     getInstalledPluginVersion(): string | null {

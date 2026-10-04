@@ -1,4 +1,5 @@
 import { describeError } from "../../shared/error-message";
+import type { HarnessId } from "../../shared/harness";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import {
@@ -22,7 +23,7 @@ export interface LastAssistantModel {
 export interface ChildInvocationRecordInput {
     db: Database | null;
     parentSessionId: string;
-    harness: "opencode" | "pi";
+    harness: HarnessId;
     subagent: SubagentKind;
     startedAt: number;
     endedAt?: number;
@@ -48,9 +49,9 @@ function tokenObjectFromMessage(message: Record<string, unknown>): Record<string
     }
     const tokens = message.tokens;
     if (tokens && typeof tokens === "object") return tokens as Record<string, unknown>;
-    // Pi harness: AssistantMessage.usage = { input, output, cacheRead, cacheWrite, ... }.
-    // The existing cacheRead/cacheWrite accumulation already maps the flat
-    // cacheRead/cache_write aliases, so the Pi usage object needs no further shaping.
+    // Pi/OMP --mode json puts provider accounting on message.usage rather
+    // than OpenCode's info.tokens. Keep the normalized totals below shared so
+    // both harnesses write the same invocation columns.
     const usage = message.usage;
     if (usage && typeof usage === "object") return usage as Record<string, unknown>;
     return null;
@@ -83,6 +84,26 @@ function modelFromMessage(message: Record<string, unknown>): LastAssistantModel 
                   ? source.modelId
                   : null,
     };
+}
+
+export function failedInvocationStatus(error: unknown): SubagentInvocationStatus {
+    const message = describeError(error).brief;
+    if (/timed out after \d+ms|prompt timed out/i.test(message)) return "timed_out";
+    // A host client's request timer (Bun's fetch rejects with a DOMException named
+    // TimeoutError) ends the prompt the same way our own slice expiry does.
+    if (
+        error !== null &&
+        typeof error === "object" &&
+        (error as { name?: unknown }).name === "TimeoutError"
+    ) {
+        return "timed_out";
+    }
+    if (
+        /length-capped|no (?:assistant )?output|empty (?:assistant )?(?:output|text)/i.test(message)
+    ) {
+        return "empty";
+    }
+    return "failed";
 }
 
 export function emptyTokenTotals(): TokenTotals {

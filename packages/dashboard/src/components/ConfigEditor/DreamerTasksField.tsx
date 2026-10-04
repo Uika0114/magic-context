@@ -1,7 +1,14 @@
 import { createSignal, Index, Show } from "solid-js";
 
 import { describeCron, isValidCronShape } from "../../lib/cron";
-import { type Harness, type ModelEntry, modelEntryWithModel, modelId } from "./HarnessModelFields";
+import {
+  type Harness,
+  type ModelEntry,
+  modelEntryWithModel,
+  modelId,
+  thinkingLevelsForHarness,
+} from "./HarnessModelFields";
+import LiveBadge from "./LiveBadge";
 import ModelSelect from "./ModelSelect";
 
 export interface DreamTaskConfig {
@@ -111,7 +118,6 @@ const PRESETS: { label: string; cron: string }[] = [
   { label: "Hourly", cron: "0 * * * *" },
   { label: "Disabled", cron: "" },
 ];
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const CUSTOM = "__custom__";
 
 function isPresetCron(cron: string): boolean {
@@ -220,6 +226,7 @@ export default function DreamerTasksField(props: DreamerTasksFieldProps) {
             <div class="dreamer-task-row">
               <div class="dreamer-task-head">
                 <span class="config-field-label">{meta().label}</span>
+                <LiveBadge path={`dreamer.tasks.${meta().name}.schedule`} />
                 <span class="config-field-desc">
                   <code>{meta().name}</code> — {meta().description}
                 </span>
@@ -278,7 +285,7 @@ export default function DreamerTasksField(props: DreamerTasksFieldProps) {
                       }
                     >
                       <option value="">Use harness default</option>
-                      <Index each={THINKING_LEVELS}>
+                      <Index each={thinkingLevelsForHarness(props.harness)}>
                         {(level) => <option value={level()}>{level()}</option>}
                       </Index>
                     </select>
@@ -324,6 +331,7 @@ export default function DreamerTasksField(props: DreamerTasksFieldProps) {
                   <span class="config-field-desc">
                     {promotionThresholdDescription(meta().name)}
                   </span>
+                  <LiveBadge path={`dreamer.tasks.${meta().name}.promotion_threshold`} />
                   <input
                     class="config-input"
                     type="number"

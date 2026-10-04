@@ -1,60 +1,13 @@
 /// <reference types="bun-types" />
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 
-import { hasShareabilitySensitiveText, isSecretKey, redactSecretText } from "./redaction";
-
-describe("redaction — long-input safety", () => {
-    test("handles long unmatched assignment keys without retrying at every dash", () => {
-        const prefix = "a-".repeat(20_000);
-        expect(redactSecretText(prefix)).toBe(prefix);
-        expect(redactSecretText(`${prefix}api_key=fixture-private-value`)).not.toContain(
-            "fixture-private-value",
-        );
-    });
-
-    test("scans quoted keys once and preserves unrelated values", () => {
-        const key = "not-sensitive-".repeat(4_000);
-        const safe = `"${key}": "visible value"`;
-        expect(redactSecretText(safe)).toBe(safe);
-        expect(redactSecretText(`"${key}api_key": "fixture-private-value"`)).not.toContain(
-            "fixture-private-value",
-        );
-        expect(redactSecretText('"plain": "visible", "AUTH_token": "hidden-value"')).toBe(
-            '"plain": "visible", "AUTH_token": "<REDACTED:auth_token>"',
-        );
-    });
-
-    test("does not hide inline secrets inside non-secret assignments from the scanner", () => {
-        expect(redactSecretText("plain=api_key=fixture-private-value")).toBe(
-            "plain=api_key=<REDACTED:api_key>",
-        );
-        expect(redactSecretText('"plain": "auth_token": "fixture-private-value"')).toBe(
-            '"plain": "auth_token": "<REDACTED:auth_token>"',
-        );
-    });
-
-    test("preserves placeholder labels for leading CLI punctuation", () => {
-        expect(redactSecretText("--api_key=fixture-private-value")).toBe(
-            "--api_key=<REDACTED:api_key>",
-        );
-        expect(redactSecretText("..-auth_token=fixture-private-value")).toBe(
-            "..-auth_token=<REDACTED:auth_token>",
-        );
-        expect(redactSecretText("__api_key=fixture-private-value")).toBe(
-            "__api_key=<REDACTED:__api_key>",
-        );
-    });
-
-    test("retains secret-key classification without nested scans", () => {
-        expect(isSecretKey("api_secret_key_value")).toBe(true);
-        expect(isSecretKey("secret_auth")).toBe(true);
-        expect(isSecretKey("token_budget")).toBe(false);
-        expect(isSecretKey("api_key_files")).toBe(false);
-        expect(isSecretKey(`${"secret_".repeat(10_000)}budget`)).toBe(false);
-        expect(isSecretKey(`${"secret_".repeat(10_000)}value`)).toBe(true);
-    });
-});
+import {
+    hasShareabilitySensitiveText,
+    isSecretKey,
+    redactSecretText,
+    sanitizeConfigValue,
+} from "./redaction";
 
 describe("redactSecretText — token counts and scalar diagnostics stay visible", () => {
     test("keeps numeric/boolean values whose key merely contains a secret word", () => {
@@ -132,5 +85,106 @@ describe("hasShareabilitySensitiveText", () => {
     test("a public IP / port alone is not flagged by the private-range rules", () => {
         // 8.8.8.8 is public; no private-range or localhost pattern should match.
         expect(hasShareabilitySensitiveText("DNS resolver at 8.8.8.8")).toBe(false);
+    });
+});
+
+describe("redaction — long-input safety", () => {
+    test("classifier avoids quadratic repeated suffix scans", () => {
+        const patternSource =
+            "^(?:keys?|tokens?|secrets?|passwords?|auths?|authorizations?|bearers?|credentials?)$";
+        const original = RegExp.prototype.test;
+        let calls = 0;
+        const probe = spyOn(RegExp.prototype, "test").mockImplementation(function (
+            this: RegExp,
+            value: string,
+        ) {
+            if (this.source === patternSource) calls++;
+            return original.call(this, value);
+        });
+        try {
+            expect(isSecretKey(`${"secret_".repeat(100)}budget`)).toBe(false);
+            expect(calls).toBeGreaterThan(0);
+            expect(calls).toBeLessThanOrEqual(3 * 101);
+        } finally {
+            probe.mockRestore();
+        }
+    });
+
+    test("handles long unmatched assignment keys without retrying at every dash", () => {
+        const prefix = "a-".repeat(20_000);
+        expect(redactSecretText(prefix)).toBe(prefix);
+        expect(redactSecretText(`${prefix}api_key=fixture-private-value`)).not.toContain(
+            "fixture-private-value",
+        );
+    });
+
+    test("scans quoted keys once and preserves unrelated values", () => {
+        const key = "not-sensitive-".repeat(4_000);
+        const safe = `"${key}": "visible value"`;
+        expect(redactSecretText(safe)).toBe(safe);
+        expect(redactSecretText(`"${key}api_key": "fixture-private-value"`)).not.toContain(
+            "fixture-private-value",
+        );
+        expect(redactSecretText('"plain": "visible", "AUTH_token": "hidden-value"')).toBe(
+            '"plain": "visible", "AUTH_token": "<REDACTED:auth_token>"',
+        );
+    });
+
+    test("does not hide inline secrets inside non-secret assignments from the scanner", () => {
+        expect(redactSecretText("plain=api_key=fixture-private-value")).toBe(
+            "plain=api_key=<REDACTED:api_key>",
+        );
+        expect(redactSecretText('"plain": "auth_token": "fixture-private-value"')).toBe(
+            '"plain": "auth_token": "<REDACTED:auth_token>"',
+        );
+    });
+
+    test("preserves placeholder labels for leading CLI punctuation", () => {
+        expect(redactSecretText("--api_key=fixture-private-value")).toBe(
+            "--api_key=<REDACTED:api_key>",
+        );
+        expect(redactSecretText("..-auth_token=fixture-private-value")).toBe(
+            "..-auth_token=<REDACTED:auth_token>",
+        );
+        expect(redactSecretText("__api_key=fixture-private-value")).toBe(
+            "__api_key=<REDACTED:__api_key>",
+        );
+    });
+
+    test("retains secret-key classification without nested scans", () => {
+        expect(isSecretKey("api_secret_key_value")).toBe(true);
+        expect(isSecretKey("secret_auth")).toBe(true);
+        expect(isSecretKey("token_budget")).toBe(false);
+        expect(isSecretKey("api_key_files")).toBe(false);
+        expect(isSecretKey(`${"secret_".repeat(10_000)}budget`)).toBe(false);
+        expect(isSecretKey(`${"secret_".repeat(10_000)}value`)).toBe(true);
+    });
+
+    test("keeps nested configuration scalars and masks only the existing secret classes", () => {
+        expect(
+            sanitizeConfigValue({
+                apiKey: 123,
+                accessToken: false,
+                secret: null,
+                nested: {
+                    api_key: "fixture-private-value",
+                    token_budget: 4_500,
+                    max_tokens: "4096",
+                    auth_token: "fixture-auth-value",
+                    plain: ["visible", 42, true, null],
+                },
+            }),
+        ).toEqual({
+            apiKey: 123,
+            accessToken: false,
+            secret: null,
+            nested: {
+                api_key: "<REDACTED:api_key>",
+                token_budget: 4_500,
+                max_tokens: "4096",
+                auth_token: "<REDACTED:auth_token>",
+                plain: ["visible", 42, true, null],
+            },
+        });
     });
 });

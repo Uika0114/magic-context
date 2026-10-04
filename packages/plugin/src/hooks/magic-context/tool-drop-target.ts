@@ -1,7 +1,10 @@
 import { isRecord } from "../../shared/record-type-guard";
+import { droppedInputMarker } from "./dropped-input-guard";
 import { applyEditMarkerToInput } from "./edit-marker";
+import { estimateMessageTokens } from "./final-wire-token-estimate";
 import { stripTagPrefix } from "./tag-content-primitives";
 import type { MessageLike, ThinkingLikePart } from "./tag-messages";
+import { toolInputStringBytes } from "./tool-input-size";
 
 export type ToolDropResult = "removed" | "truncated" | "absent" | "incomplete";
 
@@ -14,6 +17,14 @@ export interface IndexedOccurrence {
     message: MessageLike;
     part: unknown;
     kind: "invocation" | "result";
+    /**
+     * The rewritten clone currently standing in for `part` in the message's
+     * parts array, when a clamp swapped one in this pass. `part` itself stays
+     * the untouched host object, so a later rewrite in the same pass (a legacy
+     * skeleton converted on a HARD fold) still starts from the real input and
+     * knows which array entry to replace or remove.
+     */
+    served?: unknown;
 }
 
 export interface ToolCallIndexEntry {
@@ -100,18 +111,53 @@ function clampCloneInPlace(occurrence: IndexedOccurrence, clamp: (part: unknown)
     const clone = clonePart(occurrence.part);
     clamp(clone);
     const parts = occurrence.message.parts;
-    const index = parts.indexOf(occurrence.part);
-    if (index >= 0) parts[index] = clone;
+    const index = parts.indexOf(servedPart(occurrence));
+    if (index >= 0) {
+        parts[index] = clone;
+        occurrence.served = clone;
+    }
+}
+
+/** The object that currently represents this occurrence in its message. */
+function servedPart(occurrence: IndexedOccurrence): unknown {
+    return occurrence.served ?? occurrence.part;
+}
+
+/**
+ * Real-argument skeleton: keep the call exactly as the host gave it and
+ * replace only the output with the canonical `[dropped §N§]`. Nothing is ever
+ * written into the argument position, so a model copying this call from its
+ * history copies real, executable arguments.
+ */
+function skeletonRealToolPart(part: unknown, tagId: number, stripAttachments = false): void {
+    if (!isRecord(part)) return;
+    const sentinel = `[dropped \u00a7${tagId}\u00a7]`;
+    if (part.type === "tool" && isRecord(part.state)) {
+        part.state.output = sentinel;
+        if (stripAttachments) part.state.attachments = [];
+        return;
+    }
+    if (part.type === "tool_result") {
+        part.content = sentinel;
+    }
+}
+
+/** Read a tool part's input of any JSON shape, without touching it. */
+function readToolPartRawInput(part: unknown): unknown {
+    if (!isRecord(part)) return undefined;
+    if (part.type === "tool" && isRecord(part.state)) return part.state.input;
+    if (part.type === "tool-invocation") return part.args;
+    if (part.type === "tool_use") return part.input;
+    return undefined;
 }
 
 function truncateToolPart(part: unknown, tagId: number): void {
     if (!isRecord(part)) return;
 
-    // The skeleton keeps the tool_use call but replaces its OUTPUT with the
-    // one canonical drop placeholder `[dropped §N§]` (byte-identical to a
-    // full message/tool drop). Long input ARG values are separately clamped
-    // with `...[truncated]` — that's value-shortening, not a drop, so it keeps
-    // its own marker. Frozen by the dropMode column, so it replays identically.
+    // Legacy `truncated` render, kept only so sessions that already serve it
+    // replay the same bytes until a HARD fold converts them (see
+    // convertLegacyToolSkeletons). New drops never use it. The marker is
+    // derived only from the durable tag, so it replays byte-identically.
     const sentinel = `[dropped \u00a7${tagId}\u00a7]`;
 
     // OpenCode format: { type: "tool", state: { input: {...}, output: "..." } }
@@ -119,12 +165,7 @@ function truncateToolPart(part: unknown, tagId: number): void {
         const state = part.state;
         state.output = sentinel;
 
-        if (isRecord(state.input)) {
-            const inputSize = estimateInputSize(state.input);
-            if (inputSize > 500) {
-                truncateInputValues(state.input);
-            }
-        }
+        state.input = droppedInputMarker(tagId);
 
         return;
     }
@@ -136,44 +177,31 @@ function truncateToolPart(part: unknown, tagId: number): void {
     }
 
     // OpenCode invocation format: { type: "tool-invocation", args: {...} }
-    if (part.type === "tool-invocation" && isRecord(part.args)) {
-        const inputSize = estimateInputSize(part.args as Record<string, unknown>);
-        if (inputSize > 500) {
-            truncateInputValues(part.args as Record<string, unknown>);
-        }
+    if (part.type === "tool-invocation") {
+        part.args = droppedInputMarker(tagId);
         return;
     }
 
     // Anthropic invocation format: { type: "tool_use", input: {...} }
-    if (part.type === "tool_use" && isRecord(part.input)) {
-        const inputSize = estimateInputSize(part.input as Record<string, unknown>);
-        if (inputSize > 500) {
-            truncateInputValues(part.input as Record<string, unknown>);
-        }
-    }
-}
-
-function estimateInputSize(input: Record<string, unknown>): number {
-    try {
-        return JSON.stringify(input).length;
-    } catch {
-        return 0;
+    if (part.type === "tool_use") {
+        part.input = droppedInputMarker(tagId);
     }
 }
 
 /**
  * Edit-marker variant of `truncateToolPart` for a superseded edit/write: keep
  * the tool_use call, output → `[dropped §N§]`, but preserve `filePath` verbatim
- * and clamp the diff to a region hint (instead of the 5-char generic clamp).
+ * and clamp the diff to a region hint (instead of replacing every argument).
  * A SEPARATE path from `truncateToolPart`: it must never alter the existing
  * skeleton bytes. Deterministic + idempotent (see edit-marker.ts).
  */
-function editMarkerToolPart(part: unknown, tagId: number): void {
+function editMarkerToolPart(part: unknown, tagId: number, stripAttachments = false): void {
     if (!isRecord(part)) return;
     const sentinel = `[dropped \u00a7${tagId}\u00a7]`;
 
     if (part.type === "tool" && isRecord(part.state)) {
         part.state.output = sentinel;
+        if (stripAttachments) part.state.attachments = [];
         if (isRecord(part.state.input)) applyEditMarkerToInput(part.state.input);
         return;
     }
@@ -206,44 +234,6 @@ function readToolPartInput(part: unknown): Record<string, unknown> | null {
     return null;
 }
 
-const TRUNCATION_SENTINEL = "...[truncated]";
-
-/**
- * Slice a string without splitting a surrogate pair.
- * If the character at `maxLen - 1` is a high surrogate, back off by one
- * to avoid producing an orphaned surrogate that breaks JSON serialization.
- */
-function safeSlice(str: string, maxLen: number): string {
-    if (str.length <= maxLen) return str;
-    // Check if we'd split a surrogate pair
-    const lastCharCode = str.charCodeAt(maxLen - 1);
-    // High surrogate range: 0xD800–0xDBFF
-    if (lastCharCode >= 0xd800 && lastCharCode <= 0xdbff) {
-        return str.slice(0, maxLen - 1);
-    }
-    return str.slice(0, maxLen);
-}
-
-function truncateInputValues(input: Record<string, unknown>): void {
-    for (const key of Object.keys(input)) {
-        const value = input[key];
-        if (typeof value === "string") {
-            // Already truncated — skip to preserve idempotency
-            if (
-                value.endsWith(TRUNCATION_SENTINEL) ||
-                value === "[object]" ||
-                /^\[\d+ items\]$/.test(value)
-            )
-                continue;
-            input[key] = value.length > 5 ? `${safeSlice(value, 5)}${TRUNCATION_SENTINEL}` : value;
-        } else if (Array.isArray(value)) {
-            input[key] = `[${value.length} items]`;
-        } else if (value !== null && typeof value === "object") {
-            input[key] = "[object]";
-        }
-    }
-}
-
 export function hasMeaningfulPart(part: unknown): boolean {
     if (!isRecord(part)) return false;
     const type = part.type;
@@ -261,6 +251,13 @@ function clearThinkingParts(thinkingParts: ThinkingLikePart[]): void {
         if (part.thinking !== undefined) part.thinking = "[cleared]";
         if (part.text !== undefined) part.text = "[cleared]";
     }
+}
+
+function messageHasNativeReasoning(message: MessageLike): boolean {
+    return message.parts.some((part) => {
+        if (!isRecord(part)) return false;
+        return ["thinking", "reasoning", "redacted_thinking"].includes(String(part.type));
+    });
 }
 
 /**
@@ -311,18 +308,68 @@ function isDropContent(content: string): boolean {
     return content.startsWith(DROP_PREFIX);
 }
 
+/**
+ * The two arrays a pre-adoption pass could serve, offered to a variant
+ * resolver before either one is applied. `legacy` is what the original
+ * session-wide sweep would serve (every row left without a meaningful part is
+ * removed, including rows this pass never touched); `scoped` is what the
+ * narrow sweep would serve (only the tool-drop owners this pass emptied).
+ */
+export interface ToolSweepCandidates {
+    legacy: MessageLike[];
+    scoped: MessageLike[];
+}
+
+/** Choose the sweep variant for this pass; `true` selects the scoped sweep. */
+export type ToolSweepVariantResolver = (candidates: ToolSweepCandidates) => boolean;
+
 export class ToolMutationBatch {
     private partsToRemove = new Set<unknown>();
     private affectedMessages = new Set<MessageLike>();
     private messages: MessageLike[];
+    private resolvedScopedSweep: boolean | undefined;
 
-    constructor(messages: MessageLike[]) {
+    /**
+     * `servedMessages` is the array that actually goes to the provider when it
+     * is not the array being tagged (see `pruneServedRows`). Leave it undefined
+     * whenever tagging and serving share one array.
+     */
+    constructor(
+        messages: MessageLike[],
+        private readonly scopedSweep: boolean | ToolSweepVariantResolver = false,
+        private readonly servedMessages?: MessageLike[],
+    ) {
         this.messages = messages;
     }
 
     markForRemoval(occurrence: IndexedOccurrence): void {
-        this.partsToRemove.add(occurrence.part);
+        this.partsToRemove.add(servedPart(occurrence));
         this.affectedMessages.add(occurrence.message);
+    }
+
+    /**
+     * Would removing `occurrences` (on top of everything already marked in this
+     * batch) leave the provider request ending on an assistant turn?
+     *
+     * The request ends with the newest message that has any content (a blank
+     * pending assistant shell after it does not count). When that message is an
+     * assistant, its tool results are what the provider sees as the closing user
+     * turn, so at least one must survive. Any other role must keep some content,
+     * or the sweep removes it and an earlier assistant becomes the end. Models
+     * without assistant prefill support reject an assistant-terminated request.
+     */
+    wouldStrandConversationEnd(occurrences: readonly IndexedOccurrence[]): boolean {
+        const served = this.servedMessages ?? this.messages;
+        let end: MessageLike | undefined;
+        for (let i = served.length - 1; i >= 0 && end === undefined; i -= 1) {
+            if (served[i].parts.some(hasMeaningfulPart)) end = served[i];
+        }
+        if (!end || !occurrences.some((occurrence) => occurrence.message === end)) return false;
+        const leaving = new Set(occurrences.map(servedPart));
+        const survives = (part: unknown) => !leaving.has(part) && !this.partsToRemove.has(part);
+        return end.info.role === "assistant"
+            ? !end.parts.some((part) => partHasCompletedResult(part) && survives(part))
+            : !end.parts.some((part) => hasMeaningfulPart(part) && survives(part));
     }
 
     finalize(): void {
@@ -332,14 +379,57 @@ export class ToolMutationBatch {
             message.parts = message.parts.filter((p) => !this.partsToRemove.has(p));
         }
 
+        const scopedSweep = this.resolveScopedSweep();
+        const removed = new Set<MessageLike>();
         for (let i = this.messages.length - 1; i >= 0; i -= 1) {
-            if (!this.messages[i].parts.some(hasMeaningfulPart)) {
+            // Tool removal must not delete unrelated reasoning-only turns. Existing
+            // sessions switch from the old global scan only on a cache-busting pass,
+            // because restoring previously removed messages also changes cached bytes.
+            if (
+                (!scopedSweep || this.affectedMessages.has(this.messages[i])) &&
+                !this.messages[i].parts.some(hasMeaningfulPart)
+            ) {
+                removed.add(this.messages[i]);
                 this.messages.splice(i, 1);
             }
         }
+        this.pruneServedRows(removed);
 
         this.partsToRemove.clear();
         this.affectedMessages.clear();
+    }
+
+    /** Ask the resolver once per batch so every finalize in a pass sweeps alike. */
+    private resolveScopedSweep(): boolean {
+        if (typeof this.scopedSweep !== "function") return this.scopedSweep;
+        if (this.resolvedScopedSweep === undefined) {
+            this.resolvedScopedSweep = this.scopedSweep({
+                legacy: this.messages.filter((message) => message.parts.some(hasMeaningfulPart)),
+                scoped: this.messages.filter(
+                    (message) =>
+                        !this.affectedMessages.has(message) ||
+                        message.parts.some(hasMeaningfulPart),
+                ),
+            });
+        }
+        return this.resolvedScopedSweep;
+    }
+
+    /**
+     * The array being tagged is not always the array that reaches the provider:
+     * on a pass that trims a compaction prefix, tagging runs over the pre-trim
+     * copy so persisted drops still find rows the trim removed. Splicing only
+     * that copy left the served array holding a message whose parts had all
+     * been removed, and the next pass — which sweeps the served array directly
+     * — removed it, so two passes over the same history served different
+     * arrays. Remove the same rows from both.
+     */
+    private pruneServedRows(removed: ReadonlySet<MessageLike>): void {
+        const served = this.servedMessages;
+        if (!served || served === this.messages || removed.size === 0) return;
+        for (let i = served.length - 1; i >= 0; i -= 1) {
+            if (removed.has(served[i])) served.splice(i, 1);
+        }
     }
 }
 
@@ -368,7 +458,13 @@ export function createToolDropTarget(
     setContent: (content: string) => boolean;
     drop: () => ToolDropResult;
     truncate: () => ToolDropResult;
+    skeletonReal: () => ToolDropResult;
     editMarker: () => ToolDropResult;
+    editMarkerStripped: () => ToolDropResult;
+    skeletonStripped: () => ToolDropResult;
+    hasAttachments: () => boolean;
+    inputStringBytes: () => number | null;
+    wouldStrandConversationEnd: () => boolean;
     /**
      * Non-mutating predicate: would drop()/truncate() actually remove bytes?
      * False for an absent (compacted-away) or incomplete (invocation present,
@@ -378,12 +474,25 @@ export function createToolDropTarget(
      * makes the plan stop early and under-evict below the ceiling.
      */
     canDrop: () => boolean;
+    requiresToolArcSkeleton: boolean;
     readInput: () => Record<string, unknown> | null;
+    measureReclaim: (skeleton: boolean) => {
+        beforeTools: number;
+        afterTools: number;
+        beforeProse: number;
+        afterProse: number;
+    };
 } {
     const drop = (): ToolDropResult => {
         const entry = index.get(compositeKey);
         if (!entry || entry.occurrences.length === 0) return "absent";
         if (!entry.hasResult) return "incomplete";
+        // If removing this call's result would leave the provider request ending
+        // on an assistant turn, keep the call with its REAL arguments plus the
+        // placeholder result instead. "truncated" tells callers to persist that
+        // mode (`skeleton_real`), so later passes serve the same bytes once newer
+        // turns follow.
+        if (batch.wouldStrandConversationEnd(entry.occurrences)) return skeletonReal();
 
         for (const occurrence of entry.occurrences) {
             batch.markForRemoval(occurrence);
@@ -399,16 +508,62 @@ export function createToolDropTarget(
         if (!entry.hasResult) return "incomplete";
 
         for (const occurrence of entry.occurrences) {
-            // Truncate both result parts (output) and invocation parts
-            // (args/input). Clamp a CLONE and swap it into the wire so the live
-            // part object OpenCode may still execute from stays byte-identical.
+            // Drop result bytes and replace invocation arguments with a
+            // non-executable marker. Rewrite a CLONE so the live part object
+            // OpenCode may still execute from stays byte-identical.
             clampCloneInPlace(occurrence, (part) => truncateToolPart(part, tagId));
         }
         clearThinkingParts(thinkingParts);
         return "truncated";
     };
 
-    const editMarker = (): ToolDropResult => {
+    const skeletonReal = (): ToolDropResult => {
+        const entry = index.get(compositeKey);
+        if (!entry || entry.occurrences.length === 0) return "absent";
+        if (!entry.hasResult) return "incomplete";
+
+        for (const occurrence of entry.occurrences) {
+            // Invocation-only parts keep their real arguments untouched; a
+            // clone still replaces any earlier clamp from this pass.
+            clampCloneInPlace(occurrence, (part) => skeletonRealToolPart(part, tagId));
+        }
+        clearThinkingParts(thinkingParts);
+        return "truncated";
+    };
+
+    const skeletonStripped = (): ToolDropResult => {
+        const entry = index.get(compositeKey);
+        if (!entry || entry.occurrences.length === 0) return "absent";
+        if (!entry.hasResult) return "incomplete";
+        for (const occurrence of entry.occurrences) {
+            clampCloneInPlace(occurrence, (part) => skeletonRealToolPart(part, tagId, true));
+        }
+        clearThinkingParts(thinkingParts);
+        return "truncated";
+    };
+
+    const hasAttachments = (): boolean =>
+        index
+            .get(compositeKey)
+            ?.occurrences.some(
+                ({ part }) =>
+                    isRecord(part) &&
+                    isRecord(part.state) &&
+                    Array.isArray(part.state.attachments) &&
+                    part.state.attachments.length > 0,
+            ) ?? false;
+
+    const readRawInput = (): unknown => {
+        const entry = index.get(compositeKey);
+        if (!entry) return undefined;
+        for (const occurrence of entry.occurrences) {
+            const input = readToolPartRawInput(occurrence.part);
+            if (input !== undefined) return input;
+        }
+        return undefined;
+    };
+
+    const applyEditMarker = (stripAttachments: boolean): ToolDropResult => {
         const entry = index.get(compositeKey);
         if (!entry || entry.occurrences.length === 0) return "absent";
         if (!entry.hasResult) return "incomplete";
@@ -416,13 +571,35 @@ export function createToolDropTarget(
         for (const occurrence of entry.occurrences) {
             // Same mutation-safety guarantee as truncate(): clamp a clone, never
             // the live part object.
-            clampCloneInPlace(occurrence, (part) => editMarkerToolPart(part, tagId));
+            clampCloneInPlace(occurrence, (part) =>
+                editMarkerToolPart(part, tagId, stripAttachments),
+            );
         }
         clearThinkingParts(thinkingParts);
         return "truncated";
     };
 
     return {
+        measureReclaim: (skeleton) => {
+            const entry = index.get(compositeKey);
+            const parts = entry?.occurrences.map((occ) => occ.part) ?? [];
+            const count = (parts: unknown[]) =>
+                estimateMessageTokens({
+                    info: { id: "reclaim", role: "assistant" },
+                    parts,
+                } as MessageLike);
+            const before = count(parts);
+            const retained = skeleton ? structuredClone(parts) : [];
+            for (const part of retained) skeletonRealToolPart(part, tagId);
+            const after = count(retained);
+            // Several calls can share one thinking block; credit only tool I/O here to avoid reclaiming it twice.
+            return {
+                beforeTools: before.toolCall,
+                afterTools: after.toolCall,
+                beforeProse: 0,
+                afterProse: 0,
+            };
+        },
         setContent: (content: string): boolean => {
             if (isDropContent(content)) {
                 drop();
@@ -445,11 +622,31 @@ export function createToolDropTarget(
         },
         drop,
         truncate,
-        editMarker,
+        skeletonReal,
+        skeletonStripped,
+        hasAttachments,
+        editMarker: () => applyEditMarker(false),
+        editMarkerStripped: () => applyEditMarker(true),
+        inputStringBytes: (): number | null => {
+            const entry = index.get(compositeKey);
+            if (!entry || entry.occurrences.length === 0) return null;
+            return toolInputStringBytes(readRawInput());
+        },
+        wouldStrandConversationEnd: (): boolean => {
+            const entry = index.get(compositeKey);
+            if (!entry || entry.occurrences.length === 0) return false;
+            return batch.wouldStrandConversationEnd(entry.occurrences);
+        },
         canDrop: (): boolean => {
             const entry = index.get(compositeKey);
             return !!entry && entry.occurrences.length > 0 && entry.hasResult;
         },
+        requiresToolArcSkeleton:
+            thinkingParts.length > 0 ||
+            (index
+                .get(compositeKey)
+                ?.occurrences.some((occurrence) => messageHasNativeReasoning(occurrence.message)) ??
+                false),
         readInput: (): Record<string, unknown> | null => {
             const entry = index.get(compositeKey);
             if (!entry) return null;

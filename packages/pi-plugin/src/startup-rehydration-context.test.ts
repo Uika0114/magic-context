@@ -25,12 +25,15 @@ import {
 	userMessage,
 } from "./test-utils.test";
 
-describe("startup rehydration scope characterization (PATCH R1)", () => {
+// Characterize the existing private recovery scope, not a promise to keep broad
+// rehydration forever: restoring Session ID signals may expedite a live session's
+// next pass, but must never execute it or consume its ops from another session.
+describe("G1 pending-op rehydration scope", () => {
 	for (const rehydrateAll of [false, true]) {
 		it(
 			rehydrateAll
-				? "broad startup rehydration drains another live session's background queue inside TTL"
-				: "registering another context handler alone preserves the live session's deferred queue",
+				? "restores another live session's queued intent only for its own next context pass"
+				: "registration alone preserves the live session's deferred queue",
 			async () => {
 				const db = createTestDb();
 				const sessionA = `ses-rehydration-live-a-${rehydrateAll}`;
@@ -60,8 +63,7 @@ describe("startup rehydration scope characterization (PATCH R1)", () => {
 					};
 					await handlerA({ messages: messagesA }, ctxA as never);
 
-					// Model an automatic publication: durable ops plus deferred signals,
-					// NOT /ctx-wrapup or /ctx-flush. A stays live throughout this test.
+					// Fake automatic publication: durable ops plus deferred signals.
 					queuePendingOp(db, sessionA, 2, "drop");
 					signalPiDeferredHistoryRefresh(sessionA);
 					signalPiDeferredMaterialization(sessionA);
@@ -87,10 +89,8 @@ describe("startup rehydration scope characterization (PATCH R1)", () => {
 						scheduler: { executeThresholdPercentage: 65 },
 					});
 					if (rehydrateAll) {
-						// Replay the existing index.ts startup sequence using the real DB
-						// query and signal functions. startup-rehydration-signals.test.ts
-						// checks that production startup is wired this way. This does NOT
-						// boot a full Extension/AgentSession or prove provider cache cost.
+						// The production AST test separately checks index.ts wiring.
+						// Use the actual DB query and signal functions; no full host boot.
 						for (const sid of getSessionsWithPendingOps(db)) {
 							signalPiPendingMaterialization(sid);
 						}
@@ -123,8 +123,6 @@ describe("startup rehydration scope characterization (PATCH R1)", () => {
 					);
 					expect(hasPendingMaterialization(sessionA)).toBe(false);
 					if (rehydrateAll) {
-						// Characterize the disputed behavior, not a permanent requirement.
-						// A future scope decision should deliberately update this assertion.
 						expect(textOf(resultA.messages[1])).not.toContain(
 							"session A background drop",
 						);

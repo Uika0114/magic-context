@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type {
 	ExtensionCommandContext,
 	ExtensionUIContext,
@@ -83,12 +83,54 @@ describe("todowrite tool rendering", () => {
 			.render(120)
 			.join("\n");
 		expect(rendered).toContain("○ #a Plan");
-		expect(rendered).toMatch(/[◐◓◑◒] #b Build/);
+		expect(rendered).toContain("◐ #b Build");
 		expect(rendered).toContain("✓ #c Done");
 		expect(rendered).toContain("✗ #d Drop");
 		expect(
 			renderCall({ todos } as never, identityTheme, {} as never).render(80)[0],
 		).toContain("Todos — 3 active");
+	});
+	it("formats a result's rows once per width instead of on every frame", async () => {
+		const tool = createTodowriteTool();
+		const todos = [
+			{ id: "a", content: "Plan", status: "pending", priority: "high" },
+			{ id: "b", content: "Build", status: "in_progress", priority: "medium" },
+		];
+		const result = await tool.execute(
+			"call-memo",
+			{ todos } as never,
+			undefined,
+			undefined,
+			{} as never,
+		);
+		let themeCalls = 0;
+		const countingTheme = {
+			...(identityTheme as Record<string, unknown>),
+			fg: (_color: string, text: string) => {
+				themeCalls += 1;
+				return text;
+			},
+		} as never;
+		const renderResult = tool.renderResult;
+		if (!renderResult) throw new Error("todowrite renderResult missing");
+		const component = renderResult(
+			result,
+			{ expanded: false, isPartial: false },
+			countingTheme,
+			{} as never,
+		);
+		const first = component.render(120);
+		const afterFirst = themeCalls;
+		expect(afterFirst).toBeGreaterThan(0);
+		for (let frame = 0; frame < 50; frame += 1) component.render(120);
+		expect(themeCalls).toBe(afterFirst);
+		expect(component.render(120)).toEqual(first);
+		component.render(60);
+		expect(themeCalls).toBeGreaterThan(afterFirst);
+		const afterResize = themeCalls;
+		component.invalidate();
+		component.render(60);
+		expect(themeCalls).toBeGreaterThan(afterResize);
 	});
 	it("uses cached todos when the transcript component was created with empty args", () => {
 		const tool = createTodowriteTool();
@@ -163,7 +205,7 @@ describe("todowrite tool rendering", () => {
 		)
 			.render(120)
 			.join("\n");
-		expect(rendered).toMatch(/[◐◓◑◒] #1 Work/);
+		expect(rendered).toContain("◐ #1 Work");
 		expect(rendered).toContain("✓ #2 Done");
 	});
 	it("prefers parsed tool results over cached todos when both are present", () => {
@@ -312,7 +354,7 @@ describe("/todos command", () => {
 	});
 });
 describe("TodoOverlay lifecycle", () => {
-	it("registers once and refreshes with requestRender", () => {
+	it("registers once and refreshes after a todo state change", () => {
 		setTodoSnapshot("ses-overlay", [
 			{ id: "1", content: "Plan", status: "pending" },
 		]);
@@ -327,9 +369,44 @@ describe("TodoOverlay lifecycle", () => {
 		const tui = { requestRender: () => requestRenderCount++ };
 		let requestRenderCount = 0;
 		widgetFactory(setWidgetCalls[0])(tui, identityTheme);
+		setTodoSnapshot("ses-overlay", [
+			{ id: "1", content: "Plan", status: "in_progress" },
+		]);
 		overlay.update("ses-overlay");
 		expect(setWidgetCalls).toHaveLength(1);
 		expect(requestRenderCount).toBe(1);
+	});
+	it("keeps in-progress rendering static without timers between state changes", () => {
+		const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+			() => undefined as never,
+		);
+		const setIntervalSpy = spyOn(globalThis, "setInterval").mockImplementation(
+			() => undefined as never,
+		);
+		const requestRenderCalls: unknown[] = [];
+		const overlay = new TodoOverlay();
+		const { ui, setWidgetCalls } = makeUi();
+		try {
+			setTodoSnapshot("ses-overlay-static", [
+				{ id: "1", content: "Work", status: "in_progress" },
+			]);
+			overlay.setUICtx("ses-overlay-static", ui);
+			overlay.update("ses-overlay-static");
+			expect(setTimeoutSpy).not.toHaveBeenCalled();
+			expect(setIntervalSpy).not.toHaveBeenCalled();
+
+			const widget = widgetFactory(setWidgetCalls[0])(
+				{ requestRender: () => requestRenderCalls.push(undefined) },
+				identityTheme,
+			);
+			expect(widget.render(120).join("\n")).toContain("◐ #1 Work");
+			expect(widget.render(120).join("\n")).toContain("◐ #1 Work");
+			expect(requestRenderCalls).toHaveLength(0);
+		} finally {
+			setIntervalSpy.mockRestore();
+			setTimeoutSpy.mockRestore();
+			overlay.dispose();
+		}
 	});
 	it("auto-hides on empty snapshots", () => {
 		setTodoSnapshot("ses-overlay", [

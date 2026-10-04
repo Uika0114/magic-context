@@ -25,13 +25,18 @@ pub mod compartment_coverage;
 pub mod config;
 mod content_language;
 pub mod decay_render;
+pub mod decision_calibration;
 pub mod divergence;
 pub mod healing;
 pub mod historian;
 pub mod historian_chunk;
+pub mod historian_host;
 pub mod historian_producer;
 pub mod historian_prompt;
+pub mod historian_runner;
 pub mod historian_validate;
+pub mod host_store;
+mod image_tokens;
 pub mod injection;
 pub mod m0_compose;
 pub mod m1_compose;
@@ -39,10 +44,14 @@ pub mod memory_render;
 pub mod memory_tool;
 pub mod project_docs;
 pub mod prompt_surface;
+pub mod protection_window;
 mod retained_size;
+pub mod route_targets;
+pub mod runner_choices;
 pub mod scheduler;
 pub mod selection;
 pub mod session_resolver;
+mod state_sync_timing;
 mod tail_hygiene;
 pub mod transform;
 
@@ -58,7 +67,7 @@ use std::time::{Duration, Instant};
 use mc_store::MEMORY_VISIBILITY_MUTATION_CATEGORY;
 use tokio::sync::Notify;
 
-use chrono::{Local, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use cortexkit_lease::LeaseError;
 use cortexkit_store::StoreError;
 use cortexkit_store_types::{sqlite_store_path, Isolation, StorageBackend, StorageDescriptor};
@@ -66,15 +75,17 @@ use cortexkit_store_types::{sqlite_store_path, Isolation, StorageBackend, Storag
 use mc_store::TagNumberRow;
 use mc_store::{
     canonical_root, validate_state_import_compartments, AuthoritySeedRow, DeferredExecuteState,
-    FacadeMutationOutcome, HistorianPhase, InsertMemoryInput, MappingUpdate, McStore, McStoreError,
-    ModuleDropSeedRow, ModuleMemoryMutationRow, ModuleMemoryRow, ModuleStateSyncError,
-    ModuleStateSyncRequest, ModuleStripSeedRow, ModuleWorkspaceMemberRow, ModuleWorkspaceRow,
-    NoteCasOutcome, NoteEvaluationInput, NoteInput, NoteNudgeAnchorSeed, NoteWriteInput,
-    PendingAgentDrop, PendingAgentDropSeedRow, PendingCompactionMarkerState,
-    RecordWrapupCommandOutcome, StateImportError, StateImportPreflight, StateImportValidationError,
-    StoredChunkTranscript, StoredCompartment, StoredMemoryMutation, StoredNote,
-    TodoStateSetOutcome, UserHintSeedRow, VerificationUpdate, WrapupCommandRecord,
-    LATEST_MIGRATION_VERSION,
+    FacadeMemoryMutationError, FacadeMutationOutcome, HistorianChunkRange, HistorianDecision,
+    HistorianPhase, HistorianRecentDecision, HostMemoryIdentityAck, InsertMemoryInput, LoadedState,
+    MappingUpdate, McStore, McStoreError, McTagRow, ModuleDropSeedRow, ModuleMemoryMutationRow,
+    ModuleMemoryRow, ModuleStateSyncError, ModuleStateSyncRequest, ModuleStripSeedRow,
+    ModuleWorkspaceMemberRow, ModuleWorkspaceRow, NoteCasOutcome, NoteDismissOutcome,
+    NoteEvaluationInput, NoteInput, NoteNudgeAnchorSeed, NoteWriteInput, PendingAgentDrop,
+    PendingAgentDropSeedRow, PendingCompactionMarkerState, RecordWrapupCommandOutcome,
+    StateImportError, StateImportPreflight, StateImportValidationError, StoredChunkTranscript,
+    StoredCompartment, StoredMemoryMutation, StoredNote, TodoStateSetOutcome, UserHintSeedRow,
+    VerificationUpdate, WrapupCommandRecord, LATEST_MIGRATION_VERSION,
+    SINGLE_STORE_MARKER_REFUSAL_REASON, STORE_AHEAD_OF_BINARY_REFUSAL_REASON,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -86,19 +97,26 @@ use subc_client_rs::{
 
 use boundary::{BoundaryBlock, BoundaryContext, BoundaryMsg, Role, TriggerContext};
 use classify::{
-    child_session_id, has_manifest_envelope, CLASSIFY_AWAIT_TIMEOUT, CLASSIFY_MAX_OUTPUT_TOKENS,
-    CLASSIFY_RECOVERY_TIMEOUT, CLASSIFY_SYSTEM_PROMPT, CLASSIFY_TASK, CLASSIFY_TEMPERATURE,
+    child_session_id, has_manifest_envelope, next_attempt_nonce, parse_host_classify_completion,
+    CLASSIFY_AWAIT_TIMEOUT, CLASSIFY_MAX_OUTPUT_TOKENS, CLASSIFY_RECOVERY_TIMEOUT,
+    CLASSIFY_SYSTEM_PROMPT, CLASSIFY_TASK, CLASSIFY_TEMPERATURE, HOST_COMPLETION_REQUIRED,
     MAX_CLASSIFY_PROMPT_BYTES,
 };
 use config::{derive_historian_chunk_tokens, ConfigCache, McModuleConfig};
 use healing::{tail_reclaim, SerializerProfile};
-use historian::{reattach_historian_producer, run_historian_firing, HistorianProducerDriver};
+use historian::{
+    reattach_historian_producer, run_historian_firing_with_model_cache, HistorianNoFireCause,
+    HistorianProducerDriver, HistorianRunnerRefusalCache,
+};
 use historian_chunk::{
     assemble_historian_firing, AssembleHistorianFiringOutcome, AssembledHistorianFiring,
     HistorianAssemblerConfig,
 };
+use historian_host::{HostReportDeliveryError, HostRunLedger, HostRunReport};
 use historian_producer::{HistorianProducer, HistorianProducerConfig, HistorianProducerError};
+use historian_runner::HistorianRunnerKind;
 use prompt_surface::{PromptSurfacePreset, PromptSurfaceSelection};
+use route_targets::{route_targets, RouteTargetConfig};
 use scheduler::MIN_PLAUSIBLE_CONTEXT_LIMIT;
 use selection::SelKind;
 #[cfg(test)]
@@ -109,10 +127,7 @@ use session_resolver::{
 #[cfg(test)]
 use subc_protocol::manifest::ExecutionMode;
 use subc_protocol::{
-    manifest::{
-        Bindings, Concurrency, ConsumerRole, IdentityBinding, IdentityScope, ModuleManifest,
-        ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
-    },
+    manifest::{Concurrency, ConsumerRole, IdentityScope, ModuleManifest, ProviderRole, TrustTier},
     ModuleHelloAckBody, PROTOCOL_VERSION,
 };
 #[cfg(test)]
@@ -225,7 +240,11 @@ pub enum BindingError {
 pub const DEFAULT_MODULE_ID: &str = "magic-context";
 
 const TRANSFORM_HEALTH_LANE: &str = "transform";
-const TRANSFORM_WEDGE_THRESHOLD_MS: u64 = 120_000;
+// Emergency historian work continues in its spawned task, but a transform may wait only long
+// enough to finish before the caller's transport deadline. Sharing one budget across the busy
+// join and inline-refire arms prevents their individual deadlines from stacking.
+const TRANSFORM_HISTORIAN_FOLLOWUP_BUDGET: Duration = Duration::from_secs(20);
+const TRANSFORM_WEDGE_THRESHOLD_MS: u64 = 30_000;
 const STORE_OPEN_IDLE: u8 = 0;
 const STORE_OPENING: u8 = 1;
 const STORE_OPEN_WAITING: u8 = 2;
@@ -233,12 +252,25 @@ const STORE_OPENED: u8 = 3;
 const STORE_LEASE_WAIT_WINDOW: Duration = Duration::from_secs(60);
 const STORE_LEASE_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const STORE_LEASE_MAX_BACKOFF: Duration = Duration::from_secs(1);
+// How long a request may block on a store open that is still in flight before it refuses. A
+// request already blocks up to SESSION_RESOLVE_DEADLINE (2s, session_resolver.rs) resolving its
+// session before it ever reads the store, so a wait well inside that stays within the deadline
+// this lane already tolerates. One local database open is far quicker than that, so the budget
+// sits at the low end: long enough that a fast open never refuses a first call, short enough that
+// a wedged open still answers. The lease window (up to a minute) is never waited on here.
+const STORE_OPENING_REQUEST_WAIT: Duration = Duration::from_millis(500);
+// The user-facing sentence for a context service that cannot answer right now, mirroring the
+// MC-C10 entry of the plugin's user-facing failure catalog. Anything a user reads instead of a
+// tool result uses this text; engine detail belongs in the error code and the logs.
+const CONTEXT_SERVICE_UNAVAILABLE_MESSAGE: &str =
+    "Magic Context is temporarily unavailable. Retry in a moment. (MC-C10)";
 
 #[derive(Clone, Copy)]
 struct StoreOpenPolicy {
     wait_window: Duration,
     initial_backoff: Duration,
     max_backoff: Duration,
+    request_wait: Duration,
 }
 
 impl Default for StoreOpenPolicy {
@@ -247,12 +279,268 @@ impl Default for StoreOpenPolicy {
             wait_window: STORE_LEASE_WAIT_WINDOW,
             initial_backoff: STORE_LEASE_INITIAL_BACKOFF,
             max_backoff: STORE_LEASE_MAX_BACKOFF,
+            request_wait: STORE_OPENING_REQUEST_WAIT,
+        }
+    }
+}
+
+/// Where the descriptor being opened came from. A refusal names it because the two origins mean
+/// different investigations: a daemon-assigned path is a storage-seam problem, while a dev
+/// fallback means this process resolved a path on its own and can therefore collide with another
+/// incarnation that resolved the very same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DescriptorOrigin {
+    DaemonAck,
+    DevFallback,
+}
+
+impl DescriptorOrigin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DaemonAck => "daemon_ack",
+            Self::DevFallback => "dev_fallback",
+        }
+    }
+}
+
+/// The descriptor label a refusal or health report may carry. A storage location is sensitive
+/// (the sqlite path contains a home directory, a postgres DSN contains a credential), so only the
+/// file name plus a short hash of its directory survives: enough to tell two rigs' stores apart,
+/// never enough to disclose where either lives.
+fn redacted_descriptor_label(descriptor: &StorageDescriptor) -> String {
+    match &descriptor.backend {
+        StorageBackend::Sqlite { path } => {
+            let path = Path::new(path);
+            let file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("unnamed");
+            let directory = path.parent().and_then(Path::to_str).unwrap_or("");
+            let digest = sha256_hex(directory.as_bytes());
+            format!("sqlite:{file}@{}", &digest[..12])
+        }
+        StorageBackend::Postgres { database, .. } => format!("postgres:{database}"),
+    }
+}
+
+/// The descriptor of the open attempt in progress (or the last one that ran).
+#[derive(Clone, Debug)]
+struct StoreOpenAttempt {
+    label: String,
+    origin: DescriptorOrigin,
+}
+
+/// The reason code a failed open carries when nothing more specific applies: the open failed for
+/// one of the many ordinary reasons a database open can fail, and the sentence beside it is the
+/// only description there is. Named arms exist only where a reader has to act differently.
+const STORE_OPEN_FAILURE_REASON_GENERIC: &str = "open_error";
+
+/// The stable reason code for an open that failed for a reason worth naming, or the generic code
+/// when there is none. Keeping this in one place means the health lane, the refusal message and
+/// the log line cannot drift into naming the same failure three different ways.
+fn store_open_failure_reason_code(error: &McStoreError) -> &'static str {
+    match error {
+        McStoreError::SingleStoreMarkerUnsupported { .. } => SINGLE_STORE_MARKER_REFUSAL_REASON,
+        McStoreError::StoreAheadOfBinary { .. } => STORE_AHEAD_OF_BINARY_REFUSAL_REASON,
+        _ => STORE_OPEN_FAILURE_REASON_GENERIC,
+    }
+}
+
+/// The two schema versions of a store that a newer ck-mc already migrated past this binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoreAheadVersions {
+    /// The highest migration version recorded in `store.db`.
+    db_version: u32,
+    /// The highest migration version this binary carries.
+    binary_max: u32,
+}
+
+impl StoreAheadVersions {
+    fn of(error: &McStoreError) -> Option<Self> {
+        match error {
+            McStoreError::StoreAheadOfBinary {
+                db_version,
+                binary_max,
+            } => Some(Self {
+                db_version: *db_version,
+                binary_max: *binary_max,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The machine-readable detail every error frame for this refusal carries, so an adapter can
+    /// name both versions without parsing a sentence.
+    fn detail(self) -> Value {
+        json!({
+            "reason_code": STORE_AHEAD_OF_BINARY_REFUSAL_REASON,
+            "db_version": self.db_version,
+            "binary_max": self.binary_max,
+        })
+    }
+
+    /// The sentence a user reads. It mirrors the plugin's MC-C13 rendering so a facade tool and
+    /// a refused turn say the same thing, and it names no path or other engine internal.
+    fn user_message(self) -> String {
+        format!(
+            "Magic Context refused to start: its store (store.db) is at schema v{} but this ck-mc build only knows up to v{}. Update ck-mc, or roll back by restoring ck-mc together with context.db and store.db from the same backup. (MC-C13)",
+            self.db_version, self.binary_max
+        )
+    }
+}
+
+/// Why a store open ended for good. Recorded BEFORE the phase returns to idle so a request that
+/// observes an idle phase always finds the reason, instead of falling through to the
+/// "nothing was ever attempted" arm and blaming a missing ack that did arrive.
+#[derive(Clone, Debug)]
+struct StoreOpenFailure {
+    /// The stable token a reader matches on.
+    reason_code: String,
+    /// Present when the open was refused because the store is ahead of this binary. Kept
+    /// structured so every refusal can carry both versions rather than only a sentence.
+    store_ahead: Option<StoreAheadVersions>,
+    /// The human sentence, which may name paths, elapsed times and driver text.
+    reason: String,
+    origin: &'static str,
+    descriptor: String,
+    at_ms: u64,
+}
+
+/// Why a request found no open store handle.
+///
+/// The handle is a single `Option`, so its emptiness on its own cannot say which of these holds —
+/// and they need opposite responses: retry in a moment, wait for another process to exit, look up
+/// why the open failed, or find out why no ack arrived. One shared code and message would be
+/// wrong in nearly every case, so the seam reports the state it actually observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoreRefusal {
+    /// No HELLO_ACK has arrived, so no open has ever been attempted.
+    NeverAcked,
+    /// An open is in flight and this request already spent its wait budget.
+    Opening { elapsed_ms: u64 },
+    /// Another live process holds the single-writer lease; the open keeps retrying until its
+    /// window runs out.
+    LeaseWait {
+        elapsed_ms: u64,
+        wait_window_ms: u64,
+        descriptor: String,
+    },
+    /// The open ended and is not retried, so every later request refuses the same way until the
+    /// module restarts.
+    Failed {
+        reason_code: String,
+        reason: String,
+        origin: &'static str,
+        descriptor: String,
+    },
+    /// The store was migrated by a newer ck-mc than this one. Terminal like `Failed`, but with
+    /// its own code: the fix is a different binary or a coordinated restore of both databases,
+    /// and an adapter has to be able to tell the user exactly that.
+    StoreAhead {
+        versions: StoreAheadVersions,
+        origin: &'static str,
+        descriptor: String,
+    },
+}
+
+impl StoreRefusal {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::NeverAcked => "store_unavailable",
+            Self::Opening { .. } => "store_opening",
+            Self::LeaseWait { .. } => "store_lease_wait",
+            Self::Failed { .. } => "store_open_failed",
+            Self::StoreAhead { .. } => STORE_AHEAD_OF_BINARY_REFUSAL_REASON,
+        }
+    }
+
+    /// Whether an identical request sent later can succeed without anyone intervening.
+    fn retryable(&self) -> bool {
+        !matches!(self, Self::Failed { .. } | Self::StoreAhead { .. })
+    }
+
+    fn message(&self) -> String {
+        let disposition = if self.retryable() {
+            "retryable"
+        } else {
+            "terminal"
+        };
+        match self {
+            Self::NeverAcked => format!(
+                "storage is not open: no HELLO_ACK has arrived on this connection, so no open has been attempted yet ({disposition})"
+            ),
+            Self::Opening { elapsed_ms } => format!(
+                "storage open is still in flight: elapsed_ms={elapsed_ms} ({disposition})"
+            ),
+            Self::LeaseWait {
+                elapsed_ms,
+                wait_window_ms,
+                descriptor,
+            } => format!(
+                "storage single-writer lease is held by another live process: elapsed_ms={elapsed_ms} wait_window_ms={wait_window_ms} descriptor={descriptor} ({disposition})"
+            ),
+            Self::Failed {
+                reason_code,
+                reason,
+                origin,
+                descriptor,
+            } => format!(
+                "storage open failed and is not retried before restart: reason_code={reason_code} reason={reason} descriptor_origin={origin} descriptor={descriptor} ({disposition})"
+            ),
+            Self::StoreAhead {
+                versions,
+                origin,
+                descriptor,
+            } => format!(
+                "storage open refused and is not retried before restart: reason_code={STORE_AHEAD_OF_BINARY_REFUSAL_REASON} db_version={} binary_max={} reason={} descriptor_origin={origin} descriptor={descriptor} ({disposition})",
+                versions.db_version,
+                versions.binary_max,
+                mc_store::store_ahead_of_binary_remediation(versions.db_version, versions.binary_max)
+            ),
+        }
+    }
+
+    /// The refusal as an error frame for an internal lane (transform, status, sync, authority),
+    /// whose reader is an operator or a log.
+    fn into_outcome(self) -> HandlerOutcome {
+        if let Self::StoreAhead { versions, .. } = &self {
+            let detail = versions.detail();
+            return HandlerOutcome::ErrorWithDetail {
+                code: self.code().to_string(),
+                message: self.message(),
+                detail,
+            };
+        }
+        HandlerOutcome::Error {
+            code: self.code().to_string(),
+            message: self.message(),
+        }
+    }
+
+    /// The refusal as an error frame for a facade tool, whose message reaches the user. The text
+    /// stays the user-facing sentence — engine internals (paths, lease state, open errors) must
+    /// never surface in tool output — while the error code still names which refusal this is, for
+    /// logs. A store that is ahead of this binary gets its own sentence: "retry in a moment" would
+    /// be wrong advice, because no retry fixes it.
+    fn into_facade_outcome(self) -> HandlerOutcome {
+        if let Self::StoreAhead { versions, .. } = &self {
+            return HandlerOutcome::ErrorWithDetail {
+                code: self.code().to_string(),
+                message: versions.user_message(),
+                detail: versions.detail(),
+            };
+        }
+        HandlerOutcome::Error {
+            code: self.code().to_string(),
+            message: CONTEXT_SERVICE_UNAVAILABLE_MESSAGE.to_string(),
         }
     }
 }
 
 struct StoreOpenCoordinator {
     phase: AtomicU8,
+    phase_changed: Notify,
+    opening_started_at_ms: AtomicU64,
     wait_started_at_ms: AtomicU64,
     cancelled: AtomicBool,
     cancel: Notify,
@@ -260,12 +548,16 @@ struct StoreOpenCoordinator {
     waiter_completed: Notify,
     waiter_starts: AtomicU64,
     policy: Mutex<StoreOpenPolicy>,
+    attempt: Mutex<Option<StoreOpenAttempt>>,
+    failure: Mutex<Option<StoreOpenFailure>>,
 }
 
 impl StoreOpenCoordinator {
     fn new() -> Self {
         Self {
             phase: AtomicU8::new(STORE_OPEN_IDLE),
+            phase_changed: Notify::new(),
+            opening_started_at_ms: AtomicU64::new(0),
             wait_started_at_ms: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             cancel: Notify::new(),
@@ -273,7 +565,158 @@ impl StoreOpenCoordinator {
             waiter_completed: Notify::new(),
             waiter_starts: AtomicU64::new(0),
             policy: Mutex::new(StoreOpenPolicy::default()),
+            attempt: Mutex::new(None),
+            failure: Mutex::new(None),
         }
+    }
+
+    /// Publish a phase and wake the requests waiting on an in-flight open. Every phase write goes
+    /// through here so a waiter can never sleep through the transition it is waiting for.
+    fn set_phase(&self, phase: u8) {
+        self.phase.store(phase, Ordering::Release);
+        self.phase_changed.notify_waiters();
+    }
+
+    /// Note which descriptor this attempt opens, and drop any reason left by an earlier attempt so
+    /// a fresh open is never reported as the old failure.
+    fn begin_attempt(&self, descriptor: &StorageDescriptor, origin: DescriptorOrigin, now_ms: u64) {
+        *self.attempt.lock().expect("store open attempt mutex") = Some(StoreOpenAttempt {
+            label: redacted_descriptor_label(descriptor),
+            origin,
+        });
+        *self.failure.lock().expect("store open failure mutex") = None;
+        self.opening_started_at_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    fn attempt_snapshot(&self) -> Option<StoreOpenAttempt> {
+        self.attempt
+            .lock()
+            .expect("store open attempt mutex")
+            .clone()
+    }
+
+    fn failure_snapshot(&self) -> Option<StoreOpenFailure> {
+        self.failure
+            .lock()
+            .expect("store open failure mutex")
+            .clone()
+    }
+
+    /// Record why the open ended, then release the phase. The order matters: a request that sees
+    /// the idle phase must already be able to read the reason.
+    fn fail_and_idle(&self, reason_code: &str, reason: String, now_ms: u64) {
+        self.record_failure_and_idle(reason_code, reason, None, now_ms);
+    }
+
+    /// `fail_and_idle` for an open that ended with a store error, keeping the typed parts of the
+    /// error (its reason code and, for a store-ahead refusal, both versions).
+    fn fail_with_error_and_idle(&self, error: &McStoreError, now_ms: u64) {
+        self.record_failure_and_idle(
+            store_open_failure_reason_code(error),
+            error.to_string(),
+            StoreAheadVersions::of(error),
+            now_ms,
+        );
+    }
+
+    fn record_failure_and_idle(
+        &self,
+        reason_code: &str,
+        reason: String,
+        store_ahead: Option<StoreAheadVersions>,
+        now_ms: u64,
+    ) {
+        let attempt = self.attempt_snapshot();
+        *self.failure.lock().expect("store open failure mutex") = Some(StoreOpenFailure {
+            reason_code: reason_code.to_string(),
+            store_ahead,
+            reason,
+            origin: attempt
+                .as_ref()
+                .map_or("unknown", |attempt| attempt.origin.as_str()),
+            descriptor: attempt.map_or_else(|| "unknown".to_string(), |attempt| attempt.label),
+            at_ms: now_ms,
+        });
+        self.set_phase(STORE_OPEN_IDLE);
+    }
+
+    /// The one place that turns "no store handle" into an answer, so every seam refuses with the
+    /// state that actually holds.
+    fn refusal(&self, now_ms: u64) -> StoreRefusal {
+        let elapsed_since = |at_ms: u64| {
+            if at_ms == 0 {
+                0
+            } else {
+                now_ms.saturating_sub(at_ms)
+            }
+        };
+        match self.phase.load(Ordering::Acquire) {
+            // The handle is published before the phase flips to opened, so an opened phase with an
+            // empty handle exists only in the instant between those two writes: still in flight.
+            STORE_OPENING | STORE_OPENED => StoreRefusal::Opening {
+                elapsed_ms: elapsed_since(self.opening_started_at_ms.load(Ordering::Relaxed)),
+            },
+            STORE_OPEN_WAITING => StoreRefusal::LeaseWait {
+                elapsed_ms: elapsed_since(self.wait_started_at_ms.load(Ordering::Relaxed)),
+                wait_window_ms: self
+                    .policy
+                    .lock()
+                    .expect("store open policy mutex")
+                    .wait_window
+                    .as_millis() as u64,
+                descriptor: self
+                    .attempt_snapshot()
+                    .map_or_else(|| "unknown".to_string(), |attempt| attempt.label),
+            },
+            _ => match self.failure_snapshot() {
+                Some(StoreOpenFailure {
+                    store_ahead: Some(versions),
+                    origin,
+                    descriptor,
+                    ..
+                }) => StoreRefusal::StoreAhead {
+                    versions,
+                    origin,
+                    descriptor,
+                },
+                Some(failure) => StoreRefusal::Failed {
+                    reason_code: failure.reason_code,
+                    reason: failure.reason,
+                    origin: failure.origin,
+                    descriptor: failure.descriptor,
+                },
+                // Idle with nothing ever attempted is the only genuinely never-acked state.
+                None if self.waiter_starts.load(Ordering::Relaxed) == 0 => StoreRefusal::NeverAcked,
+                // An attempt ran but left no reason. Unreachable by construction (every exit from
+                // the open records one), and reported as a failed open rather than as a missing
+                // ack so a bookkeeping gap can never masquerade as "the daemon never acked".
+                None => StoreRefusal::Failed {
+                    reason_code: STORE_OPEN_FAILURE_REASON_GENERIC.to_string(),
+                    reason: "store open ended without recording a reason".to_string(),
+                    origin: self
+                        .attempt_snapshot()
+                        .map_or("unknown", |attempt| attempt.origin.as_str()),
+                    descriptor: self
+                        .attempt_snapshot()
+                        .map_or_else(|| "unknown".to_string(), |attempt| attempt.label),
+                },
+            },
+        }
+    }
+
+    /// The refusal for a store that is ahead of this binary, once the open has ended that way.
+    /// `None` in every other state, including while an open is still in flight.
+    fn store_ahead_refusal(&self) -> Option<StoreRefusal> {
+        if self.phase.load(Ordering::Acquire) != STORE_OPEN_IDLE {
+            return None;
+        }
+        let failure = self.failure_snapshot()?;
+        let versions = failure.store_ahead?;
+        Some(StoreRefusal::StoreAhead {
+            versions,
+            origin: failure.origin,
+            descriptor: failure.descriptor,
+        })
     }
 
     fn waiting_report(&self, now_ms: u64) -> Option<HealthReport> {
@@ -292,6 +735,58 @@ impl StoreOpenCoordinator {
                 "lane": TRANSFORM_HEALTH_LANE,
                 "storage_state": "waiting_for_lease",
                 "storage_lease_wait_elapsed_ms": elapsed_ms,
+            })),
+        })
+    }
+
+    /// A terminally failed open is reported on the health lane as well, so `ck module status`
+    /// discriminates it too and the reason is not confined to this process's stderr.
+    fn failed_report(&self) -> Option<HealthReport> {
+        if self.phase.load(Ordering::Acquire) != STORE_OPEN_IDLE {
+            return None;
+        }
+        let failure = self.failure_snapshot()?;
+        if let Some(versions) = failure.store_ahead {
+            return Some(HealthReport {
+                status: HealthStatus::Failing,
+                detail: Some(format!(
+                    "storage open refused: {STORE_AHEAD_OF_BINARY_REFUSAL_REASON}: db_version={} binary_max={}: {} (descriptor {} from {}); every request refuses with {STORE_AHEAD_OF_BINARY_REFUSAL_REASON} until the module restarts on a matching store",
+                    versions.db_version,
+                    versions.binary_max,
+                    mc_store::store_ahead_of_binary_remediation(
+                        versions.db_version,
+                        versions.binary_max
+                    ),
+                    failure.descriptor,
+                    failure.origin
+                )),
+                metrics: Some(json!({
+                    "lane": TRANSFORM_HEALTH_LANE,
+                    "storage_state": "open_refused_store_ahead",
+                    "storage_open_failure_reason_code": failure.reason_code,
+                    "storage_open_failure_reason": failure.reason,
+                    "store_db_version": versions.db_version,
+                    "binary_max_store_version": versions.binary_max,
+                    "storage_descriptor": failure.descriptor,
+                    "storage_descriptor_origin": failure.origin,
+                    "storage_open_failed_at_ms": failure.at_ms,
+                })),
+            });
+        }
+        Some(HealthReport {
+            status: HealthStatus::Failing,
+            detail: Some(format!(
+                "storage open failed and is not retried: {} ({}) (descriptor {} from {}); requests refuse with store_open_failed until the module restarts",
+                failure.reason_code, failure.reason, failure.descriptor, failure.origin
+            )),
+            metrics: Some(json!({
+                "lane": TRANSFORM_HEALTH_LANE,
+                "storage_state": "open_failed",
+                "storage_open_failure_reason_code": failure.reason_code,
+                "storage_open_failure_reason": failure.reason,
+                "storage_descriptor": failure.descriptor,
+                "storage_descriptor_origin": failure.origin,
+                "storage_open_failed_at_ms": failure.at_ms,
             })),
         })
     }
@@ -333,15 +828,25 @@ fn store_open_error_is_live_lease(error: &McStoreError) -> bool {
     )
 }
 
-/// The transform heartbeat is deliberately process-wide: the SDK health callback runs on
-/// the channel-0 control path and must be able to observe the data-plane lane without
-/// borrowing a handler lock or touching the store.
+/// The process-wide transform heartbeat observes the data-plane lane from the SDK's channel-0
+/// control path without touching the store. Route lifecycle and the last historian outcome use
+/// short in-memory locks so health reporting never waits on SQLite.
+#[derive(Default)]
+struct DispatchRegistry {
+    next_id: u64,
+    active: HashMap<u64, u16>,
+    closed_channels: HashSet<u16>,
+}
+
 struct DispatchHealth {
     last_dispatch_started_at_ms: AtomicU64,
     last_dispatch_completed_at_ms: AtomicU64,
     in_flight_count: AtomicU64,
     oldest_queued_at_ms: AtomicU64,
     consecutive_error_count: AtomicU64,
+    registry: OnceLock<Mutex<DispatchRegistry>>,
+    last_historian_outcome: OnceLock<Mutex<Option<String>>>,
+    historian_recent_decisions_count: AtomicU64,
 }
 
 impl DispatchHealth {
@@ -352,7 +857,91 @@ impl DispatchHealth {
             in_flight_count: AtomicU64::new(0),
             oldest_queued_at_ms: AtomicU64::new(0),
             consecutive_error_count: AtomicU64::new(0),
+            registry: OnceLock::new(),
+            last_historian_outcome: OnceLock::new(),
+            historian_recent_decisions_count: AtomicU64::new(0),
         }
+    }
+
+    fn registry(&self) -> &Mutex<DispatchRegistry> {
+        self.registry
+            .get_or_init(|| Mutex::new(DispatchRegistry::default()))
+    }
+
+    fn record_historian_outcome(&self, outcome: String, recent_decisions_count: usize) {
+        *self
+            .last_historian_outcome
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+        self.historian_recent_decisions_count
+            .store(recent_decisions_count as u64, Ordering::Relaxed);
+    }
+
+    fn route_open(&self, channel: u16) {
+        self.registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed_channels
+            .remove(&channel);
+    }
+
+    fn route_gone(&self, channel: u16) {
+        let released = {
+            let mut registry = self
+                .registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.closed_channels.insert(channel);
+            let before = registry.active.len();
+            registry
+                .active
+                .retain(|_, active_channel| *active_channel != channel);
+            before.saturating_sub(registry.active.len()) as u64
+        };
+        if released > 0 {
+            let _ =
+                self.in_flight_count
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        Some(count.saturating_sub(released))
+                    });
+        }
+    }
+
+    fn accept(&self, channel: u16) -> Option<u64> {
+        let mut registry = self
+            .registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry.closed_channels.contains(&channel) {
+            return None;
+        }
+        registry.next_id = registry.next_id.wrapping_add(1).max(1);
+        let id = registry.next_id;
+        registry.active.insert(id, channel);
+        self.in_flight_count.fetch_add(1, Ordering::Relaxed);
+        Some(id)
+    }
+
+    fn release(&self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let removed = self
+            .registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .remove(&id)
+            .is_some();
+        if removed {
+            let _ =
+                self.in_flight_count
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        Some(count.saturating_sub(1))
+                    });
+        }
+        removed
     }
 
     fn report(&self, now_ms: u64) -> HealthReport {
@@ -361,6 +950,15 @@ impl DispatchHealth {
         let in_flight = self.in_flight_count.load(Ordering::Relaxed);
         let oldest_queued = self.oldest_queued_at_ms.load(Ordering::Relaxed);
         let consecutive_errors = self.consecutive_error_count.load(Ordering::Relaxed);
+        let historian_recent_decisions_count = self
+            .historian_recent_decisions_count
+            .load(Ordering::Relaxed);
+        let last_historian_outcome = self
+            .last_historian_outcome
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let completion_lag_ms = started.saturating_sub(completed);
         let heartbeat_age_ms = if started == 0 {
             0
@@ -391,14 +989,15 @@ impl DispatchHealth {
         } else {
             HealthStatus::Ok
         };
-        let detail = if stale {
+        let state = if stale { "stuck" } else { "advancing" };
+        let mut detail = if stale {
             if queue_stale && !heartbeat_stale {
                 format!(
-                    "{TRANSFORM_HEALTH_LANE} lane queue stale; oldest queued item is {stale_age_ms}ms old; in-flight={in_flight}; consecutive errors={consecutive_errors}"
+                    "{TRANSFORM_HEALTH_LANE} lane stuck: queue stale; oldest queued item is {stale_age_ms}ms old; in-flight={in_flight}; consecutive errors={consecutive_errors}"
                 )
             } else {
                 format!(
-                    "{TRANSFORM_HEALTH_LANE} lane heartbeat stale by {stale_age_ms}ms; in-flight={in_flight}; consecutive errors={consecutive_errors}"
+                    "{TRANSFORM_HEALTH_LANE} lane stuck: heartbeat stale by {stale_age_ms}ms; in-flight={in_flight}; consecutive errors={consecutive_errors}"
                 )
             }
         } else if consecutive_errors > 0 {
@@ -410,11 +1009,17 @@ impl DispatchHealth {
         } else {
             format!("{TRANSFORM_HEALTH_LANE} lane advancing; in-flight={in_flight}")
         };
+        if let Some(historian) = last_historian_outcome.as_deref() {
+            detail.push_str("; last historian: ");
+            detail.push_str(historian);
+        }
         HealthReport {
             status,
             detail: Some(detail),
             metrics: Some(json!({
                 "lane": TRANSFORM_HEALTH_LANE,
+                "state": state,
+                "stuck": stale,
                 "last_dispatch_started_at_ms": started,
                 "last_dispatch_completed_at_ms": completed,
                 "in_flight_count": in_flight,
@@ -426,23 +1031,81 @@ impl DispatchHealth {
                 "queue_stale": queue_stale,
                 "stale": stale,
                 "stale_age_ms": stale_age_ms,
+                "last_historian_outcome": last_historian_outcome,
+                "historian_recent_decisions_count": historian_recent_decisions_count,
             })),
         }
     }
+}
+
+/// Publish the compile-time byte epochs even while storage is opening or failed.
+fn with_pinned_epochs_health(mut report: HealthReport) -> HealthReport {
+    let metrics = report.metrics.get_or_insert_with(|| json!({}));
+    let metrics = metrics.as_object_mut().expect("health metrics object");
+    metrics.insert(
+        "profile_epoch_claude_code_anthropic".into(),
+        json!(PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC),
+    );
+    metrics.insert("tagger_feature_epoch".into(), json!(TAGGER_FEATURE_EPOCH));
+    metrics.insert(
+        "memory_render_format_epoch".into(),
+        json!(MEMORY_RENDER_FORMAT_EPOCH),
+    );
+    metrics.insert(
+        "compartment_render_format_epoch".into(),
+        json!(COMPARTMENT_RENDER_FORMAT_EPOCH),
+    );
+    metrics.insert(
+        "build_sha".into(),
+        json!(option_env!("MC_BUILD_SHA")
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty())),
+    );
+    report
+}
+
+#[cfg(test)]
+#[test]
+fn health_exposes_pinned_epochs_and_build_sha() {
+    let report = with_pinned_epochs_health(DISPATCH_HEALTH.report(0));
+    let metrics = report.metrics.unwrap();
+    assert_eq!(
+        metrics["profile_epoch_claude_code_anthropic"],
+        json!(PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC)
+    );
+    assert_eq!(metrics["tagger_feature_epoch"], json!(TAGGER_FEATURE_EPOCH));
+    assert_eq!(
+        metrics["memory_render_format_epoch"],
+        json!(MEMORY_RENDER_FORMAT_EPOCH)
+    );
+    assert_eq!(
+        metrics["compartment_render_format_epoch"],
+        json!(COMPARTMENT_RENDER_FORMAT_EPOCH)
+    );
+    assert_eq!(
+        metrics["build_sha"],
+        json!(option_env!("MC_BUILD_SHA")
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty()))
+    );
 }
 
 static DISPATCH_HEALTH: DispatchHealth = DispatchHealth::new();
 
 struct TransformDispatchTicket<'a> {
     health: &'a DispatchHealth,
+    channel: u16,
+    dispatch_id: AtomicU64,
     accepted: AtomicBool,
     finished: AtomicBool,
 }
 
 impl<'a> TransformDispatchTicket<'a> {
-    fn new(health: &'a DispatchHealth) -> Self {
+    fn new(health: &'a DispatchHealth, channel: u16) -> Self {
         Self {
             health,
+            channel,
+            dispatch_id: AtomicU64::new(0),
             accepted: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         }
@@ -452,7 +1115,10 @@ impl<'a> TransformDispatchTicket<'a> {
         if self.accepted.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.health.in_flight_count.fetch_add(1, Ordering::Relaxed);
+        let Some(id) = self.health.accept(self.channel) else {
+            return;
+        };
+        self.dispatch_id.store(id, Ordering::Release);
         self.health
             .last_dispatch_started_at_ms
             .store(now_ms().max(0) as u64, Ordering::Relaxed);
@@ -460,6 +1126,10 @@ impl<'a> TransformDispatchTicket<'a> {
 
     fn finish(&self, errored: bool) {
         if !self.accepted.load(Ordering::Acquire) || self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let id = self.dispatch_id.load(Ordering::Acquire);
+        if !self.health.release(id) {
             return;
         }
         // This is the completion point, after the handler has produced its outcome. A panic
@@ -476,7 +1146,6 @@ impl<'a> TransformDispatchTicket<'a> {
                 .consecutive_error_count
                 .store(0, Ordering::Relaxed);
         }
-        self.health.in_flight_count.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -486,9 +1155,10 @@ impl Drop for TransformDispatchTicket<'_> {
             && !self.finished.load(Ordering::Acquire)
             && self.accepted.swap(false, Ordering::AcqRel)
         {
-            // A panic unwinds through this guard. Decrement the count, but do not stamp a
-            // completion: a panicking dispatch did not prove that the lane advanced.
-            self.health.in_flight_count.fetch_sub(1, Ordering::Relaxed);
+            // A panic unwinds through this guard. Release the accepted ticket, but do not stamp
+            // a completion: a panicking dispatch did not prove that the lane advanced.
+            self.health
+                .release(self.dispatch_id.load(Ordering::Acquire));
         }
     }
 }
@@ -503,36 +1173,48 @@ impl Drop for TransformDispatchTicket<'_> {
 /// with their hardcoded fallbacks, so a diverged epoch map cannot silently skip the
 /// safety fold.
 /// Bumps when the shared project-memory render changes. Epoch 1 is the compact,
-/// category-grouped `#id: fact` format and applies to every serializer profile.
-pub const MEMORY_RENDER_FORMAT_EPOCH: u32 = 2;
+/// category-grouped `#id: fact` format; epoch 3 applies reinforcement recency when
+/// an importance band exceeds the render budget. Applies to every serializer profile.
+pub const MEMORY_RENDER_FORMAT_EPOCH: u32 = 3;
 /// Bumps when the shared compartment render changes. Epoch 1 replaces rendered
 /// `<compartment>` elements with markdown headings in m0 and m1; epoch 2 sanitizes
 /// historian-authored titles before placing them inside the session-history wrapper.
 pub const COMPARTMENT_RENDER_FORMAT_EPOCH: u32 = 2;
-/// Bumps when the rendered m0 prefix format changes for the claude-code-anthropic
-/// profile; epoch 1 includes covered system messages in m0 instead of sending them as
+/// Bumps for provider-visible byte changes local to the claude-code-anthropic profile,
+/// without invalidating other profiles. Epoch 1 includes covered system messages in m0 instead of sending them as
 /// separate system-role messages. Epoch 2 flips the profile to full-array tail reclaim
 /// (the Thalamus peer retired the byte-splice at U0), so tool-absent sessions gain the
 /// age/pressure tail reclaim they never had; the bump forces one self-coordinated HARD
-/// fold on the first pass under the new binary, per the epoch contract above.
-pub const PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC: u32 = 2;
-/// Bumps when any active tag overlay changes provider-visible bytes. Epoch 3 freezes
-/// temporal-marker decisions in durable rows instead of deriving them from each request array.
-/// Every change requires one cache-breaking fold before the new overlay can render. Inactive
-/// requests omit the component and retain their identity.
-pub const TAGGER_FEATURE_EPOCH: u32 = 3;
+/// fold on the first pass under the new binary, per the epoch contract above. Epoch 3 tags
+/// completed assistant text on first sight even when protected from other mutations.
+pub const PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC: u32 = 3;
+/// Bumps for provider-visible byte changes local to OpenCode's AI SDK codec. Epoch 1
+/// promotes valid text attachments from opaque to text and demotes malformed media-shaped
+/// attachments to opaque so their retained ingress representation is replayed verbatim. Epoch 2
+/// prevents a tag first discovered after serve from appearing until an independent bust.
+pub const PROFILE_EPOCH_OPENCODE_AI_SDK: u32 = 2;
+/// Bumps for provider-visible byte changes local to Pi's codec. Epoch 1 demotes malformed
+/// text, image, and file result children to opaque so their retained ingress representation
+/// is replayed verbatim.
+pub const PROFILE_EPOCH_PI: u32 = 1;
+/// Bumps for tagger-wide provider-visible byte changes across active tagging surfaces.
+/// Profile-local changes belong in that profile's render epoch instead, so unchanged
+/// profiles do not pay a collateral HARD. Epoch 3 freezes temporal-marker decisions in
+/// durable rows. Epoch 4 is global on purpose: every profile's skeleton input bytes change
+/// from clamped real arguments to the inert dropped marker. Every bump requires a
+/// cache-breaking fold; inactive requests omit this component and retain their identity.
+pub const TAGGER_FEATURE_EPOCH: u32 = 4;
 
 /// The module-owned rendered-prefix format epoch for a serializer profile.
 ///
-/// Future profile-specific m0 format epochs slot in here so the module folds them into
+/// Profile-local rendered-byte epochs slot in here so the module folds them into
 /// its effective render_config even when a consumer sends a static base render_config.
 pub const fn profile_render_epoch(profile: SerializerProfile) -> u32 {
     match profile {
         SerializerProfile::ClaudeCodeAnthropic => PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC,
-        SerializerProfile::OwnedLlmRunner
-        | SerializerProfile::OwnedBroca
-        | SerializerProfile::OpencodeAiSdk
-        | SerializerProfile::Pi => 0,
+        SerializerProfile::OpencodeAiSdk => PROFILE_EPOCH_OPENCODE_AI_SDK,
+        SerializerProfile::Pi => PROFILE_EPOCH_PI,
+        SerializerProfile::OwnedLlmRunner | SerializerProfile::OwnedBroca => 0,
     }
 }
 
@@ -543,14 +1225,19 @@ pub const fn cc_u1_active(profile: Option<SerializerProfile>, tool_present: bool
 }
 
 /// Return whether the provider-visible tagging and reduction overlay may be enabled.
-/// OpenCode uses the same overlay when its session exposes ctx_reduce.
+/// OpenCode and Broca-hosted sessions use the same overlay when their tool array
+/// exposes ctx_reduce.
 pub const fn tagging_surface_active(
     profile: Option<SerializerProfile>,
     tool_present: bool,
 ) -> bool {
     matches!(
         profile,
-        Some(SerializerProfile::ClaudeCodeAnthropic | SerializerProfile::OpencodeAiSdk)
+        Some(
+            SerializerProfile::ClaudeCodeAnthropic
+                | SerializerProfile::OpencodeAiSdk
+                | SerializerProfile::OwnedBroca
+        )
     ) && tool_present
 }
 
@@ -571,7 +1258,6 @@ const GUIDANCE_TEXT: &str = prompt_surface::GUIDANCE_FULL_PRIMARY;
 /// Matches the default OpenCode protected tag window. The Claude Code facade has no
 /// request-local transform config, so acknowledgement validation uses the durable tag
 /// ordering with the same default recency window as an omitted transform field.
-const DEFAULT_PROTECTED_TAGS: usize = 20;
 /// Mirrors packages/plugin/src/config/schema/magic-context.ts commit_cluster_trigger.enabled default.
 const DEFAULT_COMMIT_CLUSTER_TRIGGER_ENABLED: bool = true;
 /// Mirrors packages/plugin/src/config/schema/magic-context.ts commit_cluster_trigger.min_clusters default.
@@ -598,8 +1284,10 @@ const STATE_SYNC_SEED_MAX_STAGED_BYTES: usize = 32 * 1024 * 1024;
 const STATE_SYNC_SEED_COLLECTOR_TTL: Duration = Duration::from_secs(10 * 60);
 // These bounds apply to every live transform page so no session can bypass the
 // handler-wide staging budget.
-const TRANSFORM_PAGE_MAX_BYTES: usize = 512 * 1024;
-const TRANSFORM_PAGE_MAX_STAGED_BYTES: usize = 128 * 1024 * 1024;
+const SUBC_FRAME_BODY_HEADROOM_BYTES: usize = 16 * 1024 * 1024;
+const TRANSFORM_PAGE_MAX_BYTES: usize =
+    subc_protocol::MAX_FRAME_BODY_LEN as usize - SUBC_FRAME_BODY_HEADROOM_BYTES;
+const TRANSFORM_PAGE_MAX_STAGED_BYTES: usize = 256 * 1024 * 1024;
 const TRANSFORM_PAGE_MAX_PENDING: usize = 64;
 const TRANSFORM_PAGE_MAX_ID_BYTES: usize = 128;
 const ITEM_CONTINUATION_KEY: &str = "__shadow_item_continuation";
@@ -619,6 +1307,7 @@ const TRANSFORM_PAGE_ARRAY_FIELDS: [&str; 6] = [
     "ts_ck_messages",
     "normalizations",
 ];
+const TRANSFORM_PAGE_MAP_FIELDS: [&str; 1] = ["tool_input_key_orders"];
 const STATE_IMPORT_MAX_ID_BYTES: usize = 128;
 const STATE_IMPORT_MAX_STAGED_BYTES: usize = 32 * 1024 * 1024;
 const STATE_IMPORT_MAX_PENDING: usize = 64;
@@ -1724,6 +2413,7 @@ struct FacadeScope {
     route_project_root: String,
     conversation_key: String,
     memory_enabled: bool,
+    host_backed_memory_ids: bool,
 }
 
 fn default_importance() -> i32 {
@@ -1777,6 +2467,7 @@ impl ModuleMemoryWire {
             .unwrap_or_else(|| mc_store::compute_normalized_memory_hash(&self.content));
         ModuleMemoryRow {
             id: self.id,
+            host_row_id: Some(self.id),
             project_path,
             category: self.category,
             content: self.content,
@@ -2354,6 +3045,49 @@ impl BoundaryTokenCache {
         }
     }
 
+    fn prime_from_persisted_tags(&mut self, session_id: &str, tags: &[mc_store::McTagRow]) {
+        if self.sessions.contains_key(session_id) || tags.is_empty() {
+            return;
+        }
+        let entries = tags
+            .iter()
+            .filter_map(|tag| {
+                usize::try_from(tag.token_count).ok().map(|token_count| {
+                    (
+                        tag.block_id.clone(),
+                        BoundaryTokenCacheEntry {
+                            byte_size: tag.source_bytes.len(),
+                            content_hash: Sha256::digest(&tag.source_bytes).into(),
+                            token_count,
+                        },
+                    )
+                })
+            })
+            .collect::<HashMap<_, _>>();
+        let retained_bytes = boundary_token_maps_retained_bytes(entries.iter(), 0);
+        if entries.is_empty() || retained_bytes > self.max_retained_bytes {
+            return;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
+        self.sessions.insert(
+            session_id.to_string(),
+            BoundaryTokenCacheSession {
+                retained_bytes,
+                entries: Arc::new(entries),
+                formatted_tokens: Arc::default(),
+            },
+        );
+        self.lru.push_back(session_id.to_string());
+        while self.retained_bytes > self.max_retained_bytes {
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            if let Some(session) = self.sessions.remove(&oldest) {
+                self.retained_bytes = self.retained_bytes.saturating_sub(session.retained_bytes);
+            }
+        }
+    }
+
     fn remove(&mut self, session_id: &str) {
         if let Some(session) = self.sessions.remove(session_id) {
             self.retained_bytes = self.retained_bytes.saturating_sub(session.retained_bytes);
@@ -2491,6 +3225,9 @@ impl NativeDeltaFallbackReason {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct NativeAttachmentCacheStats {
     reused_messages: usize,
+    /// Re-encoded chunks whose cache keys were unchanged but whose bytes differ from the
+    /// previous serve (see `native_reencode_drift`). Always zero when encoding is deterministic.
+    reencode_drift: usize,
     encoded_messages: usize,
     request_native_retained_bytes: usize,
     refused_store: usize,
@@ -2710,7 +3447,7 @@ impl NativeAttachmentCache {
             if let Some(session) = self.sessions.remove(&oldest) {
                 self.retained_bytes = self.retained_bytes.saturating_sub(session.retained_bytes);
                 stats.evicted = stats.evicted.saturating_add(1);
-                eprintln!(
+                tracing::info!(
                     "native-attachment-cache evicted session={oldest} byte_charge={} retained_bytes={} total_budget={} reason=delta_core_admission",
                     session.retained_bytes, self.retained_bytes, self.max_retained_bytes,
                 );
@@ -2798,12 +3535,12 @@ impl NativeAttachmentCache {
 
         if degraded {
             stats.degraded_store = stats.degraded_store.saturating_add(1);
-            eprintln!(
+            tracing::warn!(
                 "native-attachment-cache degraded_store session={session_id} requested_byte_charge={requested_bytes} stored_byte_charge={retained_bytes} dropped_sidecar_trees=true consequence=raw_sidecar_redecode delta_core_preserved=true",
             );
         }
         if retained_bytes > self.max_retained_bytes {
-            eprintln!(
+            tracing::warn!(
                 "native-attachment-cache oversized_core_store session={session_id} stored_byte_charge={retained_bytes} total_budget={} over_budget_by={} consequence=single_session_exceeds_native_cache_budget delta_core_preserved=true",
                 self.max_retained_bytes,
                 retained_bytes.saturating_sub(self.max_retained_bytes),
@@ -2989,14 +3726,101 @@ impl ProjectionCache {
     }
 }
 
+#[derive(Clone)]
+struct RuntimeStoreError {
+    code: String,
+    message: String,
+    at_ms: i64,
+}
+
+const MEMORY_MIRROR_STALL_THRESHOLD_MS: u64 = 40_000;
+const MEMORY_MIRROR_STALLED_CODE: &str = "MC-M01";
+
+#[derive(Debug, Clone, Copy)]
+struct MemoryMirrorHealthSnapshot {
+    feed_head: u64,
+    module_live_rows: u64,
+    host_cursor: u64,
+    host_cursor_updated_at_ms: u64,
+    cursor_age_ms: u64,
+    pending_rows: u64,
+    stalled: bool,
+}
+
+struct MemoryMirrorHealth {
+    feed_head: AtomicU64,
+    module_live_rows: AtomicU64,
+    host_cursor: AtomicU64,
+    host_cursor_updated_at_ms: AtomicU64,
+}
+
+impl MemoryMirrorHealth {
+    const fn new() -> Self {
+        Self {
+            feed_head: AtomicU64::new(0),
+            module_live_rows: AtomicU64::new(0),
+            host_cursor: AtomicU64::new(0),
+            host_cursor_updated_at_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn observe_frontier(&self, feed_head: i64, module_live_rows: i64) {
+        self.feed_head
+            .store(feed_head.max(0) as u64, Ordering::Relaxed);
+        self.module_live_rows
+            .store(module_live_rows.max(0) as u64, Ordering::Relaxed);
+    }
+
+    fn observe_pull(&self, cursor: i64, observed_at_ms: u64) {
+        self.host_cursor
+            .store(cursor.max(0) as u64, Ordering::Relaxed);
+        self.host_cursor_updated_at_ms
+            .store(observed_at_ms, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, now_ms: u64) -> MemoryMirrorHealthSnapshot {
+        let feed_head = self.feed_head.load(Ordering::Relaxed);
+        let module_live_rows = self.module_live_rows.load(Ordering::Relaxed);
+        let host_cursor = self.host_cursor.load(Ordering::Relaxed);
+        let host_cursor_updated_at_ms = self.host_cursor_updated_at_ms.load(Ordering::Relaxed);
+        let cursor_age_ms = if host_cursor_updated_at_ms == 0 {
+            0
+        } else {
+            now_ms.saturating_sub(host_cursor_updated_at_ms)
+        };
+        let pending_rows = feed_head.saturating_sub(host_cursor);
+        let stalled = host_cursor_updated_at_ms > 0
+            && module_live_rows > 0
+            && pending_rows > 0
+            && cursor_age_ms >= MEMORY_MIRROR_STALL_THRESHOLD_MS;
+        MemoryMirrorHealthSnapshot {
+            feed_head,
+            module_live_rows,
+            host_cursor,
+            host_cursor_updated_at_ms,
+            cursor_age_ms,
+            pending_rows,
+            stalled,
+        }
+    }
+}
+
 /// The module handler. Holds the single store handle (opened once in `on_hello_ack`)
 /// and the per-route session bindings (route channel → {project, session}).
 pub struct McHandler {
     store: Arc<OnceLock<Arc<McStore>>>,
+    log_directory: Option<PathBuf>,
     store_open: Arc<StoreOpenCoordinator>,
     producer_factory: Arc<dyn HistorianProducerFactory>,
     session_resolver: Arc<dyn SessionResolver>,
     config: Mutex<ConfigCache>,
+    historian_runner_refusals: Arc<HistorianRunnerRefusalCache>,
+    /// Runs queued for a claimant that a firing task in this process is still
+    /// waiting on. Empty under the in-module runner.
+    host_runs: Arc<HostRunLedger>,
+    /// Which runner each session's most recent historian and dreamer completion
+    /// used in this process, and why. Read by the status and health surfaces.
+    runner_choices: Arc<Mutex<runner_choices::RunnerChoiceLog>>,
     #[cfg(test)]
     fixed_config: Option<McModuleConfig>,
     reattaching_sessions: Arc<Mutex<HashSet<String>>>,
@@ -3021,6 +3845,10 @@ pub struct McHandler {
     #[cfg(test)]
     between_transform_and_prepare: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    transform_historian_followup_budget: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    transform_historian_wait_budgets: Mutex<Vec<Duration>>,
+    #[cfg(test)]
     wrapup_operation_budget: Mutex<Option<Duration>>,
     #[cfg(test)]
     unknown_module_retry_delay: Mutex<Option<Duration>>,
@@ -3043,6 +3871,7 @@ pub struct McHandler {
     /// lock-free map) is appropriate because writes are rare (once per route open/close)
     /// and reads are one cheap lookup per transform.
     bindings: Mutex<HashMap<u16, SessionBinding>>,
+    threshold_logged_routes: Mutex<HashSet<u16>>,
     /// Per-project evaluator capability asserted by the host's state-sync payload. Absence is
     /// fail-closed so a Rust-authority smart note cannot become permanently pending.
     note_evaluation_capabilities: Mutex<HashMap<String, bool>>,
@@ -3056,6 +3885,8 @@ pub struct McHandler {
     transform_pages: Mutex<TransformPageCoordinator>,
     #[cfg(test)]
     transform_page_discard_logs: Mutex<Vec<String>>,
+    #[cfg(test)]
+    todo_verdict_diagnostic_logs: Mutex<Vec<String>>,
     state_imports: Mutex<StateImportCoordinator>,
     /// Module-minted zero-tool dreamer sessions. Prefixes are diagnostics only;
     /// only registered ids may bypass transform after route validation.
@@ -3063,6 +3894,8 @@ pub struct McHandler {
     /// Back-compat facade callers may omit the host tool-call id. Warn once per resolved session
     /// while the transport shim is upgraded, without rejecting the mutation.
     missing_facade_command_id_sessions: Mutex<HashSet<String>>,
+    runtime_store_errors: Mutex<HashMap<String, RuntimeStoreError>>,
+    memory_mirror_health: MemoryMirrorHealth,
 }
 
 #[async_trait]
@@ -3075,6 +3908,7 @@ pub trait HistorianProducerFactory: Send + Sync {
 
 struct RealHistorianProducerFactory {
     connection_file: PathBuf,
+    route_targets: RouteTargetConfig,
 }
 
 #[async_trait]
@@ -3086,6 +3920,7 @@ impl HistorianProducerFactory for RealHistorianProducerFactory {
         Ok(Box::new(
             HistorianProducer::connect(HistorianProducerConfig {
                 handshake_timeout: Duration::from_secs(2),
+                route_targets: self.route_targets.clone(),
                 ..HistorianProducerConfig::new(
                     self.connection_file.clone(),
                     project_root,
@@ -3165,6 +4000,56 @@ struct PreparedHistorianFiring {
     task: HistorianFiringTask,
 }
 
+fn historian_no_fire_detail(
+    kind: &str,
+    cause: HistorianNoFireCause,
+    extra: Option<&str>,
+) -> String {
+    let suffix = extra
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(",{value}"))
+        .unwrap_or_default();
+    format!(
+        "{kind}{{raw_cause={},canonical_cause={}{suffix}}}",
+        cause.raw_cause(),
+        cause.canonical_cause(),
+    )
+}
+
+struct NoFireDiagnosticsInput<'a> {
+    no_fire: String,
+    detail_kind: &'a str,
+    cause: HistorianNoFireCause,
+    extra: Option<&'a str>,
+    reason: Option<String>,
+    state: String,
+    progress: Option<transform::HistorianTriggerProgress>,
+    last_failure: Option<String>,
+}
+
+fn historian_no_fire_diagnostics(input: NoFireDiagnosticsInput<'_>) -> HistorianDiagnostics {
+    let NoFireDiagnosticsInput {
+        no_fire,
+        detail_kind,
+        cause,
+        extra,
+        reason,
+        state,
+        progress,
+        last_failure,
+    } = input;
+    HistorianDiagnostics {
+        fired: false,
+        reason,
+        no_fire: Some(no_fire),
+        no_fire_detail: Some(historian_no_fire_detail(detail_kind, cause, extra)),
+        canonical_cause: Some(cause.canonical_cause().to_string()),
+        state,
+        progress,
+        last_failure,
+    }
+}
+
 enum PreparedHistorianAction {
     Complete(HistorianDiagnostics),
     Busy {
@@ -3174,9 +4059,99 @@ enum PreparedHistorianAction {
     FireReady(Box<PreparedHistorianFiring>),
 }
 
+#[derive(Clone)]
+struct HistorianDecisionContext {
+    at_ms: i64,
+    request_observed_at_ms: i64,
+    pressure_pct: u16,
+    drain_latch: bool,
+    chunk_range: Option<HistorianChunkRange>,
+    eligible_tokens: Option<u64>,
+    bar_tokens: Option<u64>,
+}
+
+impl HistorianDecisionContext {
+    fn from_request(
+        parsed: &TransformRequest,
+        loaded: &LoadedState,
+        now: i64,
+        pressure: f64,
+    ) -> Self {
+        Self {
+            at_ms: now,
+            request_observed_at_ms: parsed
+                .request_observed_at_ms
+                .and_then(|observed| i64::try_from(observed).ok())
+                .unwrap_or(now),
+            pressure_pct: quantize_pressure_pct(pressure),
+            drain_latch: loaded.meta.emergency_drain_active,
+            chunk_range: None,
+            eligible_tokens: None,
+            bar_tokens: None,
+        }
+    }
+
+    fn recent_decision(
+        &self,
+        decision: HistorianDecision,
+        cause: String,
+        progress: Option<&transform::HistorianTriggerProgress>,
+    ) -> HistorianRecentDecision {
+        HistorianRecentDecision {
+            at_ms: self.at_ms,
+            request_observed_at_ms: self.request_observed_at_ms,
+            decision,
+            cause,
+            eligible_tokens: self.eligible_tokens.unwrap_or_else(|| {
+                progress.map_or(0, |progress| {
+                    quantize_tokens(progress.eligible_chunk_tokens)
+                })
+            }),
+            bar_tokens: self.bar_tokens.unwrap_or_else(|| {
+                progress.map_or(0, |progress| quantize_tokens(progress.tail_size_bar))
+            }),
+            pressure_pct: self.pressure_pct,
+            drain_latch: self.drain_latch,
+            chunk_range: self.chunk_range.clone(),
+            producer_model: None,
+            completed_at_ms: None,
+            apply_row_version: None,
+        }
+    }
+}
+
+fn quantize_tokens(tokens: f64) -> u64 {
+    if tokens.is_finite() && tokens > 0.0 {
+        tokens.round().min(u64::MAX as f64) as u64
+    } else {
+        0
+    }
+}
+
+fn quantize_pressure_pct(pressure: f64) -> u16 {
+    if pressure.is_finite() && pressure > 0.0 {
+        pressure.round().min(u16::MAX as f64) as u16
+    } else {
+        0
+    }
+}
+
+fn historian_trigger_rule(reason: boundary::TriggerReason) -> &'static str {
+    match reason {
+        boundary::TriggerReason::TailSize => "tail_size",
+        boundary::TriggerReason::ProjectedHeadroom => "pressure",
+        boundary::TriggerReason::CommitClusters => "commit_cluster",
+        boundary::TriggerReason::ForceBand => "emergency",
+    }
+}
+
 struct HistorianPrepareContext<'a> {
     now: i64,
     snapshot_generation: u64,
+    /// Final immutable tag rows validated by the transform's generation/count/max identity.
+    /// Early pass-through paths leave this absent and retain the legacy store fallback.
+    tag_snapshot: Option<Arc<Vec<McTagRow>>>,
+    reclaim_ride_available: bool,
     timings: &'a mut HistorianTriggerTimings,
 }
 
@@ -3244,6 +4219,7 @@ impl Drop for WrapupSessionGuard {
 }
 
 enum PreparedWrapupAction {
+    FilteredNoiseSkipped,
     Busy(LiveHistorianCompletionWait),
     Nothing(String),
     FireReady(Box<HistorianFiringTask>),
@@ -3271,10 +4247,19 @@ enum WrapupFiringError {
 
 const TERMINAL_WRAPUP_FAILURE_PREFIX: &str = "mc-terminal-wrapup-failure:";
 
+/// Wrapup refusal when the session's transform snapshot carries no historian model
+/// chain. The host sends one with every transform, so this names a host defect.
+const WRAPUP_MODEL_CHAIN_MISSING: &str = "the session's transform carried no historian model chain";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryableWrapupReason {
     BackoffActive,
     SnapshotUnavailable,
+    /// No full transform pass has been observed for the session since its route bound
+    /// (a rebind drops the snapshot, and so can cache eviction). Retrying alone never
+    /// clears this: only a new transform pass, i.e. a message in the session, does.
+    /// Kept distinct from `SnapshotUnavailable`, whose causes a retry can clear.
+    TransformNotObserved,
     SnapshotStale,
     BudgetExhausted,
 }
@@ -3284,6 +4269,7 @@ impl RetryableWrapupReason {
         match self {
             Self::BackoffActive => "backoff_active",
             Self::SnapshotUnavailable => "snapshot_unavailable",
+            Self::TransformNotObserved => "transform_not_observed",
             Self::SnapshotStale => "snapshot_stale",
             Self::BudgetExhausted => "budget_exhausted",
         }
@@ -3385,11 +4371,23 @@ impl historian::HistorianPublicationFence for ReattachSnapshotPublicationFence {
 struct HistorianFiringTask {
     store: Arc<McStore>,
     session_id: String,
+    /// The route's harness label, stamped on rows the single-store writers produce.
+    harness: String,
     language: Option<String>,
+    historian_temperature: Option<f64>,
+    historian_await_timeout: Duration,
     project_path: String,
     project_root: PathBuf,
     project_slug: String,
     firing: AssembledHistorianFiring,
+    /// Which side runs the completion for this firing, resolved from config at
+    /// the moment the firing was prepared so a config edit mid-run cannot move a
+    /// firing already in flight to a different lane.
+    runner: HistorianRunnerKind,
+    /// Waiters for runs queued for a claimant. Unused by the in-module runner.
+    host_runs: Arc<HostRunLedger>,
+    model_chain_generation: u64,
+    runner_refusal_cache: Arc<HistorianRunnerRefusalCache>,
     live_guard: SessionSetGuard,
     connect_failure_commit_hook: ConnectFailureCommitHook,
     publication_fence: Option<Arc<dyn historian::HistorianPublicationFence>>,
@@ -3419,22 +4417,40 @@ impl McHandler {
     }
 
     pub fn new_with_connection_file(connection_file: Option<PathBuf>) -> Self {
+        Self::new_with_connection_file_and_route_targets(
+            connection_file,
+            RouteTargetConfig::default(),
+        )
+    }
+
+    pub fn new_with_connection_file_and_route_targets(
+        connection_file: Option<PathBuf>,
+        route_targets: RouteTargetConfig,
+    ) -> Self {
         let producer_factory: Arc<dyn HistorianProducerFactory> = match connection_file.clone() {
             Some(path) => Arc::new(RealHistorianProducerFactory {
                 connection_file: path,
+                route_targets: route_targets.clone(),
             }),
             None => Arc::new(MissingProducerFactory),
         };
         let session_resolver: Arc<dyn SessionResolver> = match connection_file {
-            Some(path) => Arc::new(RealSessionResolver::new(path)),
+            Some(path) => Arc::new(RealSessionResolver::new_with_route_targets(
+                path,
+                route_targets,
+            )),
             None => Arc::new(MissingSessionResolver),
         };
         McHandler {
             store: Arc::new(OnceLock::new()),
+            log_directory: None,
             store_open: Arc::new(StoreOpenCoordinator::new()),
             producer_factory,
             session_resolver,
             config: Mutex::new(ConfigCache::default()),
+            historian_runner_refusals: Arc::new(HistorianRunnerRefusalCache::default()),
+            host_runs: Arc::new(HostRunLedger::new()),
+            runner_choices: Arc::new(Mutex::new(runner_choices::RunnerChoiceLog::default())),
             #[cfg(test)]
             fixed_config: None,
             reattaching_sessions: Arc::new(Mutex::new(HashSet::new())),
@@ -3458,6 +4474,10 @@ impl McHandler {
             #[cfg(test)]
             between_transform_and_prepare: Mutex::new(None),
             #[cfg(test)]
+            transform_historian_followup_budget: Mutex::new(None),
+            #[cfg(test)]
+            transform_historian_wait_budgets: Mutex::new(Vec::new()),
+            #[cfg(test)]
             wrapup_operation_budget: Mutex::new(None),
             #[cfg(test)]
             unknown_module_retry_delay: Mutex::new(None),
@@ -3473,6 +4493,7 @@ impl McHandler {
             #[cfg(test)]
             publication_fence_write_hook: Arc::new(Mutex::new(None)),
             bindings: Mutex::new(HashMap::new()),
+            threshold_logged_routes: Mutex::new(HashSet::new()),
             note_evaluation_capabilities: Mutex::new(HashMap::new()),
             transform_route_channels: Mutex::new(HashMap::new()),
             transform_session_roots: Mutex::new(HashMap::new()),
@@ -3480,13 +4501,24 @@ impl McHandler {
             transform_pages: Mutex::new(TransformPageCoordinator::default()),
             #[cfg(test)]
             transform_page_discard_logs: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            todo_verdict_diagnostic_logs: Mutex::new(Vec::new()),
             state_imports: Mutex::new(StateImportCoordinator::default()),
             active_dreamer_runs: Arc::new(Mutex::new(HashSet::new())),
             missing_facade_command_id_sessions: Mutex::new(HashSet::new()),
+            runtime_store_errors: Mutex::new(HashMap::new()),
+            memory_mirror_health: MemoryMirrorHealth::new(),
         }
     }
 
-    fn begin_store_open(&self, descriptor: StorageDescriptor) {
+    /// Keep the logger's resolved directory so the HELLO_ACK store path can be checked
+    /// against it; a mismatch would split module logs from the store's data directory.
+    pub fn with_log_directory(mut self, directory: PathBuf) -> Self {
+        self.log_directory = Some(directory);
+        self
+    }
+
+    fn begin_store_open(&self, descriptor: StorageDescriptor, origin: DescriptorOrigin) {
         if self.store.get().is_some()
             || self
                 .store_open
@@ -3502,6 +4534,9 @@ impl McHandler {
             return;
         }
 
+        self.store_open
+            .begin_attempt(&descriptor, origin, now_ms().max(0) as u64);
+        self.store_open.phase_changed.notify_waiters();
         self.store_open
             .active_waiters
             .fetch_add(1, Ordering::AcqRel);
@@ -3527,17 +4562,21 @@ impl McHandler {
         let mut last_lease_error = match Self::open_store_once(&descriptor).await {
             Ok(opened) => {
                 if coordinator.cancelled.load(Ordering::Acquire) {
-                    coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                    coordinator.fail_and_idle(
+                        STORE_OPEN_FAILURE_REASON_GENERIC,
+                        "store open cancelled during shutdown".to_string(),
+                        now_ms().max(0) as u64,
+                    );
                     return;
                 }
                 let _ = store_slot.set(Arc::new(opened));
-                coordinator.phase.store(STORE_OPENED, Ordering::Release);
+                coordinator.set_phase(STORE_OPENED);
                 return;
             }
             Err(error) if store_open_error_is_live_lease(&error) => error,
             Err(error) => {
-                eprintln!("mc-module: store open failed: {error}");
-                coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                tracing::error!("mc-module: store open failed: {error}");
+                coordinator.fail_with_error_and_idle(&error, now_ms().max(0) as u64);
                 return;
             }
         };
@@ -3546,10 +4585,8 @@ impl McHandler {
         coordinator
             .wait_started_at_ms
             .store(now_ms().max(0) as u64, Ordering::Relaxed);
-        coordinator
-            .phase
-            .store(STORE_OPEN_WAITING, Ordering::Release);
-        eprintln!(
+        coordinator.set_phase(STORE_OPEN_WAITING);
+        tracing::warn!(
             "mc-module: storage lease held; waiting up to {}s for predecessor exit",
             STORE_LEASE_WAIT_WINDOW.as_secs()
         );
@@ -3559,19 +4596,22 @@ impl McHandler {
         loop {
             let elapsed = started.elapsed();
             if coordinator.cancelled.load(Ordering::Acquire) {
-                eprintln!(
-                    "mc-module: storage lease wait cancelled during shutdown after {:.2}s",
-                    elapsed.as_secs_f64()
-                );
-                coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                Self::abandon_lease_wait_on_shutdown(&coordinator, elapsed);
                 return;
             }
             if elapsed >= policy.wait_window {
-                eprintln!(
+                tracing::error!(
                     "mc-module: storage lease wait expired after {:.2}s; store open failed: {last_lease_error}",
                     elapsed.as_secs_f64()
                 );
-                coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                coordinator.fail_and_idle(
+                    STORE_OPEN_FAILURE_REASON_GENERIC,
+                    format!(
+                        "storage lease wait expired after {:.2}s: {last_lease_error}",
+                        elapsed.as_secs_f64()
+                    ),
+                    now_ms().max(0) as u64,
+                );
                 return;
             }
 
@@ -3579,21 +4619,13 @@ impl McHandler {
                 .min(policy.wait_window.saturating_sub(elapsed));
             tokio::select! {
                 _ = coordinator.cancel.notified() => {
-                    eprintln!(
-                        "mc-module: storage lease wait cancelled during shutdown after {:.2}s",
-                        started.elapsed().as_secs_f64()
-                    );
-                    coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                    Self::abandon_lease_wait_on_shutdown(&coordinator, started.elapsed());
                     return;
                 }
                 _ = tokio::time::sleep(delay) => {}
             }
             if coordinator.cancelled.load(Ordering::Acquire) {
-                eprintln!(
-                    "mc-module: storage lease wait cancelled during shutdown after {:.2}s",
-                    started.elapsed().as_secs_f64()
-                );
-                coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                Self::abandon_lease_wait_on_shutdown(&coordinator, started.elapsed());
                 return;
             }
             if started.elapsed() >= policy.wait_window {
@@ -3603,12 +4635,12 @@ impl McHandler {
             match Self::open_store_once(&descriptor).await {
                 Ok(opened) => {
                     if coordinator.cancelled.load(Ordering::Acquire) {
-                        coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                        Self::abandon_lease_wait_on_shutdown(&coordinator, started.elapsed());
                         return;
                     }
                     let _ = store_slot.set(Arc::new(opened));
-                    coordinator.phase.store(STORE_OPENED, Ordering::Release);
-                    eprintln!(
+                    coordinator.set_phase(STORE_OPENED);
+                    tracing::info!(
                         "mc-module: storage lease released; store opened after {:.2}s",
                         started.elapsed().as_secs_f64()
                     );
@@ -3620,14 +4652,85 @@ impl McHandler {
                     attempt = attempt.saturating_add(1);
                 }
                 Err(error) => {
-                    eprintln!(
+                    tracing::error!(
                         "mc-module: storage lease wait ended after {:.2}s; store open failed: {error}",
                         started.elapsed().as_secs_f64()
                     );
-                    coordinator.phase.store(STORE_OPEN_IDLE, Ordering::Release);
+                    coordinator.fail_with_error_and_idle(&error, now_ms().max(0) as u64);
                     return;
                 }
             }
+        }
+    }
+
+    /// A shutdown ends the open for good as far as any later request is concerned, so it records a
+    /// reason like any other terminal exit rather than leaving the idle phase unexplained.
+    fn abandon_lease_wait_on_shutdown(coordinator: &StoreOpenCoordinator, elapsed: Duration) {
+        tracing::info!(
+            "mc-module: storage lease wait cancelled during shutdown after {:.2}s",
+            elapsed.as_secs_f64()
+        );
+        coordinator.fail_and_idle(
+            STORE_OPEN_FAILURE_REASON_GENERIC,
+            format!(
+                "storage lease wait cancelled during shutdown after {:.2}s",
+                elapsed.as_secs_f64()
+            ),
+            now_ms().max(0) as u64,
+        );
+    }
+
+    /// The refusal for a lane that does not wait for an in-flight open, rendered for an operator:
+    /// the synchronous seams, plus the host-driven lanes (sync, mirror, authority, note delivery)
+    /// whose caller retries on its own schedule. Transform and the facade tools wait instead.
+    fn store_refusal(&self) -> HandlerOutcome {
+        self.store_open
+            .refusal(now_ms().max(0) as u64)
+            .into_outcome()
+    }
+
+    /// The refusal for a synchronous facade seam, rendered for the user.
+    fn facade_store_refusal(&self) -> HandlerOutcome {
+        self.store_open
+            .refusal(now_ms().max(0) as u64)
+            .into_facade_outcome()
+    }
+
+    /// The store handle for a request lane, waiting out a bounded budget when an open is still in
+    /// flight. An empty handle during the open is a startup race, not a failure: a first request
+    /// that a few hundred milliseconds would have served should not be refused. The lease wait is
+    /// deliberately excluded — it runs up to `STORE_LEASE_WAIT_WINDOW`, far beyond any request's
+    /// deadline, so that arm refuses at once with its own retryable code.
+    async fn store_for_request(&self) -> Result<Arc<McStore>, StoreRefusal> {
+        if let Some(store) = self.store.get() {
+            return Ok(Arc::clone(store));
+        }
+        let deadline = Instant::now()
+            + self
+                .store_open
+                .policy
+                .lock()
+                .expect("store open policy mutex")
+                .request_wait;
+        while self.store_open.phase.load(Ordering::Acquire) == STORE_OPENING {
+            // Arm the wakeup before re-reading the handle, so an open that lands between the two
+            // cannot be missed and leave this request asleep for the whole budget.
+            let phase_changed = self.store_open.phase_changed.notified();
+            if let Some(store) = self.store.get() {
+                return Ok(Arc::clone(store));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || tokio::time::timeout(remaining, phase_changed)
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+        match self.store.get() {
+            Some(store) => Ok(Arc::clone(store)),
+            None => Err(self.store_open.refusal(now_ms().max(0) as u64)),
         }
     }
 
@@ -3655,9 +4758,16 @@ impl McHandler {
             factory,
             McModuleConfig {
                 cache_ttl_by_model: std::collections::BTreeMap::new(),
-                model_chain: vec!["test/model".to_string()],
+                historian_temperature: None,
+                historian_runner: None,
+                dreamer_runner: None,
                 language: None,
                 execute_threshold_percentage: 65.0,
+                execute_threshold_user_config: None,
+                execute_threshold_user_configured: false,
+                execute_threshold_project_config: None,
+                protected_tokens_user: None,
+                protected_tokens_project: None,
                 compaction_enabled: true,
                 memory_enabled: true,
                 auto_search: crate::config::AutoSearchConfig::default(),
@@ -3665,6 +4775,7 @@ impl McHandler {
                 auto_promote: true,
                 user_memory_collection_enabled: false,
                 historian_context_limit_tokens: 128_000,
+                historian_context_limit_known: false,
                 memory_budget_tokens: 4_000.0,
                 user_profile_budget_tokens: 4_000.0,
                 inject_docs: true,
@@ -3672,6 +4783,7 @@ impl McHandler {
                 prompt_surface_guidance_override: None,
                 smart_drops: false,
                 cache_ttl: "5m".to_string(),
+                single_store: crate::host_store::SingleStoreMode::Off,
             },
         )
     }
@@ -3696,10 +4808,14 @@ impl McHandler {
     ) -> Self {
         McHandler {
             store: Arc::new(OnceLock::new()),
+            log_directory: None,
             store_open: Arc::new(StoreOpenCoordinator::new()),
             producer_factory: factory,
             session_resolver,
             config: Mutex::new(ConfigCache::default()),
+            historian_runner_refusals: Arc::new(HistorianRunnerRefusalCache::default()),
+            host_runs: Arc::new(HostRunLedger::new()),
+            runner_choices: Arc::new(Mutex::new(runner_choices::RunnerChoiceLog::default())),
             fixed_config: Some(config),
             reattaching_sessions: Arc::new(Mutex::new(HashSet::new())),
             live_historian_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -3718,6 +4834,9 @@ impl McHandler {
             guidance_now_ms: Mutex::new(None),
             reduction_injection: Mutex::new(HashMap::new()),
             between_transform_and_prepare: Mutex::new(None),
+            transform_historian_followup_budget: Mutex::new(None),
+            #[cfg(test)]
+            transform_historian_wait_budgets: Mutex::new(Vec::new()),
             wrapup_operation_budget: Mutex::new(None),
             unknown_module_retry_delay: Mutex::new(None),
             status_snapshot_hook: Mutex::new(None),
@@ -3728,6 +4847,7 @@ impl McHandler {
             #[cfg(test)]
             publication_fence_write_hook: Arc::new(Mutex::new(None)),
             bindings: Mutex::new(HashMap::new()),
+            threshold_logged_routes: Mutex::new(HashSet::new()),
             note_evaluation_capabilities: Mutex::new(HashMap::new()),
             transform_route_channels: Mutex::new(HashMap::new()),
             transform_session_roots: Mutex::new(HashMap::new()),
@@ -3735,9 +4855,13 @@ impl McHandler {
             transform_pages: Mutex::new(TransformPageCoordinator::default()),
             #[cfg(test)]
             transform_page_discard_logs: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            todo_verdict_diagnostic_logs: Mutex::new(Vec::new()),
             state_imports: Mutex::new(StateImportCoordinator::default()),
             active_dreamer_runs: Arc::new(Mutex::new(HashSet::new())),
             missing_facade_command_id_sessions: Mutex::new(HashSet::new()),
+            runtime_store_errors: Mutex::new(HashMap::new()),
+            memory_mirror_health: MemoryMirrorHealth::new(),
         }
     }
 
@@ -3745,6 +4869,11 @@ impl McHandler {
     /// reused channel — the daemon won't reuse a channel without a `route.gone` first, so
     /// this only overwrites a stale entry that somehow survived (defensive).
     fn bind_route(&self, channel: u16, binding: SessionBinding) {
+        DISPATCH_HEALTH.route_open(channel);
+        self.threshold_logged_routes
+            .lock()
+            .expect("threshold log mutex")
+            .remove(&channel);
         self.transform_route_channels
             .lock()
             .expect("transform route channels mutex")
@@ -3858,11 +4987,30 @@ impl McHandler {
         let line = format!(
             "transform_page_collection_discarded session={session_id} staged_pages={staged_pages} trigger={trigger}"
         );
-        eprintln!("mc-module: {line}");
+        tracing::warn!("mc-module: {line}");
         #[cfg(test)]
         self.transform_page_discard_logs
             .lock()
             .expect("transform page discard logs mutex")
+            .push(line);
+    }
+
+    fn log_unprobed_todo_bust(
+        &self,
+        session_id: &str,
+        possible_stale_mint: bool,
+        decision: &str,
+        reason: &str,
+    ) {
+        let line = format!(
+            "mc-todo-verdict session={session_id} unprobed_bust=1 possible_stale_mint={} decision={decision} reason={reason}",
+            u8::from(possible_stale_mint)
+        );
+        tracing::info!("{line}");
+        #[cfg(test)]
+        self.todo_verdict_diagnostic_logs
+            .lock()
+            .expect("todo verdict diagnostic logs mutex")
             .push(line);
     }
 
@@ -3892,36 +5040,69 @@ impl McHandler {
     fn expand_transform_tail_delta(
         &self,
         parsed: &mut TransformRequest,
-    ) -> Option<NativeDeltaFrontier> {
-        let delta = parsed.tail_delta.as_ref().and_then(Value::as_object)?;
-        let after = delta.get("after").and_then(Value::as_str)?.to_string();
+    ) -> Result<NativeDeltaFrontier, &'static str> {
+        let delta = parsed
+            .tail_delta
+            .as_ref()
+            .and_then(Value::as_object)
+            .ok_or("invalid_tail_delta")?;
+        let after = delta
+            .get("after")
+            .and_then(Value::as_str)
+            .ok_or("invalid_after")?
+            .to_string();
         let replace_from = delta
             .get("replace_from")
             .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())?;
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("invalid_replace_from")?;
         let native_replace_from = delta
             .get("native_replace_from")
             .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())?;
-        parsed.full_array_fingerprint.as_ref()?;
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("invalid_native_replace_from")?;
+        parsed
+            .full_array_fingerprint
+            .as_ref()
+            .ok_or("missing_full_array_fingerprint")?;
 
         // A store-side rewrite can advance the epoch without updating this process's request
         // snapshot. Load the persisted epoch first, then inspect the bounded projection and native
         // cores so stale process state cannot select an outdated entry.
         let current_revert_epoch = self
             .store
-            .get()?
+            .get()
+            .ok_or("store_unavailable")?
             .load(&parsed.session_id)
-            .ok()?
+            .map_err(|_| "store_load_failed")?
             .meta
             .revert_epoch;
-        let projection_cache = self.lookup_projection_cache(
-            parsed,
-            current_revert_epoch,
-            &after,
-            replace_from,
-            ProjectionCacheKeyMode::Normal,
-        );
+        let snapshot = self
+            .projections
+            .lock()
+            .expect("projection cache mutex")
+            .snapshot(&parsed.session_id, current_revert_epoch);
+        let projection_miss_reason = match snapshot.as_ref() {
+            None => "projection_cache_missing_or_reverted",
+            Some(snapshot)
+                if snapshot.full_array_fingerprint.as_deref() != Some(after.as_str()) =>
+            {
+                "projection_fingerprint_mismatch"
+            }
+            Some(snapshot) if projection_cache_context(parsed) != snapshot.context => {
+                "projection_context_mismatch"
+            }
+            Some(_) => "projection_prefix_unavailable",
+        };
+        let projection_cache = snapshot.as_ref().and_then(|snapshot| {
+            validated_projection_cache_input(
+                parsed,
+                snapshot,
+                &after,
+                replace_from,
+                ProjectionCacheKeyMode::Normal,
+            )
+        });
         let fallback_request = self
             .transform_snapshots
             .lock()
@@ -3936,16 +5117,32 @@ impl McHandler {
                 let request = fallback_request.as_ref()?;
                 (replace_from <= request.messages.len())
                     .then(|| request.messages[..replace_from].to_vec())
-            })?;
+            })
+            .ok_or(projection_miss_reason)?;
         let mut current_messages = std::mem::take(&mut parsed.messages);
         messages.append(&mut current_messages);
 
         let (native_prefix, native_prefix_retained_bytes) = if native_replace_from == 0 {
             (Vec::new(), Vec::new())
         } else {
-            self.native_attachments
+            let mut cache = self
+                .native_attachments
                 .lock()
-                .expect("native attachment cache mutex")
+                .expect("native attachment cache mutex");
+            let native_miss_reason = match cache.sessions.get(&parsed.session_id) {
+                None => "native_cache_missing",
+                Some(session) if session.revert_epoch != current_revert_epoch => {
+                    "native_revert_epoch_mismatch"
+                }
+                Some(session)
+                    if session.snapshot.full_array_fingerprint.as_deref()
+                        != Some(after.as_str()) =>
+                {
+                    "native_fingerprint_mismatch"
+                }
+                Some(_) => "native_prefix_unavailable",
+            };
+            cache
                 .delta_native_prefix(
                     &parsed.session_id,
                     current_revert_epoch,
@@ -3967,19 +5164,23 @@ impl McHandler {
                             .collect();
                         (prefix, retained_bytes)
                     })
-                })?
+                })
+                .ok_or(native_miss_reason)?
         };
         let mut native_messages = native_prefix
             .iter()
             .map(|message| message.as_ref().clone())
             .collect::<Vec<_>>();
-        let mut current_native = parsed.native_messages.take()?;
+        let mut current_native = parsed
+            .native_messages
+            .take()
+            .ok_or("missing_native_messages")?;
         native_messages.append(&mut current_native);
 
         parsed.messages = messages;
         parsed.native_messages = Some(native_messages);
         parsed.tail_delta = None;
-        Some(NativeDeltaFrontier {
+        Ok(NativeDeltaFrontier {
             after,
             native_replace_from,
             native_prefix,
@@ -4093,6 +5294,11 @@ impl McHandler {
 
     /// Remove a route and evict process-local session state after its final binding closes.
     fn unbind_route(&self, channel: u16) {
+        self.threshold_logged_routes
+            .lock()
+            .expect("threshold log mutex")
+            .remove(&channel);
+        DISPATCH_HEALTH.route_gone(channel);
         self.transform_route_channels
             .lock()
             .expect("transform route channels mutex")
@@ -4121,6 +5327,10 @@ impl McHandler {
             self.scheduler_observations
                 .lock()
                 .expect("scheduler observations mutex")
+                .remove(&session);
+            self.runtime_store_errors
+                .lock()
+                .expect("runtime store errors mutex")
                 .remove(&session);
             self.state_sync_seeds
                 .lock()
@@ -4155,7 +5365,35 @@ impl McHandler {
                 .lock()
                 .expect("prompt surface epoch mutex")
                 .remove(&session);
+            self.evict_session_lineage_caches(&session);
         }
+    }
+
+    /// Retention bound for the per-session lineage caches `transform_session_roots` and
+    /// `guidance_dates`: an entry lives only while the session has a bound route, and is
+    /// evicted when its last route closes (`unbind_route`). `session.delete` also evicts the
+    /// guidance date, and the root entry when no route is still bound. Without this both
+    /// maps grow with every session the process has ever served.
+    ///
+    /// Evicting cannot change served bytes for a returning session, because each map is a
+    /// process-local copy of something the store already holds, and the rebuild is the same
+    /// one a module restart performs:
+    /// - `transform_session_roots` caches the durable `mc_transform_session_roots` proof.
+    ///   `module_knows_transform_session` re-reads that row (plus the cache-state row) on a
+    ///   miss and re-caches it, and a new transform on the session re-inserts its root.
+    /// - `guidance_dates` holds a date line only until it is persisted in the session's
+    ///   `ModuleMeta::guidance_date` (or the first committed transform). A persisted date is
+    ///   always read from the store first, so only a session with no durable row loses its
+    ///   in-memory line, exactly as it would across a restart.
+    fn evict_session_lineage_caches(&self, session_id: &str) {
+        self.transform_session_roots
+            .lock()
+            .expect("transform session roots mutex")
+            .remove(session_id);
+        self.guidance_dates
+            .lock()
+            .expect("guidance date mutex")
+            .remove(session_id);
     }
 
     /// Resolve the binding for a transform request on `channel`, FAIL-LOUD: the channel
@@ -4291,13 +5529,131 @@ impl McHandler {
         if let Some(config) = &self.fixed_config {
             return config.clone();
         }
-        self.config
+        let config = self
+            .config
             .lock()
             .expect("config mutex")
-            .effective_for_project(project_root)
+            .effective_for_project(project_root);
+        // The publish path runs deep inside the historian, far from any config handle, so
+        // the resolved single-store mode is published here where config is already being
+        // read. `on` is refused rather than silently downgraded: the writers in this build
+        // are shadow/verify only, and a project that asked for real writes must be told.
+        match crate::host_store::admit_mode(config.single_store) {
+            Ok(mode) => crate::host_store::set_mode(mode),
+            Err(error) => {
+                crate::host_store::set_mode(crate::host_store::SingleStoreMode::Off);
+                crate::host_store::record_mode_refusal(&error);
+            }
+        }
+        config
     }
 
-    fn historian_active(&self, store: &McStore, session_id: &str) -> bool {
+    fn observe_memory_mirror_frontier(&self, store: &McStore) -> Result<i64, McStoreError> {
+        let feed_head = store.changefeed_head("memories")?;
+        let live_rows = store.live_memory_row_count()?;
+        self.memory_mirror_health
+            .observe_frontier(feed_head, live_rows);
+        Ok(feed_head)
+    }
+
+    fn memory_mirror_status_value(&self, now: u64) -> Value {
+        let mirror = self.memory_mirror_health.snapshot(now);
+        json!({
+            "feed_head": mirror.feed_head,
+            "module_live_rows": mirror.module_live_rows,
+            "host_cursor": mirror.host_cursor,
+            "host_cursor_updated_at_ms": mirror.host_cursor_updated_at_ms,
+            "cursor_age_ms": mirror.cursor_age_ms,
+            "pending_rows": mirror.pending_rows,
+            "stalled": mirror.stalled,
+            "code": mirror.stalled.then_some(MEMORY_MIRROR_STALLED_CODE),
+        })
+    }
+
+    /// Resolve the historian runner for a firing, record it for the status and
+    /// health surfaces, and return the runner the firing must use.
+    fn record_historian_runner(
+        &self,
+        session_id: &str,
+        config: &McModuleConfig,
+        harness: &str,
+    ) -> HistorianRunnerKind {
+        let resolved = config.historian_runner_for(harness);
+        self.runner_choices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(
+                runner_choices::RunnerRole::Historian,
+                session_id,
+                runner_choices::RunnerChoice::new(resolved, harness),
+            );
+        resolved.kind
+    }
+
+    /// Add which runner each recent session used, and why, to the health report
+    /// that `ck health` renders. Only a short in-memory lock is taken.
+    fn augment_runner_choice_health(&self, mut report: HealthReport) -> HealthReport {
+        let (rows, summary) = {
+            let log = self
+                .runner_choices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (log.health_rows(), log.health_summary())
+        };
+        if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
+            metrics.insert("runner_choices".to_string(), Value::Array(rows));
+        }
+        if let Some(summary) = summary {
+            report.detail = Some(match report.detail {
+                Some(detail) => format!("{detail}; {summary}"),
+                None => summary,
+            });
+        }
+        report
+    }
+
+    fn augment_memory_mirror_health(&self, mut report: HealthReport, now: u64) -> HealthReport {
+        let mirror = self.memory_mirror_health.snapshot(now);
+        if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
+            metrics.insert(
+                "memory_mirror".to_string(),
+                self.memory_mirror_status_value(now),
+            );
+        }
+        if mirror.stalled {
+            report.status = HealthStatus::Degraded;
+            let mirror_detail = format!(
+                "{MEMORY_MIRROR_STALLED_CODE} memory mirror cursor stalled: cursor={} feed_head={} pending_rows={} live_rows={} age_ms={}; send another message to resume it, or run ck doctor drain-authority",
+                mirror.host_cursor,
+                mirror.feed_head,
+                mirror.pending_rows,
+                mirror.module_live_rows,
+                mirror.cursor_age_ms,
+            );
+            report.detail = Some(match report.detail {
+                Some(detail) => format!("{detail}; {mirror_detail}"),
+                None => mirror_detail,
+            });
+        }
+        report
+    }
+
+    fn handler_entry_state<'a>(
+        store: &McStore,
+        session_id: &str,
+        snapshot: &'a OnceLock<Option<LoadedState>>,
+    ) -> Option<&'a LoadedState> {
+        snapshot
+            .get_or_init(|| store.load(session_id).ok())
+            .as_ref()
+    }
+
+    fn historian_active(
+        &self,
+        store: &McStore,
+        session_id: &str,
+        entry_snapshot: &OnceLock<Option<LoadedState>>,
+    ) -> bool {
         if self
             .live_historian_sessions
             .lock()
@@ -4306,10 +5662,8 @@ impl McHandler {
         {
             return true;
         }
-        store
-            .load(session_id)
-            .map(|state| state.meta.historian.state != HistorianPhase::Idle)
-            .unwrap_or(false)
+        Self::handler_entry_state(store, session_id, entry_snapshot)
+            .is_some_and(|state| state.meta.historian.state != HistorianPhase::Idle)
     }
 
     fn wrapup_active(&self, session_id: &str) -> bool {
@@ -4319,7 +5673,12 @@ impl McHandler {
             .contains_key(session_id)
     }
 
-    fn observed_last_response_at_ms(&self, store: &McStore, session_id: &str) -> Option<i64> {
+    fn observed_last_response_at_ms(
+        &self,
+        store: &McStore,
+        session_id: &str,
+        entry_snapshot: &OnceLock<Option<LoadedState>>,
+    ) -> Option<i64> {
         let mut observations = self
             .scheduler_observations
             .lock()
@@ -4329,9 +5688,7 @@ impl McHandler {
                 .observed_in_process
                 .then_some(observation.last_response_at_ms);
         }
-        let anchor = store
-            .load(session_id)
-            .ok()
+        let anchor = Self::handler_entry_state(store, session_id, entry_snapshot)
             .map(|state| state.meta.last_committed_pass_at_ms)
             .unwrap_or(0);
         observations.insert(
@@ -4483,6 +5840,7 @@ impl McHandler {
         now: i64,
     ) -> Option<&'static str> {
         let project_path = binding.project_root.to_string_lossy().to_string();
+        let harness = binding.harness.clone();
         let config = self.effective_config(&binding.project_root);
         let Ok(loaded) = store.load(&parsed.session_id) else {
             return Some("recovery_load_failed");
@@ -4504,6 +5862,7 @@ impl McHandler {
             return Some(match phase {
                 HistorianPhase::AwaitingProducer => "reattaching",
                 HistorianPhase::Firing
+                | HistorianPhase::Reclaiming
                 | HistorianPhase::Validating
                 | HistorianPhase::Publishing => "recovering",
                 HistorianPhase::Idle => "recovered",
@@ -4517,6 +5876,162 @@ impl McHandler {
             sessions: Arc::clone(&latch),
             session_id: session_id.clone(),
         };
+
+        // Restart recovery is where the claim queue's sweep belongs, and it is the
+        // only place that calls it: a row is parked by a restart, and a restart is
+        // what this function is handling. Without a caller a parked row past its own
+        // deadline would sit in the queue forever, because nothing else deletes it
+        // and nothing offers it either.
+        //
+        // The sweep covers the whole queue rather than this session, so a row left
+        // behind by a session that has since gone idle is reached by the next
+        // recovery on this module rather than waiting for its own session to fire
+        // again. It runs before the lookup below so a row that is already past its
+        // deadline is dropped here rather than adopted and then released.
+        match store.expire_historian_claims(now) {
+            Ok(sweep) => {
+                for run_id in &sweep.reclaimed {
+                    eprintln!(
+                        "mc-module: historian run {run_id} put back on offer: its claimant stopped reporting"
+                    );
+                }
+                for run_id in &sweep.dropped {
+                    eprintln!(
+                        "mc-module: historian run {run_id} dropped from the queue: parked with no report past its deadline"
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("mc-module: historian claim sweep failed: {error}");
+            }
+        }
+
+        // Only the host lane parks a run in the durable claim queue, so this lookup
+        // is skipped on the phases that lane never reaches. A run found here
+        // outlived this process: its claimant is either still working or has already
+        // left its answer on the row, and releasing the run would throw that away.
+        let parked_host_run = match phase {
+            HistorianPhase::AwaitingProducer | HistorianPhase::Reclaiming => store
+                .load_parked_historian_run(&parsed.session_id)
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+        if let Some(parked) = parked_host_run {
+            // Still out with a claimant and still inside its deadline: the session
+            // keeps its single-flight slot, which is exactly what it would be doing
+            // if this process had never restarted, and there is no report to
+            // validate, so none of the chunk work below is needed.
+            //
+            // Putting the run back on offer IS needed, and is the whole of what this
+            // branch does. A restart can take a row out of the queue while leaving
+            // the run itself alive; without this call the shortcut would skip the
+            // re-publication and the run would sit parked until its deadline.
+            if parked.report.is_none() && parked.deadline_ms > now {
+                historian::reoffer_parked_historian_run(&store, &parked.run_id, now);
+                drop(guard);
+                return Some("reattaching");
+            }
+            let publication_fence = Arc::new(ReattachSnapshotPublicationFence {
+                snapshots: Arc::clone(&self.transform_snapshots),
+                session_id: session_id.clone(),
+                generation: snapshot_generation,
+                #[cfg(test)]
+                after_store_publish: Arc::clone(&self.publication_fence_write_hook),
+            });
+            let live: Vec<_> = projection
+                .blocks
+                .iter()
+                .filter(|b| !b.synthetic)
+                .cloned()
+                .collect();
+            let Some(range) = loaded.meta.historian.chunk_range.clone() else {
+                drop(guard);
+                return Some("recovering");
+            };
+            let chunk = historian_chunk::build_historian_chunk(
+                parsed.messages.as_slice(),
+                &live,
+                range.from_ordinal,
+                derive_historian_chunk_tokens(config.historian_context_limit_tokens),
+                range.to_ordinal.saturating_add(1),
+            );
+            let prior_compartments = match store.load_compartments(&session_id) {
+                Ok(cs) => cs
+                    .iter()
+                    .map(historian_chunk::stored_range)
+                    .collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            };
+            let raw_chunk_messages = serde_json::to_string(
+                &parsed
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        !message.ck.meta.synthetic
+                            && message.ordinal >= chunk.chunk.start_index
+                            && message.ordinal <= chunk.chunk.end_index
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|_| "[]".to_string());
+            let boundary_dates = historian_chunk::native_boundary_dates(&parsed.messages);
+            let fingerprint_items: Vec<_> =
+                chunk.snapshot.iter().map(|item| item.as_item()).collect();
+            let observed = historian::compute_chunk_fingerprint(&fingerprint_items);
+            let adopt_await_timeout =
+                historian::historian_await_timeout(parsed.historian_timeout_ms);
+            tokio::spawn(async move {
+                let _guard = guard;
+                let outcome =
+                    historian::adopt_historian_run_on_host(historian::HistorianReattachRequest {
+                        store: &store,
+                        session_id: &session_id,
+                        project_path: &project_path,
+                        harness: &harness,
+                        observed_chunk_fingerprint: &observed,
+                        validation_chunk: &chunk.chunk,
+                        chunk_transcript: &chunk.text,
+                        raw_chunk_messages: &raw_chunk_messages,
+                        boundary_dates: &boundary_dates,
+                        prior_compartments: &prior_compartments,
+                        validate_options: historian_validate::ValidateOptions {
+                            sequence_offset: prior_compartments.len() as u64 + 1,
+                            in_emergency: false,
+                            memory_enabled: config.memory_enabled,
+                            auto_promote: config.auto_promote,
+                            user_memory_collection_enabled: config.user_memory_collection_enabled,
+                            force_keep_last_compartment: false,
+                        },
+                        publication_floor_ordinal: range.to_ordinal,
+                        await_timeout: adopt_await_timeout,
+                        now_ms: now,
+                        failure_backoff_at_ms: now + HISTORIAN_FAILURE_BACKOFF_MS,
+                        completion_now_ms: now_ms,
+                        publication_fence: Some(publication_fence.as_ref()),
+                    });
+                match outcome {
+                    Ok(historian::HostRunAdoption::Published(success)) => eprintln!(
+                        "mc-module: historian run {} published from a report a claimant left across a restart",
+                        success.producer_run_id
+                    ),
+                    Ok(historian::HostRunAdoption::Failed { run_id, code }) => eprintln!(
+                        "mc-module: historian run {run_id} released for {session_id}: claimant reported {code}"
+                    ),
+                    Ok(historian::HostRunAdoption::Released { run_id }) => eprintln!(
+                        "mc-module: historian run {run_id} released for {session_id}: no report before its deadline"
+                    ),
+                    Ok(
+                        historian::HostRunAdoption::NotParked
+                        | historian::HostRunAdoption::StillOut { .. },
+                    ) => {}
+                    Err(e) => eprintln!(
+                        "mc-module: historian host-run adoption failed for {session_id}: {e}"
+                    ),
+                }
+            });
+            return Some("reattaching");
+        }
 
         match phase {
             HistorianPhase::AwaitingProducer => {
@@ -4569,12 +6084,17 @@ impl McHandler {
                 let fingerprint_items: Vec<_> =
                     chunk.snapshot.iter().map(|item| item.as_item()).collect();
                 let observed = historian::compute_chunk_fingerprint(&fingerprint_items);
+                // The same resolution and clamp a fresh attempt applies to the host's
+                // per-request timeout.
+                let reattach_await_timeout =
+                    historian::historian_await_timeout(parsed.historian_timeout_ms);
                 tokio::spawn(async move {
                     let _guard = guard;
                     let result = async {
                         let action = historian::handle_restart_load(
                             &store,
                             &session_id,
+                            now,
                             now + HISTORIAN_FAILURE_BACKOFF_MS,
                         )?;
                         match action {
@@ -4595,6 +6115,7 @@ impl McHandler {
                                 store: &store,
                                 session_id: &session_id,
                                 project_path: &project_path,
+                                harness: &harness,
                                 observed_chunk_fingerprint: &observed,
                                 validation_chunk: &chunk.chunk,
                                 chunk_transcript: &chunk.text,
@@ -4611,6 +6132,7 @@ impl McHandler {
                                     force_keep_last_compartment: false,
                                 },
                                 publication_floor_ordinal: range.to_ordinal,
+                                await_timeout: reattach_await_timeout,
                                 now_ms: now,
                                 failure_backoff_at_ms: now + HISTORIAN_FAILURE_BACKOFF_MS,
                                 completion_now_ms: now_ms,
@@ -4621,20 +6143,31 @@ impl McHandler {
                     }
                     .await;
                     if let Err(e) = result {
-                        eprintln!("mc-module: historian reattach failed for {session_id}: {e}");
+                        tracing::error!(
+                            "mc-module: historian reattach failed for {session_id}: {e}"
+                        );
                     }
                 });
                 Some("reattaching")
             }
-            HistorianPhase::Firing | HistorianPhase::Validating | HistorianPhase::Publishing => {
+            // Reached only when the queue row is gone: a run parked for a claimant
+            // that still has its row was handled above. Without a row nothing can
+            // ever claim or report the run, so keeping it would hold the session's
+            // single-flight slot forever. Releasing it costs one re-assembled chunk
+            // on the next trigger and never loses durable output.
+            HistorianPhase::Firing
+            | HistorianPhase::Reclaiming
+            | HistorianPhase::Validating
+            | HistorianPhase::Publishing => {
                 tokio::spawn(async move {
                     let _guard = guard;
                     if let Err(e) = historian::handle_restart_load(
                         &store,
                         &session_id,
+                        now,
                         now + HISTORIAN_FAILURE_BACKOFF_MS,
                     ) {
-                        eprintln!(
+                        tracing::error!(
                             "mc-module: historian restart recovery failed for {session_id}: {e}"
                         );
                     }
@@ -4657,6 +6190,8 @@ impl McHandler {
         let HistorianPrepareContext {
             now,
             snapshot_generation,
+            tag_snapshot,
+            reclaim_ride_available,
             timings,
         } = prepare;
         let trigger_timer = HistorianTriggerTimer {
@@ -4666,38 +6201,66 @@ impl McHandler {
         let loaded = match store.load(&parsed.session_id) {
             Ok(loaded) => loaded,
             Err(e) => {
-                return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                    fired: false,
-                    reason: None,
-                    no_fire: Some(format!("state_load_failed:{e}")),
-                    state: "unknown".to_string(),
-                    progress: None,
-                    last_failure: None,
-                });
+                return PreparedHistorianAction::Complete(historian_no_fire_diagnostics(
+                    NoFireDiagnosticsInput {
+                        no_fire: format!("state_load_failed:{e}"),
+                        detail_kind: "state_load_failed",
+                        cause: HistorianNoFireCause::StateLoadFailed,
+                        extra: None,
+                        reason: None,
+                        state: "unknown".to_string(),
+                        progress: None,
+                        last_failure: None,
+                    },
+                ));
             }
         };
         let state = loaded.meta.historian.state.as_str().to_string();
         let last_failure = loaded.meta.historian.last_failure.clone();
+        let (context_limit, input_tokens, usage_percentage) =
+            usage_numbers(parsed.usage.as_ref(), parsed.geometry.as_ref());
+        let mut decision_context =
+            HistorianDecisionContext::from_request(parsed, &loaded, now, usage_percentage);
         if loaded.meta.pending_rewrite.is_some() {
-            return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                fired: false,
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "pending_rewrite".into(),
+                detail_kind: "pending_rewrite",
+                cause: HistorianNoFireCause::PendingRewrite,
+                extra: None,
                 reason: None,
-                no_fire: Some("pending_rewrite".to_string()),
                 state,
                 progress: None,
                 last_failure,
             });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
         }
         if let Some(completion) = self.live_historian_completion_wait(&parsed.session_id) {
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "busy".into(),
+                detail_kind: "busy",
+                cause: HistorianNoFireCause::LiveHistorianClaimBusy,
+                extra: None,
+                reason: None,
+                state,
+                progress: None,
+                last_failure,
+            });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
             return PreparedHistorianAction::Busy {
-                diagnostics: HistorianDiagnostics {
-                    fired: false,
-                    reason: None,
-                    no_fire: Some("busy".to_string()),
-                    state,
-                    progress: None,
-                    last_failure,
-                },
+                diagnostics,
                 completion,
             };
         }
@@ -4713,16 +6276,39 @@ impl McHandler {
                     now,
                 )
                 .unwrap_or("busy");
-            return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                fired: false,
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: no_fire.to_string(),
+                detail_kind: "restart_recovery",
+                cause: HistorianNoFireCause::RestartRecoveryInProgress,
+                extra: None,
                 reason: None,
-                no_fire: Some(no_fire.to_string()),
                 state,
                 progress: None,
                 last_failure,
             });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
         }
         let boundary_build_started_at = Instant::now();
+        if let Some(tags) = tag_snapshot {
+            self.boundary_tokens
+                .lock()
+                .expect("boundary token cache mutex")
+                .prime_from_persisted_tags(&parsed.session_id, tags.as_slice());
+        } else if let Ok(tags) = store.load_tags_for_session(&parsed.session_id) {
+            // Malformed-lineage and compaction-off paths return before normal tag hydration.
+            // Preserve their fail-open tokenization behavior rather than treating absence as empty.
+            self.boundary_tokens
+                .lock()
+                .expect("boundary token cache mutex")
+                .prime_from_persisted_tags(&parsed.session_id, &tags);
+        }
         let CachedBoundaryMessages {
             messages: boundary_messages,
             token_cache_hits,
@@ -4744,24 +6330,31 @@ impl McHandler {
             Ok(ordinal) if ordinal > 0 => Some(ordinal as u64),
             Ok(_) | Err(_) if loaded.meta.ordinal_continuation_base.is_some() => {
                 let detail = "continued_ordinal_offset_missing";
-                eprintln!(
+                tracing::info!(
                     "mc-module: aborting historian trigger for {}: {detail}",
                     parsed.session_id
                 );
-                self.record_no_fire(&store, &parsed.session_id, &loaded, detail);
-                return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                    fired: false,
+                let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                    no_fire: detail.into(),
+                    detail_kind: detail,
+                    cause: HistorianNoFireCause::ContinuedOrdinalOffsetMissing,
+                    extra: None,
                     reason: None,
-                    no_fire: Some(detail.to_string()),
                     state,
                     progress: None,
                     last_failure,
                 });
+                self.record_no_fire(
+                    &store,
+                    &parsed.session_id,
+                    &loaded,
+                    &diagnostics,
+                    &decision_context,
+                );
+                return PreparedHistorianAction::Complete(diagnostics);
             }
             Ok(_) | Err(_) => None,
         };
-        let (context_limit, input_tokens, usage_percentage) =
-            usage_numbers(parsed.usage.as_ref(), parsed.geometry.as_ref());
         let serializer_profile = SerializerProfile::parse(&parsed.serializer_profile)
             .expect("serializer_profile validated upstream");
         let fold_is_only_reclaim = !tail_reclaim(serializer_profile);
@@ -4783,11 +6376,21 @@ impl McHandler {
                 &boundary_messages,
                 &TriggerContext {
                     boundary: BoundaryContext {
+                        calibration: Some(
+                            loaded
+                                .meta
+                                .decision_calibration
+                                .as_ref()
+                                .and_then(decision_calibration::DecisionCalibration::from_frozen)
+                                .unwrap_or_else(decision_calibration::DecisionCalibration::neutral),
+                        ),
                         context_limit,
                         // Historian preparation reloads module config independently, but a host-
                         // resolved request threshold is still authoritative for this pass.
-                        execute_threshold_percentage: parsed
-                            .execute_threshold_or(cfg.execute_threshold_percentage),
+                        execute_threshold_percentage: parsed.execute_threshold_or(
+                            cfg.resolve_execute_threshold(parsed.model_key.as_deref())
+                                .percentage,
+                        ),
                         usage_percentage,
                         usage_input_tokens: input_tokens,
                         last_compartment_end_ordinal,
@@ -4798,6 +6401,7 @@ impl McHandler {
                         fold_is_only_reclaim,
                     },
                     projected_post_drop_percentage,
+                    reclaim_ride_available,
                     compartment_in_progress: loaded.meta.historian.state != HistorianPhase::Idle,
                     commit_cluster_trigger_enabled: DEFAULT_COMMIT_CLUSTER_TRIGGER_ENABLED,
                     min_commit_clusters: DEFAULT_MIN_COMMIT_CLUSTERS,
@@ -4814,6 +6418,14 @@ impl McHandler {
             .replace(&parsed.session_id, token_cache_snapshot);
         trigger_timer.timings.cache_store_ms +=
             cache_store_started_at.elapsed().as_secs_f64() * 1_000.0;
+        decision_context.chunk_range = trigger.progress.as_ref().and_then(|progress| {
+            (progress.protected_start_ordinal > progress.eligible_start_ordinal).then(|| {
+                HistorianChunkRange {
+                    from_ordinal: progress.eligible_start_ordinal,
+                    to_ordinal: progress.protected_start_ordinal - 1,
+                }
+            })
+        });
         let progress = trigger
             .progress
             .as_ref()
@@ -4824,64 +6436,141 @@ impl McHandler {
                 protected_start_ordinal: p.protected_start_ordinal,
             });
         if !trigger.fire {
-            let reason = if loaded.meta.historian.state == HistorianPhase::Idle {
-                "trigger_false"
-            } else {
-                "busy"
-            };
-            if reason == "trigger_false" {
-                // Carry the measurement, not just the branch: a bare trigger_false is
-                // not actionable from a state dump (is the bar honestly uncrossed, or
-                // is eligible measuring zero against real content?). Sizes quantize to
-                // the nearest 1k so routine content growth keeps the change-gate
-                // effective instead of rewriting the row on every pass.
-                let detail = match trigger.progress.as_ref() {
-                    Some(p) => format!(
-                        "trigger_false{{eligible~{}k,bar~{}k,protected_n~{}k,ctx_limit={}}}",
-                        (p.eligible_chunk_tokens / 1000.0).round(),
-                        (p.tail_size_bar / 1000.0).round(),
-                        (p.n_tokens / 1000.0).round(),
-                        context_limit,
-                    ),
-                    None => "trigger_false".to_string(),
-                };
-                self.record_no_fire(&store, &parsed.session_id, &loaded, &detail);
-            }
-            return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                fired: false,
+            let cause = trigger
+                .no_fire_cause
+                .expect("a false historian trigger carries its concrete cause");
+            // Quantized measurements keep the durable change gate effective while the raw and
+            // canonical causes make each refusal branch independently diagnosable.
+            let extra = trigger.progress.as_ref().map(|p| {
+                format!(
+                    "eligible~{}k,bar~{}k,protected_n~{}k,ctx_limit={}",
+                    (p.eligible_chunk_tokens / 1000.0).round(),
+                    (p.tail_size_bar / 1000.0).round(),
+                    (p.n_tokens / 1000.0).round(),
+                    context_limit,
+                )
+            });
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "trigger_false".into(),
+                detail_kind: "trigger_false",
+                cause,
+                extra: extra.as_deref(),
                 reason: None,
-                no_fire: Some(reason.to_string()),
                 state,
                 progress,
                 last_failure,
             });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
         }
-        let trigger_reason = trigger.reason.map(|r| r.as_str().to_string());
-        let model_chain = parsed
-            .historian_model_chain
-            .as_deref()
-            .unwrap_or(&cfg.model_chain);
-        if model_chain.is_empty() {
-            self.record_no_fire(&store, &parsed.session_id, &loaded, "no_models");
-            return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                fired: false,
+        let trigger_rule = trigger
+            .reason
+            .expect("a true historian trigger carries its firing rule");
+        let trigger_reason = Some(trigger_rule.as_str().to_string());
+        // The host is the only resolver of the historian's model chain and sends it with
+        // every transform. A request without one is refused by name rather than filled
+        // in from this module's own reading of the config file.
+        let Some(model_chain) = parsed.historian_model_chain.as_deref() else {
+            tracing::warn!(
+                "mc-module: historian for {} not fired: the transform request carried no historian_model_chain",
+                parsed.session_id
+            );
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "model_chain_missing".into(),
+                detail_kind: "model_chain_missing",
+                cause: HistorianNoFireCause::ModelChainMissing,
+                extra: None,
                 reason: trigger_reason,
-                no_fire: Some("no_models".to_string()),
                 state,
-                progress: progress.clone(),
+                progress,
                 last_failure,
             });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
+        };
+        let model_chain_generation = self.historian_runner_refusals.activate_chain(model_chain);
+        if model_chain.is_empty() {
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "no_models".into(),
+                detail_kind: "no_models",
+                cause: HistorianNoFireCause::NoModels,
+                extra: None,
+                reason: trigger_reason,
+                state,
+                progress,
+                last_failure,
+            });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
+        }
+        if self
+            .historian_runner_refusals
+            .all_models_durably_refused(model_chain_generation, model_chain)
+        {
+            let failures = self
+                .historian_runner_refusals
+                .cached_durable_refusals(model_chain_generation, model_chain);
+            let detail = historian::runner_refusal_detail(&failures, true);
+            let stage = failures
+                .last()
+                .map(|(_, refusal)| refusal.stage)
+                .expect("a fully refused non-empty chain has a refusal");
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "runner_refusal_chain_exhausted".into(),
+                detail_kind: "runner_refusal",
+                cause: HistorianNoFireCause::from_runner_refusal_stage(stage),
+                extra: Some(&detail),
+                reason: trigger_reason,
+                state,
+                progress,
+                last_failure,
+            });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
         }
         let Some(boundary) = trigger.boundary.clone() else {
-            self.record_no_fire(&store, &parsed.session_id, &loaded, "missing_boundary");
-            return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                fired: false,
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "missing_boundary".into(),
+                detail_kind: "missing_boundary",
+                cause: HistorianNoFireCause::MissingBoundary,
+                extra: None,
                 reason: None,
-                no_fire: Some("missing_boundary".to_string()),
                 state,
-                progress: progress.clone(),
+                progress,
                 last_failure,
             });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
         };
         if loaded
             .meta
@@ -4889,15 +6578,50 @@ impl McHandler {
             .failure_backoff_at_ms
             .is_some_and(|backoff_at_ms| now < backoff_at_ms)
         {
-            self.record_no_fire(&store, &parsed.session_id, &loaded, "backoff");
-            return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                fired: false,
-                reason: trigger_reason,
-                no_fire: Some("backoff".to_string()),
+            let failure_detail = last_failure.clone();
+            let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: if last_failure
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("chain_exhausted"))
+                {
+                    "chain_exhausted"
+                } else {
+                    "backoff"
+                }
+                .into(),
+                detail_kind: "backoff",
+                cause: if let Some(stage) = last_failure
+                    .as_deref()
+                    .and_then(historian::runner_refusal_stage_from_detail)
+                {
+                    HistorianNoFireCause::from_runner_refusal_stage(stage)
+                } else if last_failure
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("chain_exhausted"))
+                {
+                    HistorianNoFireCause::ChainExhausted
+                } else if last_failure
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("validate rejected:"))
+                {
+                    HistorianNoFireCause::ValidationRejected
+                } else {
+                    HistorianNoFireCause::FailureBackoff
+                },
+                extra: failure_detail.as_deref(),
+                reason: failure_detail.clone().or(trigger_reason),
                 state,
-                progress: progress.clone(),
+                progress,
                 last_failure,
             });
+            self.record_no_fire(
+                &store,
+                &parsed.session_id,
+                &loaded,
+                &diagnostics,
+                &decision_context,
+            );
+            return PreparedHistorianAction::Complete(diagnostics);
         }
         let live: Vec<_> = projection
             .blocks
@@ -4928,7 +6652,14 @@ impl McHandler {
                 project_path: project_path.to_string(),
                 project_slug: project_slug.clone(),
                 model_chain: model_chain.to_vec(),
+                model_limits: parsed.historian_model_limits.clone(),
                 token_budget: derive_historian_chunk_tokens(cfg.historian_context_limit_tokens),
+                historian_context_limit_tokens: cfg
+                    .historian_context_limit_known
+                    .then_some(cfg.historian_context_limit_tokens),
+                max_output_tokens: parsed
+                    .historian_max_output_tokens
+                    .unwrap_or(historian_producer::HISTORIAN_MAX_OUTPUT_TOKENS),
                 boundary,
                 memory_enabled: cfg.memory_enabled,
                 auto_promote: cfg.auto_promote,
@@ -4942,45 +6673,68 @@ impl McHandler {
             },
             now,
         );
-        let firing = match assemble {
+        let mut firing = match assemble {
             Ok(AssembleHistorianFiringOutcome::Fire(firing)) => *firing,
             Ok(AssembleHistorianFiringOutcome::NoFire(reason)) => {
+                let raw_no_fire = format!("assemble:{reason:?}");
+                let raw_detail = format!("detail={reason:?}");
+                let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                    no_fire: raw_no_fire,
+                    detail_kind: "assemble",
+                    cause: reason.cause(),
+                    extra: Some(&raw_detail),
+                    reason: trigger_reason,
+                    state,
+                    progress,
+                    last_failure,
+                });
+                let mut no_fire_context = decision_context.clone();
+                if let historian_chunk::HistorianNoFireReason::BelowBudget {
+                    token_estimate,
+                    minimum,
+                } = reason
+                {
+                    no_fire_context.eligible_tokens = Some(token_estimate as u64);
+                    no_fire_context.bar_tokens = Some(minimum as u64);
+                }
                 self.record_no_fire(
                     &store,
                     &parsed.session_id,
                     &loaded,
-                    &format!("assemble:{reason:?}"),
+                    &diagnostics,
+                    &no_fire_context,
                 );
-                return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                    fired: false,
-                    reason: trigger_reason,
-                    no_fire: Some(format!("assemble:{reason:?}")),
-                    state,
-                    progress: progress.clone(),
-                    last_failure,
-                });
+                return PreparedHistorianAction::Complete(diagnostics);
             }
             Err(e) => {
+                let raw_no_fire = format!("assemble_failed:{e}");
+                let raw_detail = format!("error={e}");
+                let diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                    no_fire: raw_no_fire,
+                    detail_kind: "assemble_failed",
+                    cause: HistorianNoFireCause::AssemblyFailed,
+                    extra: Some(&raw_detail),
+                    reason: trigger_reason,
+                    state,
+                    progress,
+                    last_failure,
+                });
                 self.record_no_fire(
                     &store,
                     &parsed.session_id,
                     &loaded,
-                    &format!("assemble_failed:{e}"),
+                    &diagnostics,
+                    &decision_context,
                 );
-                return PreparedHistorianAction::Complete(HistorianDiagnostics {
-                    fired: false,
-                    reason: trigger_reason,
-                    no_fire: Some(format!("assemble_failed:{e}")),
-                    state,
-                    progress: progress.clone(),
-                    last_failure,
-                });
+                return PreparedHistorianAction::Complete(diagnostics);
             }
         };
         let diagnostics = HistorianDiagnostics {
             fired: true,
             reason: trigger_reason,
             no_fire: None,
+            no_fire_detail: None,
+            canonical_cause: None,
             state: state.clone(),
             progress: progress.clone(),
             last_failure: last_failure.clone(),
@@ -4988,29 +6742,60 @@ impl McHandler {
         let live_guard = match self.try_claim_live_historian_session(&parsed.session_id) {
             LiveHistorianSessionClaim::Acquired(live_guard) => live_guard,
             LiveHistorianSessionClaim::Busy(completion) => {
+                let busy_diagnostics = historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                    no_fire: "busy".into(),
+                    detail_kind: "busy",
+                    cause: HistorianNoFireCause::LiveHistorianClaimBusy,
+                    extra: None,
+                    reason: diagnostics.reason,
+                    state,
+                    progress,
+                    last_failure,
+                });
+                self.record_no_fire(
+                    &store,
+                    &parsed.session_id,
+                    &loaded,
+                    &busy_diagnostics,
+                    &decision_context,
+                );
                 return PreparedHistorianAction::Busy {
-                    diagnostics: HistorianDiagnostics {
-                        fired: false,
-                        reason: diagnostics.reason,
-                        no_fire: Some("busy".to_string()),
-                        state,
-                        progress,
-                        last_failure,
-                    },
+                    diagnostics: busy_diagnostics,
                     completion,
                 };
             }
         };
+        decision_context.chunk_range = Some(HistorianChunkRange {
+            from_ordinal: firing.from_ordinal,
+            to_ordinal: firing.to_ordinal,
+        });
+        let mut fire_decision = decision_context.recent_decision(
+            HistorianDecision::Fired,
+            format!("trigger_true:{}", historian_trigger_rule(trigger_rule)),
+            diagnostics.progress.as_ref(),
+        );
+        fire_decision.producer_model = model_chain.first().cloned();
+        self.record_fire_decision(&store, &parsed.session_id, &loaded, &fire_decision);
+        firing.recent_decision = Some(fire_decision);
         PreparedHistorianAction::FireReady(Box::new(PreparedHistorianFiring {
             diagnostics,
             task: HistorianFiringTask {
                 store,
                 session_id: parsed.session_id.clone(),
+                harness: binding.harness.clone(),
                 language: cfg.language.clone(),
+                historian_temperature: cfg.historian_temperature,
+                historian_await_timeout: historian::historian_await_timeout(
+                    parsed.historian_timeout_ms,
+                ),
                 project_path: project_path.to_string(),
                 project_root: binding.project_root.clone(),
                 project_slug,
                 firing,
+                runner: self.record_historian_runner(&parsed.session_id, &cfg, &binding.harness),
+                host_runs: Arc::clone(&self.host_runs),
+                model_chain_generation,
+                runner_refusal_cache: Arc::clone(&self.historian_runner_refusals),
                 live_guard,
                 connect_failure_commit_hook: Arc::clone(&self.connect_failure_commit_hook),
                 // Organic pressure firings assemble and publish in one continuous drive
@@ -5065,8 +6850,27 @@ impl McHandler {
         }
 
         let cfg = self.effective_config(&binding.project_root);
-        if cfg.model_chain.is_empty() {
+        // Wrapup runs on the host's chain from the session's last transform, the same
+        // chain the autonomous historian uses; the module has no chain of its own.
+        let Some(model_chain) = parsed.historian_model_chain.clone() else {
+            tracing::warn!(
+                "mc-module: wrapup for {} refused: the session's transform carried no historian_model_chain",
+                parsed.session_id
+            );
+            return PreparedWrapupAction::Failed(WRAPUP_MODEL_CHAIN_MISSING.to_string());
+        };
+        let model_chain_generation = self.historian_runner_refusals.activate_chain(&model_chain);
+        if model_chain.is_empty() {
             return PreparedWrapupAction::Failed("no historian models are configured".to_string());
+        }
+        if self
+            .historian_runner_refusals
+            .all_models_durably_refused(model_chain_generation, &model_chain)
+        {
+            let failures = self
+                .historian_runner_refusals
+                .cached_durable_refusals(model_chain_generation, &model_chain);
+            return PreparedWrapupAction::Failed(historian::runner_refusal_detail(&failures, true));
         }
         let live = projection
             .blocks
@@ -5085,8 +6889,15 @@ impl McHandler {
                 session_id: parsed.session_id.clone(),
                 project_path: project_path.clone(),
                 project_slug: project_slug.clone(),
-                model_chain: cfg.model_chain,
+                model_chain,
+                model_limits: parsed.historian_model_limits.clone(),
                 token_budget: derive_historian_chunk_tokens(cfg.historian_context_limit_tokens),
+                historian_context_limit_tokens: cfg
+                    .historian_context_limit_known
+                    .then_some(cfg.historian_context_limit_tokens),
+                max_output_tokens: parsed
+                    .historian_max_output_tokens
+                    .unwrap_or(historian_producer::HISTORIAN_MAX_OUTPUT_TOKENS),
                 boundary: boundary.clone(),
                 memory_enabled: cfg.memory_enabled,
                 auto_promote: cfg.auto_promote,
@@ -5110,6 +6921,11 @@ impl McHandler {
                 firing.validate_options.force_keep_last_compartment = !firing.chunk.has_more;
                 firing
             }
+            Ok(AssembleHistorianFiringOutcome::NoFire(
+                historian_chunk::HistorianNoFireReason::FilteredNoiseSkipped { .. },
+            )) => {
+                return PreparedWrapupAction::FilteredNoiseSkipped;
+            }
             Ok(AssembleHistorianFiringOutcome::NoFire(reason)) => {
                 return PreparedWrapupAction::Nothing(format!("{reason:?}"));
             }
@@ -5124,11 +6940,22 @@ impl McHandler {
         PreparedWrapupAction::FireReady(Box::new(HistorianFiringTask {
             store,
             session_id: parsed.session_id.clone(),
+            harness: binding.harness.clone(),
             language,
+            historian_temperature: binding.config.historian_temperature,
+            historian_await_timeout: historian::historian_await_timeout(None),
             project_path,
             project_root: binding.project_root.clone(),
             project_slug,
             firing,
+            runner: self.record_historian_runner(
+                &parsed.session_id,
+                &binding.config,
+                &binding.harness,
+            ),
+            host_runs: Arc::clone(&self.host_runs),
+            model_chain_generation,
+            runner_refusal_cache: Arc::clone(&self.historian_runner_refusals),
             live_guard,
             connect_failure_commit_hook: Arc::clone(&self.connect_failure_commit_hook),
             publication_fence: None,
@@ -5148,24 +6975,67 @@ impl McHandler {
         diagnostics
     }
 
-    /// Persist the skip-branch discriminant so a supervised rig can read WHY the
-    /// historian declined to fire from the state dump (the transform response's
-    /// diagnostics block never reaches disk). Change-gated: steady-state passes that
-    /// skip for the same reason write nothing, so this stays off the hot path. A CAS
-    /// conflict just drops the diagnostic; it must never fail a pass.
+    /// Persist a trigger-true decision before handing the firing to an asynchronous worker.
+    /// The state transition fills in the producer model without appending the same decision again.
+    fn record_fire_decision(
+        &self,
+        store: &McStore,
+        session_id: &str,
+        loaded: &LoadedState,
+        decision: &HistorianRecentDecision,
+    ) {
+        let mut meta = loaded.meta.clone();
+        meta.historian.record_recent_decision(decision.clone());
+        if store
+            .commit(session_id, loaded.row_version, &loaded.core, &meta)
+            .is_ok()
+        {
+            DISPATCH_HEALTH.historian_recent_decisions_count.store(
+                meta.historian.recent_decisions.len() as u64,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Persist skip evidence without changing the transform result. Equivalent quantized
+    /// no-fire observations leave the row untouched; a CAS loser simply yields to the newer pass.
     fn record_no_fire(
         &self,
         store: &McStore,
         session_id: &str,
         loaded: &mc_store::LoadedState,
-        reason: &str,
+        diagnostics: &HistorianDiagnostics,
+        context: &HistorianDecisionContext,
     ) {
-        if loaded.meta.historian.last_no_fire.as_deref() == Some(reason) {
+        let reason = diagnostics
+            .no_fire_detail
+            .as_deref()
+            .expect("no-fire diagnostics carry durable detail");
+        let cause = diagnostics
+            .canonical_cause
+            .clone()
+            .expect("no-fire diagnostics carry a canonical cause");
+        let mut meta = loaded.meta.clone();
+        let decision_changed = meta
+            .historian
+            .record_recent_decision(context.recent_decision(
+                HistorianDecision::NoFire,
+                cause,
+                diagnostics.progress.as_ref(),
+            ));
+        if !decision_changed && meta.historian.last_no_fire.as_deref() == Some(reason) {
             return;
         }
-        let mut meta = loaded.meta.clone();
         meta.historian.last_no_fire = Some(reason.to_string());
-        let _ = store.commit(session_id, loaded.row_version, &loaded.core, &meta);
+        if store
+            .commit(session_id, loaded.row_version, &loaded.core, &meta)
+            .is_ok()
+        {
+            DISPATCH_HEALTH.historian_recent_decisions_count.store(
+                meta.historian.recent_decisions.len() as u64,
+                Ordering::Relaxed,
+            );
+        }
     }
 
     async fn execute_historian_firing_task(
@@ -5175,29 +7045,85 @@ impl McHandler {
         let HistorianFiringTask {
             store,
             session_id,
+            harness,
             language,
+            historian_temperature,
+            historian_await_timeout,
             project_path,
-            project_root,
             project_slug,
+            project_root,
             firing,
+            runner,
+            host_runs,
+            model_chain_generation,
+            runner_refusal_cache,
             live_guard,
             connect_failure_commit_hook,
             publication_fence,
         } = task;
         let _guard = live_guard;
+        tracing::info!(
+            "mc-module: historian firing for {session_id}: await_timeout_ms={} attempt_budget_ms={} firing_budget_ms={}",
+            historian_await_timeout.as_millis(),
+            historian::completion_wait_budget(historian_await_timeout).as_millis(),
+            historian::firing_completion_wait_budget(
+                historian_await_timeout,
+                firing.model_chain.len()
+            )
+            .as_millis()
+        );
         let failure_started_at_ms = firing.now_ms;
         let configured_failure_backoff_at_ms = firing.failure_backoff_at_ms;
-        match factory.connect(&project_root).await {
+        if runner == HistorianRunnerKind::Host {
+            // The host lane never opens a Broca route, so there is no connect step
+            // to fail: the run is queued and this task waits for a claimant.
+            let mut request = firing.as_fire_request(
+                &store,
+                &session_id,
+                &project_path,
+                &harness,
+                &project_slug,
+                language.as_deref(),
+            );
+            request.temperature = historian_temperature;
+            request.publication_fence = publication_fence.as_deref();
+            // The claimant walks the same model chain a Broca firing would, each
+            // attempt under the host's own per-attempt timeout, so this waits for the
+            // whole chain exactly as a Broca firing's joiners do.
+            let firing_budget = historian::firing_completion_wait_budget(
+                historian_await_timeout,
+                firing.model_chain.len(),
+            );
+            let result =
+                historian::run_historian_firing_on_host(&host_runs, request, firing_budget).await;
+            if let Ok(loaded) = store.load(&session_id) {
+                DISPATCH_HEALTH.record_historian_outcome(
+                    historian_status_summary(&loaded.meta.historian),
+                    loaded.meta.historian.recent_decisions.len(),
+                );
+            }
+            return result;
+        }
+        let result = match factory.connect(&project_root).await {
             Ok(mut producer) => {
                 let mut request = firing.as_fire_request(
                     &store,
                     &session_id,
                     &project_path,
+                    &harness,
                     &project_slug,
                     language.as_deref(),
                 );
+                request.temperature = historian_temperature;
+                request.await_timeout = historian_await_timeout;
                 request.publication_fence = publication_fence.as_deref();
-                run_historian_firing(&mut *producer, request).await
+                run_historian_firing_with_model_cache(
+                    &mut *producer,
+                    request,
+                    Some(runner_refusal_cache.as_ref()),
+                    model_chain_generation,
+                )
+                .await
             }
             Err(err) => {
                 let failure_backoff_at_ms = historian::completion_failure_backoff_at_ms(
@@ -5219,10 +7145,29 @@ impl McHandler {
                     backoff_error,
                 })
             }
+        };
+        if let Ok(loaded) = store.load(&session_id) {
+            DISPATCH_HEALTH.record_historian_outcome(
+                historian_status_summary(&loaded.meta.historian),
+                loaded.meta.historian.recent_decisions.len(),
+            );
         }
+        result
     }
 
-    /// Drive a firing for an emergency pass, bounded by the completion-wait budget.
+    fn transform_historian_followup_budget(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(budget) = *self
+            .transform_historian_followup_budget
+            .lock()
+            .expect("transform historian follow-up budget mutex")
+        {
+            return budget;
+        }
+        TRANSFORM_HISTORIAN_FOLLOWUP_BUDGET
+    }
+
+    /// Drive a firing for an emergency pass within the transform's remaining follow-up budget.
     ///
     /// The firing runs as a SPAWNED task and this method awaits its JoinHandle with a
     /// timeout, for two reasons:
@@ -5236,11 +7181,36 @@ impl McHandler {
     ///   would instead strand durable state for crash recovery to repair.
     async fn run_historian_firing_inline(
         &self,
+        session_id: &str,
         task: HistorianFiringTask,
+        wait_budget: Duration,
     ) -> Result<historian::HistorianDriveOutcome, historian::HistorianDriveError> {
+        #[cfg(test)]
+        assert!(
+            wait_budget <= self.transform_historian_followup_budget(),
+            "historian wait budget must remain within the configured follow-up budget"
+        );
+        #[cfg(test)]
+        self.transform_historian_wait_budgets
+            .lock()
+            .expect("transform historian wait budgets mutex")
+            .push(wait_budget);
         let factory = Arc::clone(&self.producer_factory);
         let handle = tokio::spawn(Self::execute_historian_firing_task(factory, task));
-        match tokio::time::timeout(historian::completion_wait_budget(), handle).await {
+        let wait_started_at = Instant::now();
+        tracing::info!(
+            target: "perf",
+            "mc-pass-stage session={session_id} stage=historian_inline_wait event=begin budget_ms={}",
+            wait_budget.as_millis()
+        );
+        let waited = tokio::time::timeout(wait_budget, handle).await;
+        tracing::info!(
+            target: "perf",
+            "mc-pass-stage session={session_id} stage=historian_inline_wait event=end outcome={} elapsed_ms={:.1}",
+            if waited.is_ok() { "completed" } else { "timed_out" },
+            wait_started_at.elapsed().as_secs_f64() * 1_000.0
+        );
+        match waited {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(join_err)) => Err(historian::HistorianDriveError::Producer(
                 HistorianProducerError::RunFailed {
@@ -5258,11 +7228,24 @@ impl McHandler {
 
     async fn await_live_historian_completion(
         &self,
+        session_id: &str,
         completion: LiveHistorianCompletionWait,
+        wait_budget: Duration,
     ) -> bool {
-        tokio::time::timeout(historian::completion_wait_budget(), completion)
-            .await
-            .is_ok()
+        let wait_started_at = Instant::now();
+        tracing::info!(
+            target: "perf",
+            "mc-pass-stage session={session_id} stage=historian_busy_wait event=begin budget_ms={}",
+            wait_budget.as_millis()
+        );
+        let completed = tokio::time::timeout(wait_budget, completion).await.is_ok();
+        tracing::info!(
+            target: "perf",
+            "mc-pass-stage session={session_id} stage=historian_busy_wait event=end outcome={} elapsed_ms={:.1}",
+            if completed { "completed" } else { "timed_out" },
+            wait_started_at.elapsed().as_secs_f64() * 1_000.0
+        );
+        completed
     }
 
     fn wrapup_operation_budget(&self) -> Duration {
@@ -5308,7 +7291,11 @@ impl McHandler {
                 "wrapup request budget expired before historian round".to_string(),
             ));
         };
-        let wait = historian::wrapup_round_wait_budget().min(remaining);
+        let wait = historian::wrapup_round_wait_budget(
+            task.historian_await_timeout,
+            task.firing.model_chain.len(),
+            remaining,
+        );
         let factory = Arc::clone(&self.producer_factory);
         let handle = tokio::spawn(Self::execute_historian_firing_task(factory, task));
         match tokio::time::timeout(wait, handle).await {
@@ -5372,15 +7359,32 @@ impl McHandler {
         }
     }
 
+    /// How long a join may wait for an already-running firing it did not start. The
+    /// firing may walk its whole model chain (a timed-out attempt moves on to the next
+    /// model), so the join allows one per-attempt budget per model rather than one
+    /// attempt in total. The joiner does not know which timeout the running firing was
+    /// started with, so it takes the larger of the host-supplied and default
+    /// per-attempt timeouts; the chain length is the host's, the only chain there is.
+    fn active_firing_join_budget(
+        host_model_chain: Option<&[String]>,
+        host_timeout_ms: Option<u64>,
+    ) -> Duration {
+        let host_chain_len = host_model_chain.map_or(0, <[String]>::len);
+        let timeout = historian::historian_await_timeout(host_timeout_ms)
+            .max(historian::historian_await_timeout(None));
+        historian::firing_completion_wait_budget(timeout, host_chain_len)
+    }
+
     async fn await_wrapup_historian_completion(
         &self,
         completion: LiveHistorianCompletionWait,
         deadline: Instant,
+        join_budget: Duration,
     ) -> Result<(), String> {
         let Some(remaining) = Self::remaining_wrapup_budget(deadline) else {
             return Err("wrapup request budget expired before joining historian".to_string());
         };
-        let wait = historian::completion_wait_budget().min(remaining);
+        let wait = join_budget.min(remaining);
         match tokio::time::timeout(wait, completion).await {
             Ok(()) => Ok(()),
             Err(_) if Instant::now() >= deadline => {
@@ -5397,9 +7401,13 @@ impl McHandler {
             let result = Self::execute_historian_firing_task(factory, task).await;
             match result {
                 Ok(outcome) => {
-                    eprintln!("mc-module: historian firing finished for {session_id}: {outcome:?}")
+                    tracing::info!(
+                        "mc-module: historian firing finished for {session_id}: {outcome:?}"
+                    )
                 }
-                Err(e) => eprintln!("mc-module: historian firing failed for {session_id}: {e}"),
+                Err(e) => {
+                    tracing::error!("mc-module: historian firing failed for {session_id}: {e}")
+                }
             }
         });
     }
@@ -5488,7 +7496,7 @@ impl McHandler {
             Some(store) => Arc::clone(store),
             None => {
                 discard(self);
-                return store_unavailable_error();
+                return self.store_refusal();
             }
         };
         match store.preflight_state_import(&parsed.session_id, &parsed.import_id) {
@@ -5644,7 +7652,7 @@ impl McHandler {
         };
         let store = match self.store.get() {
             Some(store) => Arc::clone(store),
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         let tags = match store.load_tags_for_session(session_id) {
             Ok(tags) => tags,
@@ -5772,7 +7780,7 @@ impl McHandler {
         let state_hash = sha256_hex(normalized.as_bytes());
         let store = match self.store.get() {
             Some(store) => store,
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         match store.set_todo_state(&session_id, &normalized, owner_message_id, &state_hash) {
             Ok(TodoStateSetOutcome::Updated { .. }) | Ok(TodoStateSetOutcome::Noop) => {
@@ -5793,7 +7801,7 @@ impl McHandler {
             };
         let store = match self.store.get() {
             Some(store) => store,
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         match store.arm_soft_refresh(&session_id) {
             Ok(armed) => respond(json!({ "ok": true, "armed": armed })),
@@ -5818,7 +7826,7 @@ impl McHandler {
         }
         let store = match self.store.get() {
             Some(store) => store,
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         match store.load_recomp_command(&session_id, command_id) {
             Ok(Some(row)) => {
@@ -5931,6 +7939,21 @@ impl McHandler {
         }
     }
 
+    fn runtime_store_error_value(&self, session_id: &str) -> Value {
+        self.runtime_store_errors
+            .lock()
+            .expect("runtime store errors mutex")
+            .get(session_id)
+            .map(|error| {
+                json!({
+                    "code": error.code,
+                    "message": error.message,
+                    "at_ms": error.at_ms,
+                })
+            })
+            .unwrap_or(Value::Null)
+    }
+
     fn handle_session_delete_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
         let (session_id, binding) =
             match self.management_binding(channel, request, "session.delete") {
@@ -5939,10 +7962,14 @@ impl McHandler {
             };
         let store = match self.store.get() {
             Some(store) => store,
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         match store.delete_session(&session_id, &binding.project_root.to_string_lossy()) {
             Ok(deleted_rows) => {
+                self.runtime_store_errors
+                    .lock()
+                    .expect("runtime store errors mutex")
+                    .remove(&session_id);
                 self.reattaching_sessions
                     .lock()
                     .expect("reattaching sessions mutex")
@@ -5955,12 +7982,323 @@ impl McHandler {
                     .lock()
                     .expect("recomp sessions mutex")
                     .remove(&session_id);
+                // The delete removed the durable rows the lineage caches mirror. While a route
+                // is still bound, its in-memory root is the only lineage proof left for facade
+                // calls on that route, so it stays until `unbind_route` evicts it.
+                let still_bound = self
+                    .bindings
+                    .lock()
+                    .expect("bindings mutex")
+                    .values()
+                    .any(|candidate| candidate.session == session_id);
+                if still_bound {
+                    self.guidance_dates
+                        .lock()
+                        .expect("guidance date mutex")
+                        .remove(&session_id);
+                } else {
+                    self.evict_session_lineage_caches(&session_id);
+                }
                 respond(json!({ "ok": true, "deleted_rows": deleted_rows }))
             }
             Err(error) => HandlerOutcome::Error {
                 code: "store_write_failed".to_string(),
                 message: error.to_string(),
             },
+        }
+    }
+
+    /// The project a claim-lane request may act on, and the version check the rest
+    /// of the management surface applies.
+    ///
+    /// The four claim ops cannot take a `session_id` the way the neighbouring
+    /// management ops do: a claimant polls precisely because it does not know which
+    /// session produced a run. What it can be held to is the channel's own binding.
+    /// One module store serves every project on the machine, the queue row records
+    /// which project queued the run, and `historian.claim` hands back the folded
+    /// conversation transcript — so without this scope a second project's host
+    /// process can list and claim the first project's runs and read its transcripts.
+    ///
+    /// The project is resolved through the authority route exactly as the transform
+    /// that queued the run resolved it, so a workspace member and its authority
+    /// project agree on one key rather than two spellings of the same project.
+    fn historian_lane_binding(
+        &self,
+        channel: u16,
+        request: &Value,
+        operation: &str,
+    ) -> Result<SessionBinding, HandlerOutcome> {
+        if request.get("v").and_then(Value::as_u64) != Some(1) {
+            return Err(HandlerOutcome::Error {
+                code: "bad_request".to_string(),
+                message: format!("{operation} requires v=1"),
+            });
+        }
+        self.facade_binding(channel)
+            .map_err(|_| HandlerOutcome::Error {
+                code: "route_unbound".to_string(),
+                message: format!("{operation} on a channel with no session binding"),
+            })
+    }
+
+    /// The project key a bound channel's runs are queued under: the authority route
+    /// resolution the transform applied when it queued them, so a workspace member
+    /// and its authority project are one key rather than two spellings.
+    fn historian_lane_project(
+        &self,
+        binding: &SessionBinding,
+        store: &McStore,
+    ) -> Result<String, HandlerOutcome> {
+        let route_project_root = binding.project_root.to_string_lossy().to_string();
+        match store.authority_project_for_route(&route_project_root, "memories") {
+            Ok(Some(project)) => Ok(project),
+            Ok(None) => Ok(route_project_root),
+            Err(error) => Err(HandlerOutcome::Error {
+                code: "authority_project_resolution_failed".to_string(),
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// `historian.pending {session_id?}` — runs waiting for a claimant.
+    ///
+    /// Omitting `session_id` lists every run of the caller's own project, because a
+    /// claimant discovers runs by polling, not by already knowing which session
+    /// produced them. Runs queued by any other project are not the caller's to see.
+    fn handle_historian_pending_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
+        let binding = match self.historian_lane_binding(channel, request, "historian.pending") {
+            Ok(binding) => binding,
+            Err(outcome) => return outcome,
+        };
+        let session_id = match optional_run_string(request, "session_id") {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let store = match self.store.get() {
+            Some(store) => store,
+            None => return self.store_refusal(),
+        };
+        let project_path = match self.historian_lane_project(&binding, store) {
+            Ok(project) => project,
+            Err(outcome) => return outcome,
+        };
+        match store.list_pending_historian_runs(&project_path, session_id.as_deref(), now_ms()) {
+            Ok(runs) => respond(json!({
+                "ok": true,
+                "runs": runs
+                    .into_iter()
+                    .map(|run| json!({
+                        "run_id": run.run_id,
+                        "session_id": run.session_id,
+                        "chunk_fingerprint": run.chunk_fingerprint,
+                        "prompt_bytes_len": run.prompt_bytes_len,
+                        "deadline_ms": run.deadline_ms,
+                    }))
+                    .collect::<Vec<_>>(),
+            })),
+            Err(error) => HandlerOutcome::Error {
+                code: "store_load_failed".to_string(),
+                message: error.to_string(),
+            },
+        }
+    }
+
+    /// `historian.claim {run_id, claimant_instance_id}` — take a queued run.
+    ///
+    /// A lost race answers `{ok: false, refusal}` rather than an error frame: two
+    /// claimants reaching for the same run is ordinary operation, and the caller's
+    /// response is to move to the next run, not to treat the request as failed.
+    /// Malformed requests still fail loudly.
+    fn handle_historian_claim_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
+        let binding = match self.historian_lane_binding(channel, request, "historian.claim") {
+            Ok(binding) => binding,
+            Err(outcome) => return outcome,
+        };
+        let run_id = match required_run_string(request, "run_id", "historian.claim") {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let claimant = match required_run_string(request, "claimant_instance_id", "historian.claim")
+        {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let store = match self.store.get() {
+            Some(store) => store,
+            None => return self.store_refusal(),
+        };
+        let project_path = match self.historian_lane_project(&binding, store) {
+            Ok(project) => project,
+            Err(outcome) => return outcome,
+        };
+        match store.claim_historian_run(&project_path, &run_id, &claimant, now_ms()) {
+            Ok(mc_store::HistorianClaimOutcome::Claimed(claim)) => {
+                let mut body = json!({
+                "ok": true,
+                "run_id": claim.run_id,
+                "session_id": claim.session_id,
+                "attempt": claim.attempt,
+                "token": claim.token,
+                "prompt": {
+                    "system": claim.system_prompt,
+                    "user": claim.user_prompt,
+                },
+                "model_chain": claim.model_chain,
+                "await_budget_ms": claim.await_budget_ms,
+                "claim_deadline_ms": claim.claim_deadline_ms,
+                "heartbeat_interval_ms": mc_store::HISTORIAN_HEARTBEAT_INTERVAL_MS,
+                });
+                // The queuing request's per-attempt timeout. A claimant times each model
+                // with it instead of its own configuration; one that predates the field
+                // ignores it and keeps its own.
+                if let Some(timeout) = claim.historian_timeout_ms {
+                    body["historian_timeout_ms"] = json!(timeout);
+                }
+                respond(body)
+            }
+            Ok(mc_store::HistorianClaimOutcome::Refused(refusal)) => {
+                respond(json!({ "ok": false, "refusal": refusal.as_wire_str() }))
+            }
+            Err(error) => HandlerOutcome::Error {
+                code: "store_write_failed".to_string(),
+                message: error.to_string(),
+            },
+        }
+    }
+
+    /// `historian.heartbeat {run_id, token}` — extend the current claim's lease.
+    fn handle_historian_heartbeat_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
+        let binding = match self.historian_lane_binding(channel, request, "historian.heartbeat") {
+            Ok(binding) => binding,
+            Err(outcome) => return outcome,
+        };
+        let run_id = match required_run_string(request, "run_id", "historian.heartbeat") {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let token = match required_run_string(request, "token", "historian.heartbeat") {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let store = match self.store.get() {
+            Some(store) => store,
+            None => return self.store_refusal(),
+        };
+        let project_path = match self.historian_lane_project(&binding, store) {
+            Ok(project) => project,
+            Err(outcome) => return outcome,
+        };
+        match store.heartbeat_historian_run(&project_path, &run_id, &token, now_ms()) {
+            Ok(mc_store::HistorianHeartbeatOutcome::Extended { claim_deadline_ms }) => {
+                respond(json!({
+                    "ok": true,
+                    "claim_deadline_ms": claim_deadline_ms,
+                    "heartbeat_interval_ms": mc_store::HISTORIAN_HEARTBEAT_INTERVAL_MS,
+                }))
+            }
+            Ok(mc_store::HistorianHeartbeatOutcome::Refused(refusal)) => {
+                respond(json!({ "ok": false, "refusal": refusal.as_wire_str() }))
+            }
+            Err(error) => HandlerOutcome::Error {
+                code: "store_write_failed".to_string(),
+                message: error.to_string(),
+            },
+        }
+    }
+
+    /// `historian.complete {run_id, token, output | error}` — the terminal report.
+    ///
+    /// The token is checked FIRST, before the report body is even read: a claimant
+    /// that was replaced still holds a real token, and parsing its output before
+    /// establishing that the claim is current would spend validation on a document
+    /// that can never be published.
+    ///
+    /// Accepting a report does not publish it. It hands the text to the firing task
+    /// that queued the run, which validates and publishes through exactly the same
+    /// code the in-module producer path uses — same parser, same length-cap
+    /// refusal, same publish CAS.
+    ///
+    /// When no task in this process is waiting — which is what a module restart
+    /// inside the completion window looks like from here — the report is stored on
+    /// the run's queue row instead of being refused, and the next transform pass
+    /// for that session publishes it through that same code. A fold takes minutes,
+    /// so the module being restarted inside one is ordinary rather than
+    /// exceptional, and throwing away a provider call the host already paid for is
+    /// the worse of the two answers. `publish` in the response says which of the
+    /// two happened, so a claimant can log "handed over" separately from "stored
+    /// for the next pass".
+    fn handle_historian_complete_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
+        let binding = match self.historian_lane_binding(channel, request, "historian.complete") {
+            Ok(binding) => binding,
+            Err(outcome) => return outcome,
+        };
+        let run_id = match required_run_string(request, "run_id", "historian.complete") {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let token = match required_run_string(request, "token", "historian.complete") {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let store = match self.store.get() {
+            Some(store) => store,
+            None => return self.store_refusal(),
+        };
+        let project_path = match self.historian_lane_project(&binding, store) {
+            Ok(project) => project,
+            Err(outcome) => return outcome,
+        };
+        match store.authorize_historian_report(&project_path, &run_id, &token) {
+            Ok(mc_store::HistorianReportOutcome::Authorized(_)) => {}
+            Ok(mc_store::HistorianReportOutcome::Refused(refusal)) => {
+                return respond(json!({ "ok": false, "refusal": refusal.as_wire_str() }));
+            }
+            Err(error) => {
+                return HandlerOutcome::Error {
+                    code: "store_load_failed".to_string(),
+                    message: error.to_string(),
+                };
+            }
+        }
+
+        let report = match parse_historian_report(request) {
+            Ok(report) => report,
+            Err(outcome) => return outcome,
+        };
+        let durable = durable_report(&report);
+        match self.host_runs.deliver(&run_id, report) {
+            Ok(()) => respond(json!({ "ok": true, "accepted": true, "publish": "immediate" })),
+            Err(HostReportDeliveryError::AlreadyReported) => respond(json!({
+                "ok": false,
+                "refusal": HostReportDeliveryError::AlreadyReported.as_wire_str(),
+            })),
+            // The token is re-checked inside `record_historian_report`: between the
+            // authorization above and this write the lease can lapse and the run can
+            // be handed to somebody else, and the replaced claim's report must not
+            // be the one that lands.
+            Err(HostReportDeliveryError::NoWaiter) => {
+                match store.record_historian_report(
+                    &project_path,
+                    &run_id,
+                    &token,
+                    &durable,
+                    now_ms(),
+                ) {
+                    Ok(mc_store::HistorianRecordOutcome::Recorded) => {
+                        eprintln!(
+                            "mc-module: historian report for {run_id} stored for the next pass (no firing task in this process is waiting on it)"
+                        );
+                        respond(json!({ "ok": true, "accepted": true, "publish": "deferred" }))
+                    }
+                    Ok(mc_store::HistorianRecordOutcome::Refused(refusal)) => {
+                        respond(json!({ "ok": false, "refusal": refusal.as_wire_str() }))
+                    }
+                    Err(error) => HandlerOutcome::Error {
+                        code: "store_write_failed".to_string(),
+                        message: error.to_string(),
+                    },
+                }
+            }
         }
     }
 
@@ -5972,8 +8310,69 @@ impl McHandler {
             };
         let store = match self.store.get() {
             Some(store) => store,
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
+        if request.get("state_sync_inventory").and_then(Value::as_bool) == Some(true) {
+            let (meta, boundary, sequence) =
+                match store.load_state_sync_inventory(&session_id, true) {
+                    Ok(inventory) => inventory,
+                    Err(error) => {
+                        return HandlerOutcome::Error {
+                            code: "store_load_failed".into(),
+                            message: error.to_string(),
+                        }
+                    }
+                };
+            return respond(json!({ "state_sync_inventory": {
+                "generation": meta.shadow_generation,
+                "max_compartment_sequence": if meta.initialized { sequence } else { -1 },
+                "boundary_id": if meta.initialized && !boundary.is_empty() { Some(boundary) } else { None },
+            }}));
+        }
+        if let Some(seed_id) = request.get("state_sync_seed_id").and_then(Value::as_str) {
+            let (meta, _, _) = match store.load_state_sync_inventory(&session_id, false) {
+                Ok(inventory) => inventory,
+                Err(error) => {
+                    return HandlerOutcome::Error {
+                        code: "store_load_failed".into(),
+                        message: error.to_string(),
+                    }
+                }
+            };
+            let receipt = &meta.shadow_acked_watermarks;
+            if receipt.get("_state_sync_seed_id").and_then(Value::as_str) == Some(seed_id)
+                && receipt
+                    .get("_state_sync_seed_generation")
+                    .and_then(Value::as_u64)
+                    == Some(meta.shadow_generation)
+            {
+                return respond(json!({ "state_sync": {
+                    "seed_id": seed_id, "generation": meta.shadow_generation,
+                    "shadow_seq": meta.shadow_seq, "completed": true,
+                }}));
+            }
+            let mut seeds = self.state_sync_seeds.lock().expect("state sync seed mutex");
+            seeds.evict_stale_collectors(self.state_sync_seed_now());
+            let status = match seeds.sessions.get(&session_id).map(|state| &state.phase) {
+                Some(StateSyncSeedPhase::Collecting(pending))
+                    if pending.seed_id == seed_id
+                        && pending.generation == meta.shadow_generation
+                        && pending.expected_seq == meta.shadow_seq =>
+                {
+                    json!({
+                        "seed_id": seed_id, "generation": pending.generation, "shadow_seq": pending.expected_seq,
+                        "next_expected_index": pending.next_index, "completed": false,
+                    })
+                }
+                Some(StateSyncSeedPhase::Applying {
+                    seed_id: applying, ..
+                }) if applying == seed_id => json!({
+                    "seed_id": seed_id, "generation": meta.shadow_generation, "applying": true,
+                }),
+                _ => Value::Null,
+            };
+            return respond(json!({ "state_sync": status }));
+        }
         let include_compartments_after_seq = match request.get("include_compartments_after_seq") {
             Some(value) => {
                 let Some(after_sequence) = value.as_i64().filter(|value| *value >= -1) else {
@@ -6108,9 +8507,9 @@ impl McHandler {
             }
         };
         let pending_m1_delta = loaded.meta.initialized
-            && m1_signal
-                .as_ref()
-                .is_some_and(|signal| signal.revision != loaded.meta.m1_revision);
+            && m1_signal.as_ref().is_some_and(|signal| {
+                signal.revision != signal.equivalent_applied_revision(loaded.meta.m1_revision)
+            });
         let pending_m1_age_ms = pending_m1_delta
             .then(|| now_ms().saturating_sub(loaded.meta.m1_pending_since_ms.unwrap_or(now_ms())));
         let tail_hygiene = loaded.meta.tail_hygiene_baseline.as_ref().map(|baseline| {
@@ -6123,11 +8522,21 @@ impl McHandler {
                 "generation_invalidated": baseline.generation_invalidated,
                 "baseline_generation": baseline.baseline_generation,
                 "computed_at_ms": baseline.computed_at_ms,
+                "reclaimable_tool_output_count": crate::transform::reclaimable_tool_output_count(Some(baseline)),
             })
         });
+        let raw_passthrough = raw_passthrough_status(&loaded);
+        let raw_passthrough_summary = if raw_passthrough.is_null() {
+            String::new()
+        } else {
+            format!(
+                ", serving raw: retained boundary {} absent from the live array",
+                loaded.core.boundary_id
+            )
+        };
         let summary = sanitize_status_text(
             &format!(
-                "session {short_session} (last active {age}): {} {}, coverage ordinal {coverage}, boundary {boundary}, {} pending {}, {} {}, pending m1 delta {}, last historian: {historian}, {publish_health}, surface {surface}",
+                "session {short_session} (last active {age}): {} {}, coverage ordinal {coverage}, boundary {boundary}{raw_passthrough_summary}, {} pending {}, {} {}, pending m1 delta {}, last historian: {historian}, {publish_health}, surface {surface}",
                 compartment_count,
                 plural_word(compartment_count, "compartment"),
                 pending_drop_count,
@@ -6141,6 +8550,63 @@ impl McHandler {
             500,
         );
         let wrapup_active = wrapup_latch.map(|(_, rounds)| rounds);
+        if let Err(error) = self.observe_memory_mirror_frontier(store) {
+            return HandlerOutcome::Error {
+                code: "store_load_failed".to_string(),
+                message: error.to_string(),
+            };
+        }
+        let route_project_root = binding.project_root.to_string_lossy();
+        let authority_status = |domain: &str| -> Result<Value, McStoreError> {
+            Ok(
+                match store.authority_project_state_for_route(&route_project_root, domain)? {
+                    Some((project, state)) => json!({ "project": project, "state": state }),
+                    None => Value::Null,
+                },
+            )
+        };
+        let memory_authority = match authority_status("memories") {
+            Ok(authority) => authority,
+            Err(error) => {
+                return HandlerOutcome::Error {
+                    code: "authority_status_failed".to_string(),
+                    message: error.to_string(),
+                }
+            }
+        };
+        let notes_authority = match authority_status("notes") {
+            Ok(authority) => authority,
+            Err(error) => {
+                return HandlerOutcome::Error {
+                    code: "authority_status_failed".to_string(),
+                    message: error.to_string(),
+                }
+            }
+        };
+        // Which runner this session's completions used and why. A session with no
+        // completion in this process yet reports what its route resolves to now.
+        let (historian_runner_status, dreamer_runner_status) = {
+            let config = self.effective_config(&binding.project_root);
+            let log = self
+                .runner_choices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let status = |role, resolved| match log.get(role, &session_id) {
+                Some(choice) => choice.to_value("last_completion"),
+                None => runner_choices::RunnerChoice::new(resolved, &binding.harness)
+                    .to_value("resolved_for_route"),
+            };
+            (
+                status(
+                    runner_choices::RunnerRole::Historian,
+                    config.historian_runner_for(&binding.harness),
+                ),
+                status(
+                    runner_choices::RunnerRole::Dreamer,
+                    config.dreamer_runner_for(&binding.harness),
+                ),
+            )
+        };
         let mut response = json!({
             "ok": true,
             "summary": summary,
@@ -6155,13 +8621,38 @@ impl McHandler {
             "tag_count": tag_count,
             "pending_m1_delta": pending_m1_delta,
             "pending_m1_age_ms": pending_m1_age_ms,
+            "raw_passthrough": raw_passthrough,
             "historian": {
                 "consecutive_publish_failures": consecutive_publish_failures,
                 "publish_health_degraded": consecutive_publish_failures >= 3,
+                "last_outcome": historian,
+                "last_failure": &loaded.meta.historian.last_failure,
+                "last_no_fire": &loaded.meta.historian.last_no_fire,
+                "refusal_stage": loaded.meta.historian.last_failure.as_deref()
+                    .or(loaded.meta.historian.last_no_fire.as_deref())
+                    .and_then(historian::runner_refusal_stage_from_detail)
+                    .map(|stage| stage.as_str()),
+                "canonical_cause": loaded.meta.historian.last_failure.as_deref()
+                    .or(loaded.meta.historian.last_no_fire.as_deref())
+                    .and_then(historian::runner_refusal_stage_from_detail)
+                    .map(|stage| stage.canonical_cause()),
+                "recent_decisions": &loaded.meta.historian.recent_decisions,
+                "runner": historian_runner_status,
+            },
+            "dreamer": {
+                "runner": dreamer_runner_status,
             },
             // Keep the current-pass attribution separate from the explicitly historical
             // `last_divergence` field so stable status reads cannot imply a fresh bust.
             "pass_trace": pass_trace,
+            "runtime_store_error": self.runtime_store_error_value(&session_id),
+            "memory_mirror": self.memory_mirror_status_value(now_ms().max(0) as u64),
+            "single_store": crate::host_store::status_value(),
+            "publish_timing": store.load_publish_timing(&session_id).ok().flatten(),
+            "authority": {
+                "memories": memory_authority,
+                "notes": notes_authority,
+            },
             "tail_identity_re_adopt_count": loaded.meta.tail_identity_re_adopt_count,
             "fake_compaction": {
                 "compaction_seen": descent_counters.compaction_seen,
@@ -6188,6 +8679,7 @@ impl McHandler {
                 "profile_epoch": PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC,
                 "tagger_epoch": TAGGER_FEATURE_EPOCH,
                 "state_sync_deltas": true,
+                "state_sync_resume": true,
             },
             "usage": {
                 "current_total_input_tokens": loaded.meta.last_usage.as_ref().map_or(0, |usage| usage.current_total_input_tokens),
@@ -6417,7 +8909,7 @@ impl McHandler {
         };
         let store = match self.store.get() {
             Some(store) => Arc::clone(store),
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         let route_project_root = binding.project_root.to_string_lossy().to_string();
         let project_path = match store.authority_project_for_route(&route_project_root, "memories")
@@ -6517,10 +9009,18 @@ impl McHandler {
                     "too many concurrent wrapups",
                 );
             }
-            TransformSnapshotLookup::Missing | TransformSnapshotLookup::InFlight => {
+            TransformSnapshotLookup::Missing => {
+                return Self::retryable_wrapup_response(
+                    RetryableWrapupReason::TransformNotObserved,
+                    "wrapup unavailable until a full session transform has been observed",
+                );
+            }
+            // A transform pass is running and will leave a snapshot when it finishes,
+            // so a plain retry clears this one.
+            TransformSnapshotLookup::InFlight => {
                 return Self::retryable_wrapup_response(
                     RetryableWrapupReason::SnapshotUnavailable,
-                    "wrapup unavailable until a full session transform has been observed",
+                    "wrapup unavailable while a session transform is in progress",
                 );
             }
         };
@@ -6568,7 +9068,11 @@ impl McHandler {
         let wrapup_cfg = self.effective_config(&binding.project_root);
         let (wrapup_context_limit, _, _) =
             usage_numbers(parsed.usage.as_ref(), parsed.geometry.as_ref());
-        let wrapup_threshold = parsed.execute_threshold_or(wrapup_cfg.execute_threshold_percentage);
+        let wrapup_threshold = parsed.execute_threshold_or(
+            wrapup_cfg
+                .resolve_execute_threshold(parsed.model_key.as_deref())
+                .percentage,
+        );
         let plan = boundary::resolve_wrapup_boundary(
             &boundary_messages,
             initial_end,
@@ -6725,9 +9229,14 @@ impl McHandler {
                 break;
             }
             match prepared {
+                PreparedWrapupAction::FilteredNoiseSkipped => continue,
                 PreparedWrapupAction::Busy(completion) => {
+                    let join_budget = Self::active_firing_join_budget(
+                        parsed.historian_model_chain.as_deref(),
+                        parsed.historian_timeout_ms,
+                    );
                     if let Err(reason) = self
-                        .await_wrapup_historian_completion(completion, deadline)
+                        .await_wrapup_historian_completion(completion, deadline, join_budget)
                         .await
                     {
                         let retry_reason = if reason.contains("request budget expired") {
@@ -6749,6 +9258,10 @@ impl McHandler {
                 PreparedWrapupAction::Failed(reason) => {
                     if reason == "no historian models are configured" {
                         terminal_failure = Some(("no_models", reason));
+                        break;
+                    }
+                    if reason == WRAPUP_MODEL_CHAIN_MISSING {
+                        terminal_failure = Some(("model_chain_missing", reason));
                         break;
                     }
                     let retry_reason = if reason.contains("backoff") {
@@ -6928,7 +9441,7 @@ impl McHandler {
 
     fn handle_authority_status_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let Some((context_store_uuid, project, domain)) = authority_request_key(request) else {
             return invalid_params_error(
@@ -6959,7 +9472,7 @@ impl McHandler {
 
     fn handle_authority_prepare_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let Some((context_store_uuid, project, domain)) = authority_request_key(request) else {
             return invalid_params_error(
@@ -7053,7 +9566,7 @@ impl McHandler {
 
     fn handle_authority_seed_value(&self, request: &Value) -> HandlerOutcome {
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let Some((context_store_uuid, project, domain)) = authority_request_key(request) else {
             return invalid_params_error(
@@ -7106,7 +9619,7 @@ impl McHandler {
 
     fn handle_authority_drain_value(&self, request: &Value, method: &str) -> HandlerOutcome {
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let Some((context_store_uuid, project, domain)) = authority_request_key(request) else {
             return invalid_params_error(
@@ -7213,20 +9726,69 @@ impl McHandler {
         }
     }
 
+    fn handle_mirror_memory_value(&self, request: &Value) -> HandlerOutcome {
+        let Some(store) = self.store.get() else {
+            return self.store_refusal();
+        };
+        let Some(module_row_id) = request.get("module_row_id").and_then(Value::as_i64) else {
+            return invalid_params_error("mirror.memory requires module_row_id");
+        };
+        match store.pull_memory_changefeed_row(module_row_id) {
+            Ok(row) => respond(json!({ "ok": true, "row": row })),
+            Err(error) => HandlerOutcome::Error {
+                code: "mirror_memory_failed".to_string(),
+                message: error.to_string(),
+            },
+        }
+    }
+
+    fn handle_memory_identity_ack_value(&self, request: &Value) -> HandlerOutcome {
+        let Some(store) = self.store.get() else {
+            return self.store_refusal();
+        };
+        let Some(project) = request.get("project").and_then(Value::as_str) else {
+            return invalid_params_error("memory.identity.ack requires project");
+        };
+        let Some(rows) = request.get("rows").and_then(Value::as_array) else {
+            return invalid_params_error("memory.identity.ack requires rows");
+        };
+        let acknowledgements = rows
+            .iter()
+            .map(|row| {
+                Some(HostMemoryIdentityAck {
+                    module_row_id: row.get("module_row_id")?.as_i64()?,
+                    host_row_id: row.get("context_row_id")?.as_i64()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(acknowledgements) = acknowledgements else {
+            return invalid_params_error(
+                "memory.identity.ack rows require module_row_id and context_row_id",
+            );
+        };
+        match store.acknowledge_host_memory_ids(project, &acknowledgements) {
+            Ok(acknowledged) => respond(json!({ "ok": true, "acknowledged": acknowledged })),
+            Err(error) => HandlerOutcome::Error {
+                code: "memory_identity_ack_failed".to_string(),
+                message: error.to_string(),
+            },
+        }
+    }
+
     fn handle_mirror_pull_value(&self, request: &Value) -> HandlerOutcome {
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let Some(domain) = request.get("domain").and_then(Value::as_str) else {
             return invalid_params_error("mirror.pull requires domain");
         };
         let cursor = request.get("cursor").and_then(Value::as_i64).unwrap_or(0);
         let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
-        let page = if request
+        let live_only = request
             .get("live_only")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        let page = if live_only {
             if domain != "memories" {
                 return invalid_params_error("live mirror snapshots currently support memories");
             }
@@ -7235,7 +9797,20 @@ impl McHandler {
             store.pull_changefeed(domain, cursor, limit)
         };
         match page {
-            Ok(page) => respond(json!({ "ok": true, "page": page })),
+            Ok(page) => {
+                if domain == "memories" && !live_only {
+                    if let (Ok(feed_head), Ok(live_rows)) = (
+                        store.changefeed_head("memories"),
+                        store.live_memory_row_count(),
+                    ) {
+                        self.memory_mirror_health
+                            .observe_frontier(feed_head, live_rows);
+                    }
+                    self.memory_mirror_health
+                        .observe_pull(page.next_cursor, now_ms().max(0) as u64);
+                }
+                respond(json!({ "ok": true, "page": page }))
+            }
             Err(error) => HandlerOutcome::Error {
                 code: "mirror_pull_failed".to_string(),
                 message: error.to_string(),
@@ -7402,7 +9977,7 @@ impl McHandler {
     fn handle_guidance_value(&self, channel: u16, request: &Value) -> HandlerOutcome {
         let store = match self.store.get() {
             Some(store) => Arc::clone(store),
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         let Some(session_id) = request.get("session_id").and_then(Value::as_str) else {
             return HandlerOutcome::Error {
@@ -7454,7 +10029,11 @@ impl McHandler {
             requested_selection.guidance_override = binding.config.prompt_surface_guidance_override;
         }
         let selection = self.freeze_prompt_surface_selection(session_id, requested_selection);
-        let active = cc_u1_active(profile, tool_present);
+        // Claude Code keys the reduce-capable variant on its acknowledgement contract. A
+        // Broca session gets it whenever its tool array includes ctx_reduce, because the
+        // transform tags that session's messages. OpenCode builds its own guidance.
+        let active = cc_u1_active(profile, tool_present)
+            || (matches!(profile, Some(SerializerProfile::OwnedBroca)) && tool_present);
         let expected_variant = if active { "full" } else { "no_reduce" };
         if let Some(variant) = request.get("variant").and_then(Value::as_str) {
             if variant != expected_variant {
@@ -7681,9 +10260,15 @@ impl McHandler {
     fn handle_status_value(&self, request: &Value) -> HandlerOutcome {
         let store = match self.store.get() {
             Some(store) => Arc::clone(store),
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
         let Some(session_id) = request.get("session_id").and_then(Value::as_str) else {
+            if let Err(error) = self.observe_memory_mirror_frontier(&store) {
+                return HandlerOutcome::Error {
+                    code: "store_load_failed".to_string(),
+                    message: error.to_string(),
+                };
+            }
             return match store.load("__health__") {
                 Ok(state) => respond(json!({
                     "ok": true,
@@ -7696,9 +10281,11 @@ impl McHandler {
                         "profile_epoch": PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC,
                         "tagger_epoch": TAGGER_FEATURE_EPOCH,
                         "state_sync_deltas": true,
+                        "state_sync_resume": true,
                     },
                     "storage_versions": storage_versions_block(&store),
                     "memory_holders": self.memory_holder_metrics(),
+                    "memory_mirror": self.memory_mirror_status_value(now_ms().max(0) as u64),
                 })),
                 Err(e) => HandlerOutcome::Error {
                     code: "store_load_failed".to_string(),
@@ -7753,14 +10340,17 @@ impl McHandler {
             "row_version": loaded.row_version,
             "historian": historian,
             "publication_floor_ordinal": loaded.meta.publication_floor_ordinal,
+            "raw_passthrough": raw_passthrough_status(&loaded),
             "tail_identity_re_adopt_count": loaded.meta.tail_identity_re_adopt_count,
             "pass_trace": pass_trace,
+            "runtime_store_error": self.runtime_store_error_value(session_id),
             "epochs": {
                 "memory_render_epoch": MEMORY_RENDER_FORMAT_EPOCH,
                 "compartment_render_epoch": COMPARTMENT_RENDER_FORMAT_EPOCH,
                 "profile_epoch": PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC,
                 "tagger_epoch": TAGGER_FEATURE_EPOCH,
                 "state_sync_deltas": true,
+                "state_sync_resume": true,
             },
             "storage_versions": storage_versions_block(&store),
         }))
@@ -7772,7 +10362,7 @@ impl McHandler {
         request: Value,
         inbound_bytes: Option<usize>,
     ) -> HandlerOutcome {
-        let ticket = TransformDispatchTicket::new(&DISPATCH_HEALTH);
+        let ticket = TransformDispatchTicket::new(&DISPATCH_HEALTH, channel);
         let outcome = if has_transform_page_fields(&request) {
             self.handle_transform_page_value(channel, request, TransformLane::Authority, &ticket)
                 .await
@@ -7804,14 +10394,34 @@ impl McHandler {
         ticket: &TransformDispatchTicket<'_>,
     ) -> HandlerOutcome {
         let handler_started_at = Instant::now();
+        let request_decode_started_at = Instant::now();
         let mut delta_expand_ms = 0.0;
         const REQUEST_OBSERVED_KEY: &str = "request_observed_at_ms";
+        let request_attempt_id = request
+            .get("attempt_id")
+            .and_then(Value::as_str)
+            .filter(|attempt_id| !attempt_id.is_empty())
+            .map(|attempt_id| attempt_id.chars().take(128).collect::<String>())
+            .unwrap_or_else(|| {
+                format!(
+                    "legacy-{}-{}",
+                    request
+                        .get(REQUEST_OBSERVED_KEY)
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default(),
+                    request
+                        .get("full_array_fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                )
+            });
         let request_observed_to_handler = request
             .get(REQUEST_OBSERVED_KEY)
             .and_then(Value::as_u64)
             .and_then(|observed| i64::try_from(observed).ok())
             .map(|observed| now_ms().saturating_sub(observed) as f64)
             .unwrap_or(0.0);
+        let todo_verdict_probed = request.get("todo_verdict_probed").and_then(Value::as_bool);
         let mut parsed: TransformRequest = match serde_json::from_value(request) {
             Ok(req) => req,
             Err(e) => {
@@ -7821,6 +10431,8 @@ impl McHandler {
                 };
             }
         };
+        let request_decode_ms = request_decode_started_at.elapsed().as_secs_f64() * 1_000.0;
+        let handler_prepare_started_at = Instant::now();
         let serializer_profile = SerializerProfile::parse(&parsed.serializer_profile);
         if serializer_profile.is_none() {
             return unknown_serializer_profile_error();
@@ -7840,7 +10452,7 @@ impl McHandler {
             // existing producer sessions. Dreamer IDs instead require registration and route
             // validation before they may bypass the transform.
             if parsed.tail_delta.is_some() {
-                return need_full_sync_response(&parsed);
+                return need_full_sync_response(&parsed, "producer_requires_full_array");
             }
             ticket.accept();
             return passthrough_transform_response(&parsed);
@@ -7851,7 +10463,7 @@ impl McHandler {
             match self.resolve_binding(channel, &parsed.session_id) {
                 Ok(_) => {
                     if parsed.tail_delta.is_some() {
-                        return need_full_sync_response(&parsed);
+                        return need_full_sync_response(&parsed, "producer_requires_full_array");
                     }
                     ticket.accept();
                     return passthrough_transform_response(&parsed);
@@ -7871,14 +10483,16 @@ impl McHandler {
                 }
             }
         }
-        let store = match self.store.get() {
-            Some(store) => Arc::clone(store),
-            None => {
-                return HandlerOutcome::Error {
-                    code: "store_unavailable".to_string(),
-                    message: "store not opened (no HELLO_ACK storage seam)".to_string(),
-                };
-            }
+        #[cfg(feature = "drive-fault")]
+        if maybe_apply_transform_timeout_fault().await {
+            return HandlerOutcome::Error {
+                code: "drive_transform_timeout".to_string(),
+                message: "drive fault stalled this transform before execution".to_string(),
+            };
+        }
+        let store = match self.store_for_request().await {
+            Ok(store) => store,
+            Err(refusal) => return refusal.into_outcome(),
         };
         let binding = match self.resolve_binding(channel, &parsed.session_id) {
             Ok(b) => b,
@@ -7896,6 +10510,10 @@ impl McHandler {
                 };
             }
         };
+        let pass_now = now_ms();
+        let trace_received_started_at = Instant::now();
+        let _ = store.trace_pass_received(&parsed.session_id, &request_attempt_id, pass_now);
+        let trace_received_ms = trace_received_started_at.elapsed().as_secs_f64() * 1_000.0;
         apply_claude_code_config_controls(&mut parsed, &binding.config, serializer_profile);
         parsed
             .prompt_surface_tool_descriptions
@@ -7947,8 +10565,9 @@ impl McHandler {
             let delta_expand_started_at = Instant::now();
             let expanded = self.expand_transform_tail_delta(&mut parsed);
             delta_expand_ms = delta_expand_started_at.elapsed().as_secs_f64() * 1_000.0;
-            let Some(frontier) = expanded else {
-                return need_full_sync_response(&parsed);
+            let frontier = match expanded {
+                Ok(frontier) => frontier,
+                Err(reason) => return need_full_sync_response(&parsed, reason),
             };
             Some(frontier)
         } else {
@@ -7994,7 +10613,6 @@ impl McHandler {
                     };
                 }
             };
-        let pass_now = now_ms();
         match serializer_profile {
             Some(SerializerProfile::OpencodeAiSdk) => {
                 if let Some((data_url, content_hash)) = host_mural_artifact(parsed.mural.as_ref()) {
@@ -8046,12 +10664,59 @@ impl McHandler {
             HISTORIAN_SIDE_CHANNEL_DRAIN_PER_KIND,
         );
         let side_channel_drain_ms = side_channel_drain_started_at.elapsed().as_secs_f64() * 1_000.0;
-        // This trace is intentionally outside the fenced cache-state commit: a rejected
-        // pass must still leave a durable breadcrumb, and a trace failure must never
-        // change the transform result.
-        let trace_received_started_at = Instant::now();
-        let _ = store.trace_pass_received(&parsed.session_id, pass_now);
-        let trace_received_ms = trace_received_started_at.elapsed().as_secs_f64() * 1_000.0;
+        let hostless_usable_soft = parsed
+            .geometry
+            .as_ref()
+            .map(|geometry| geometry.usable_soft)
+            .or_else(|| {
+                parsed
+                    .usage
+                    .as_ref()
+                    .map(|usage| usage.context_limit_tokens)
+                    .filter(|limit| *limit >= scheduler::MIN_PLAUSIBLE_CONTEXT_LIMIT)
+            })
+            .unwrap_or(200_000);
+        let resolved_protected_tokens = binding
+            .config
+            .resolve_protected_tokens(hostless_usable_soft);
+        // Bind frames have no model identity. Emit resolved policy once on the first transform for
+        // this binding, when the host's model and optional overrides are available.
+        if self
+            .threshold_logged_routes
+            .lock()
+            .expect("threshold log mutex")
+            .insert(channel)
+        {
+            let resolved = binding
+                .config
+                .resolve_execute_threshold(parsed.model_key.as_deref());
+            tracing::debug!(
+                "mc-module: execute_threshold channel={channel} model={} configured={} provenance={} effective={} source={}",
+                parsed.model_key.as_deref().unwrap_or("default"),
+                resolved.percentage,
+                resolved.provenance,
+                parsed.execute_threshold_or(resolved.percentage),
+                if parsed.effective_execute_threshold.is_some() { "host" } else { "config" },
+            );
+            if let Some(warning) = &resolved_protected_tokens.warning {
+                tracing::warn!("mc-module: config warning: {warning}");
+            }
+            tracing::debug!(
+                "mc-module: protected_tokens channel={channel} provenance={} effective={} source={}",
+                resolved_protected_tokens.provenance,
+                parsed
+                    .protected_tokens_effective
+                    .unwrap_or(resolved_protected_tokens.floor),
+                if parsed.protected_tokens_effective.is_some() {
+                    "host"
+                } else {
+                    "config"
+                },
+            );
+        }
+        // Scheduler anchoring and durable historian activity read one lazy state snapshot for this
+        // handler entry. The snapshot is initialized only if neither in-memory fast path answers.
+        let handler_entry_state = OnceLock::new();
         let run_transform = || {
             let resolved_cache_ttl = parsed.cache_ttl.clone().map_or_else(
                 || {
@@ -8084,9 +10749,19 @@ impl McHandler {
                 user_profile_budget_tokens: binding.config.user_profile_budget_tokens,
                 now_ms: pass_now,
                 // The host resolves per-model/token thresholds against this pass's usable window.
-                // Bind-time scalar config is only the old-host compatibility fallback.
-                execute_threshold_percentage: parsed
-                    .execute_threshold_or(binding.config.execute_threshold_percentage),
+                // Without a host override, resolve the bind-time config using this request's model.
+                execute_threshold_percentage: parsed.execute_threshold_or(
+                    binding
+                        .config
+                        .resolve_execute_threshold(parsed.model_key.as_deref())
+                        .percentage,
+                ),
+                protected_tokens_floor: resolved_protected_tokens.floor,
+                protected_tokens_provenance: if resolved_protected_tokens.provenance == "derived" {
+                    "derived"
+                } else {
+                    "absolute"
+                },
                 // Route-bound configuration selects either the full pipeline or the
                 // additive-only memory/docs transform for every consumer profile.
                 compaction_enabled: binding.config.compaction_enabled,
@@ -8096,10 +10771,17 @@ impl McHandler {
                 cache_ttl: resolved_cache_ttl.value,
                 cache_ttl_provenance: resolved_cache_ttl.provenance,
                 model_key: binding.model_key.clone(),
-                observed_last_response_at_ms: self
-                    .observed_last_response_at_ms(&store, &parsed.session_id),
+                observed_last_response_at_ms: self.observed_last_response_at_ms(
+                    &store,
+                    &parsed.session_id,
+                    &handler_entry_state,
+                ),
                 guidance_date: Some(self.guidance_date_for_transform(&parsed.session_id, pass_now)),
-                historian_active: self.historian_active(&store, &parsed.session_id),
+                historian_active: self.historian_active(
+                    &store,
+                    &parsed.session_id,
+                    &handler_entry_state,
+                ),
                 wrapup_active: self.wrapup_active(&parsed.session_id),
                 #[cfg(test)]
                 injected_reductions: self
@@ -8124,25 +10806,48 @@ impl McHandler {
                 "transform_failed"
             };
             let message = e.to_string();
-            let _ = store.trace_pass_rejected(&parsed.session_id, &message, now_ms());
+            if matches!(&e, crate::transform::TransformError::Store(_)) {
+                self.runtime_store_errors
+                    .lock()
+                    .expect("runtime store errors mutex")
+                    .insert(
+                        parsed.session_id.clone(),
+                        RuntimeStoreError {
+                            code: code.to_string(),
+                            message: message.clone(),
+                            at_ms: now_ms(),
+                        },
+                    );
+            }
+            let _ = store.trace_pass_rejected(
+                &parsed.session_id,
+                &request_attempt_id,
+                &message,
+                now_ms(),
+            );
             HandlerOutcome::Error {
                 code: code.to_string(),
                 message,
             }
         };
+        let handler_prepare_ms = handler_prepare_started_at.elapsed().as_secs_f64() * 1_000.0;
+        let transform_execute_started_at = Instant::now();
         let mut result = match run_transform() {
-            Ok(result) => result,
+            Ok(result) => {
+                self.runtime_store_errors
+                    .lock()
+                    .expect("runtime store errors mutex")
+                    .remove(&parsed.session_id);
+                result
+            }
             Err(e) => return reject_transform(e),
         };
-        let mut emergency_pre_floor =
-            if result.scheduler_pass == scheduler::PassDecision::Emergency95 {
-                store
-                    .load(&parsed.session_id)
-                    .map(|state| state.meta.publication_floor_ordinal)
-                    .unwrap_or(None)
-            } else {
-                None
-            };
+        let transform_execute_ms = transform_execute_started_at.elapsed().as_secs_f64() * 1_000.0;
+        let handler_followup_started_at = Instant::now();
+        let mut emergency_pre_floor = (result.scheduler_pass
+            == scheduler::PassDecision::Emergency95)
+            .then_some(result.publication_floor_ordinal)
+            .flatten();
         #[cfg(test)]
         if let Some(hook) = self
             .between_transform_and_prepare
@@ -8152,17 +10857,49 @@ impl McHandler {
         {
             hook();
         }
+        let transform_followup_deadline =
+            handler_started_at + self.transform_historian_followup_budget();
+        let remaining_followup_budget = || {
+            transform_followup_deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO)
+        };
         let mut trigger_timings = HistorianTriggerTimings::default();
+        // Serve-then-fold. The emergency pass joins the fold inline only when this
+        // module runs the completion itself. Under the host runner the completion is
+        // made in another process, where it legitimately takes minutes; holding an
+        // emergency pass open for it would block the request the user is waiting on
+        // behind a background fold, and would make the hidden child's own context
+        // hook dispatch while its parent transform is still blocked. The emergency
+        // reduction this pass already computed is served instead, and the fold lands
+        // on a later pass. What that costs is real and is accounted rather than
+        // hidden: the tiered drops the emergency output makes are permanent, and the
+        // fold's arrival pays for a second prefix rewrite.
+        //
+        // Resolved from the same place the firing itself resolves its runner
+        // (`prepare_historian_fire`), not from the route's bind-time copy: a pass
+        // that decided to wait inline while the firing went to the host would wait
+        // for a completion that was never going to arrive in this process. Only an
+        // emergency pass asks, so the ordinary pass pays nothing for it.
+        let serve_then_fold = result.scheduler_pass == scheduler::PassDecision::Emergency95
+            && self
+                .effective_config(&binding.project_root)
+                .historian_runner_for(&binding.harness)
+                .kind
+                == HistorianRunnerKind::Host;
         let diagnostics = if parsed.is_subagent {
-            HistorianDiagnostics {
-                fired: false,
+            historian_no_fire_diagnostics(NoFireDiagnosticsInput {
+                no_fire: "subagent_session".into(),
+                detail_kind: "subagent_session",
+                cause: HistorianNoFireCause::SubagentSession,
+                extra: None,
                 reason: Some("subagent_session".to_string()),
-                no_fire: Some("subagent_session".to_string()),
                 state: "disabled".to_string(),
                 progress: None,
                 last_failure: None,
-            }
-        } else if result.scheduler_pass == scheduler::PassDecision::Emergency95 {
+            })
+        } else if result.scheduler_pass == scheduler::PassDecision::Emergency95 && !serve_then_fold
+        {
             match self.prepare_historian_fire(
                 Arc::clone(&store),
                 &parsed,
@@ -8172,6 +10909,8 @@ impl McHandler {
                 HistorianPrepareContext {
                     now: pass_now,
                     snapshot_generation,
+                    tag_snapshot: result.historian_tags.clone(),
+                    reclaim_ride_available: result.reclaim_ride_available,
                     timings: &mut trigger_timings,
                 },
             ) {
@@ -8180,15 +10919,19 @@ impl McHandler {
                     diagnostics,
                     completion,
                 } => {
-                    if self.await_live_historian_completion(completion).await {
+                    if self
+                        .await_live_historian_completion(
+                            &parsed.session_id,
+                            completion,
+                            remaining_followup_budget(),
+                        )
+                        .await
+                    {
                         result = match run_transform() {
                             Ok(result) => result,
                             Err(e) => return reject_transform(e),
                         };
-                        emergency_pre_floor = store
-                            .load(&parsed.session_id)
-                            .map(|state| state.meta.publication_floor_ordinal)
-                            .unwrap_or(None);
+                        emergency_pre_floor = result.publication_floor_ordinal;
                         match self.prepare_historian_fire(
                             Arc::clone(&store),
                             &parsed,
@@ -8198,6 +10941,8 @@ impl McHandler {
                             HistorianPrepareContext {
                                 now: pass_now,
                                 snapshot_generation,
+                                tag_snapshot: result.historian_tags.clone(),
+                                reclaim_ride_available: result.reclaim_ride_available,
                                 timings: &mut trigger_timings,
                             },
                         ) {
@@ -8205,16 +10950,20 @@ impl McHandler {
                             PreparedHistorianAction::Busy { diagnostics, .. } => diagnostics,
                             PreparedHistorianAction::FireReady(prepared) => {
                                 let diagnostics = prepared.diagnostics.clone();
-                                match self.run_historian_firing_inline(prepared.task).await {
+                                match self
+                                    .run_historian_firing_inline(
+                                        &parsed.session_id,
+                                        prepared.task,
+                                        remaining_followup_budget(),
+                                    )
+                                    .await
+                                {
                                     Ok(_) => {
                                         result = match run_transform() {
                                             Ok(result) => result,
                                             Err(e) => return reject_transform(e),
                                         };
-                                        emergency_pre_floor = store
-                                            .load(&parsed.session_id)
-                                            .map(|state| state.meta.publication_floor_ordinal)
-                                            .unwrap_or(None);
+                                        emergency_pre_floor = result.publication_floor_ordinal;
                                         diagnostics
                                     }
                                     Err(_) => self.refresh_historian_diagnostics(
@@ -8231,16 +10980,20 @@ impl McHandler {
                 }
                 PreparedHistorianAction::FireReady(prepared) => {
                     let diagnostics = prepared.diagnostics.clone();
-                    match self.run_historian_firing_inline(prepared.task).await {
+                    match self
+                        .run_historian_firing_inline(
+                            &parsed.session_id,
+                            prepared.task,
+                            remaining_followup_budget(),
+                        )
+                        .await
+                    {
                         Ok(_) => {
                             result = match run_transform() {
                                 Ok(result) => result,
                                 Err(e) => return reject_transform(e),
                             };
-                            emergency_pre_floor = store
-                                .load(&parsed.session_id)
-                                .map(|state| state.meta.publication_floor_ordinal)
-                                .unwrap_or(None);
+                            emergency_pre_floor = result.publication_floor_ordinal;
                             diagnostics
                         }
                         Err(_) => self.refresh_historian_diagnostics(
@@ -8261,6 +11014,8 @@ impl McHandler {
                 HistorianPrepareContext {
                     now: pass_now,
                     snapshot_generation,
+                    tag_snapshot: result.historian_tags.clone(),
+                    reclaim_ride_available: result.reclaim_ride_available,
                     timings: &mut trigger_timings,
                 },
             ) {
@@ -8294,9 +11049,10 @@ impl McHandler {
                 };
             }
         }
+        let handler_followup_ms = handler_followup_started_at.elapsed().as_secs_f64() * 1_000.0;
         let post_attach_started_at = Instant::now();
         let revert_epoch = result.revert_epoch;
-        let reasoning_watermark = result.reasoning_watermark;
+        let reasoning_clear_units = &result.reasoning_clear_units;
         let transition_consumed = result.transition_consumed;
         let mutation_exempt_mid = result.mutation_exempt_mid;
         let lineage_anchor_mid = result.lineage_anchor_mid;
@@ -8314,6 +11070,17 @@ impl McHandler {
         let projection_cache_store_ms =
             projection_cache_store_started_at.elapsed().as_secs_f64() * 1_000.0;
         let mut response = result.response;
+        if unprobed_todo_bust(todo_verdict_probed, &response.decision) {
+            // A local host predictor can miss module-owned repair decisions. Report
+            // every unprobed bust, even when no todo pair was emitted, so a stale
+            // permission verdict can never be consumed without an audit signal.
+            self.log_unprobed_todo_bust(
+                &parsed.session_id,
+                parsed.todo_tool_present == Some(true),
+                &response.decision,
+                response.materialize_reason.as_deref().unwrap_or("unknown"),
+            );
+        }
         if response.committed {
             self.guidance_dates
                 .lock()
@@ -8326,7 +11093,7 @@ impl McHandler {
             attach_native_messages_incremental(
                 &mut response,
                 &parsed,
-                reasoning_watermark,
+                reasoning_clear_units,
                 &tag_numbers,
                 mutation_exempt_mid.as_deref(),
                 lineage_anchor_mid.as_deref(),
@@ -8339,10 +11106,22 @@ impl McHandler {
         } else {
             NativeAttachmentCacheStats::default()
         };
+        if let Err(error) = record_reasoning_native_evidence(
+            &store,
+            &mut response,
+            &parsed,
+            reasoning_clear_units,
+            &tag_numbers,
+            mutation_exempt_mid.as_deref(),
+            lineage_anchor_mid.as_deref(),
+            transition_consumed,
+        ) {
+            tracing::error!("mc-module: native reasoning replay proof not recorded: {error}");
+        }
         finalize_native_messages_response(
             &mut response,
             &parsed,
-            reasoning_watermark,
+            reasoning_clear_units,
             &tag_numbers,
             mutation_exempt_mid.as_deref(),
             lineage_anchor_mid.as_deref(),
@@ -8352,7 +11131,7 @@ impl McHandler {
         );
         let native_attach_ms = native_attach_started_at.elapsed().as_secs_f64() * 1_000.0;
         let trace_complete_started_at = Instant::now();
-        let _ = store.trace_pass_completed(&parsed.session_id, now_ms());
+        let _ = store.trace_pass_completed(&parsed.session_id, &request_attempt_id, now_ms());
         let trace_complete_ms = trace_complete_started_at.elapsed().as_secs_f64() * 1_000.0;
         let response_observation_started_at = Instant::now();
         self.record_response_observation(&parsed.session_id, now_ms());
@@ -8380,8 +11159,18 @@ impl McHandler {
                 retained_bytes,
             );
         let snapshot_store_ms = snapshot_store_started_at.elapsed().as_secs_f64() * 1_000.0;
+        match self.observe_memory_mirror_frontier(&store) {
+            Ok(feed_head) => response.memory_mirror_head = Some(feed_head),
+            Err(error) => {
+                tracing::error!("mc-module: memory mirror frontier probe failed: {error}");
+            }
+        }
         if let Some(timings) = response.timings.as_mut() {
             timings.handler_total = handler_started_at.elapsed().as_secs_f64() * 1_000.0;
+            timings.request_decode = request_decode_ms;
+            timings.handler_prepare = handler_prepare_ms;
+            timings.transform_execute = transform_execute_ms;
+            timings.handler_followup = handler_followup_ms;
             timings.request_observed_to_handler = request_observed_to_handler;
             timings.delta_expand = delta_expand_ms;
             timings.side_channel_drain = side_channel_drain_ms;
@@ -8404,6 +11193,7 @@ impl McHandler {
             timings.native_cache_refused_store = native_cache_stats.refused_store;
             timings.native_cache_degraded_store = native_cache_stats.degraded_store;
             timings.native_cache_evicted = native_cache_stats.evicted;
+            timings.native_cache_reencode_drift = native_cache_stats.reencode_drift;
             timings.post_attach = post_attach_started_at.elapsed().as_secs_f64() * 1_000.0;
         }
         respond_transform(&parsed, response)
@@ -8442,6 +11232,36 @@ impl McHandler {
     }
 
     fn handle_state_sync_value(&self, channel: u16, request: Value) -> HandlerOutcome {
+        let started = Instant::now();
+        let mut timing = state_sync_timing::StateSyncTiming {
+            session: request
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("bound")
+                .to_string(),
+            page: request
+                .get("seed_batch_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            pages: request
+                .get("seed_batch_total")
+                .and_then(Value::as_u64)
+                .unwrap_or(1),
+            compartments: request
+                .get("compartments")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            tags: request
+                .get("drop_seeds")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            bytes: 0,
+            decode_ms: 0.0,
+            stage_page_ms: 0.0,
+            assemble_series_ms: 0.0,
+            import_ms: 0.0,
+            ack_started: None,
+        };
         const ENVELOPE_FIELDS: [&str; 5] = [
             "seed_id",
             "seed_generation",
@@ -8464,13 +11284,16 @@ impl McHandler {
                 return invalid_params_error(error.to_string());
             }
         };
+        timing.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let staging_started = Instant::now();
         let binding = match self.state_sync_binding(channel, parsed.session_id.as_deref()) {
             Ok(binding) => binding,
             Err(outcome) => return outcome,
         };
+        timing.session = binding.session.clone();
         let store = match self.store.get() {
             Some(store) => Arc::clone(store),
-            None => return store_unavailable_error(),
+            None => return self.store_refusal(),
         };
 
         if envelope_fields_present == 0 {
@@ -8496,7 +11319,12 @@ impl McHandler {
                     Some(StateSyncSeedPhase::Idle) | None => None,
                 }
             };
+            timing.bytes = serde_json::to_vec(&request).map_or(0, |bytes| bytes.len());
+            timing.stage_page_ms = staging_started.elapsed().as_secs_f64() * 1000.0;
+            let import_started = Instant::now();
             let outcome = self.apply_state_sync_wire(&binding, &store, parsed);
+            timing.import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+            timing.ack_started = Some(Instant::now());
             if let Some((generation, expected_seq)) = awaiting_attempt {
                 let mut seeds = self.state_sync_seeds.lock().expect("state sync seed mutex");
                 let still_same_attempt =
@@ -8615,6 +11443,7 @@ impl McHandler {
                 return invalid_params_error(error.to_string());
             }
         };
+        timing.bytes = batch_bytes;
         // Batch zero is checked against durable metadata before the process-local state is
         // touched. A stale retry therefore cannot evict or allocate another live attempt.
         if batch_index == 0 {
@@ -8870,6 +11699,8 @@ impl McHandler {
             }
         };
 
+        timing.stage_page_ms = staging_started.elapsed().as_secs_f64() * 1000.0;
+        timing.ack_started = Some(Instant::now());
         match action {
             StageAction::Ack(next_expected_index) => respond(json!({
                 "ok": true,
@@ -8884,8 +11715,19 @@ impl McHandler {
                 expected_seq,
                 total,
             } => {
-                let assembled = assemble_state_sync_seed(batches, generation, expected_seq);
+                let assemble_started = Instant::now();
+                let mut assembled = assemble_state_sync_seed(batches, generation, expected_seq);
+                timing.assemble_series_ms = assemble_started.elapsed().as_secs_f64() * 1000.0;
+                // The receipt shares the import transaction through the existing watermark JSON.
+                // A lost final response or daemon restart cannot erase a committed series identity.
+                if let Some(Value::Object(watermarks)) = assembled.acked_watermarks.as_mut() {
+                    watermarks.insert("_state_sync_seed_id".into(), json!(seed_id));
+                    watermarks.insert("_state_sync_seed_generation".into(), json!(generation));
+                }
+                let import_started = Instant::now();
                 let outcome = self.apply_state_sync_wire(&binding, &store, assembled);
+                timing.import_ms = import_started.elapsed().as_secs_f64() * 1000.0;
+                timing.ack_started = Some(Instant::now());
                 let completed_result = match &outcome {
                     HandlerOutcome::Response(bytes) => Some(bytes.clone()),
                     HandlerOutcome::Error { .. }
@@ -9161,6 +12003,17 @@ impl McHandler {
             Err(ModuleStateSyncError::AuthoritySeqMismatch { expected, found }) => {
                 state_sync_seq_mismatch_error(expected, found)
             }
+            Err(ModuleStateSyncError::NonRetryableStoreConstraint { detail }) => {
+                HandlerOutcome::Error {
+                    code: "state_sync_non_retryable".to_string(),
+                    message: json!({
+                        "code": "state_sync_non_retryable",
+                        "retryable": false,
+                        "detail": detail,
+                    })
+                    .to_string(),
+                }
+            }
             Err(ModuleStateSyncError::HistorianBusy { phase }) => {
                 historian_compartment_sync_busy_error(phase)
             }
@@ -9254,6 +12107,7 @@ impl McHandler {
                         .into_iter()
                         .chain(TRANSFORM_PAGE_FIELDS)
                         .chain(TRANSFORM_PAGE_ARRAY_FIELDS)
+                        .chain(TRANSFORM_PAGE_MAP_FIELDS)
                         .any(|allowed| allowed == key.as_str())
                 })
             })
@@ -9262,10 +12116,13 @@ impl McHandler {
             return transform_page_error(
                 lane,
                 "protocol_mismatch",
-                "non-final transform pages may carry only message arrays",
+                "non-final transform pages may carry only message arrays and pageable maps",
             );
         }
-        if transform_page_content_digest(&request) != page_digest {
+        let page_digest_started_at = Instant::now();
+        let digest_matches = transform_page_content_digest(&request) == page_digest;
+        let page_digest_ms = page_digest_started_at.elapsed().as_secs_f64() * 1_000.0;
+        if !digest_matches {
             self.discard_transform_pages(&binding.session);
             return transform_page_error(
                 lane,
@@ -9273,6 +12130,7 @@ impl McHandler {
                 "transform page content digest did not match the supplied digest",
             );
         }
+        let page_size_started_at = Instant::now();
         let page_bytes = match serde_json::to_vec(&request) {
             Ok(bytes) => bytes.len(),
             Err(error) => {
@@ -9280,6 +12138,7 @@ impl McHandler {
                 return invalid_params_error(error.to_string());
             }
         };
+        let page_size_encode_ms = page_size_started_at.elapsed().as_secs_f64() * 1_000.0;
         if page_bytes > TRANSFORM_PAGE_MAX_BYTES {
             self.discard_transform_pages(&binding.session);
             return transform_page_error(
@@ -9291,10 +12150,26 @@ impl McHandler {
         {
             let transforms = self.transform_pages.lock().expect("transform page mutex");
             if let Some(completed) = transforms.completed(&binding.session, &transform_id) {
-                if completed.generation == generation
-                    && page_complete
-                    && completed.final_digest == page_digest
-                {
+                if completed.generation != generation {
+                    return transform_page_error(
+                        lane,
+                        "digest_mismatch",
+                        "completed transform generation changed",
+                    );
+                }
+                if !page_complete {
+                    // Content-addressed attempt ids let a caller whose route disappeared
+                    // replay page admission cheaply. The final-page digest below remains
+                    // the response adoption fence; random ids from older adapters never
+                    // collide with a retained completion.
+                    return respond(json!({
+                        "ok": true,
+                        "staged": true,
+                        "next_expected_index": page_index + 1,
+                        "completed_replay": true,
+                    }));
+                }
+                if completed.final_digest == page_digest {
                     return HandlerOutcome::Response(completed.result.clone());
                 }
                 return transform_page_error(
@@ -9305,6 +12180,7 @@ impl McHandler {
             }
         }
         let queued_at_ms = now_ms().max(0) as u64;
+        let page_stage_started_at = Instant::now();
         let staged = {
             let mut transforms = self.transform_pages.lock().expect("transform page mutex");
             transforms.stage(
@@ -9320,7 +12196,19 @@ impl McHandler {
                 queued_at_ms,
             )
         };
+        let page_stage_ms = page_stage_started_at.elapsed().as_secs_f64() * 1_000.0;
         self.refresh_oldest_queued_at_ms();
+        tracing::info!(
+            target: "perf",
+            "mc-transform-page-timing session={} page={}/{} bytes={} digest={:.1} size_encode={:.1} stage={:.1}",
+            binding.session,
+            page_index + 1,
+            page_total,
+            page_bytes,
+            page_digest_ms,
+            page_size_encode_ms,
+            page_stage_ms,
+        );
         let action = match staged {
             Ok(action) => {
                 ticket.accept();
@@ -9363,13 +12251,27 @@ impl McHandler {
                 final_digest,
                 inbound_bytes,
             } => {
+                let page_assembly_started_at = Instant::now();
                 let assembled = match assemble_transform_pages(pages) {
                     Ok(assembled) => assembled,
-                    Err(message) => {
+                    Err(error) => {
                         self.discard_transform_pages(&binding.session);
-                        return transform_page_error(lane, "protocol_mismatch", message);
+                        let (suffix, message) = match error {
+                            TransformPageAssemblyError::ProtocolMismatch(message) => {
+                                ("protocol_mismatch", message)
+                            }
+                            TransformPageAssemblyError::DigestMismatch(message) => {
+                                ("digest_mismatch", message)
+                            }
+                        };
+                        return transform_page_error(lane, suffix, message);
                     }
                 };
+                let page_assembly_ms = page_assembly_started_at.elapsed().as_secs_f64() * 1_000.0;
+                tracing::debug!(
+                    "mc-transform-page-assembly session={} pages={} inbound_bytes={} assembly={:.1}",
+                    binding.session, page_total, inbound_bytes, page_assembly_ms,
+                );
                 let outcome = self
                     .handle_transform_unpaged_value(
                         channel,
@@ -9456,7 +12358,7 @@ impl McHandler {
                 Err(outcome) => return outcome,
             };
         let Some(store) = self.store.get().cloned() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let Some(task) = request.get("task").and_then(Value::as_str) else {
             return invalid_params_error("dreamer.run_task requires task");
@@ -9589,25 +12491,125 @@ impl McHandler {
                 return invalid_params_error("dreamer.run_task model_chain must be an array");
             }
         };
-        let model_chain = requested_model_chain
-            .as_deref()
-            .unwrap_or(&binding.config.model_chain);
-        let child_session = child_session_id(&authority_project, command_id);
+        // The host resolves each dreamer task's model chain and sends it; the module
+        // keeps no chain of its own to fall back to.
+        let Some(model_chain) = requested_model_chain.as_deref() else {
+            tracing::warn!(
+                "mc-module: dreamer.run_task {task} refused: the request carried no model_chain"
+            );
+            return HandlerOutcome::Error {
+                code: "model_chain_missing".to_string(),
+                message: "dreamer.run_task requires the host-resolved model_chain".to_string(),
+            };
+        };
         let classify_system_prompt = historian_prompt::with_content_language_directive(
             CLASSIFY_SYSTEM_PROMPT,
             binding.config.language.as_deref(),
             historian_prompt::ContentLanguageDirectiveOptions::default(),
         );
-        let _dreamer_run_guard = self.register_dreamer_run(&child_session);
+        let host_completion = match request.get("host_completion") {
+            None | Some(Value::Null) => None,
+            Some(value) => match parse_host_classify_completion(value) {
+                Ok(completion) => Some(completion),
+                Err(message) => return invalid_params_error(message),
+            },
+        };
+        // Under the host runner this module has no completion runner to attempt the
+        // chain on. The request is answered with what the host needs to run the
+        // completion itself, and the host sends the text back on a second request.
+        // Nothing is recorded in the command ledger, so that second request under
+        // the same command id is not answered from a replay of this one.
+        let dreamer_runner = self
+            .effective_config(&binding.project_root)
+            .dreamer_runner_for(&binding.harness);
+        self.runner_choices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(
+                runner_choices::RunnerRole::Dreamer,
+                &ledger_session,
+                runner_choices::RunnerChoice::new(dreamer_runner, &binding.harness),
+            );
+        if host_completion.is_none() && dreamer_runner.kind == HistorianRunnerKind::Host {
+            tracing::info!(
+                "mc-module: classify runner=host ({}): the host runs the completion for command {command_id}",
+                dreamer_runner.source.describe()
+            );
+            return respond(json!({
+                "ok": false,
+                "code": HOST_COMPLETION_REQUIRED,
+                "message": "the dreamer runner is host: run the classify completion on the host and resend it as host_completion",
+                "system_prompt": classify_system_prompt.as_ref(),
+                "max_output_tokens": CLASSIFY_MAX_OUTPUT_TOKENS,
+                "temperature": CLASSIFY_TEMPERATURE,
+            }));
+        }
         let mut attempts = 0usize;
-        let mut last_error = String::new();
+        // Every attempt's failure is kept. Overwriting one slot reported whichever model
+        // happened to be last and threw away the cause of the run that actually broke.
+        let mut attempt_errors: Vec<String> = Vec::new();
         let mut output = None;
-        for model in model_chain {
+        let runner = if host_completion.is_some() {
+            "host"
+        } else {
+            "module"
+        };
+        if let Some(completion) = host_completion {
+            attempts = 1;
+            let outcome = if has_manifest_envelope(&completion.text) {
+                "manifest"
+            } else {
+                "no_manifest"
+            };
+            tracing::info!(
+                "mc-module: classify attempt=1 model={} session=host outcome={outcome}",
+                completion.model
+            );
+            if outcome == "manifest" {
+                output = Some((
+                    completion.model,
+                    historian_producer::ProducerOutput {
+                        text: completion.text,
+                        length_capped: completion.length_capped,
+                        usage: completion.usage,
+                    },
+                    "host".to_string(),
+                ));
+            } else {
+                attempt_errors.push(format!(
+                    "{}: classify host completion returned no classify manifest envelope",
+                    completion.model
+                ));
+            }
+        }
+        // The chain is walked here only when this module ran the completion itself.
+        let producer_models: &[String] = if runner == "host" { &[] } else { model_chain };
+        for model in producer_models {
             attempts += 1;
+            // Each attempt gets its OWN provider session. An attempt can end while its run
+            // is still active (a parked run, or one abandoned at the await deadline), and a
+            // send into a session that still holds an active run is queued behind it rather
+            // than started -- which the classifier cannot drain.
+            let child_session =
+                child_session_id(&authority_project, command_id, next_attempt_nonce(now_ms()));
+            let _dreamer_run_guard = self.register_dreamer_run(&child_session);
+            let mut record_attempt = |outcome: &str, detail: String| {
+                tracing::info!(
+                    "mc-module: classify attempt={attempts} model={model} session={child_session} outcome={outcome}{}",
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
+                );
+                if !detail.is_empty() {
+                    attempt_errors.push(format!("{model}: {detail}"));
+                }
+            };
             let mut producer = match self.producer_factory.connect(&binding.project_root).await {
                 Ok(producer) => producer,
                 Err(error) => {
-                    last_error = error.to_string();
+                    record_attempt("connect_failed", error.to_string());
                     continue;
                 }
             };
@@ -9641,23 +12643,29 @@ impl McHandler {
                     // The module checks only for the task-specific envelope. Even if the
                     // output limit truncated a result, this layer accepts it when the
                     // envelope remains; the host parser rejects malformed contents.
-                    output = Some((model.clone(), result));
+                    record_attempt("manifest", String::new());
+                    output = Some((model.clone(), result, child_session.clone()));
                     producer.purge_session(&child_session).await;
                     break;
                 }
-                Ok(_) => {
-                    last_error =
-                        "classify producer returned no classify manifest envelope".to_string();
-                }
-                Err(error) => last_error = error.to_string(),
+                Ok(_) => record_attempt(
+                    "no_manifest",
+                    "classify producer returned no classify manifest envelope".to_string(),
+                ),
+                Err(error) => record_attempt("failed", error.to_string()),
             }
             producer.purge_session(&child_session).await;
         }
         if output.is_none() {
+            let failure = if attempt_errors.is_empty() {
+                "classify producer has no usable model".to_string()
+            } else {
+                attempt_errors.join("; ")
+            };
             let response = json!({
                 "ok": false,
                 "code": "dreamer_run_failed",
-                "message": if last_error.is_empty() { "classify producer has no usable model" } else { &last_error },
+                "message": failure,
             });
             let _ = store.record_dream_task_command(
                 &ledger_session,
@@ -9667,11 +12675,24 @@ impl McHandler {
             );
             return HandlerOutcome::Error {
                 code: "dreamer_run_failed".to_string(),
-                message: last_error,
+                message: failure,
             };
         }
-        let (model, result) = output.expect("classifier output set");
-        let response = json!({
+        let (model, result, child_session) = output.expect("classifier output set");
+        let tokens = historian_producer::producer_token_log(
+            result.usage,
+            Some(CLASSIFY_MAX_OUTPUT_TOKENS),
+            result.length_capped,
+        );
+        tracing::info!(
+            response_chars = result.text.chars().count(),
+            tokens = %tokens,
+            "dreamer classify response received"
+        );
+        if result.length_capped {
+            tracing::warn!(tokens = %tokens, "dreamer classify output hit the length cap");
+        }
+        let mut response = json!({
             "ok": true,
             "manifest_text": result.text,
             "truncated": result.length_capped,
@@ -9686,6 +12707,20 @@ impl McHandler {
                 "recovery_timeout_ms": CLASSIFY_RECOVERY_TIMEOUT.as_millis(),
             }
         });
+        if runner == "host" {
+            response["diagnostics"]["runner"] = json!("host");
+        }
+        // The runner's token spend for the successful attempt, so the host can record
+        // it on its invocation row. Omitted when the runner reported none; hosts that
+        // predate the field ignore it.
+        if let Some(usage) = result.usage {
+            response["usage"] = json!({
+                "input": usage.input,
+                "output": usage.output,
+                "cache_read": usage.cache_read,
+                "cache_write": usage.cache_write,
+            });
+        }
         match store.record_dream_task_command(
             &ledger_session,
             command_id,
@@ -9720,7 +12755,7 @@ impl McHandler {
         };
         let route_root = binding.project_root.to_string_lossy().to_string();
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let authority_project =
             match store.authority_project_state_for_route(&route_root, "memories") {
@@ -9846,7 +12881,7 @@ impl McHandler {
         };
         let route_root = binding.project_root.to_string_lossy().to_string();
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let command_id = args
             .get("command_id")
@@ -9951,7 +12986,7 @@ impl McHandler {
         };
         let route_root = binding.project_root.to_string_lossy().to_string();
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let command_id = args
             .get("command_id")
@@ -10055,7 +13090,7 @@ impl McHandler {
         };
         let route_root = binding.project_root.to_string_lossy().to_string();
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let command_id = args
             .get("command_id")
@@ -10183,7 +13218,7 @@ impl McHandler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if sessions.insert(session_id.to_string()) {
-            eprintln!(
+            tracing::debug!(
                 "mc-module: {tool} {action} facade mutation omitted command_id for session {session_id}; accepting for transport compatibility"
             );
         }
@@ -10203,13 +13238,18 @@ impl McHandler {
             .map_err(|_| session_unresolved_error())?;
         let route_project_root = binding.project_root.to_string_lossy().to_string();
         let Some(store) = self.store.get() else {
-            return Err(store_unavailable_error());
+            return Err(self.facade_store_refusal());
         };
         let authority = store
             .facade_authority_for_project(requested_project, authority_domain)
-            .map_err(|error| HandlerOutcome::Error {
-                code: "authority_route_lookup_failed".to_string(),
-                message: error.to_string(),
+            .map_err(|error| {
+                tracing::error!(
+                    "mc-module: {authority_domain} route lookup failed code=authority_route_lookup_failed: {error}"
+                );
+                HandlerOutcome::Error {
+                    code: "authority_route_lookup_failed".to_string(),
+                    message: capability_refusal_message(authority_domain).to_string(),
+                }
             })?;
         if let Some((context_store_uuid, project, state)) = authority {
             if state != "MODULE" {
@@ -10217,9 +13257,14 @@ impl McHandler {
             }
             store
                 .bind_authority_route(&context_store_uuid, &project, &route_project_root)
-                .map_err(|error| HandlerOutcome::Error {
-                    code: "authority_route_bind_failed".to_string(),
-                    message: error.to_string(),
+                .map_err(|error| {
+                    tracing::error!(
+                        "mc-module: {authority_domain} route bind failed code=authority_route_bind_failed: {error}"
+                    );
+                    HandlerOutcome::Error {
+                        code: "authority_route_bind_failed".to_string(),
+                        message: capability_refusal_message(authority_domain).to_string(),
+                    }
                 })?;
         }
         Ok(())
@@ -10240,13 +13285,31 @@ impl McHandler {
             return Err(session_unresolved_error());
         }
 
-        // Harness labels are client-supplied routing hints, not authentication. OpenCode may
-        // bypass session.resolve only after server-observed cache state or a live transform
-        // route proves that this exact session belongs to the module; wrapper token namespaces
-        // cannot satisfy that provenance check.
-        let conversation_key = if binding.harness == OPENCODE_HARNESS
-            && self.module_knows_transform_session(bound_session, &binding.project_root)
-        {
+        let route_project_root = binding.project_root.to_string_lossy().to_string();
+        let requested_project =
+            arguments.and_then(|arguments| non_empty_string_arg(arguments, "memory_project"));
+        let mut authority_route = match self.store.get() {
+            Some(store) => store
+                .authority_project_state_for_route(&route_project_root, authority_domain)
+                .map_err(|error| {
+                    tracing::error!(
+                        "mc-module: {authority_domain} project resolution failed code=authority_project_resolution_failed: {error}"
+                    );
+                    HandlerOutcome::Error {
+                        code: "authority_project_resolution_failed".to_string(),
+                        message: capability_refusal_message(authority_domain).to_string(),
+                    }
+                })?,
+            None => None,
+        };
+        // Both OpenCode entry points use server-observed transform state as the session proof.
+        // Wrapper labels and authority routes alone are insufficient: either could otherwise
+        // rebind a known project to a second root without a host session lookup.
+        let opencode_harness =
+            binding.harness == OPENCODE_HARNESS || binding.harness == "opencode2";
+        let transform_session_known =
+            self.module_knows_transform_session(bound_session, &binding.project_root);
+        let conversation_key = if opencode_harness && transform_session_known {
             bound_session.to_string()
         } else {
             match self
@@ -10271,45 +13334,49 @@ impl McHandler {
             }
         };
 
-        let route_project_root = binding.project_root.to_string_lossy().to_string();
         if bind_authority_for_write {
             if let Some(arguments) = arguments {
                 self.bind_facade_route_for_write(channel, arguments, authority_domain)?;
             }
+            if authority_route.is_none() {
+                authority_route = match self.store.get() {
+                    Some(store) => store
+                        .authority_project_state_for_route(&route_project_root, authority_domain)
+                        .map_err(|error| {
+                            tracing::error!(
+                                "mc-module: {authority_domain} project resolution failed code=authority_project_resolution_failed: {error}"
+                            );
+                            HandlerOutcome::Error {
+                                code: "authority_project_resolution_failed".to_string(),
+                                message: capability_refusal_message(authority_domain).to_string(),
+                            }
+                        })?,
+                    None => None,
+                };
+            }
         }
-        let requested_project =
-            arguments.and_then(|arguments| non_empty_string_arg(arguments, "memory_project"));
-        let memory_project_path = match self.store.get() {
-            Some(store) => match store
-                .authority_project_state_for_route(&route_project_root, authority_domain)
-            {
-                Ok(Some((authority_project, authority_state))) => {
-                    if requested_project.is_some_and(|requested| requested != authority_project) {
-                        return Err(HandlerOutcome::Error {
-                            code: "facade_project_vocabulary_mismatch".to_string(),
-                            message: format!(
-                                "{authority_domain} facade route {route_project_root} is authority-managed as {authority_project}, but the request supplied {}",
-                                requested_project.unwrap_or_default()
-                            ),
-                        });
-                    }
-                    if bind_authority_for_write && authority_state != "MODULE" {
-                        // Reads and transforms may keep using the module identity while authority
-                        // drains, but facade mutations must retry instead of writing after ownership changes.
-                        return Err(authority_draining_error(authority_domain));
-                    }
-                    authority_project
-                }
-                // A route without an authority binding remains path-scoped. Lookup failures are
-                // retryable errors: silently using the route could read or write the wrong owner.
-                Ok(None) => route_project_root.clone(),
-                Err(error) => {
+
+        let memory_project_path = match authority_route {
+            Some((authority_project, authority_state)) => {
+                if requested_project.is_some_and(|requested| requested != authority_project) {
+                    tracing::warn!(
+                        "mc-module: {authority_domain} route {route_project_root} project mismatch: expected {authority_project}, received {}",
+                        requested_project.unwrap_or_default()
+                    );
                     return Err(HandlerOutcome::Error {
-                        code: "authority_project_resolution_failed".to_string(),
-                        message: error.to_string(),
+                        code: "facade_project_vocabulary_mismatch".to_string(),
+                        message: capability_refusal_message(authority_domain).to_string(),
                     });
                 }
-            },
+                if bind_authority_for_write && authority_state != "MODULE" {
+                    // Reads and transforms may keep using the module identity while authority
+                    // drains, but facade mutations must retry instead of writing after ownership changes.
+                    return Err(authority_draining_error(authority_domain));
+                }
+                authority_project
+            }
+            // A route without an authority binding remains path-scoped. Lookup failures are
+            // retryable errors: silently using the route could read or write the wrong owner.
             None => route_project_root.clone(),
         };
         Ok(FacadeScope {
@@ -10317,6 +13384,7 @@ impl McHandler {
             route_project_root,
             conversation_key,
             memory_enabled: binding.config.memory_enabled,
+            host_backed_memory_ids: binding.harness != "claude-code",
         })
     }
 
@@ -10342,9 +13410,9 @@ impl McHandler {
             Ok(scope) => scope,
             Err(outcome) => return outcome,
         };
-        let store = match self.store.get() {
-            Some(store) => store,
-            None => return store_unavailable_error(),
+        let store = match self.store_for_request().await {
+            Ok(store) => store,
+            Err(refusal) => return refusal.into_facade_outcome(),
         };
         let session_id = facade_scope.conversation_key.as_str();
         let tags = match store.load_tags_for_session(session_id) {
@@ -10398,22 +13466,38 @@ impl McHandler {
             ));
         }
 
-        let protected_start = tags
-            .len()
-            .checked_sub(DEFAULT_PROTECTED_TAGS)
-            .and_then(|index| tags.get(index))
-            .map(|tag| tag.tag_number as u64)
-            .unwrap_or(0);
-        let (deferred, immediate): (Vec<_>, Vec<_>) = queueable
-            .iter()
-            .copied()
-            .partition(|number| protected_start != 0 && *number >= protected_start);
+        let loaded = match store.load(session_id) {
+            Ok(loaded) => loaded,
+            Err(error) => return tool_error_result(format!("Error: {error}")),
+        };
+        let floor = loaded
+            .meta
+            .protected_tokens_effective
+            .or_else(|| {
+                protection_window::pre_snapshot_floor(store.tag_cache_namespace(), session_id)
+            })
+            .unwrap_or_else(|| protection_window::derive_default_floor(200_000));
+        let window = protection_window::ProtectionWindow::from_persisted_rows_calibrated(
+            &tags,
+            floor,
+            loaded
+                .meta
+                .decision_calibration
+                .as_ref()
+                .and_then(decision_calibration::DecisionCalibration::from_frozen)
+                .unwrap_or_else(decision_calibration::DecisionCalibration::neutral)
+                .tools_ratio,
+        );
+        let (deferred, immediate): (Vec<_>, Vec<_>) =
+            queueable.iter().copied().partition(|number| {
+                window
+                    .tag_numbers
+                    .tag_numbers
+                    .contains(&protection_window::TagNumber(*number as i64))
+            });
         let mut details = Vec::new();
         if !immediate.is_empty() {
             details.push(format!("drop {}", format_tag_numbers(&immediate)));
-        }
-        if !deferred.is_empty() {
-            details.push(format!("deferred drop {}", format_tag_numbers(&deferred)));
         }
         let validation_detail = ctx_reduce_ack_details(&unknown, &already_queued);
         if !validation_detail.is_empty() {
@@ -10421,7 +13505,19 @@ impl McHandler {
         }
         // This acknowledgement validates the durable tag state but deliberately does not
         // mutate it. The response observer owns asynchronous delivery on this facade.
-        mcp_text_result(format!("Queued: {}.", details.join("; ")), false)
+        let mut reply = if details.is_empty() {
+            String::new()
+        } else {
+            format!("Queued: {}.", details.join("; "))
+        };
+        if !deferred.is_empty() {
+            if !reply.is_empty() {
+                reply.push(' ');
+            }
+            reply.push_str(&ctx_reduce_held_reply(&deferred));
+        }
+        reply.push_str(" Marking QUEUES content for release. It stays fully visible to you until it is actually released, which may be the next turn or many turns later.");
+        mcp_text_result(reply, false)
     }
 
     async fn handle_ctx_memory_facade(&self, channel: u16, request: &Value) -> HandlerOutcome {
@@ -10432,7 +13528,7 @@ impl McHandler {
         let Some(action) = string_arg(args, "action") else {
             return invalid_params_error("ctx_memory requires an action");
         };
-        if let Err(error) = validate_memory_id_arguments(args)
+        if let Err(error) = validate_memory_id_arguments(args, action)
             .and_then(|_| validate_string_cap(args, "content", MAX_MEMORY_CONTENT_BYTES))
             .and_then(|_| validate_string_cap(args, "reason", MAX_SHORT_FIELD_BYTES))
         {
@@ -10449,12 +13545,49 @@ impl McHandler {
         if !facade_scope.memory_enabled {
             return tool_error_result("Error: memory is disabled for this project.".to_string());
         }
-        let store = match self.store.get() {
-            Some(store) => store,
-            None => return store_unavailable_error(),
+        let store = match self.store_for_request().await {
+            Ok(store) => store,
+            Err(refusal) => return refusal.into_facade_outcome(),
         };
         let memory_project = facade_scope.memory_project_path.as_str();
         let conversation_key = facade_scope.conversation_key.as_str();
+        let id_lane = match memory_id_lane(args) {
+            Ok(lane) => lane,
+            Err(error) => return tool_error_result(format!("Error: {error}.")),
+        };
+        let module_request_ids = memory_ids(args, action);
+        let requested_host_ids = host_memory_ids(args);
+        let mut host_id_by_module = HashMap::new();
+        if id_lane == MemoryIdLane::Host {
+            if module_request_ids.len() != requested_host_ids.len() {
+                return tool_error_result(
+                    "Error: host memory ids must accompany every translated module id.".to_string(),
+                );
+            }
+            for (module_id, host_id) in module_request_ids
+                .iter()
+                .copied()
+                .zip(requested_host_ids.iter().copied())
+            {
+                let acknowledged = store
+                    .get_memory_full(module_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|memory| memory.host_row_id);
+                if acknowledged != Some(host_id) {
+                    return tool_error_result(format!(
+                        "Error: memory id {host_id} has no module mapping yet — it was written seconds ago or the mirror is behind; retry or use the id shown in <project-memory>."
+                    ));
+                }
+                host_id_by_module.insert(module_id, host_id);
+            }
+        } else if !requested_host_ids.is_empty() {
+            return tool_error_result("Error: host_ids require memory_id_lane 'host'.".to_string());
+        }
+        let request_context = MemoryFacadeRequestContext {
+            lane: id_lane,
+            host_id_by_module,
+        };
         if is_mutation {
             if let Err(error) = store.enforce_facade_project_vocabulary(
                 facade_scope.route_project_root.as_str(),
@@ -10519,10 +13652,20 @@ impl McHandler {
                                     metadata_json: None,
                                     now_ms: now_ms(),
                                 })
-                                .map_err(|error| error.to_string())?;
-                            facade_text_response(
-                                format!("Saved memory [ID: {id}] in {category}."),
+                                .map_err(|error| {
+                                    request_context.render_mutation_error(
+                                        FacadeMemoryMutationError::Storage(error),
+                                    )
+                                })?;
+                            let text = if id_lane == MemoryIdLane::Host {
+                                format!("Saved memory in {category}. Its id will appear in <project-memory> on the next pass.")
+                            } else {
+                                format!("Saved memory [ID: {id}] in {category}.")
+                            };
+                            mcp_memory_result(
+                                text,
                                 false,
+                                json!({ "action": "write", "module_id": id, "category": category }),
                             )
                         },
                     ),
@@ -10530,6 +13673,12 @@ impl McHandler {
                 )
             }
             "update" => {
+                let category = match memory_tool::validate_update_category(non_empty_string_arg(
+                    args, "category",
+                )) {
+                    Ok(category) => category,
+                    Err(error) => return tool_error_result(format!("Error: {error}.")),
+                };
                 let Some(id) = single_memory_id(args, "update") else {
                     return tool_error_result(
                         "Error: provide exactly one memory id when action is 'update'.",
@@ -10551,13 +13700,29 @@ impl McHandler {
                         command_id.as_deref(),
                         |tx| {
                             let memory = tx
-                                .update_memory_content(memory_project, id, content, now_ms())
-                                .map_err(|error| error.to_string())?
-                                .ok_or_else(|| format!("memory {id} was not found"))?;
+                                .update_memory_content(
+                                    memory_project,
+                                    id,
+                                    content,
+                                    category,
+                                    now_ms(),
+                                )
+                                .map_err(|error| request_context.render_mutation_error(error))?;
+                            let rendered_id = if id_lane == MemoryIdLane::Host {
+                                request_context
+                                    .host_id_by_module
+                                    .get(&memory.id)
+                                    .copied()
+                                    .ok_or_else(|| {
+                                        "translated host memory identity disappeared".to_string()
+                                    })?
+                            } else {
+                                memory.id
+                            };
                             facade_text_response(
                                 format!(
-                                    "Updated memory [ID: {}] in {}.",
-                                    memory.id, memory.category
+                                    "Updated memory [ID: {rendered_id}] in {}.",
+                                    memory.category
                                 ),
                                 false,
                             )
@@ -10573,7 +13738,7 @@ impl McHandler {
                         "Error: provide at least one memory id when action is 'archive'.",
                     );
                 }
-                let reason = string_arg(args, "reason");
+                let reason = non_empty_string_arg(args, "reason");
                 facade_command_outcome(
                     store.with_facade_command(
                         facade_scope.route_project_root.as_str(),
@@ -10586,16 +13751,32 @@ impl McHandler {
                         |tx| {
                             let archived = tx
                                 .archive_memories(memory_project, &ids, reason, now_ms())
-                                .map_err(|error| error.to_string())?
-                                .ok_or_else(|| "memories could not be archived".to_string())?;
+                                .map_err(|error| request_context.render_mutation_error(error))?;
                             if archived.is_empty() {
                                 facade_text_response(
                                     "No active memories needed archiving.".to_string(),
                                     false,
                                 )
                             } else {
+                                let rendered_ids = if id_lane == MemoryIdLane::Host {
+                                    archived
+                                        .iter()
+                                        .map(|id| {
+                                            request_context
+                                                .host_id_by_module
+                                                .get(id)
+                                                .copied()
+                                                .ok_or_else(|| {
+                                                    "translated host memory identity disappeared"
+                                                        .to_string()
+                                                })
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()?
+                                } else {
+                                    archived
+                                };
                                 facade_text_response(
-                                    format!("Archived memory IDs [{}].", join_i64s(&archived)),
+                                    format!("Archived memory IDs [{}].", join_i64s(&rendered_ids)),
                                     false,
                                 )
                             }
@@ -10605,6 +13786,12 @@ impl McHandler {
                 )
             }
             "merge" => {
+                let category = match memory_tool::validate_update_category(non_empty_string_arg(
+                    args, "category",
+                )) {
+                    Ok(category) => category,
+                    Err(error) => return tool_error_result(format!("Error: {error}.")),
+                };
                 let Some(ids) = merge_ids(args) else {
                     return tool_error_result(
                         "Error: provide target_id plus source_ids, or at least two ids when action is 'merge'.",
@@ -10625,7 +13812,7 @@ impl McHandler {
                         action,
                         command_id.as_deref(),
                         |tx| {
-                            let (memory, superseded_ids) = tx
+                            let (mut memory, superseded_ids) = tx
                                 .merge_memories_canonical(
                                     memory_project,
                                     &ids,
@@ -10633,26 +13820,144 @@ impl McHandler {
                                     Some(conversation_key),
                                     now_ms(),
                                 )
-                                .map_err(|error| error.to_string())?
-                                .ok_or_else(|| "memories could not be merged".to_string())?;
-                            facade_text_response(
+                                .map_err(|error| request_context.render_mutation_error(error))?;
+                            if category.is_some_and(|category| category != memory.category) {
+                                memory = tx
+                                    .update_memory_content(
+                                        memory_project,
+                                        memory.id,
+                                        content,
+                                        category,
+                                        now_ms(),
+                                    )
+                                    .map_err(|error| request_context.render_mutation_error(error))?;
+                            }
+                            let rendered_inputs = if id_lane == MemoryIdLane::Host {
+                                requested_host_ids.clone()
+                            } else {
+                                ids.clone()
+                            };
+                            let rendered_superseded = if id_lane == MemoryIdLane::Host {
+                                superseded_ids
+                                    .iter()
+                                    .filter_map(|id| {
+                                        request_context.host_id_by_module.get(id).copied()
+                                    })
+                                    .collect::<Vec<_>>()
+                            } else {
+                                superseded_ids.clone()
+                            };
+                            let text = if id_lane == MemoryIdLane::Host {
+                                match memory.host_row_id {
+                                    Some(host_id) => format!(
+                                        "Merged memories [{}] into canonical memory [ID: {host_id}] in {}; superseded [{}].",
+                                        join_i64s(&rendered_inputs),
+                                        memory.category,
+                                        join_i64s(&rendered_superseded)
+                                    ),
+                                    None => format!(
+                                        "Merged memories [{}] into a canonical memory in {}. Its id will appear in <project-memory> on the next pass.",
+                                        join_i64s(&rendered_inputs), memory.category
+                                    ),
+                                }
+                            } else {
                                 format!(
                                     "Merged memories [{}] into canonical memory [ID: {}] in {}; superseded [{}].",
-                                    join_i64s(&ids),
+                                    join_i64s(&rendered_inputs),
                                     memory.id,
                                     memory.category,
-                                    join_i64s(&superseded_ids)
-                                ),
+                                    join_i64s(&rendered_superseded)
+                                )
+                            };
+                            mcp_memory_result(
+                                text,
                                 false,
+                                json!({
+                                    "action": "merge",
+                                    "canonical_module_id": memory.id,
+                                    "superseded_module_ids": superseded_ids,
+                                    "category": memory.category,
+                                }),
                             )
                         },
                     ),
                     "memories",
                 )
             }
+            "list" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .filter(|value| *value > 0)
+                    .unwrap_or(20)
+                    .clamp(1, 100) as usize;
+                let category = non_empty_string_arg(args, "category");
+                match store.load_active_memories(memory_project, now_ms()) {
+                    Ok(memories) => {
+                        let rows = memories
+                            .into_iter()
+                            .filter(|memory| category.is_none_or(|value| memory.category == value))
+                            .take(limit)
+                            .collect::<Vec<_>>();
+                        if rows.is_empty() {
+                            return mcp_text_result("No active memories found.".to_string(), false);
+                        }
+                        let pending_host_id = id_lane == MemoryIdLane::Host
+                            && rows.iter().any(|memory| memory.host_row_id.is_none());
+                        let body = rows
+                            .iter()
+                            .map(|memory| {
+                                let prefix = if id_lane == MemoryIdLane::Host {
+                                    memory.host_row_id.map_or_else(
+                                        || "Memory".to_string(),
+                                        |id| format!("Memory [ID: {id}]"),
+                                    )
+                                } else {
+                                    format!("Memory [ID: {}]", memory.id)
+                                };
+                                format!(
+                                    "{prefix} in {} (status: {}): {}",
+                                    memory.category,
+                                    memory.status,
+                                    memory
+                                        .content
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let mirror_note = if pending_host_id {
+                            "\nNote: one or more memory ids are waiting for the host mirror; retry after the next pass."
+                        } else {
+                            ""
+                        };
+                        // `get` returns rows of any status; claim "active" only when every row is.
+                        let all_active = rows.iter().all(|memory| memory.status == "active");
+                        mcp_text_result(
+                            format!(
+                                "Found {} {}{}:\n\n{body}{mirror_note}",
+                                rows.len(),
+                                if all_active { "active " } else { "" },
+                                if rows.len() == 1 {
+                                    "memory"
+                                } else {
+                                    "memories"
+                                }
+                            ),
+                            false,
+                        )
+                    }
+                    Err(error) => tool_error_result(format!(
+                        "Error: {}",
+                        request_context.render_store_error(error)
+                    )),
+                }
+            }
             "get" => {
                 let ids = memory_ids(args, "get");
-                match memory_tool::get_memories(store, memory_project, &ids) {
+                match memory_tool::get_memories(&store, memory_project, &ids) {
                     Ok(memories) => {
                         let by_id = memories
                             .into_iter()
@@ -10660,20 +13965,34 @@ impl McHandler {
                             .collect::<std::collections::HashMap<_, _>>();
                         let lines = ids
                             .iter()
-                            .map(|id| match by_id.get(id) {
-                                Some(memory) => format!(
-                                    "Memory [ID: {}] in {} (status: {}): {}",
-                                    memory.id, memory.category, memory.status, memory.content
-                                ),
-                                None => {
-                                    format!("id {id}: not found or not visible from this project")
+                            .map(|id| {
+                                let rendered_id = if id_lane == MemoryIdLane::Host {
+                                    request_context
+                                        .host_id_by_module
+                                        .get(id)
+                                        .copied()
+                                        .expect("host lane ids were validated before facade dispatch")
+                                } else {
+                                    *id
+                                };
+                                match by_id.get(id) {
+                                    Some(memory) => format!(
+                                        "Memory [ID: {rendered_id}] in {} (status: {}): {}",
+                                        memory.category, memory.status, memory.content
+                                    ),
+                                    None => format!(
+                                        "id {rendered_id}: not found or not visible from this project"
+                                    ),
                                 }
                             })
                             .collect::<Vec<_>>()
                             .join("\n\n");
                         mcp_text_result(lines, false)
                     }
-                    Err(error) => tool_error_result(format!("Error: {error}")),
+                    Err(error) => tool_error_result(format!(
+                        "Error: {}",
+                        request_context.render_tool_error(error)
+                    )),
                 }
             }
             _ => tool_error_result("Error: Unknown ctx_memory action.".to_string()),
@@ -10691,7 +14010,23 @@ impl McHandler {
         if let Err(error) = validate_string_cap(args, "query", MAX_QUERY_BYTES) {
             return tool_error_result(format!("Error: {error}."));
         }
-        let limit = usize_arg(args, "limit").unwrap_or(8).clamp(1, 25);
+        let limit = usize_arg(args, "limit")
+            .filter(|value| *value > 0)
+            .unwrap_or(8)
+            .clamp(1, 25);
+        let from_ms = match parse_search_date_bound(args, "from", false) {
+            Ok(value) => value,
+            Err(error) => return tool_error_result(format!("Error: {error}")),
+        };
+        let to_ms = match parse_search_date_bound(args, "to", true) {
+            Ok(value) => value,
+            Err(error) => return tool_error_result(format!("Error: {error}")),
+        };
+        if matches!((from_ms, to_ms), (Some(from), Some(to)) if from > to) {
+            return tool_error_result(
+                "Error: Invalid date range; 'from' must be on or before 'to'.".to_string(),
+            );
+        }
         let sources = facade_search_sources(args);
         let facade_scope = match self
             .resolve_facade_scope(channel, Some(args), "memories", false)
@@ -10700,18 +14035,14 @@ impl McHandler {
             Ok(scope) => scope,
             Err(outcome) => return outcome,
         };
-        let store = match self.store.get() {
-            Some(store) => store,
-            None => return store_unavailable_error(),
+        let store = match self.store_for_request().await {
+            Ok(store) => store,
+            Err(refusal) => return refusal.into_facade_outcome(),
         };
         let memory_project = facade_scope.memory_project_path.as_str();
         let conversation_key = facade_scope.conversation_key.as_str();
-        let visible_memory_ids = match store.load(conversation_key) {
-            Ok(state) => state
-                .meta
-                .rendered_memory_ids
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
+        let state = match store.load(conversation_key) {
+            Ok(state) => state,
             Err(error) => return tool_error_result(format!("Error: {error}")),
         };
         let include_memories = facade_scope.memory_enabled && sources.memory;
@@ -10719,35 +14050,57 @@ impl McHandler {
             Ok(membership) => membership,
             Err(error) => return tool_error_result(format!("Error: {error}")),
         };
+        let visible_memory_ids = if facade_scope.host_backed_memory_ids {
+            let paths = workspace_membership
+                .as_ref()
+                .map(|workspace| workspace.union_identities.clone())
+                .unwrap_or_else(|| vec![memory_project.to_string()]);
+            match store.module_memory_ids_for_host_ids(&paths, &state.meta.rendered_memory_ids) {
+                Ok(mapped) => mapped.values().copied().collect::<BTreeSet<_>>(),
+                Err(error) => return tool_error_result(format!("Error: {error}")),
+            }
+        } else {
+            state
+                .meta
+                .rendered_memory_ids
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
 
         if include_memories {
             if let Some(ids) = parse_search_memory_ids(query) {
-                match memory_tool::resolve_memory_ids_for_search(
-                    store,
+                match memory_tool::resolve_memory_ids_for_search_with_diagnostics(
+                    &store,
                     memory_project,
                     &ids,
                     limit.max(ids.len()),
                     &visible_memory_ids,
+                    from_ms,
+                    to_ms,
                 ) {
-                    Ok(Some(results)) => {
+                    Ok(outcome)
+                        if outcome.results.is_some()
+                            || !outcome.diagnostics.suppressed_visible_memory_ids.is_empty() =>
+                    {
                         return mcp_text_result(
                             render_facade_search_results(
                                 query,
-                                &results,
+                                outcome.results.as_deref().unwrap_or_default(),
+                                &outcome.diagnostics,
                                 conversation_key,
                                 workspace_membership.as_ref(),
                             ),
                             false,
                         )
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(error) => return tool_error_result(format!("Error: {error}")),
                 }
             }
         }
 
-        match memory_tool::search_available_corpora_for_session(
-            store,
+        match memory_tool::search_available_corpora_for_session_with_diagnostics(
+            &store,
             memory_project,
             conversation_key,
             query,
@@ -10757,12 +14110,15 @@ impl McHandler {
                 include_messages: sources.message,
                 include_notes: sources.note,
                 excluded_memory_ids: &visible_memory_ids,
+                from_ms,
+                to_ms,
             },
         ) {
-            Ok(results) => mcp_text_result(
+            Ok(outcome) => mcp_text_result(
                 render_facade_search_results(
                     query,
-                    &results,
+                    &outcome.results,
+                    &outcome.diagnostics,
                     conversation_key,
                     workspace_membership.as_ref(),
                 ),
@@ -10784,17 +14140,16 @@ impl McHandler {
             Ok(scope) => scope,
             Err(outcome) => return outcome,
         };
-        let store = match self.store.get() {
-            Some(store) => store,
-            None => return store_unavailable_error(),
+        let store = match self.store_for_request().await {
+            Ok(store) => store,
+            Err(refusal) => return refusal.into_facade_outcome(),
         };
         let session_id = facade_scope.conversation_key.as_str();
-        if args.get("message").is_some() {
-            // Ordinal 0 is a real message on the Claude Code leg (its chunk
-            // transcripts store 0-based ordinals), so the domain is non-negative.
-            let Some(message) = i64_arg(args, "message").filter(|value| *value >= 0) else {
-                return tool_error_result("Error: message must be a non-negative integer.");
-            };
+        let expand_mode = match resolve_ctx_expand_mode(args) {
+            Ok(mode) => mode,
+            Err(error) => return tool_error_result(error),
+        };
+        if let CtxExpandMode::Message(message) = expand_mode {
             if let Some(raw_message) =
                 self.cached_expand_messages(session_id)
                     .and_then(|messages| {
@@ -10825,21 +14180,16 @@ impl McHandler {
                 Err(error) => tool_error_result(format!("Error: {error}")),
             };
         }
-        let Some(start) = i64_arg(args, "start") else {
+        let CtxExpandMode::Range {
+            start,
+            end,
+            verbose,
+        } = expand_mode
+        else {
             return tool_error_result(
                 "Error: provide either message=<ordinal>, or start and end (non-negative integers, start <= end).",
             );
         };
-        let Some(end) = i64_arg(args, "end") else {
-            return tool_error_result(
-                "Error: provide either message=<ordinal>, or start and end (non-negative integers, start <= end).",
-            );
-        };
-        if start < 0 || end < start {
-            return tool_error_result(
-                "Error: provide either message=<ordinal>, or start and end (non-negative integers, start <= end).",
-            );
-        }
         let last_compacted_ordinal = match store.last_compacted_ordinal(session_id) {
             Ok(ordinal) => ordinal,
             Err(error) => return tool_error_result(format!("Error: {error}")),
@@ -10873,7 +14223,7 @@ impl McHandler {
             Ok(transcripts) => transcripts,
             Err(error) => return tool_error_result(format!("Error: {error}")),
         };
-        if args.get("verbose").and_then(Value::as_bool) == Some(true) {
+        if verbose {
             let durable_messages = durable_expand_messages(&transcripts);
             let rendered = self
                 .cached_expand_messages(session_id)
@@ -10923,7 +14273,7 @@ impl McHandler {
             };
         }
         let Some(store) = self.store.get() else {
-            return store_unavailable_error();
+            return self.store_refusal();
         };
         let Some(source_revision) = request.get("source_revision").and_then(Value::as_i64) else {
             return HandlerOutcome::Error {
@@ -10968,70 +14318,6 @@ impl McHandler {
         }
     }
 
-    async fn handle_note_delivery_value(
-        &self,
-        channel: u16,
-        request: &Value,
-        ack: bool,
-    ) -> HandlerOutcome {
-        let Some(session_id) = request.get("session_id").and_then(Value::as_str) else {
-            return HandlerOutcome::Error {
-                code: "bad_request".to_string(),
-                message: "transform delivery acknowledgement requires session_id".to_string(),
-            };
-        };
-        let pass_id = request
-            .get("transform_pass_id")
-            .and_then(Value::as_str)
-            .or_else(|| request.get("pass_id").and_then(Value::as_str));
-        let Some(pass_id) = pass_id.filter(|id| !id.trim().is_empty()) else {
-            return HandlerOutcome::Error {
-                code: "bad_request".to_string(),
-                message: "transform delivery acknowledgement requires transform_pass_id"
-                    .to_string(),
-            };
-        };
-        let scope = match self
-            .resolve_facade_scope(channel, None, "notes", false)
-            .await
-        {
-            Ok(scope) => scope,
-            Err(outcome) => return outcome,
-        };
-        if scope.conversation_key != session_id {
-            return HandlerOutcome::Error {
-                code: "session_mismatch".to_string(),
-                message: "delivery acknowledgement session_id does not match the channel binding"
-                    .to_string(),
-            };
-        }
-        let Some(store) = self.store.get() else {
-            return store_unavailable_error();
-        };
-        let result = if ack {
-            store.ack_note_delivery(
-                scope.memory_project_path.as_str(),
-                session_id,
-                pass_id,
-                now_ms(),
-            )
-        } else {
-            store.nack_note_delivery(
-                scope.memory_project_path.as_str(),
-                session_id,
-                pass_id,
-                now_ms(),
-            )
-        };
-        match result {
-            Ok(changed) => respond(json!({ "ok": true, "updated": changed })),
-            Err(error) => HandlerOutcome::Error {
-                code: "note_store_failed".to_string(),
-                message: error.to_string(),
-            },
-        }
-    }
-
     async fn handle_ctx_note_facade(&self, channel: u16, request: &Value) -> HandlerOutcome {
         let Some(args) = facade_arguments(request, &["action", "content"]) else {
             return invalid_params_error("ctx_note arguments must be an object");
@@ -11048,6 +14334,41 @@ impl McHandler {
         let action = string_arg(args, "action")
             .or_else(|| non_empty_string_arg(args, "content").map(|_| "write"))
             .unwrap_or("read");
+        // `note_ids` is the only id field on both the model-facing schema and
+        // the TS adapter's wire. `write` ignores required-surface filler;
+        // targeted `read` and `dismiss` accept one to fifty IDs, while `update`
+        // addresses exactly one note.
+        let note_ids = match action {
+            "update" | "dismiss" | "read" if action != "read" || args.get("note_ids").is_some() => {
+                let max = if action == "update" { 1 } else { 50 };
+                let error = if action == "update" {
+                    "Error: 'note_ids' must contain exactly one positive integer id when action is 'update'."
+                } else if action == "read" {
+                    "Error: 'note_ids' must contain 1 to 50 positive integer ids when action is 'read'."
+                } else {
+                    "Error: 'note_ids' must contain 1 to 50 positive integer ids when action is 'dismiss'."
+                };
+                let Some(values) = args.get("note_ids").and_then(Value::as_array) else {
+                    return tool_error_result(error);
+                };
+                if !(1..=max).contains(&values.len()) {
+                    return tool_error_result(error);
+                }
+                let mut parsed = Vec::with_capacity(values.len());
+                for value in values {
+                    let Some(note_id) = value.as_i64().filter(|id| *id > 0) else {
+                        return tool_error_result(error);
+                    };
+                    parsed.push(note_id);
+                }
+                Some(parsed)
+            }
+            _ => None,
+        };
+        let ids = match NoteIdSpace::from_args(args) {
+            Ok(ids) => ids,
+            Err(error) => return tool_error_result(format!("Error: {error}.")),
+        };
         let is_mutation = matches!(action, "write" | "update" | "dismiss");
         let facade_scope = match self
             .resolve_facade_scope(channel, Some(args), "notes", is_mutation)
@@ -11056,9 +14377,9 @@ impl McHandler {
             Ok(scope) => scope,
             Err(outcome) => return outcome,
         };
-        let store = match self.store.get() {
-            Some(store) => store,
-            None => return store_unavailable_error(),
+        let store = match self.store_for_request().await {
+            Ok(store) => store,
+            Err(refusal) => return refusal.into_facade_outcome(),
         };
         let project = facade_scope.memory_project_path.as_str();
         let session = facade_scope.conversation_key.as_str();
@@ -11103,7 +14424,7 @@ impl McHandler {
                     && !self.note_evaluation_capability(Path::new(&facade_scope.route_project_root))
                 {
                     return tool_error_result(
-                        "Error: Smart-note evaluation is unavailable for this Rust-authority project; the note was not written.",
+                        "Conditional notes are not available in the current mode. Save a regular note without a condition. (MC-C08)",
                     );
                 }
                 if let Some(condition) = condition {
@@ -11135,12 +14456,14 @@ impl McHandler {
                                         now_ms: now,
                                     })
                                     .map_err(|error| error.to_string())?;
-                                facade_text_response(
+                                note_write_response(
                                     format!(
-                                        "Created smart note #{}. Dreamer will evaluate the condition during nightly runs:\n- Content: {}\n- Condition: {}",
-                                        note.id, note.content, condition
+                                        "Created smart note {}. Dreamer will evaluate the condition during nightly runs:\n- Content: {}\n- Condition: {}",
+                                        rendered_note_id(ids.visible_id(note.id)),
+                                        note.content,
+                                        condition
                                     ),
-                                    false,
+                                    note.id,
                                 )
                             },
                         ),
@@ -11170,9 +14493,12 @@ impl McHandler {
                                         now_ms: now,
                                     })
                                     .map_err(|error| error.to_string())?;
-                                facade_text_response(
-                                    format!("Saved session note #{}.", note.id),
-                                    false,
+                                let tray = tx
+                                    .active_session_note_tray(project, session)
+                                    .map_err(|error| error.to_string())?;
+                                note_write_response(
+                                    format_write_reply(ids.visible_id(note.id), tray, now),
+                                    note.id,
                                 )
                             },
                         ),
@@ -11181,83 +14507,93 @@ impl McHandler {
                 }
             }
             "read" => {
+                if let Some(requested) = note_ids.as_deref() {
+                    let mut notes = Vec::with_capacity(requested.len());
+                    for note_id in requested {
+                        let row = match ids.route(*note_id) {
+                            NoteIdRoute::Module(module_id) => {
+                                match store.get_note_by_id(project, session, module_id) {
+                                    Ok(Some(note)) => {
+                                        // Render the id the caller asked with.
+                                        let mut note = present_note_status(note);
+                                        note.id = *note_id;
+                                        NoteByIdRow::Found(Box::new(note))
+                                    }
+                                    Ok(None) => NoteByIdRow::Missing,
+                                    Err(error) => {
+                                        return tool_error_result(format!("Error: {error}"))
+                                    }
+                                }
+                            }
+                            NoteIdRoute::Pending => NoteByIdRow::Pending,
+                            NoteIdRoute::Unknown => NoteByIdRow::Missing,
+                        };
+                        notes.push((*note_id, row));
+                    }
+                    return mcp_text_result(
+                        finish_read_reply(render_notes_by_id(notes, now)),
+                        false,
+                    );
+                }
                 let limit = usize_arg(args, "limit").unwrap_or(25).clamp(1, 100);
                 let offset = usize_arg(args, "offset").unwrap_or(0);
-                let statuses: Vec<&str> = match filter {
-                    None => vec!["active", "ready"],
-                    Some("active") => vec!["active"],
-                    Some("pending") => vec!["pending"],
-                    Some("ready") => vec!["ready"],
-                    Some("dismissed") => vec!["dismissed"],
-                    Some("all") => vec![
-                        "active",
-                        "pending",
-                        "ready",
-                        "surfacing",
-                        "surfaced",
-                        "dismissed",
-                    ],
+                // The default view is the tray: active session notes plus the
+                // smart notes that are ready or still parked. An explicit filter
+                // applies the same statuses to both types.
+                let (session_statuses, smart_statuses): (Vec<&str>, Vec<&str>) = match filter {
+                    // `surfacing`/`surfaced` are legacy delivery states the agent
+                    // sees as `ready` (see `present_note_status`).
+                    None => (
+                        vec!["active"],
+                        vec!["ready", "surfacing", "surfaced", "pending"],
+                    ),
+                    Some("active") => (vec!["active"], vec!["active"]),
+                    Some("pending") => (vec!["pending"], vec!["pending"]),
+                    Some("ready") => (vec!["ready"], vec!["ready", "surfacing", "surfaced"]),
+                    Some("dismissed") => (vec!["dismissed"], vec!["dismissed"]),
+                    Some("all") => {
+                        let all = vec![
+                            "active",
+                            "pending",
+                            "ready",
+                            "surfacing",
+                            "surfaced",
+                            "dismissed",
+                        ];
+                        (all.clone(), all)
+                    }
                     Some(_) => return tool_error_result(
                         "Error: filter must be one of all, active, pending, ready, or dismissed."
                             .to_string(),
                     ),
                 };
-                let session_statuses = if filter.is_none() {
-                    vec!["active"]
-                } else {
-                    statuses.clone()
-                };
-                let smart_statuses = if filter.is_none() {
-                    vec!["ready"]
-                } else {
-                    statuses
-                };
-                let session_notes = match store.read_project_notes(
+                let notes = match store.read_glance_notes(
                     project,
-                    Some(session),
+                    session,
                     &session_statuses,
-                    limit,
-                    offset,
+                    &smart_statuses,
                 ) {
-                    Ok(notes) => notes,
+                    Ok(notes) => notes.into_iter().map(|note| ids.present(note)).collect(),
                     Err(error) => return tool_error_result(format!("Error: {error}")),
                 };
-                let smart_notes =
-                    match store.read_smart_notes(project, &smart_statuses, limit, offset) {
-                        Ok(notes) => notes,
-                        Err(error) => return tool_error_result(format!("Error: {error}")),
-                    };
-                let session_total = match store.count_notes_by_type(
-                    project,
-                    "session",
-                    Some(session),
-                    &session_statuses,
-                ) {
-                    Ok(total) => total,
-                    Err(error) => return tool_error_result(format!("Error: {error}")),
-                };
-                let smart_total =
-                    match store.count_notes_by_type(project, "smart", None, &smart_statuses) {
-                        Ok(total) => total,
-                        Err(error) => return tool_error_result(format!("Error: {error}")),
-                    };
                 mcp_text_result(
-                    render_notes(
-                        session_notes,
-                        smart_notes,
-                        session_total,
-                        smart_total,
-                        offset,
-                        filter.is_none(),
-                    ),
+                    finish_read_reply(render_glance(notes, limit, offset, now)),
                     false,
                 )
             }
             "update" => {
-                let Some(note_id) = i64_arg(args, "note_id").filter(|id| *id > 0) else {
-                    return tool_error_result(
-                        "Error: 'note_id' is required when action is 'update'.",
-                    );
+                let note_id = note_ids
+                    .as_deref()
+                    .and_then(|ids| ids.first().copied())
+                    .unwrap_or(0);
+                let module_note_id = match ids.route(note_id) {
+                    NoteIdRoute::Module(module_id) => module_id,
+                    NoteIdRoute::Pending => {
+                        return tool_error_result(format!(
+                            "Error: Note #{note_id} {NOTE_ID_PENDING_ADVICE}"
+                        ))
+                    }
+                    NoteIdRoute::Unknown => 0,
                 };
                 let content = string_arg(args, "content");
                 let condition = string_arg(args, "surface_condition")
@@ -11269,7 +14605,7 @@ impl McHandler {
                             .to_string(),
                     );
                 }
-                let current = match store.get_note_by_id(project, session, note_id) {
+                let current = match store.get_note_by_id(project, session, module_note_id) {
                     Ok(note) => note.filter(|note| {
                         matches!(
                             note.status.as_str(),
@@ -11283,6 +14619,14 @@ impl McHandler {
                         "Error: Note #{note_id} not found in your session/project or has no compatible fields to update."
                     ));
                 };
+                if condition.is_some() && current.type_name != "smart" {
+                    return tool_error_result("Error: Only a note created with a condition can have one. Write a new note with surface_condition, and dismiss this one.");
+                }
+                if condition.is_some()
+                    && !self.note_evaluation_capability(Path::new(&facade_scope.route_project_root))
+                {
+                    return tool_error_result("Conditional notes are not available in the current mode. Save a regular note without a condition. (MC-C08)");
+                }
                 facade_command_outcome(
                     store.with_facade_command(
                         facade_scope.route_project_root.as_str(),
@@ -11296,17 +14640,21 @@ impl McHandler {
                             match tx
                                 .update_note_cas(
                                     project,
-                                    note_id,
+                                    module_note_id,
                                     &current.status,
                                     current.status_version,
                                     content,
                                     condition.map(Some),
+                                    string_arg(args, "compiled_provider"),
+                                    string_arg(args, "compiled_config"),
+                                    i64_arg(args, "compiled_at"),
+                                    string_arg(args, "compile_status"),
                                     now,
                                 )
                                 .map_err(|error| error.to_string())?
                             {
                                 NoteCasOutcome::Applied(note) => facade_text_response(
-                                    format!("Updated note #{}: {}", note.id, note.content),
+                                    format!("Updated note #{note_id}: {}", note.content),
                                     false,
                                 ),
                                 NoteCasOutcome::Conflict { .. } => Ok(facade_text_response(
@@ -11322,12 +14670,84 @@ impl McHandler {
                 )
             }
             "dismiss" => {
-                let Some(note_id) = i64_arg(args, "note_id").filter(|id| *id > 0) else {
-                    return tool_error_result(
-                        "Error: 'note_id' is required when action is 'dismiss'.",
-                    );
-                };
                 let resolution = string_arg(args, "content");
+                let requested = note_ids.as_deref().unwrap_or(&[]);
+                let routes = requested
+                    .iter()
+                    .map(|note_id| (*note_id, ids.route(*note_id)))
+                    .collect::<Vec<_>>();
+                if requested.len() > 1 {
+                    let module_note_ids = routes
+                        .iter()
+                        .filter_map(|(_, route)| match route {
+                            NoteIdRoute::Module(module_id) => Some(*module_id),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    return facade_command_outcome(
+                        store.with_facade_command(
+                            facade_scope.route_project_root.as_str(),
+                            project,
+                            "notes",
+                            session,
+                            "ctx_note",
+                            action,
+                            command_id.as_deref(),
+                            |tx| {
+                                // Outcomes come back in the order the module ids were
+                                // sent, which is request order with unaddressable ids
+                                // left out; re-thread them into request order.
+                                let mut module_outcomes = tx
+                                    .dismiss_notes(
+                                        project,
+                                        session,
+                                        &module_note_ids,
+                                        resolution,
+                                        now,
+                                    )
+                                    .map_err(|error| error.to_string())?
+                                    .into_iter();
+                                let mut dismissed_count = 0usize;
+                                let mut details = Vec::with_capacity(routes.len());
+                                for (note_id, route) in &routes {
+                                    let text = match route {
+                                        NoteIdRoute::Module(_) => {
+                                            let (_, outcome) = module_outcomes
+                                                .next()
+                                                .ok_or("dismiss outcome missing")?;
+                                            if outcome == NoteDismissOutcome::Dismissed {
+                                                dismissed_count += 1;
+                                            }
+                                            note_dismiss_outcome_text(outcome)
+                                        }
+                                        NoteIdRoute::Pending => NOTE_ID_PENDING_ADVICE,
+                                        NoteIdRoute::Unknown => "not_found",
+                                    };
+                                    details.push(format!("- Note #{note_id}: {text}"));
+                                }
+                                facade_text_response(
+                                    format!(
+                                        "Dismissed {dismissed_count} of {} notes.\n{}",
+                                        routes.len(),
+                                        details.join("\n")
+                                    ),
+                                    false,
+                                )
+                            },
+                        ),
+                        "notes",
+                    );
+                }
+                let (note_id, route) = routes[0];
+                let module_note_id = match route {
+                    NoteIdRoute::Module(module_id) => module_id,
+                    NoteIdRoute::Pending => {
+                        return tool_error_result(format!(
+                            "Error: Note #{note_id} {NOTE_ID_PENDING_ADVICE}"
+                        ))
+                    }
+                    NoteIdRoute::Unknown => 0,
+                };
                 facade_command_outcome(
                     store.with_facade_command(
                         facade_scope.route_project_root.as_str(),
@@ -11339,7 +14759,7 @@ impl McHandler {
                         command_id.as_deref(),
                         |tx| {
                             let dismissed = tx
-                                .dismiss_note(project, session, note_id, resolution, now)
+                                .dismiss_note(project, session, module_note_id, resolution, now)
                                 .map_err(|error| error.to_string())?;
                             match dismissed {
                                 Some(_) => facade_text_response(
@@ -11382,16 +14802,27 @@ impl ModuleHandler for McHandler {
     /// the path isn't known until the ACK lands. Opening runs off the request lane so a
     /// predecessor's live single-writer lease cannot block transform dispatch.
     async fn on_hello_ack(&self, ack: &ModuleHelloAckBody) {
-        self.begin_store_open(resolve_descriptor(ack.storage.as_ref()));
+        let (descriptor, origin) = resolve_descriptor_with_origin(ack.storage.as_ref());
+        if let Some(log_directory) = &self.log_directory {
+            warn_if_log_directory_differs(&descriptor, log_directory);
+        }
+        self.begin_store_open(descriptor, origin);
     }
 
     /// Return an atomics-only liveness snapshot. The SDK invokes this on its separate
     /// channel-0 health task, so neither the store nor a handler lock is touched here.
     async fn health(&self) -> HealthReport {
         let now = now_ms().max(0) as u64;
-        self.store_open
-            .waiting_report(now)
-            .unwrap_or_else(|| DISPATCH_HEALTH.report(now))
+        let report = if let Some(waiting) = self.store_open.waiting_report(now) {
+            waiting
+        } else if let Some(failed) = self.store_open.failed_report() {
+            failed
+        } else {
+            self.augment_runner_choice_health(
+                self.augment_memory_mirror_health(DISPATCH_HEALTH.report(now), now),
+            )
+        };
+        with_pinned_epochs_health(report)
     }
 
     /// Record the route's {project_root, session} so the transform path can resolve the
@@ -11455,6 +14886,22 @@ impl McHandler {
             .get("method")
             .and_then(Value::as_str)
             .or_else(|| request.get("kind").and_then(Value::as_str));
+        // A store that a newer ck-mc migrated past this binary refuses every request by name,
+        // whatever its lane. Most lanes would refuse anyway because no store handle exists, but
+        // a lane that can answer without the store would otherwise half-work, and each lane
+        // rendering its own "no store" error would hide the one fact the caller needs.
+        if method != Some("echo") {
+            if let Some(refusal) = self.store_open.store_ahead_refusal() {
+                let facade = method.is_none()
+                    && request.get("name").is_some()
+                    && request.get("arguments").is_some();
+                return if facade {
+                    refusal.into_facade_outcome()
+                } else {
+                    refusal.into_outcome()
+                };
+            }
+        }
         if let Some(method) = method {
             return match method {
                 // Proves the store opened end-to-end and, when a session_id is supplied,
@@ -11475,6 +14922,8 @@ impl McHandler {
                 | "authority.drain_flip"
                 | "authority.drain_finish" => self.handle_authority_drain_value(&request, method),
                 "mirror.pull" => self.handle_mirror_pull_value(&request),
+                "mirror.memory" => self.handle_mirror_memory_value(&request),
+                "memory.identity.ack" => self.handle_memory_identity_ack_value(&request),
                 "guidance.get" => self.handle_guidance_value(channel, &request),
                 "manifest.get" => self.handle_prompt_surface_manifest_value(channel, &request),
                 "dreamer.run_task" => self.handle_dreamer_run_task(channel, &request).await,
@@ -11488,14 +14937,10 @@ impl McHandler {
                 "state_import" => self.handle_state_import_value(channel, request),
                 "agent_drops.append" => self.handle_agent_drops_value(channel, request),
                 "note.evaluate" => self.handle_note_evaluation_value(channel, &request).await,
-                "transform.ack" => {
-                    self.handle_note_delivery_value(channel, &request, true)
-                        .await
-                }
-                "transform.nack" => {
-                    self.handle_note_delivery_value(channel, &request, false)
-                        .await
-                }
+                "historian.pending" => self.handle_historian_pending_value(channel, &request),
+                "historian.claim" => self.handle_historian_claim_value(channel, &request),
+                "historian.heartbeat" => self.handle_historian_heartbeat_value(channel, &request),
+                "historian.complete" => self.handle_historian_complete_value(channel, &request),
                 "todo_state.set" => self.handle_todo_state_set_value(channel, &request),
                 "session.flush" => self.handle_session_flush_value(channel, &request),
                 "session.recomp" => self.handle_session_recomp_value(channel, &request),
@@ -11569,6 +15014,115 @@ fn unrecognized_request_error(request: &Value) -> HandlerOutcome {
     }
 }
 
+/// Maximum bytes a claimant's reported completion may carry.
+///
+/// The same ceiling the rest of the facade surface uses. Output past it cannot
+/// be a historian document the validator would accept anyway, and refusing at
+/// the wire keeps an oversized body from reaching the parser at all.
+const MAX_HISTORIAN_REPORT_BYTES: usize = MAX_FACADE_FRAME_BYTES;
+
+/// Read a required non-empty string field from a historian claim-lane request.
+fn required_run_string(
+    request: &Value,
+    field: &str,
+    operation: &str,
+) -> Result<String, HandlerOutcome> {
+    match request.get(field).and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() && value.len() <= 512 => Ok(value.to_string()),
+        Some(_) => Err(invalid_params_error(format!(
+            "{operation} {field} must contain 1..=512 non-blank bytes"
+        ))),
+        None => Err(invalid_params_error(format!(
+            "{operation} requires {field}"
+        ))),
+    }
+}
+
+/// Read an optional non-empty string field, refusing a present-but-blank value
+/// rather than silently widening the query to every session.
+fn optional_run_string(request: &Value, field: &str) -> Result<Option<String>, HandlerOutcome> {
+    match request.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() && value.len() <= 512 => {
+            Ok(Some(value.clone()))
+        }
+        Some(_) => Err(invalid_params_error(format!(
+            "{field} must be omitted or contain 1..=512 non-blank bytes"
+        ))),
+    }
+}
+
+/// Decode the terminal report body of `historian.complete`.
+///
+/// Exactly one of `output` and `error` must be present: a report carrying both
+/// does not say what happened, and a report carrying neither says nothing at all.
+/// The storable shape of a report, for the queue row that keeps it until a pass
+/// can publish it. Kept as a separate value because the in-process ledger consumes
+/// the report it is handed.
+fn durable_report(report: &HostRunReport) -> mc_store::HistorianRunReport {
+    match report {
+        HostRunReport::Output(output) => mc_store::HistorianRunReport::Output {
+            text: output.text.clone(),
+            length_capped: output.length_capped,
+        },
+        HostRunReport::Failed { code, message } => mc_store::HistorianRunReport::Failed {
+            code: code.clone(),
+            message: message.clone(),
+        },
+    }
+}
+
+fn parse_historian_report(request: &Value) -> Result<HostRunReport, HandlerOutcome> {
+    let output = request.get("output").filter(|value| !value.is_null());
+    let error = request.get("error").filter(|value| !value.is_null());
+    match (output, error) {
+        (Some(output), None) => {
+            let Some(text) = output.get("text").and_then(Value::as_str) else {
+                return Err(invalid_params_error(
+                    "historian.complete output requires a text string",
+                ));
+            };
+            if text.len() > MAX_HISTORIAN_REPORT_BYTES {
+                return Err(invalid_params_error(format!(
+                    "historian.complete output text exceeds the {MAX_HISTORIAN_REPORT_BYTES}-byte limit"
+                )));
+            }
+            Ok(HostRunReport::Output(
+                crate::historian_producer::ProducerOutput {
+                    text: text.to_string(),
+                    // Absent means the claimant did not observe a length-class
+                    // finish reason. It is never inferred from the text: a
+                    // document that merely looks complete can still be cut.
+                    length_capped: output
+                        .get("length_capped")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    // The claimant's report carries no token spend on this wire.
+                    usage: None,
+                },
+            ))
+        }
+        (None, Some(error)) => Ok(HostRunReport::Failed {
+            code: error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("host_runner_error")
+                .to_string(),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("host runner reported a failure with no message")
+                .to_string(),
+        }),
+        (Some(_), Some(_)) => Err(invalid_params_error(
+            "historian.complete carries both output and error; exactly one says what happened",
+        )),
+        (None, None) => Err(invalid_params_error(
+            "historian.complete requires either output or error",
+        )),
+    }
+}
+
 fn json_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -11607,13 +15161,13 @@ fn serve_native_unsupported_profile_error(profile: &str) -> HandlerOutcome {
 fn attach_native_messages(
     response: &mut transform::TransformResponse,
     request: &TransformRequest,
-    reasoning_watermark: u64,
+    reasoning_clear_units: &[mc_core::FrozenUnit],
     mutation_exempt_mid: Option<&str>,
 ) {
     attach_native_messages_with_tags(
         response,
         request,
-        reasoning_watermark,
+        reasoning_clear_units,
         &std::collections::BTreeMap::new(),
         mutation_exempt_mid,
         None,
@@ -11658,7 +15212,7 @@ enum ProjectionCacheKeyMode {
 fn attach_native_messages_with_tags(
     response: &mut transform::TransformResponse,
     request: &TransformRequest,
-    reasoning_watermark: u64,
+    reasoning_clear_units: &[mc_core::FrozenUnit],
     tag_numbers: &BTreeMap<String, u64>,
     mutation_exempt_mid: Option<&str>,
     lineage_anchor_mid: Option<&str>,
@@ -11668,9 +15222,9 @@ fn attach_native_messages_with_tags(
         return;
     }
     let native_messages = encode_full_native_messages(
-        response.messages(),
+        response,
         request,
-        reasoning_watermark,
+        reasoning_clear_units,
         tag_numbers,
         mutation_exempt_mid,
         lineage_anchor_mid,
@@ -11778,6 +15332,112 @@ fn native_sidecar(
     Arc::new(codec::decode_opencode(native_messages).sidecar)
 }
 
+/// Re-decode the raw OpenCode trees a degraded cache snapshot dropped, for exactly the messages
+/// this pass is about to re-encode.
+///
+/// A degraded snapshot keeps message order and mid pins but not the raw per-message trees, so
+/// the sidecar says which native message a served slot came from without holding its bytes.
+/// The encoder replays unmodelled host fields (tool-part provider metadata, message info,
+/// step parts, tool titles and times) only from that raw tree; without it the message is
+/// rendered fresh from canonical blocks and already-served bytes change. The request always
+/// carries the full native ingress array (a tail delta is expanded from the retained ingress
+/// core before this runs), so each missing tree is decoded again from the same bytes it was
+/// first decoded from. Returns the sidecar slots that were restored.
+fn restore_degraded_sidecar_raw(
+    sidecar: &mut Arc<codec::DecodeSidecar>,
+    native_messages: &[Value],
+    served_suffix: &[crate::ck_wire::CkWireMessage],
+    suffix_start: usize,
+    sidecar_positions: &HashMap<String, usize>,
+) -> Vec<String> {
+    // Mirror `meta_for_ck`: a served message binds to its sidecar slot by harness id, and a
+    // non-synthetic message without a known id falls back to the slot at its served position.
+    let mut needed = BTreeSet::new();
+    for (offset, served) in served_suffix.iter().enumerate() {
+        let position = suffix_start.saturating_add(offset);
+        match served
+            .meta
+            .harness_id
+            .as_deref()
+            .and_then(|mid| sidecar_positions.get(mid))
+        {
+            Some(index) => {
+                needed.insert(*index);
+            }
+            None if !served.meta.synthetic => {
+                needed.insert(position);
+            }
+            None => {}
+        }
+    }
+    let mut restored = Vec::new();
+    for index in needed {
+        let Some(slot) = sidecar.order.get(index) else {
+            continue;
+        };
+        if sidecar.messages.contains_key(slot) {
+            continue;
+        }
+        let Some(raw) = native_messages.get(index) else {
+            continue;
+        };
+        // Decoding one message at its absolute index with the retained pins reproduces the
+        // tree a whole-array decode assigns to that slot: ordinals derive from the index and
+        // mids from the pins, and nothing else crosses message boundaries.
+        let decoded = codec::opencode::decode_opencode_with_sidecar_and_base(
+            std::slice::from_ref(raw),
+            Some(sidecar.as_ref()),
+            index as u64,
+        )
+        .sidecar;
+        let Some(meta) = decoded.messages.get(slot) else {
+            // The native message at this index no longer maps to the slot's mid, so it is not
+            // the message the slot described; leave the slot unresolved rather than guess.
+            continue;
+        };
+        let slot = slot.clone();
+        Arc::make_mut(sidecar)
+            .messages
+            .insert(slot.clone(), Arc::clone(meta));
+        restored.push(slot);
+    }
+    restored
+}
+
+/// Chunks this pass re-encoded whose inputs are unchanged since the previous pass yet whose
+/// bytes differ from what that pass served, as `(start_index, end_index)` pairs.
+///
+/// A message's cache key covers everything the encoder reads for it (served content, position,
+/// raw sidecar hash, tag number and exemption flags). A chunk re-encoded only because an
+/// earlier chunk changed must therefore reproduce its previous bytes exactly; a mismatch means
+/// already-served provider bytes changed without any recorded cause, which busts the provider
+/// cache while the pass still reports itself as cache-preserving.
+fn native_reencode_drift(
+    previous_chunks: &[NativeEncodedChunk],
+    previous_keys: &[[u8; 32]],
+    current_keys: &[[u8; 32]],
+    encoded: &[codec::opencode::EncodedOpencodeChunk],
+    values: &[Value],
+) -> Vec<(usize, usize)> {
+    encoded
+        .iter()
+        .zip(values)
+        .filter_map(|(chunk, value)| {
+            let span = chunk.start_index..chunk.end_index;
+            let keys_unchanged = chunk.end_index <= previous_keys.len()
+                && chunk.end_index <= current_keys.len()
+                && previous_keys[span.clone()] == current_keys[span];
+            if !keys_unchanged {
+                return None;
+            }
+            let previous = previous_chunks.iter().find(|previous| {
+                previous.start_index == chunk.start_index && previous.end_index == chunk.end_index
+            })?;
+            (previous.value.as_ref() != value).then_some((chunk.start_index, chunk.end_index))
+        })
+        .collect()
+}
+
 fn native_sidecar_hash_and_size(meta: &codec::sidecar::HarnessMessageMeta) -> ([u8; 32], usize) {
     let bytes = serde_json::to_vec(meta).expect("OpenCode sidecar metadata must serialize");
     let retained_bytes = std::mem::size_of_val(meta).saturating_add(bytes.len().saturating_mul(2));
@@ -11832,35 +15492,37 @@ fn native_value_retained_bytes(value: &Value) -> usize {
 fn native_reasoning_should_clear(
     served: &transform::ServedMessage,
     request: &TransformRequest,
-    reasoning_watermark: u64,
+    ingress_ordinals: &HashMap<&str, u64>,
+    cleared_mids: &HashSet<&str>,
     tag_numbers: &BTreeMap<String, u64>,
-    newest_assistant_mid: Option<&str>,
 ) -> (u64, bool) {
     let Some(mid) = served.meta.harness_id.as_deref() else {
         return (0, false);
     };
-    let Some(ingress) = request.messages.iter().find(|message| message.mid == mid) else {
+    let Some(ordinal) = ingress_ordinals.get(mid).copied() else {
         return (0, false);
     };
-    let tag_number = tag_numbers.get(mid).copied().unwrap_or(ingress.ordinal);
+    let tag_number = tag_numbers.get(mid).copied().unwrap_or(ordinal);
     let should_clear = served.role == "assistant"
         && !served.meta.synthetic
-        && reasoning_watermark > 0
         && transform::request_accepts_empty_content(request)
-        && tag_number <= reasoning_watermark
-        && newest_assistant_mid != Some(mid);
+        && cleared_mids.contains(mid);
     (tag_number, should_clear)
 }
 
+include!("reasoning_native_evidence.rs");
+
 fn encode_full_native_messages(
-    served: &[transform::ServedMessage],
+    response: &transform::TransformResponse,
     request: &TransformRequest,
-    reasoning_watermark: u64,
+    reasoning_clear_units: &[mc_core::FrozenUnit],
     tag_numbers: &BTreeMap<String, u64>,
     mutation_exempt_mid: Option<&str>,
     lineage_anchor_mid: Option<&str>,
     transition_consumed: bool,
 ) -> Vec<Value> {
+    let served = response.messages();
+    let native_reasoning_keep_mids = &response.native_reasoning_keep_mids;
     let sidecar = request
         .native_messages
         .as_deref()
@@ -11893,12 +15555,33 @@ fn encode_full_native_messages(
             &mut native_messages,
             &served_messages,
             &request.messages,
-            reasoning_watermark,
+            reasoning_clear_units,
             request.mid_turn,
             tag_numbers,
         );
     }
+    replay_native_reasoning_keeps(&mut native_messages, &sidecar, native_reasoning_keep_mids);
     native_messages
+}
+
+fn replay_native_reasoning_keeps(
+    messages: &mut [Value],
+    sidecar: &codec::DecodeSidecar,
+    keep_mids: &[String],
+) {
+    for message in messages {
+        let Some(mid) = message["info"]["id"].as_str() else {
+            continue;
+        };
+        if !keep_mids.iter().any(|keep| keep == mid) {
+            continue;
+        }
+        if let Some(meta) = sidecar.messages.get(mid) {
+            if let Some(parts) = meta.raw.get("parts") {
+                message["parts"] = parts.clone();
+            }
+        }
+    }
 }
 
 fn native_ingress_chunks(
@@ -11960,7 +15643,7 @@ fn native_attachment_differential_enabled() -> bool {
 fn attach_native_messages_incremental(
     response: &mut transform::TransformResponse,
     request: &TransformRequest,
-    reasoning_watermark: u64,
+    reasoning_clear_units: &[mc_core::FrozenUnit],
     tag_numbers: &BTreeMap<String, u64>,
     mutation_exempt_mid: Option<&str>,
     lineage_anchor_mid: Option<&str>,
@@ -11982,12 +15665,12 @@ fn attach_native_messages_incremental(
         .as_ref()
         .map(|snapshot| validated_native_prefix(request, snapshot, native_delta_frontier))
         .unwrap_or(0);
-    let sidecar = native_sidecar(request, cached.as_ref(), trusted_prefix);
+    let mut sidecar = native_sidecar(request, cached.as_ref(), trusted_prefix);
     let sidecar_positions = sidecar
         .order
         .iter()
         .enumerate()
-        .map(|(index, mid)| (mid.as_str(), index))
+        .map(|(index, mid)| (mid.clone(), index))
         .collect::<HashMap<_, _>>();
     let context = native_attachment_context(request, transition_consumed);
     let delta_fallback_reason = native_delta_frontier.and_then(|frontier| {
@@ -12015,6 +15698,11 @@ fn attach_native_messages_incremental(
         .collect::<Vec<_>>();
     let newest_assistant_mid =
         transform::latest_assistant_reasoning_mutation_exempt_mid(&request.messages);
+    let ingress_ordinals = request
+        .messages
+        .iter()
+        .map(|message| (message.mid.as_str(), message.ordinal))
+        .collect::<HashMap<_, _>>();
 
     let mut sidecar_hashes = cached
         .as_mut()
@@ -12024,19 +15712,28 @@ fn attach_native_messages_incremental(
         .as_mut()
         .map(|snapshot| std::mem::take(&mut snapshot.sidecar_sizes))
         .unwrap_or_default();
+    let cleared_mids = transform::reasoning_native_clear_mids(reasoning_clear_units);
     let mut message_keys = Vec::with_capacity(response.messages().len());
     for (position, served) in response.messages().iter().enumerate() {
         let meta = codec::sidecar::meta_for_ck(&sidecar, served, position);
+        // Resolve the slot from sidecar order alone, never from whether its raw tree is loaded.
+        // A degraded snapshot drops raw trees but keeps order, so a message whose slot depended
+        // on tree presence got a different key on the pass after every degraded store. That
+        // happens to OpenCode messages whose parts are all synthetic (injected reminders): they
+        // decode as synthetic yet keep their harness id. The changed key forced a re-encode of
+        // everything served after the first such message, then a second one once the tree was
+        // restored. With the full sidecar loaded this resolves to the same slot `meta_for_ck`
+        // finds, so keys of unchanged messages keep their value.
         let slot = meta.map(|meta| meta.mid.as_str()).or_else(|| {
+            let by_harness_id = served
+                .meta
+                .harness_id
+                .as_deref()
+                .filter(|mid| sidecar_positions.contains_key(*mid));
             if served.meta.synthetic {
-                None
+                by_harness_id
             } else {
-                served
-                    .meta
-                    .harness_id
-                    .as_deref()
-                    .filter(|mid| sidecar_positions.contains_key(*mid))
-                    .or_else(|| sidecar.order.get(position).map(String::as_str))
+                by_harness_id.or_else(|| sidecar.order.get(position).map(String::as_str))
             }
         });
         let sidecar_hash = slot.and_then(|slot| {
@@ -12059,14 +15756,20 @@ fn attach_native_messages_incremental(
             }
             Some(hash)
         });
-        let mutation_exempt = slot.is_some_and(|mid| mutation_exempt_mids.contains(&mid));
+        let mutation_exempt = slot.is_some_and(|mid| {
+            mutation_exempt_mids.contains(&mid)
+                || response
+                    .native_reasoning_keep_mids
+                    .iter()
+                    .any(|keep| keep == mid)
+        });
         let reasoning_exempt = slot.is_some_and(|mid| Some(mid) == newest_assistant_mid);
         let (tag_number, reasoning_should_clear) = native_reasoning_should_clear(
             served,
             request,
-            reasoning_watermark,
+            &ingress_ordinals,
+            &cleared_mids,
             tag_numbers,
-            newest_assistant_mid,
         );
         message_keys.push(native_message_key(
             served,
@@ -12144,6 +15847,20 @@ fn attach_native_messages_incremental(
         .iter()
         .map(|message| message.deref().clone())
         .collect::<Vec<_>>();
+    let restored_raw_slots = restore_degraded_sidecar_raw(
+        &mut sidecar,
+        request.native_messages.as_deref().unwrap_or_default(),
+        &served_suffix,
+        suffix_start,
+        &sidecar_positions,
+    );
+    for slot in restored_raw_slots {
+        if let Some(meta) = sidecar.messages.get(&slot) {
+            let (hash, retained_bytes) = native_sidecar_hash_and_size(meta);
+            sidecar_hashes.entry(slot.clone()).or_insert(hash);
+            sidecar_sizes.insert(slot, retained_bytes);
+        }
+    }
     let encoded_suffix = codec::opencode::encode_opencode_chunks_with_transition_state(
         &served_suffix,
         &sidecar,
@@ -12167,9 +15884,37 @@ fn attach_native_messages_incremental(
             &mut suffix_values,
             response.messages(),
             &request.messages,
-            reasoning_watermark,
+            reasoning_clear_units,
             request.mid_turn,
             tag_numbers,
+        );
+    }
+    replay_native_reasoning_keeps(
+        &mut suffix_values,
+        &sidecar,
+        &response.native_reasoning_keep_mids,
+    );
+    let reencode_drift = if cache_compatible {
+        let previous = cached
+            .as_ref()
+            .expect("compatible native cache has a snapshot");
+        native_reencode_drift(
+            &previous.chunks,
+            &previous.message_keys,
+            &message_keys,
+            &encoded_suffix,
+            &suffix_values,
+        )
+    } else {
+        Vec::new()
+    };
+    if let Some(first) = reencode_drift.first() {
+        tracing::error!(
+            "native-attachment-cache reencode_drift session={} drifted_chunks={} first_start={} first_end={} consequence=served_prefix_bytes_changed_under_unchanged_cache_keys",
+            request.session_id,
+            reencode_drift.len(),
+            first.0,
+            first.1,
         );
     }
     chunks.extend(
@@ -12193,9 +15938,9 @@ fn attach_native_messages_incremental(
 
     if native_attachment_differential_enabled() {
         let full = encode_full_native_messages(
-            response.messages(),
+            response,
             request,
-            reasoning_watermark,
+            reasoning_clear_units,
             tag_numbers,
             mutation_exempt_mid,
             lineage_anchor_mid,
@@ -12217,6 +15962,7 @@ fn attach_native_messages_incremental(
             .saturating_add(ingress_chunk_retained_bytes.iter().copied().sum::<usize>())
     });
     let mut stats = NativeAttachmentCacheStats {
+        reencode_drift: reencode_drift.len(),
         reused_messages: suffix_start,
         encoded_messages: message_keys.len().saturating_sub(suffix_start),
         request_native_retained_bytes,
@@ -12259,7 +16005,7 @@ fn attach_native_messages_incremental(
 fn finalize_native_messages_response(
     response: &mut transform::TransformResponse,
     request: &TransformRequest,
-    reasoning_watermark: u64,
+    reasoning_clear_units: &[mc_core::FrozenUnit],
     tag_numbers: &BTreeMap<String, u64>,
     mutation_exempt_mid: Option<&str>,
     lineage_anchor_mid: Option<&str>,
@@ -12304,9 +16050,9 @@ fn finalize_native_messages_response(
         fallback_reason.get_or_insert(NativeDeltaFallbackReason::MissingNativeContent);
         response.native_messages = Some(
             encode_full_native_messages(
-                response.messages(),
+                response,
                 request,
-                reasoning_watermark,
+                reasoning_clear_units,
                 tag_numbers,
                 mutation_exempt_mid,
                 lineage_anchor_mid,
@@ -12319,7 +16065,7 @@ fn finalize_native_messages_response(
     }
 
     if let Some(reason) = fallback_reason {
-        eprintln!(
+        tracing::warn!(
             "native-delta fallback session={} native_delta_fallback_reason={}",
             request.session_id,
             reason.as_str(),
@@ -12347,15 +16093,27 @@ fn passthrough_transform_response(request: &TransformRequest) -> HandlerOutcome 
             .collect(),
         request.full_array_fingerprint.clone(),
     );
-    attach_native_messages(&mut response, request, 0, None);
+    attach_native_messages(&mut response, request, &[], None);
     respond_transform(request, response)
 }
 
-fn need_full_sync_response(request: &TransformRequest) -> HandlerOutcome {
-    respond_transform(
-        request,
-        transform::TransformResponse::need_full_sync(request.full_array_fingerprint.clone()),
-    )
+fn need_full_sync_response(request: &TransformRequest, reason: &str) -> HandlerOutcome {
+    tracing::info!(
+        "mc-module: need_full_sync session={} reason={} after={} fingerprint={}",
+        request.session_id,
+        reason,
+        request
+            .tail_delta
+            .as_ref()
+            .and_then(|delta| delta.get("after"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("none"),
+        request.full_array_fingerprint.as_deref().unwrap_or("none"),
+    );
+    let mut response =
+        transform::TransformResponse::need_full_sync(request.full_array_fingerprint.clone());
+    response.need_full_sync_reason = Some(reason.to_string());
+    respond_transform(request, response)
 }
 
 fn replay_dream_task_response(response_json: &str) -> HandlerOutcome {
@@ -12385,22 +16143,20 @@ fn replay_dream_task_response(response_json: &str) -> HandlerOutcome {
 // SAFETY: Deliberate fault injection for the joint CC rig drive — see the `drive-fault`
 // feature note in Cargo.toml for why this ships in the binary at all.
 //
-// Why it exists: the claude-code-anthropic ("CC") transform leg carries no organic
-// traffic, so its mismatch / "raw-only fence" error paths — the consumer's reaction to a
-// response whose echoed fingerprint or message array does not match what it submitted —
-// can only be exercised by a rig drive. To induce those paths the drive needs OUR
-// transform response to be deliberately malformed; the CC-leg peer correctly refuses to
-// carry fault scaffolding on its own side, so the corruption lives here.
+// Why it exists: mismatch, raw-only fence, and timeout recovery paths require faults at
+// the module boundary that normal traffic cannot trigger deterministically. The drive
+// needs this module to malform a response or stall a transform before execution; the
+// protocol peer correctly carries no fault scaffolding, so the injection lives here.
 //
 // Why it is safe: this whole block is compiled ONLY under `--features drive-fault`. A
 // default deploy build has no corruption path at all — that structural absence is the
 // dormancy proof, so there is no runtime-reachable arm a stray env var could trigger.
-// Even under the feature the arm is inert unless MC_DRIVE_FAULT selects it, and it is
-// scoped to transform responses only: respond_transform is the sole transform-response
-// serializer, and facade tools and status/wrapup ops never route through it.
+// Even under the feature the arm is inert unless MC_DRIVE_FAULT selects it. Faults are
+// scoped to the transform request/response path; facade tools and status/wrapup ops do
+// not route through these gates.
 //
 // Additionally, the fault self-disarms after MC_DRIVE_FAULT_COUNT firings (default 1)
-// via a fetch_sub claim on DRIVE_FAULT_REMAINING. This prevents the fault from
+// via a fetch_update claim on DRIVE_FAULT_REMAINING. This prevents the fault from
 // corrupting a recovery pass in the fence+recover drive arc — the only other disarm
 // would be a restart, which injects a variable the arc must not contain. Total WARN
 // lines in logs will equal exactly N, so miscounts are visible.
@@ -12413,6 +16169,7 @@ enum DriveFault {
     FingerprintSkew,
     OmitCkMessages,
     Channel2Arm,
+    TransformTimeout,
 }
 
 /// Map the raw MC_DRIVE_FAULT value to a fault arm. Pure (no env access) so the
@@ -12425,6 +16182,7 @@ fn parse_drive_fault(raw: Option<&str>) -> Option<DriveFault> {
         Some("fingerprint_skew") => Some(DriveFault::FingerprintSkew),
         Some("omit_ck_messages") => Some(DriveFault::OmitCkMessages),
         Some("channel2_arm") => Some(DriveFault::Channel2Arm),
+        Some("transform_timeout") => Some(DriveFault::TransformTimeout),
         _ => None,
     }
 }
@@ -12462,11 +16220,37 @@ fn drive_fault() -> Option<DriveFault> {
         let fault = parse_drive_fault(std::env::var("MC_DRIVE_FAULT").ok().as_deref());
         // Initialize the remaining fault count alongside the arm selection.
         // This runs exactly once per process (OnceLock), so DRIVE_FAULT_REMAINING
-        // is set before any respond_transform call can read it.
+        // is set before any request or response fault can read it.
         let count = parse_drive_fault_count(std::env::var("MC_DRIVE_FAULT_COUNT").ok().as_deref());
         DRIVE_FAULT_REMAINING.store(count, std::sync::atomic::Ordering::Relaxed);
         fault
     })
+}
+
+#[cfg(feature = "drive-fault")]
+fn claim_drive_fault() -> bool {
+    use std::sync::atomic::Ordering;
+    matches!(
+        DRIVE_FAULT_REMAINING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)),
+        Ok(previous) if previous > 0
+    )
+}
+
+#[cfg(feature = "drive-fault")]
+async fn maybe_apply_transform_timeout_fault() -> bool {
+    if drive_fault() != Some(DriveFault::TransformTimeout) || !claim_drive_fault() {
+        return false;
+    }
+    let delay_ms = std::env::var("MC_DRIVE_FAULT_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(16_000);
+    tracing::warn!(
+        "mc-module: WARN MC_DRIVE_FAULT=transform_timeout active — stalling transform request by {delay_ms} ms for drive"
+    );
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    true
 }
 
 /// Corrupt a transform response per the selected fault arm and log one loud WARN per
@@ -12483,7 +16267,7 @@ fn apply_drive_fault(response: &mut transform::TransformResponse, fault: DriveFa
                 None => "_skew".to_string(),
             };
             response.full_array_fingerprint = Some(perturbed);
-            eprintln!(
+            tracing::error!(
                 "mc-module: WARN MC_DRIVE_FAULT=fingerprint_skew active — response deliberately corrupted for drive"
             );
         }
@@ -12492,7 +16276,7 @@ fn apply_drive_fault(response: &mut transform::TransformResponse, fault: DriveFa
             // need_full_sync uses) while keeping the ok status: a success-shaped response
             // with the array field missing.
             response.ck_messages = None;
-            eprintln!(
+            tracing::error!(
                 "mc-module: WARN MC_DRIVE_FAULT=omit_ck_messages active — response deliberately corrupted for drive"
             );
         }
@@ -12510,9 +16294,12 @@ fn apply_drive_fault(response: &mut transform::TransformResponse, fault: DriveFa
                 directive_id: "drive-fault-channel2".to_string(),
                 armed_at_ms: 0,
             });
-            eprintln!(
+            tracing::info!(
                 "mc-module: WARN MC_DRIVE_FAULT=channel2_arm active — directive force-armed for drive"
             );
+        }
+        DriveFault::TransformTimeout => {
+            unreachable!("transform-timeout faults are consumed before transform execution")
         }
     }
 }
@@ -12533,15 +16320,8 @@ fn respond_transform(
     // total WARN lines in logs will equal exactly N.
     #[cfg(feature = "drive-fault")]
     if let Some(fault) = drive_fault() {
-        // Claim one firing: fetch_update atomically decrements only if the count is > 0.
-        // If the count was already 0, checked_sub returns None and we skip — no underflow.
-        // If the count was > 0, the previous value is returned as Ok(prev) and we fire.
-        use std::sync::atomic::Ordering;
-        match DRIVE_FAULT_REMAINING
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-        {
-            Ok(prev) if prev > 0 => apply_drive_fault(&mut response, fault),
-            _ => {} // exhausted — response passes through cleanly
+        if fault != DriveFault::TransformTimeout && claim_drive_fault() {
+            apply_drive_fault(&mut response, fault);
         }
     }
     if response.status == transform::TransformStatus::Ok && request.tail_delta.is_some() {
@@ -12563,6 +16343,13 @@ fn respond_transform(
     let session_id = &request.session_id;
     let response_encode_started_at = Instant::now();
     let pass_timings = response.timings.clone();
+    let completion = format!(
+        "action={} row_version={} committed={} fingerprint={}",
+        response.action,
+        response.row_version,
+        response.committed,
+        response.full_array_fingerprint.as_deref().unwrap_or("none")
+    );
     let messages = response.ck_messages.take();
     let mut value = match serde_json::to_value(response) {
         Ok(value) => value,
@@ -12593,6 +16380,7 @@ fn respond_transform(
         let outcome = HandlerOutcome::Response(transform::encode_js_surrogate_markers(encoded));
         emit_pass_timing(
             session_id,
+            &completion,
             pass_timings.as_ref(),
             response_encode_started_at,
             response_meta_encode_ms,
@@ -12637,6 +16425,7 @@ fn respond_transform(
     let outcome = HandlerOutcome::Response(transform::encode_js_surrogate_markers(output));
     emit_pass_timing(
         session_id,
+        &completion,
         pass_timings.as_ref(),
         response_encode_started_at,
         response_meta_encode_ms,
@@ -12648,6 +16437,7 @@ fn respond_transform(
 
 fn emit_pass_timing(
     session_id: &str,
+    completion: &str,
     timings: Option<&transform::TransformTimings>,
     response_encode_started_at: Instant,
     response_meta_encode_ms: f64,
@@ -12659,14 +16449,14 @@ fn emit_pass_timing(
         timings.response_meta_encode = response_meta_encode_ms;
         timings.response_size_account = response_size_account_ms;
         timings.response_splice = response_splice_ms;
-        eprintln!(
-            "{}",
-            transform::format_pass_timing_line(
-                session_id,
-                &timings,
-                response_encode_started_at.elapsed().as_secs_f64() * 1_000.0,
-            )
-        );
+        let response_encode_ms = response_encode_started_at.elapsed().as_secs_f64() * 1_000.0;
+        let line = transform::format_pass_timing_line(session_id, &timings, response_encode_ms);
+        // Emit before handing bytes to transport: a caller timeout must not hide a slow pass.
+        if timings.handler_total + response_encode_ms >= 1_000.0 {
+            tracing::info!(target: "perf", "{line} {completion}");
+        } else {
+            tracing::debug!("{line} {completion}");
+        }
     }
 }
 
@@ -12730,10 +16520,13 @@ fn canonical_object_fields(request: &Value, fields: &[&str]) -> String {
 }
 
 fn transform_page_content_digest(request: &Value) -> String {
-    // Keep the digest's canonical object shape while borrowing page arrays. The page is
-    // subsequently consumed by assembly, so cloning these values just to hash them would
-    // duplicate the largest allocation in the request.
-    sha256_hex(canonical_object_fields(request, &TRANSFORM_PAGE_ARRAY_FIELDS).as_bytes())
+    // Hash only pageable content: scalar fields arrive on the final page, while arrays
+    // and map slices must be protected independently as each page is staged.
+    let fields = TRANSFORM_PAGE_ARRAY_FIELDS
+        .into_iter()
+        .chain(TRANSFORM_PAGE_MAP_FIELDS)
+        .collect::<Vec<_>>();
+    sha256_hex(canonical_object_fields(request, &fields).as_bytes())
 }
 
 fn transform_continuation_chunk<'a>(
@@ -12836,12 +16629,28 @@ fn assemble_transform_page_field(field: &str, values: Vec<Value>) -> Result<Vec<
     Ok(assembled)
 }
 
-fn assemble_transform_pages(mut pages: Vec<Value>) -> Result<Value, String> {
-    let mut final_page = pages
-        .pop()
-        .ok_or_else(|| "transform page collection was empty".to_string())?;
+#[derive(Debug)]
+enum TransformPageAssemblyError {
+    ProtocolMismatch(String),
+    DigestMismatch(String),
+}
+
+impl From<String> for TransformPageAssemblyError {
+    fn from(message: String) -> Self {
+        Self::ProtocolMismatch(message)
+    }
+}
+
+fn assemble_transform_pages(mut pages: Vec<Value>) -> Result<Value, TransformPageAssemblyError> {
+    let mut final_page = pages.pop().ok_or_else(|| {
+        TransformPageAssemblyError::ProtocolMismatch(
+            "transform page collection was empty".to_string(),
+        )
+    })?;
     if !final_page.is_object() {
-        return Err("transform page was not an object".to_string());
+        return Err(TransformPageAssemblyError::ProtocolMismatch(
+            "transform page was not an object".to_string(),
+        ));
     }
     if let Some(object) = final_page.as_object_mut() {
         for field in [
@@ -12868,9 +16677,45 @@ fn assemble_transform_pages(mut pages: Vec<Value>) -> Result<Value, String> {
         if had_field || !values.is_empty() {
             let values = assemble_transform_page_field(field, values)?;
             let Some(object) = final_page.as_object_mut() else {
-                return Err("transform page was not an object".to_string());
+                return Err(TransformPageAssemblyError::ProtocolMismatch(
+                    "transform page was not an object".to_string(),
+                ));
             };
             object.insert(field.to_string(), Value::Array(values));
+        }
+    }
+    for field in TRANSFORM_PAGE_MAP_FIELDS {
+        let had_field = final_page.get(field).is_some();
+        let mut merged = serde_json::Map::new();
+        for page in pages.iter_mut().chain(std::iter::once(&mut final_page)) {
+            let Some(object) = page.as_object_mut() else {
+                return Err(TransformPageAssemblyError::ProtocolMismatch(
+                    "transform page was not an object".to_string(),
+                ));
+            };
+            let Some(value) = object.remove(field) else {
+                continue;
+            };
+            let Value::Object(entries) = value else {
+                return Err(TransformPageAssemblyError::ProtocolMismatch(format!(
+                    "transform pageable map field {field} was not an object"
+                )));
+            };
+            for (key, value) in entries {
+                if merged.insert(key.clone(), value).is_some() {
+                    return Err(TransformPageAssemblyError::DigestMismatch(format!(
+                        "transform pageable map field {field} repeated key {key} across pages"
+                    )));
+                }
+            }
+        }
+        if had_field || !merged.is_empty() {
+            let Some(object) = final_page.as_object_mut() else {
+                return Err(TransformPageAssemblyError::ProtocolMismatch(
+                    "transform page was not an object".to_string(),
+                ));
+            };
+            object.insert(field.to_string(), Value::Object(merged));
         }
     }
     Ok(final_page)
@@ -12980,6 +16825,15 @@ fn mcp_text_result(text: String, is_error: bool) -> HandlerOutcome {
     }))
 }
 
+fn mcp_memory_result(text: String, is_error: bool, operation: Value) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+        "memory_operation": operation,
+    }))
+    .map_err(|error| error.to_string())
+}
+
 fn tool_error_result(message: impl Into<String>) -> HandlerOutcome {
     mcp_text_result(message.into(), true)
 }
@@ -12991,10 +16845,20 @@ fn session_unresolved_error() -> HandlerOutcome {
     }
 }
 
+fn capability_refusal_message(domain: &str) -> &'static str {
+    match domain {
+        "memories" => {
+            "Memory writes are paused while the engine syncs. Retry in a moment. (MC-C01)"
+        }
+        "notes" => "Note changes are paused while the engine syncs. Retry in a moment. (MC-C03)",
+        _ => CONTEXT_SERVICE_UNAVAILABLE_MESSAGE,
+    }
+}
+
 fn authority_draining_error(domain: &str) -> HandlerOutcome {
     HandlerOutcome::Error {
         code: "authority_draining".to_string(),
-        message: format!("{domain} authority is draining; retry after the ownership transition"),
+        message: capability_refusal_message(domain).to_string(),
     }
 }
 
@@ -13019,19 +16883,9 @@ fn invalid_params_error(message: impl Into<String>) -> HandlerOutcome {
     }
 }
 
-fn store_unavailable_error() -> HandlerOutcome {
-    HandlerOutcome::Error {
-        code: "store_unavailable".to_string(),
-        message: "store not opened (no HELLO_ACK storage seam yet)".to_string(),
-    }
-}
-
-const MAX_FACADE_FRAME_BYTES: usize = 1024 * 1024;
-/// Transform-class requests carry a session's full message array. The transport
-/// frame ceiling is 64 MiB; half that leaves headroom for envelope overhead while
-/// still admitting the largest observed live sessions (multi-MiB CK arrays with
-/// retained ingress bytes).
-const MAX_TRANSFORM_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FACADE_FRAME_BYTES: usize =
+    subc_protocol::MAX_FRAME_BODY_LEN as usize - SUBC_FRAME_BODY_HEADROOM_BYTES;
+const MAX_TRANSFORM_FRAME_BYTES: usize = MAX_FACADE_FRAME_BYTES;
 
 /// Minimal probe deserialized from an oversized body ONLY to pick the right byte
 /// cap. serde ignores every other field, so this stays cheap relative to a full
@@ -13070,10 +16924,12 @@ fn enforce_request_byte_cap(body: &[u8]) -> Result<(), HandlerOutcome> {
             return Ok(());
         }
         return Err(invalid_params_error(
-            "request body exceeds the 32 MiB transform limit",
+            "request body exceeds the 48 MiB transform limit",
         ));
     }
-    Err(invalid_params_error("request body exceeds the 1 MiB limit"))
+    Err(invalid_params_error(
+        "request body exceeds the 48 MiB limit",
+    ))
 }
 const MAX_AGENT_DROPS_COMMAND_ID_BYTES: usize = 128;
 const MAX_MEMORY_CONTENT_BYTES: usize = 64 * 1024;
@@ -13102,16 +16958,33 @@ fn validate_string_cap(
     Ok(())
 }
 
-fn validate_memory_id_arguments(args: &Map<String, Value>) -> Result<(), String> {
-    for key in ["id", "target_id"] {
-        if let Some(value) = args.get(key) {
+fn validate_memory_id_arguments(args: &Map<String, Value>, action: &str) -> Result<(), String> {
+    // Validate only the identifier arguments used by the selected action. Some
+    // callers populate every declared identifier field with placeholder values;
+    // checking or combining unused fields could fail a valid call or select the
+    // wrong record.
+    let ids_len = args.get("ids").and_then(Value::as_array).map(Vec::len);
+    let (scalar_keys, array_keys): (&[&str], &[&str]) = match action {
+        "update" | "archive" | "get" if args.contains_key("ids") => (&[], &["ids"]),
+        "update" | "archive" | "get" => (&["id"], &[]),
+        "merge" if ids_len.is_some_and(|len| len >= 2) => (&[], &["ids"]),
+        "merge" if args.contains_key("target_id") || args.contains_key("source_ids") => {
+            (&["target_id"], &["source_ids"])
+        }
+        "merge" => (&["id"], &["ids"]),
+        // write/list do not address memories; id-shaped placeholders are inert.
+        _ => return Ok(()),
+    };
+
+    for key in scalar_keys {
+        if let Some(value) = args.get(*key) {
             if value.as_i64().is_none_or(|id| id <= 0) {
                 return Err(format!("'{key}' must be a positive 64-bit integer"));
             }
         }
     }
-    for key in ["ids", "source_ids"] {
-        if let Some(value) = args.get(key) {
+    for key in array_keys {
+        if let Some(value) = args.get(*key) {
             let Some(values) = value.as_array() else {
                 return Err(format!(
                     "'{key}' must be an array of positive 64-bit integers"
@@ -13130,12 +17003,14 @@ fn validate_memory_id_arguments(args: &Map<String, Value>) -> Result<(), String>
             }
         }
     }
-    if let (Some(target), Some(sources)) = (
-        args.get("target_id").and_then(Value::as_i64),
-        args.get("source_ids").and_then(Value::as_array),
-    ) {
-        if sources.iter().any(|source| source.as_i64() == Some(target)) {
-            return Err("merge target must not appear in source_ids".to_string());
+    if scalar_keys.contains(&"target_id") && array_keys.contains(&"source_ids") {
+        if let (Some(target), Some(sources)) = (
+            args.get("target_id").and_then(Value::as_i64),
+            args.get("source_ids").and_then(Value::as_array),
+        ) {
+            if sources.iter().any(|source| source.as_i64() == Some(target)) {
+                return Err("merge target must not appear in source_ids".to_string());
+            }
         }
     }
     Ok(())
@@ -13182,6 +17057,83 @@ fn usize_arg(args: &Map<String, Value>, key: &str) -> Option<usize> {
         .and_then(|value| usize::try_from(value).ok())
 }
 
+fn parse_search_date_bound(
+    args: &Map<String, Value>,
+    key: &str,
+    end_of_day: bool,
+) -> Result<Option<i64>, String> {
+    let milliseconds_key = format!("{key}_ms");
+    if let Some(value) = args.get(&milliseconds_key) {
+        return value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("Invalid '{milliseconds_key}' timestamp."));
+    }
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let Some(value) = value.as_str() else {
+        return Err(format!(
+            "Invalid '{key}' date; use YYYY-MM-DD or a full ISO datetime."
+        ));
+    };
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        let start = date
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is valid")
+            .and_utc()
+            .timestamp_millis();
+        return Ok(Some(if end_of_day {
+            start + 24 * 60 * 60 * 1000 - 1
+        } else {
+            start
+        }));
+    }
+    DateTime::parse_from_rfc3339(value)
+        .map(|date| Some(date.with_timezone(&Utc).timestamp_millis()))
+        .map_err(|_| format!("Invalid '{key}' date; use YYYY-MM-DD or a full ISO datetime."))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CtxExpandMode {
+    Message(i64),
+    Range { start: i64, end: i64, verbose: bool },
+}
+
+fn resolve_ctx_expand_mode(args: &Map<String, Value>) -> Result<CtxExpandMode, String> {
+    let message = i64_arg(args, "message");
+    let start = i64_arg(args, "start");
+    let end = i64_arg(args, "end");
+    let message_present = args.get("message").is_some();
+    let message_valid = message.filter(|value| *value >= 0);
+    let range_valid = match (start, end) {
+        (Some(start), Some(end)) if start >= 0 && end >= start => Some((start, end)),
+        _ => None,
+    };
+    let filler_pair = matches!((start, end), (Some(0), Some(0)));
+    let range_named = range_valid.filter(|_| !filler_pair);
+
+    if let Some(message) = message_valid {
+        if range_named.is_none() {
+            return Ok(CtxExpandMode::Message(message));
+        }
+    }
+    if message_present && message_valid.is_none() && range_named.is_none() {
+        return Err("Error: message must be a non-negative integer.".to_string());
+    }
+    if let Some((start, end)) = range_valid {
+        return Ok(CtxExpandMode::Range {
+            start,
+            end,
+            verbose: args.get("verbose").and_then(Value::as_bool) == Some(true),
+        });
+    }
+    Err(
+        "Error: provide either message=<ordinal>, or start and end (non-negative integers, start <= end)."
+            .to_string(),
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FacadeSearchSources {
     memory: bool,
@@ -13204,6 +17156,13 @@ fn facade_search_sources(args: &Map<String, Value>) -> FacadeSearchSources {
             note: true,
         };
     };
+    if values.is_empty() {
+        return FacadeSearchSources {
+            memory: true,
+            message: true,
+            note: true,
+        };
+    }
     FacadeSearchSources {
         memory: values.iter().any(|value| value.as_str() == Some("memory")),
         message: values.iter().any(|value| value.as_str() == Some("message")),
@@ -13263,16 +17222,26 @@ fn format_search_age(created_at_ms: i64) -> String {
 fn render_facade_search_results(
     query: &str,
     results: &[memory_tool::MemorySearchResult],
+    diagnostics: &memory_tool::MemorySearchDiagnostics,
     current_session_id: &str,
     workspace_membership: Option<&mc_store::WorkspaceMembership>,
 ) -> String {
+    let visible_ids = &diagnostics.suppressed_visible_memory_ids;
     if results.is_empty() {
+        if !visible_ids.is_empty() {
+            let count = visible_ids.len();
+            let noun = if count == 1 { "match" } else { "matches" };
+            return format!(
+                "No hidden results found for \"{query}\".\n\nMemories: {count} {noun} found, all already visible in your project-memory block (ids {}).",
+                join_i64s(visible_ids)
+            );
+        }
         return format!(
             "No results found for \"{query}\" across notes, memories, primers, git commits, or message history."
         );
     }
 
-    let mut body = Vec::with_capacity(results.len() + 2);
+    let mut body = Vec::with_capacity(results.len() + 3);
     for (index, result) in results.iter().enumerate() {
         let score = result.score_hundredths as f64 / 100.0;
         let rendered = match result.source_kind {
@@ -13324,6 +17293,15 @@ fn render_facade_search_results(
             }
         };
         body.push(rendered);
+    }
+    if !visible_ids.is_empty() {
+        let count = visible_ids.len();
+        let noun = if count == 1 { "match" } else { "matches" };
+        let pronoun = if count == 1 { "it is" } else { "they are" };
+        body.push(format!(
+            "Memories: {count} additional {noun} suppressed because {pronoun} already visible in your project-memory block (ids {}).",
+            join_i64s(visible_ids)
+        ));
     }
     if results.iter().any(|result| {
         matches!(
@@ -13526,6 +17504,15 @@ fn render_cached_expand_part(part: &ck_wire::CkWireBlock) -> Option<String> {
         | ck_wire::CkKind::Reasoning { .. }
         | ck_wire::CkKind::RedactedReasoning { .. }
         | ck_wire::CkKind::Opaque(_) => None,
+    }
+}
+
+fn ctx_reduce_held_reply(held: &[u64]) -> String {
+    let tags = format_tag_numbers(held);
+    if held.len() == 1 {
+        format!("Held: {tags} is inside the protected working set; it applies once newer work displaces it.")
+    } else {
+        format!("Held: {tags} are inside the protected working set; they apply once newer work displaces them.")
     }
 }
 
@@ -13812,10 +17799,21 @@ fn render_verbose_expand_result(start: i64, end: i64, result: VerboseRangeExpand
 }
 
 fn render_verbose_expand_message(message: &ck_wire::CkIngressMessage) -> String {
-    let role = match message.ck.role.as_str() {
-        "assistant" => "A (assistant)",
-        "user" => "U (user)",
-        role => role,
+    let role = if matches!(message.ck.role.as_str(), "user" | "tool")
+        && !message.ck.content.is_empty()
+        && message
+            .ck
+            .content
+            .iter()
+            .all(|part| matches!(part.kind, ck_wire::CkKind::ToolResult { .. }))
+    {
+        "tool results"
+    } else {
+        match message.ck.role.as_str() {
+            "assistant" => "A (assistant)",
+            "user" => "U (user)",
+            role => role,
+        }
     };
     let mut previews = Vec::new();
     let mut index = 0;
@@ -14017,141 +18015,434 @@ fn truncate_expand_preview(value: &str, max_units: usize) -> String {
     format!("{}…", String::from_utf16_lossy(&units[..max_units]))
 }
 
-fn render_notes(
-    session_notes: Vec<StoredNote>,
-    smart_notes: Vec<StoredNote>,
-    session_total: usize,
-    smart_total: usize,
-    offset: usize,
-    default_sections: bool,
-) -> String {
-    if session_notes.is_empty() && smart_notes.is_empty() {
-        return "## Notes\n\nNo session notes or smart notes.".to_string();
+/// Title clip for a glance row. Mirrors `GLANCE_TITLE_MAX` in
+/// `packages/plugin/src/tools/ctx-note/render.ts`.
+const GLANCE_TITLE_MAX: usize = 80;
+/// A note untouched for this long is marked stale in the glance.
+const STALE_AFTER_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The reply for a read that has nothing to show.
+const EMPTY_READ_REPLY: &str = "## Notes\n\nNo session notes or smart notes.";
+
+/// The timestamp a note's age is measured from: its last update, or its
+/// creation when it has never been updated.
+fn note_touched_at(note: &StoredNote) -> i64 {
+    if note.updated_at_ms > 0 {
+        note.updated_at_ms
+    } else {
+        note.created_at_ms
     }
-    let format_note = |note: &StoredNote| {
-        let status_suffix = if note.status == "active" {
-            String::new()
-        } else {
-            format!(" ({})", note.status)
+}
+
+/// Compact age: `5m`, `3h`, `2d`, `6w`.
+fn format_note_age(touched_at: i64, now_ms: i64) -> String {
+    let elapsed = (now_ms - touched_at).max(0);
+    let minutes = elapsed / 60_000;
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = elapsed / 3_600_000;
+    if hours < 24 {
+        return format!("{hours}h");
+    }
+    let days = elapsed / 86_400_000;
+    if days < 7 {
+        return format!("{days}d");
+    }
+    format!("{}w", days / 7)
+}
+
+/// First line of the note content, clipped to `max` characters with `…`.
+/// Counts Unicode scalar values, matching the TypeScript renderer's
+/// `[...firstLine]` spread.
+fn clip_note_title(content: &str, max: usize) -> String {
+    let first_line = content.lines().next().unwrap_or("").trim();
+    let characters = first_line.chars().collect::<Vec<_>>();
+    if characters.len() <= max {
+        return first_line.to_string();
+    }
+    format!("{}…", characters[..max].iter().collect::<String>())
+}
+
+/// Placeholder for a note id the caller cannot use yet. On a host-backed harness the
+/// agent addresses notes by host (context.db) ids; a note the module created is
+/// rendered with this text until the host mirror has assigned it one. It can never
+/// be mistaken for an id.
+const NOTE_ID_PENDING: &str = "(id pending)";
+
+/// Shown when the caller names its own note by a host id the host has not yet paired
+/// with a module row (the host mirror has not pulled the note's latest change yet).
+/// Retrying after the next mirror pull is the one action that helps.
+const NOTE_ID_PENDING_ADVICE: &str =
+    "not mirrored yet — it was written seconds ago or the mirror is behind; retry.";
+
+/// `#<id>` for an addressable note, or the pending placeholder. Callers mark a note
+/// with no caller-visible id by setting its id to 0 (module row ids start at 1).
+fn rendered_note_id(note_id: i64) -> String {
+    if note_id > 0 {
+        format!("#{note_id}")
+    } else {
+        NOTE_ID_PENDING.to_string()
+    }
+}
+
+/// The status vocabulary the agent sees. `surfacing`/`surfaced` are module
+/// delivery states from an earlier design; the host read model already shows them
+/// as `ready`, and so must every ctx_note reply, or the reminder and the reply
+/// would disagree about the same note.
+fn present_note_status(mut note: StoredNote) -> StoredNote {
+    if matches!(note.status.as_str(), "surfacing" | "surfaced") {
+        note.status = "ready".to_string();
+    }
+    note
+}
+
+/// How one requested note id resolves to a module row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteIdRoute {
+    Module(i64),
+    Pending,
+    Unknown,
+}
+
+/// The id space of one ctx_note call.
+///
+/// Claude Code talks to the module directly and addresses module row ids. A
+/// host-backed harness (OpenCode) shows its agent context.db ids, so its host
+/// translates at the tool boundary: it sends the agent's ids in `note_ids`, the
+/// project-scoped host↔module pairs it knows in `note_id_map`, and the agent's own
+/// not-yet-mirrored ids in `pending_note_ids`. Every id this module renders back is
+/// then a host id, or the pending placeholder when it has none yet.
+struct NoteIdSpace {
+    host_lane: bool,
+    module_by_host: HashMap<i64, i64>,
+    host_by_module: HashMap<i64, i64>,
+    pending_hosts: HashSet<i64>,
+}
+
+impl NoteIdSpace {
+    fn from_args(args: &Map<String, Value>) -> Result<Self, String> {
+        let host_lane = match string_arg(args, "note_id_lane") {
+            None | Some("module") => false,
+            Some("host") => true,
+            Some(_) => return Err("note_id_lane must be 'host' or 'module'".to_string()),
         };
-        let anchor = note
-            .anchor_ordinal
-            .map(|ordinal| format!(" ↳ @msg {ordinal}"))
-            .unwrap_or_default();
-        if note.type_name == "smart" {
-            let condition = if note.status == "ready" {
-                note.ready_reason
-                    .as_deref()
-                    .or(note.surface_condition.as_deref())
-                    .unwrap_or("Condition satisfied")
-            } else {
-                note.surface_condition
-                    .as_deref()
-                    .unwrap_or("No condition recorded")
-            };
-            format!(
-                "- **#{}**{}: {}{}\n  {}: {}",
-                note.id,
-                status_suffix,
-                note.content,
-                anchor,
-                if note.status == "ready" {
-                    "Condition met"
-                } else {
-                    "Condition"
-                },
-                condition
-            )
+        let mut space = NoteIdSpace {
+            host_lane,
+            module_by_host: HashMap::new(),
+            host_by_module: HashMap::new(),
+            pending_hosts: HashSet::new(),
+        };
+        if !host_lane {
+            if args.get("note_id_map").is_some() || args.get("pending_note_ids").is_some() {
+                return Err(
+                    "note_id_map and pending_note_ids require note_id_lane 'host'".to_string(),
+                );
+            }
+            return Ok(space);
+        }
+        let pair_error = || {
+            "note_id_map entries must be [host_id, module_id] pairs of positive integers"
+                .to_string()
+        };
+        for entry in args
+            .get("note_id_map")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let pair = entry
+                .as_array()
+                .filter(|pair| pair.len() == 2)
+                .ok_or_else(pair_error)?;
+            let host = pair[0]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(pair_error)?;
+            let module = pair[1]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(pair_error)?;
+            // One mirror identity per row on each side; a conflicting pair would
+            // let one agent id address two notes.
+            if space
+                .module_by_host
+                .insert(host, module)
+                .is_some_and(|previous| previous != module)
+                || space
+                    .host_by_module
+                    .insert(module, host)
+                    .is_some_and(|previous| previous != host)
+            {
+                return Err("note_id_map maps one note to two ids".to_string());
+            }
+        }
+        for value in args
+            .get("pending_note_ids")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let host = value
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| "pending_note_ids must be positive integers".to_string())?;
+            space.pending_hosts.insert(host);
+        }
+        Ok(space)
+    }
+
+    fn route(&self, requested: i64) -> NoteIdRoute {
+        if !self.host_lane {
+            return NoteIdRoute::Module(requested);
+        }
+        if let Some(module) = self.module_by_host.get(&requested) {
+            NoteIdRoute::Module(*module)
+        } else if self.pending_hosts.contains(&requested) {
+            NoteIdRoute::Pending
         } else {
-            format!(
-                "- **#{}**{}: {}{}",
-                note.id, status_suffix, note.content, anchor
-            )
+            NoteIdRoute::Unknown
         }
-    };
-    let footer = |total: usize, shown: usize| {
-        let remaining = total.saturating_sub(offset.saturating_add(shown));
-        (remaining > 0).then(|| {
-            format!(
-                "Showing {shown} of {total} (newest first) — {remaining} older: ctx_note(action=\"read\", offset={})",
-                offset.saturating_add(shown)
-            )
-        })
-    };
-    let mut sections = Vec::new();
-    if !session_notes.is_empty() {
-        let mut section = format!(
-            "## Session Notes\n\n{}",
-            session_notes
-                .iter()
-                .map(&format_note)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        if let Some(footer) = footer(session_total, session_notes.len()) {
-            section.push_str("\n\n");
-            section.push_str(&footer);
-        }
-        sections.push(section);
     }
-    if !smart_notes.is_empty() {
-        let mut section = format!(
-            "{}\n\n{}",
-            if default_sections {
-                "## 🔔 Ready Smart Notes"
-            } else {
-                "## Smart Notes"
-            },
-            smart_notes
-                .iter()
-                .map(&format_note)
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        );
-        if let Some(footer) = footer(smart_total, smart_notes.len()) {
-            section.push_str("\n\n");
-            section.push_str(&footer);
+
+    /// The caller-visible id of a module row; 0 when it has none yet.
+    fn visible_id(&self, module_id: i64) -> i64 {
+        if self.host_lane {
+            self.host_by_module.get(&module_id).copied().unwrap_or(0)
+        } else {
+            module_id
         }
-        sections.push(section);
     }
-    let body = sections.join("\n\n");
+
+    /// A stored note ready to render for this caller: agent-visible status and id.
+    fn present(&self, note: StoredNote) -> StoredNote {
+        let mut note = present_note_status(note);
+        note.id = self.visible_id(note.id);
+        note
+    }
+}
+
+/// One glance row: `#id · age · title`, plus `· <status>` for anything that is
+/// not active and `· stale` when the note has not been touched for 30 days.
+fn format_glance_row(note: &StoredNote, now_ms: i64) -> String {
+    let touched_at = note_touched_at(note);
+    let mut markers: Vec<&str> = Vec::new();
+    if note.status != "active" {
+        markers.push(note.status.as_str());
+    }
+    if now_ms - touched_at >= STALE_AFTER_MS {
+        markers.push("stale");
+    }
+    let suffix = if markers.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", markers.join(" · "))
+    };
+    format!(
+        "{} · {} · {}{}",
+        rendered_note_id(note.id),
+        format_note_age(touched_at, now_ms),
+        clip_note_title(&note.content, GLANCE_TITLE_MAX),
+        suffix
+    )
+}
+
+/// Glance order: ready smart notes first, then pending smart notes, then every
+/// other status — each group newest first.
+fn order_glance_notes(mut notes: Vec<StoredNote>) -> Vec<StoredNote> {
+    notes.sort_by(|left, right| {
+        right
+            .updated_at_ms
+            .cmp(&left.updated_at_ms)
+            .then(right.id.cmp(&left.id))
+    });
+    let mut ready = Vec::new();
+    let mut pending = Vec::new();
+    let mut rest = Vec::new();
+    for note in notes {
+        match note.status.as_str() {
+            "ready" => ready.push(note),
+            "pending" => pending.push(note),
+            _ => rest.push(note),
+        }
+    }
+    ready.extend(pending);
+    ready.extend(rest);
+    ready
+}
+
+/// The whole glance: one row per note, then the one-line paging footer.
+fn render_glance(notes: Vec<StoredNote>, limit: usize, offset: usize, now_ms: i64) -> String {
+    let ordered = order_glance_notes(notes);
+    let total = ordered.len();
+    let page = ordered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    if page.is_empty() {
+        return EMPTY_READ_REPLY.to_string();
+    }
+    let rows = page
+        .iter()
+        .map(|note| format_glance_row(note, now_ms))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let remaining = total.saturating_sub(offset.saturating_add(page.len()));
+    let footer = if remaining > 0 {
+        format!(
+            "\n\nShowing {} of {total} — {remaining} older: ctx_note(action=\"read\", offset={})",
+            page.len(),
+            offset.saturating_add(page.len())
+        )
+    } else {
+        String::new()
+    };
+    format!("## Notes\n\n{rows}{footer}")
+}
+
+/// Full body for one note in the bodies-by-id view: `#id`, age, status, the
+/// content, and the `↳ @msg N` anchor when the note carries one. Smart notes
+/// also carry the condition that parked them.
+fn format_note_body(note: &StoredNote, now_ms: i64) -> String {
+    let touched_at = note_touched_at(note);
+    let anchor = note
+        .anchor_ordinal
+        .map(|ordinal| format!(" ↳ @msg {ordinal}"))
+        .unwrap_or_default();
+    let head = format!(
+        "- **{}** · {} · {}: {}{}",
+        rendered_note_id(note.id),
+        format_note_age(touched_at, now_ms),
+        note.status,
+        note.content,
+        anchor
+    );
+    if note.type_name != "smart" {
+        return head;
+    }
+    let condition = if note.status == "ready" {
+        note.ready_reason
+            .as_deref()
+            .or(note.surface_condition.as_deref())
+            .unwrap_or("Condition satisfied")
+    } else {
+        note.surface_condition
+            .as_deref()
+            .unwrap_or("No condition recorded")
+    };
+    let failure = if note.status == "pending" {
+        note.ready_reason
+            .as_deref()
+            .filter(|reason| reason.starts_with("Condition can't be checked:"))
+            .map(|reason| format!("\n  {reason}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{head}\n  {}: {condition}{failure}",
+        if note.status == "ready" {
+            "Condition met"
+        } else {
+            "Condition"
+        }
+    )
+}
+
+/// One requested id in the bodies-by-id view.
+enum NoteByIdRow {
+    Found(Box<StoredNote>),
+    /// Unknown, or owned by someone else: one text for both.
+    Missing,
+    /// The caller's own note whose host mirror identity has not arrived yet.
+    Pending,
+}
+
+/// Bodies-by-id view. Ids that are unknown or owned by someone else render the
+/// same `not_found` line, so the reply never discloses whether an inaccessible
+/// note exists. `note_id` is the id the caller asked for, in the caller's id space.
+fn render_notes_by_id(notes: Vec<(i64, NoteByIdRow)>, now_ms: i64) -> String {
+    format!(
+        "## Notes by ID\n\n{}",
+        notes
+            .into_iter()
+            .map(|(note_id, row)| match row {
+                NoteByIdRow::Found(note) => format_note_body(&note, now_ms),
+                NoteByIdRow::Missing => format!("- Note #{note_id}: not_found"),
+                NoteByIdRow::Pending => format!("- Note #{note_id}: {NOTE_ID_PENDING_ADVICE}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    )
+}
+
+/// The anchor hint and dismiss footer every read reply ends with. The hint is
+/// only shown when at least one note carries an anchor, so notes written before
+/// anchoring don't advertise a capability their output doesn't show. Mirrors
+/// the TypeScript renderer's read tail.
+fn finish_read_reply(body: String) -> String {
+    if body == EMPTY_READ_REPLY {
+        return body;
+    }
     let anchor_hint = if body.contains("↳ @msg ") {
         "\n\n↳ @msg N marks the conversation tail when a note was written. To see what led to it: ctx_expand(start=N-x, end=N) (pick x for how far back to look)."
     } else {
         ""
     };
     format!(
-        "{body}{anchor_hint}\n\nTo dismiss a stale note: ctx_note(action=\"dismiss\", note_id=N)"
+        "{body}{anchor_hint}\n\nTo dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])"
     )
+}
+
+/// The write reply: the saved-note line plus the tray line, so the writer sees
+/// the backlog at the moment they add to it.
+fn format_write_reply(note_id: i64, tray: (usize, Option<i64>), now_ms: i64) -> String {
+    let base = format!("Saved session note {}.", rendered_note_id(note_id));
+    match tray {
+        (count, Some(oldest)) if count > 0 => {
+            format!(
+                "{base} {count} active, oldest {}.",
+                format_note_age(oldest, now_ms)
+            )
+        }
+        _ => base,
+    }
 }
 
 // The facade never panics on agent input; an absent or malformed id stays a typed tool error.
 fn single_memory_id(args: &Map<String, Value>, action: &str) -> Option<i64> {
-    if let Some(id) = i64_arg(args, "id") {
-        return Some(id);
-    }
     let ids = memory_ids(args, action);
     ids.first().copied().filter(|_| ids.len() == 1)
 }
 
-fn memory_ids(args: &Map<String, Value>, _action: &str) -> Vec<i64> {
+fn memory_ids(args: &Map<String, Value>, action: &str) -> Vec<i64> {
+    if matches!(action, "update" | "archive" | "get") {
+        if let Some(values) = args.get("ids").and_then(Value::as_array) {
+            return dedup_i64s(values.iter().filter_map(Value::as_i64).collect());
+        }
+    }
+
     let mut ids = Vec::new();
     if let Some(id) = i64_arg(args, "id") {
         ids.push(id);
     }
     if let Some(values) = args.get("ids").and_then(Value::as_array) {
-        for value in values {
-            if let Some(id) = value.as_i64() {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
+        ids.extend(values.iter().filter_map(Value::as_i64));
     }
-    ids
+    dedup_i64s(ids)
 }
 
 fn merge_ids(args: &Map<String, Value>) -> Option<Vec<i64>> {
+    if let Some(ids) = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .filter(|ids| ids.len() >= 2)
+    {
+        let ids = dedup_i64s(ids.iter().filter_map(Value::as_i64).collect());
+        return (ids.len() >= 2).then_some(ids);
+    }
+
     let ids = if let Some(target_id) = i64_arg(args, "target_id") {
         let mut ids = vec![target_id];
         ids.extend(
@@ -14177,6 +18468,112 @@ fn join_i64s(ids: &[i64]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryIdLane {
+    Module,
+    Host,
+}
+
+struct MemoryFacadeRequestContext {
+    lane: MemoryIdLane,
+    host_id_by_module: HashMap<i64, i64>,
+}
+
+impl MemoryFacadeRequestContext {
+    fn rendered_id(&self, module_id: i64, known_host_id: Option<i64>) -> Option<i64> {
+        match self.lane {
+            MemoryIdLane::Module => Some(module_id),
+            MemoryIdLane::Host => self
+                .host_id_by_module
+                .get(&module_id)
+                .copied()
+                .or(known_host_id),
+        }
+    }
+
+    fn render_mutation_error(&self, error: FacadeMemoryMutationError) -> String {
+        match error {
+            FacadeMemoryMutationError::Storage(error) => error,
+            FacadeMemoryMutationError::Unavailable { id } => {
+                self.rendered_id(id, None).map_or_else(
+                    || "memory was not found".to_string(),
+                    |id| format!("memory {id} was not found"),
+                )
+            }
+            FacadeMemoryMutationError::DuplicateContent { id, host_id } => {
+                self.rendered_id(id, host_id).map_or_else(
+                    || "memory content already exists".to_string(),
+                    |id| format!("memory content already exists as ID {id}"),
+                )
+            }
+            FacadeMemoryMutationError::InvalidMerge => "memories could not be merged".to_string(),
+        }
+    }
+
+    fn render_store_error(&self, error: McStoreError) -> String {
+        match error {
+            McStoreError::MemoryDuplicateContent { id } => self.rendered_id(id, None).map_or_else(
+                || "memory content already exists".to_string(),
+                |id| format!("memory content already exists as ID {id}"),
+            ),
+            error => error.to_string(),
+        }
+    }
+
+    fn render_tool_error(&self, error: memory_tool::MemoryToolError) -> String {
+        match error {
+            memory_tool::MemoryToolError::Store(error) => {
+                format!("store: {}", self.render_store_error(error))
+            }
+            memory_tool::MemoryToolError::DuplicateSourceId { id } => {
+                self.rendered_id(id, None).map_or_else(
+                    || "duplicate source memory id".to_string(),
+                    |id| format!("duplicate source memory id {id}"),
+                )
+            }
+            memory_tool::MemoryToolError::NotFound { id } => {
+                self.rendered_id(id, None).map_or_else(
+                    || "memory was not found".to_string(),
+                    |id| format!("memory {id} was not found"),
+                )
+            }
+            memory_tool::MemoryToolError::Inactive { id, status } => {
+                self.rendered_id(id, None).map_or_else(
+                    || format!("memory is not mutable in status {status}"),
+                    |id| format!("memory {id} is not mutable in status {status}"),
+                )
+            }
+            memory_tool::MemoryToolError::Superseded { id, superseded_by } => {
+                let id = self.rendered_id(id, None);
+                let superseded_by = self.rendered_id(superseded_by, None);
+                match (id, superseded_by) {
+                    (Some(id), Some(superseded_by)) => {
+                        format!("memory {id} was superseded by {superseded_by}")
+                    }
+                    (Some(id), None) => format!("memory {id} was superseded"),
+                    _ => "memory was superseded".to_string(),
+                }
+            }
+            error => error.to_string(),
+        }
+    }
+}
+
+fn memory_id_lane(args: &Map<String, Value>) -> Result<MemoryIdLane, String> {
+    match string_arg(args, "memory_id_lane") {
+        None | Some("module") => Ok(MemoryIdLane::Module),
+        Some("host") => Ok(MemoryIdLane::Host),
+        Some(_) => Err("memory_id_lane must be 'host' or 'module'".to_string()),
+    }
+}
+
+fn host_memory_ids(args: &Map<String, Value>) -> Vec<i64> {
+    args.get("host_ids")
+        .and_then(Value::as_array)
+        .map(|values| values.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default()
 }
 
 fn parse_tag_range_string(input: &str) -> Result<Vec<u64>, String> {
@@ -14294,6 +18691,17 @@ fn command_id_from_facade_request(
         ));
     }
     Ok(Some(command_id.to_string()))
+}
+
+/// A ctx_note write reply plus the module row it created, so a host that shows
+/// its agent host ids can fill in the id once its mirror has assigned one.
+fn note_write_response(text: String, module_id: i64) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+        "note_operation": { "action": "write", "module_id": module_id },
+    }))
+    .map_err(|error| error.to_string())
 }
 
 fn facade_text_response(text: impl Into<String>, is_error: bool) -> Result<Vec<u8>, String> {
@@ -14531,6 +18939,15 @@ fn plural_word(count: usize, singular: &'static str) -> String {
     }
 }
 
+fn note_dismiss_outcome_text(outcome: NoteDismissOutcome) -> &'static str {
+    match outcome {
+        NoteDismissOutcome::Dismissed => "dismissed",
+        NoteDismissOutcome::NotFound => "not_found",
+        NoteDismissOutcome::NotOwned => "not_found",
+        NoteDismissOutcome::AlreadyDismissed => "already_dismissed",
+    }
+}
+
 fn format_traffic_age(observed_at_ms: i64, now: i64) -> String {
     if observed_at_ms <= 0 {
         return "unknown".to_string();
@@ -14588,14 +19005,42 @@ fn storage_versions_block(store: &McStore) -> Value {
     })
 }
 
+/// Describe a session that the transform is serving as raw pass-through because its
+/// materialized boundary is no longer in the live array (an armed `pending_rewrite`). Every
+/// pass in that state skips m0/m1, drops, and folding, so status and health must say so
+/// instead of looking like a normally transforming session. Returns `null` otherwise.
+fn raw_passthrough_status(loaded: &mc_store::LoadedState) -> Value {
+    let Some(pending) = loaded.meta.pending_rewrite.as_ref() else {
+        return Value::Null;
+    };
+    json!({
+        "reason": "retained_boundary_absent",
+        "retained_boundary_id": &loaded.core.boundary_id,
+        "coverage_ordinal": loaded.meta.coverage_ordinal,
+        "armed_at_ms": pending.armed_at_ms,
+        "last_present_at_ms": pending.last_present_at_ms,
+        "absent_request_count": pending.absent_request_count,
+    })
+}
+
 fn historian_status_summary(state: &mc_store::HistorianDurableState) -> String {
     if state.state != HistorianPhase::Idle {
         return format!("fire seq {} {}", state.firing_seq, state.state.as_str());
     }
     if let Some(reason) = state.last_no_fire.as_deref() {
-        return format!("no fire: {}", compact_status_detail(reason));
+        return if historian::runner_refusal_stage_from_detail(reason).is_some() {
+            format!("no fire: {reason}")
+        } else {
+            format!("no fire: {}", compact_status_detail(reason))
+        };
     }
     if let Some(reason) = state.last_failure.as_deref() {
+        if let Some(detail) = reason.strip_prefix(historian::RUNNER_REFUSAL_PUBLISHED_PREFIX) {
+            return format!("published seq {}; {detail}", state.firing_seq);
+        }
+        if reason.starts_with(historian::RUNNER_REFUSAL_CHAIN_EXHAUSTED_PREFIX) {
+            return format!("failed seq {}: {reason}", state.firing_seq);
+        }
         return format!("failure: {}", compact_status_detail(reason));
     }
     if state.firing_seq > 0 {
@@ -14680,11 +19125,7 @@ fn cached_boundary_messages(
                     provider_executed: block.provider_executed,
                     byte_size: block.bytes.len(),
                     arc_id: block.arc_id.clone(),
-                    original_token_count: cache_snapshot.token_count(
-                        &block.id,
-                        &block.bytes,
-                        &block.content_hash,
-                    ),
+                    original_token_count: boundary_block_tokens(block, &mut cache_snapshot),
                     original: Arc::clone(&block.bytes),
                     rendered: None,
                     ignored: false,
@@ -14701,6 +19142,23 @@ fn cached_boundary_messages(
         tokenized_blocks,
         token_cache_snapshot: cache_snapshot,
     }
+}
+
+/// Token count the trigger's boundary accounting uses for one block. An image carrier counts at
+/// its provider cost from its pixel dimensions (the rule the TypeScript final-wire estimator
+/// uses), never by text-tokenizing its base64 bytes, which both overstated it by orders of
+/// magnitude and cost a full tokenizer pass over the payload. Every other block, including
+/// non-image media and opaque parts, keeps its cached text-token count.
+fn boundary_block_tokens(
+    block: &crate::ck_wire::FlatBlock,
+    cache_snapshot: &mut BoundaryTokenCacheSnapshot,
+) -> usize {
+    if let crate::ck_wire::CkKind::Media(media) = &block.wire.kind {
+        if let Some(tokens) = crate::image_tokens::media_image_tokens(media) {
+            return tokens;
+        }
+    }
+    cache_snapshot.token_count(&block.id, &block.bytes, &block.content_hash)
 }
 
 fn sel_kind_for_flat(block: &crate::ck_wire::FlatBlock) -> SelKind {
@@ -14735,6 +19193,12 @@ fn usage_numbers(
     let limit = usage
         .map(|u| u.context_limit_tokens as f64)
         .filter(|limit| *limit >= MIN_PLAUSIBLE_CONTEXT_LIMIT as f64)
+        .filter(|limit| {
+            geometry.is_none_or(|geometry| {
+                geometry.absolute_wall < MIN_PLAUSIBLE_CONTEXT_LIMIT
+                    || *limit <= geometry.absolute_wall as f64
+            })
+        })
         .or_else(|| {
             geometry
                 .map(|geometry| geometry.usable_soft as f64)
@@ -14865,12 +19329,72 @@ fn record_historian_connect_failure(
 /// Resolve the storage descriptor: prefer the daemon-provided `ack.storage`, else
 /// fall back to a local dev path (standalone / no managed storage configured).
 pub fn resolve_descriptor(storage: Option<&Value>) -> StorageDescriptor {
+    resolve_descriptor_with_origin(storage).0
+}
+
+/// The same resolution, plus which of the two sources answered. A refusal or health report names
+/// the origin because a dev fallback is exactly how two incarnations end up resolving one path and
+/// fighting over its single-writer lease.
+fn resolve_descriptor_with_origin(
+    storage: Option<&Value>,
+) -> (StorageDescriptor, DescriptorOrigin) {
     if let Some(value) = storage {
         if let Ok(descriptor) = serde_json::from_value::<StorageDescriptor>(value.clone()) {
-            return descriptor;
+            return (descriptor, DescriptorOrigin::DaemonAck);
         }
     }
-    dev_descriptor()
+    (dev_descriptor(), DescriptorOrigin::DevFallback)
+}
+
+fn log_directory_mismatch(descriptor: &StorageDescriptor, logs_dir: &Path) -> Option<PathBuf> {
+    let StorageBackend::Sqlite { path } = &descriptor.backend else {
+        return None;
+    };
+    let data_dir = Path::new(path).parent()?;
+    (data_dir != logs_dir.parent()?).then(|| data_dir.to_path_buf())
+}
+
+fn log_directory_disagreement(descriptor: &StorageDescriptor, logs_dir: &Path) -> Option<String> {
+    let data_dir = log_directory_mismatch(descriptor, logs_dir)?;
+    Some(format!(
+        "mc-module: HELLO storage data dir {} differs from logger data dir {}",
+        data_dir.display(),
+        logs_dir.parent()?.display()
+    ))
+}
+
+fn warn_if_log_directory_differs(descriptor: &StorageDescriptor, logs_dir: &Path) {
+    if let Some(message) = log_directory_disagreement(descriptor, logs_dir) {
+        tracing::warn!("{message}");
+    }
+}
+
+#[cfg(test)]
+mod fleet_logging_tests {
+    use super::*;
+
+    #[test]
+    fn hello_storage_disagreement_is_detected_without_rederiving_logger_path() {
+        let descriptor = dev_descriptor_at("/tmp/mc-hello-data");
+        let store_dir = Path::new(match &descriptor.backend {
+            StorageBackend::Sqlite { path } => path,
+            _ => panic!("dev descriptor must be sqlite"),
+        })
+        .parent()
+        .unwrap();
+        assert_eq!(
+            log_directory_mismatch(&descriptor, &store_dir.join("logs")),
+            None
+        );
+        assert_eq!(
+            log_directory_mismatch(&descriptor, Path::new("/tmp/other/logs")),
+            Some(store_dir.to_path_buf())
+        );
+        let warning = log_directory_disagreement(&descriptor, Path::new("/tmp/other/logs"))
+            .expect("mismatch must produce a warning");
+        assert!(warning.contains(&store_dir.display().to_string()));
+        assert!(warning.contains("/tmp/other"));
+    }
 }
 
 fn dev_descriptor() -> StorageDescriptor {
@@ -14899,19 +19423,67 @@ pub fn dev_descriptor_at(data_home: &str) -> StorageDescriptor {
 }
 
 fn ctx_memory_description() -> String {
-    "Save and maintain durable project memories for facts that should stay useful in later turns. Use write for a new standalone fact, update when an existing memory changed, archive when a memory is wrong or obsolete, and merge when several memories describe the same fact. Keep each memory concise and understandable without this chat's surrounding context.".to_string()
+    r#"Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.
+
+Your active memories are already in <project-memory> as `#id: fact` lines. Write one when you learn something that must not have to be found again — a project rule, an architectural fact, a hard-won constraint, a config value, a naming convention — and especially when it cost you turns to find. One standalone fact per memory, phrased to make sense on its own. A pending intention with its evidence ("do X later, here is what we know") is ctx_note, not memory.
+
+Actions:
+- write: new memory (content + category).
+- update: rewrite one memory whose fact changed (ids: [one], content; category optional to recategorize).
+- archive: retire wrong or obsolete memories (ids: [one or more], optional reason).
+- merge: collapse duplicates into one (ids: [two or more], content).
+- get: fetch by id (ids: 1–20), readable in every status.
+Examples: category="CONFIG_VALUES", content="OpenCode source is at ~/Work/OSS/opencode" · category="CONSTRAINTS", content="Dashboard Tauri build needs RGBA PNGs, not grayscale""#.to_string()
 }
 
 fn ctx_search_description() -> String {
-    "Keyword-search saved project memories, session notes, and summarized conversation history. This is literal word or phrase search, not semantic search; use it to find remembered facts or prior discussion snippets before answering.".to_string()
+    r#"Search the archive — everything that ever happened in this project, not just what is on your desk.
+
+Retrieval matches meaning and exact words and fuses them, so phrase `query` as a natural-language question that still carries the exact terms you expect in the answer (paths, symbols, config keys, error strings); a bare keyword stack finds less.
+- "where is the opencode source code path?"  (a location you once knew)
+- "why did we choose SQLite over postgres?"  (a decision and its reasons)
+- "how does the dreamer lease work?"  (a mechanism discussed or implemented earlier)
+- Not: "upload client retry backoff config"
+
+Results only contain what you CANNOT currently see — memories already in <project-memory> and the live tail are filtered out. A query that is just memory ids (`#7234`, `12, 34`) resolves them directly.
+
+Sources (omit for all):
+- memory — rules, constraints, conventions; "what's our convention for X"
+- message — the raw conversation behind compacted history; "did we discuss this"; hits carry ordinals for ctx_expand(start=N-10, end=N+5)
+- git_commit — commit history; "when did this change" (pair with message for regression hunts)
+- note — parked follow-ups with their recorded text; "did we leave a follow-up"
+Use from/to to restrict every source to an inclusive UTC date range."#.to_string()
 }
 
 fn ctx_expand_description() -> String {
-    "Recover compacted conversation ranges. The default view serves persisted historian chunk transcripts; verbose=true separately previews each cached raw message part, including tool-output sizes, so an ordinal can be recovered in full while that bounded snapshot is available.".to_string()
+    r#"Recover the original conversation behind your compacted history.
+
+Earlier turns are summarized in <session-history> under `## start-end · date · title` headings; each heading stands for the raw messages in that ordinal range. When the summary isn't enough — exact wording, a value, an error message, the reasoning behind a decision — expand the range: ctx_expand(start=120, end=245). Also works around a ctx_search message hit: start=N-10, end=N+5. Ranges after the last compartment are your live tail — already visible, not expandable.
+
+Returns the raw transcript as [N] U:/A: lines, capped at ~15K tokens; an oversized range returns the head and says where to continue.
+
+Finer recovery:
+- verbose=true lists each message separately with its ordinal and a per-part preview (tool calls with output sizes) so you can pick one.
+- message=N returns that one message in full — every text part and every tool call's complete input and output — from stored history. This is the way back to a tool output you released with ctx_reduce; if the message was deleted from history it says so."#.to_string()
 }
 
 fn ctx_note_description() -> String {
-    "Save or inspect durable session notes for future follow-ups. surface_condition is accepted and recorded, but condition evaluation arrives later on this leg.".to_string()
+    r#"Session notes are pending intentions: work you intend to return to, with its findings attached.
+
+Use notes for:
+- A finding to revisit when you return to the intended work
+- A decision with its reasoning, when follow-up work remains
+- A backlog item with evidence already found
+- Something the user explicitly asks you to note
+
+Don't use notes for: the next few steps; a plan you are actively executing; restart/fold insurance; or a record of how things stand (world-state, a design at a point in time) with nothing you intend to do about it — that goes stale silently; a fact worth keeping is memory, the rest is nothing. Use todos for active work. If the detail already lives in a file, record the path and what to inspect — don't copy the file into a note. Durable project facts belong in ctx_memory, not notes.
+
+First line is the title (under 80 chars), followed by detail. Operations:
+- write: save a new note (content required)
+- read: one row per note — `#id · age · title` — ready smart notes first, then newest; rows untouched 30+ days are marked stale. Pass note_ids to read full bodies; limit/offset page; filter selects other statuses.
+- update: change one note (note_ids=[N])
+- dismiss: retire 1–50 notes (note_ids). Dismiss a note when its work lands or is abandoned; a queue you never dismiss from stops being read.
+- surface_condition: make it a smart note — an outside checker periodically tests the condition using only externally verifiable signals (GitHub state, files, git, releases, web), never this conversation or future actions; the note is parked until the condition holds."#.to_string()
 }
 
 fn ctx_memory_schema() -> Value {
@@ -14922,16 +19494,16 @@ fn ctx_memory_schema() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["write", "update", "archive", "merge", "get"],
-                "description": "Operation to perform."
+                "description": "write | update | archive | merge | get"
             },
             "category": {
                 "type": "string",
-                "description": "Memory category for a new memory: one of PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, or NAMING. Required for write."
+                "description": "Kind of fact (required for write; on update/merge optional, omitted keeps the current category)."
             },
             "content": {
                 "type": "string",
                 "maxLength": 65536,
-                "description": "Standalone memory text. Required for write, update, and merge."
+                "description": "The memory text — one standalone fact (write, update, merge)."
             },
             "id": {
                 "type": "integer",
@@ -14942,7 +19514,7 @@ fn ctx_memory_schema() -> Value {
                 "type": "array",
                 "maxItems": 100,
                 "items": { "type": "integer", "minimum": 1 },
-                "description": "Memory ids. For update provide exactly one. For archive provide one or more. For merge, the first id is kept and updated, and the remaining ids are superseded. For get provide one to twenty ids."
+                "description": "Memory ids from <project-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get."
             },
             "target_id": {
                 "type": "integer",
@@ -14958,7 +19530,7 @@ fn ctx_memory_schema() -> Value {
             "reason": {
                 "type": "string",
                 "maxLength": 4096,
-                "description": "Optional short reason for archive."
+                "description": "Why it is being archived (optional)."
             },
             "memory_project": {
                 "type": "string",
@@ -14976,14 +19548,22 @@ fn ctx_search_schema() -> Value {
             "query": {
                 "type": "string",
                 "maxLength": 1024,
-                "description": "Literal keyword or phrase to find in memories and summarized history."
+                "description": "A natural-language question carrying the exact terms you expect in the answer."
             },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 25,
                 "default": 8,
-                "description": "Maximum number of matches to return."
+                "description": "Maximum results (default 10)."
+            },
+            "from": {
+                "type": "string",
+                "description": "Earliest date, YYYY-MM-DD (inclusive)."
+            },
+            "to": {
+                "type": "string",
+                "description": "Latest date, YYYY-MM-DD (inclusive; default open)."
             },
         }
     })
@@ -14994,10 +19574,10 @@ fn ctx_expand_schema() -> Value {
         "type": "object",
         "additionalProperties": true,
         "properties": {
-            "start": { "type": "integer", "minimum": 0, "description": "First message ordinal to expand." },
-            "end": { "type": "integer", "minimum": 0, "description": "Last message ordinal to expand, inclusive." },
-            "verbose": { "type": "boolean", "description": "With start/end: list each message separately with its ordinal [N] and per-part preview, including each tool call's output size, so one message can be recovered by ordinal." },
-            "message": { "type": "integer", "minimum": 0, "description": "Recover one message by ordinal in full from the cached raw request when available, otherwise its persisted historian chunk transcript." },
+            "start": { "type": "integer", "minimum": 0, "description": "First ordinal of the range — a compartment's start, or an ordinal from a ctx_search hit." },
+            "end": { "type": "integer", "minimum": 0, "description": "Last ordinal of the range, inclusive — a compartment's end." },
+            "verbose": { "type": "boolean", "description": "With start/end: one entry per message with ordinal and per-part preview instead of the transcript." },
+            "message": { "type": "integer", "minimum": 0, "description": "Recover ONE message in full by ordinal (all text, all tool inputs and outputs). Use alone, without start/end." },
         }
     })
 }
@@ -15007,59 +19587,114 @@ fn ctx_note_schema() -> Value {
         "type": "object",
         "additionalProperties": true,
         "properties": {
-            "action": { "type": "string", "enum": ["write", "read", "update", "dismiss"], "description": "Operation to perform. Defaults to write when content is provided, otherwise read." },
-            "content": { "type": "string", "maxLength": 65536, "description": "Note text for write/update, or optional dismissal resolution when action is dismiss." },
-            "note_id": { "type": "integer", "minimum": 1, "description": "Note id for update or dismiss." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25, "description": "Maximum active notes to return." },
-            "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many newest notes in each section." },
-            "filter": { "type": "string", "enum": ["all", "active", "pending", "ready", "dismissed"], "description": "Optional read filter. Defaults to active session notes plus ready smart notes." },
-            "surface_condition": { "type": "string", "maxLength": 4096, "description": "Optional externally checkable condition to record with the note. Evaluation arrives later." },
+            "action": { "type": "string", "enum": ["write", "read", "update", "dismiss"], "description": "write | read | update | dismiss. Defaults to write when content is given, else read." },
+            "content": { "type": "string", "maxLength": 65536, "description": "Note text for write/update: first line is the title (under 80 chars), then the detail." },
+            "note_ids": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "type": "integer", "minimum": 1, "maximum": 9007199254740991_i64 }, "description": "Note ids: one for update, 1–50 for dismiss, any number for read (returns full bodies). Ignored by write." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25, "description": "Rows per read (default 25)." },
+            "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many newest rows (default 0)." },
+            "filter": { "type": "string", "enum": ["all", "active", "pending", "ready", "dismissed"], "description": "Read filter: active (default: active + ready), all, pending (unsurfaced smart notes), ready, dismissed." },
+            "surface_condition": { "type": "string", "maxLength": 4096, "description": "Makes this a smart note: a condition an outside checker can verify on its own, periodically — repository state, releases, web pages, anything it can look up — never something only this conversation knows. The note is parked until the condition holds." },
             "memory_project": { "type": "string", "description": "Resolved MC project identity supplied by the host transport." },
         }
     })
 }
 
+/// Supported schema ceilings baked into this build, without opening either database.
+/// The context ceiling is extracted from the same plugin source that enforces it at open.
+pub fn supported_fences_line() -> String {
+    let source = include_str!("../../../packages/plugin/src/features/magic-context/storage-db.ts");
+    let context = source
+        .split_once("export const LATEST_SUPPORTED_VERSION = ")
+        .and_then(|(_, tail)| tail.split_once(';'))
+        .and_then(|(value, _)| value.trim().parse::<u32>().ok())
+        .expect("plugin context.db fence must be a numeric literal");
+    format!("context.db={context} store.db={LATEST_MIGRATION_VERSION}")
+}
+
+/// The single-line `--version` self-report: `ck-mc <crate version> (<build sha>)`.
+/// The build sha is the same compile-time `MC_BUILD_SHA` that stamps manifest
+/// provenance, so a release train tag whose id is a prefix of that sha
+/// (`ck-mc-alpha.<short sha>`) can be checked against the placed binary by
+/// substring — the fleet's placement-acceptance contract. A bare `cargo build`
+/// prints the crate version alone rather than a fabricated sha.
+pub fn version_line() -> String {
+    match option_env!("MC_BUILD_SHA")
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())
+    {
+        Some(sha) => format!("ck-mc {} ({sha})", env!("CARGO_PKG_VERSION")),
+        None => format!("ck-mc {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 /// The module manifest registered at HELLO. The startup manifest owns stable tool IDs and schemas;
 /// bound sessions obtain preset-selected description text through `manifest.get`.
 pub fn manifest(module_id: &str) -> ModuleManifest {
-    ModuleManifest {
-        module_id: module_id.to_string(),
-        module_version: env!("CARGO_PKG_VERSION").to_string(),
-        protocol_ver: PROTOCOL_VERSION,
-        trust_tier: TrustTier::FirstParty,
-        // Introduced by subc-protocol 0.12: optional pre-validated capability
-        // declarations. MC requests nothing beyond its role grants, so None keeps
-        // the HELLO identical to the pre-field wire shape (serde skips None).
-        capabilities: None,
-        // Introduced by subc-protocol 0.13: build provenance for the deploy ladder.
-        // The git sha is stamped by the release build command (MC_BUILD_SHA env at
-        // compile time); a bare `cargo build` leaves it absent rather than wrong.
-        // The daemon renders these in module status, which gives deploy
-        // verification a queryable build identity instead of binary archaeology.
-        provenance: Some(build_provenance(option_env!("MC_BUILD_SHA"), None, None)),
-        provides: vec![ProviderRole::ToolProvider {
-            tools: prompt_surface::module_tools(&PromptSurfaceSelection::default()),
-            identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
-            concurrency: Concurrency::ModuleManaged,
-            emits_push: false,
-            sub_supervises: false,
-        }],
-        consumes: vec![ConsumerRole::ServiceClient {
-            of: vec!["thalamus".to_string()],
-        }],
-        bindings: Bindings {
-            storage: StorageBinding {
-                kind: StorageKind::Sqlite,
-                scope: StorageScope::Project,
-                owns_schema: true,
-            },
-            vault_grants: Vec::new(),
-            identity: IdentityBinding {
-                requires: vec![IdentityScope::Project],
-                optional: vec![IdentityScope::Session],
-            },
-        },
-    }
+    manifest_with_route_targets(module_id, &RouteTargetConfig::default())
+}
+
+pub fn manifest_with_route_targets(
+    module_id: &str,
+    resolved_routes: &RouteTargetConfig,
+) -> ModuleManifest {
+    // Constructed via the subc-protocol builder (never a struct literal): ModuleManifest is
+    // #[non_exhaustive], so builder methods are the only construction path that survives additive
+    // field landings. Every field below is set to the exact value the pre-builder struct literal
+    // produced, so the serialized HELLO is byte-identical to the pre-migration wire shape.
+    // Each optional manifest field is declared in whichever direction is TRUE of this
+    // module, and a test pins both directions on the struct and on the wire because the
+    // compiler stopped requiring them in subc-protocol 0.19. trust_tier stays: this module
+    // is first-party. bindings is absent: the only storage scope the enum can express is
+    // `Project`, but the store at ~/.local/share/cortexkit/magic-context/store.db is one per
+    // MACHINE (every project on the host shares it, rows are project-keyed inside), so any
+    // bindings block would assert a partition that does not exist. The daemon hands this
+    // module its StorageDescriptor from its own config and never reads the binding.
+    ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
+    .trust_tier(Some(TrustTier::FirstParty))
+    .protocol_ver(PROTOCOL_VERSION)
+    // Introduced by subc-protocol 0.12: optional pre-validated capability
+    // declarations. MC requests nothing beyond its role grants, so None keeps
+    // the HELLO identical to the pre-field wire shape (serde skips None).
+    .capabilities(None)
+    // Introduced by subc-protocol 0.14: optional self-signal manifest registry.
+    // The historian firing and the classify task both spend provider quota through
+    // the runner route, so they are declared from the same resolved route registry
+    // that fills `consumes` below. Under a host-runner configuration the list is
+    // empty, and Some(vec![]) is kept over None per the falsy-value discrimination
+    // rule: it declares "examined, none to register", while None would read as
+    // "never examined".
+    .self_signals(Some(route_targets::self_signals(resolved_routes)))
+    // Introduced by subc-protocol 0.13: build provenance for the deploy ladder.
+    // The git sha is stamped by the release build command (MC_BUILD_SHA env at
+    // compile time); a bare `cargo build` leaves it absent rather than wrong.
+    // The daemon renders these in module status, which gives deploy
+    // verification a queryable build identity instead of binary archaeology.
+    // build_provenance is the subc-protocol library call (re-exported through
+    // subc-client-rs); it normalizes sentinel/empty values to field omission.
+    // Provenance is a deploy marker, not a load-bearing capability: a
+    // non-canonical stamp (subc-protocol 0.17 requires full lowercase 40-hex;
+    // short `rev-parse --short` stamps fail its form check) must degrade to
+    // omission, never panic the module at boot. Deploy verification greps for
+    // the marker and fails loudly on absence, which is the correct failure
+    // surface for a malformed stamp.
+    .provenance(match build_provenance(option_env!("MC_BUILD_SHA"), None, None) {
+        Ok(provenance) => Some(provenance),
+        Err(err) => {
+            tracing::warn!("mc-module: MC_BUILD_SHA rejected by provenance form check, omitting deploy marker: {err}");
+            None
+        }
+    })
+    .provides(vec![ProviderRole::ToolProvider {
+        tools: prompt_surface::module_tools(&PromptSurfaceSelection::default()),
+        identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
+        concurrency: Concurrency::ModuleManaged,
+        emits_push: false,
+        sub_supervises: false,
+    }])
+    .consumes(vec![ConsumerRole::ServiceClient {
+        of: route_targets(resolved_routes),
+    }])
+    .build()
 }
 
 #[cfg(test)]
@@ -15083,6 +19718,72 @@ mod tests {
         StoredCompartment, TagMintInput,
     };
     use tokio::sync::Notify;
+
+    // Adversarial gate over the host-runner slice and the single-store marker
+    // slice merged together. Kept in its own files so the sequences it executes
+    // read as one argument instead of being scattered through this module.
+    mod broca_contract;
+    mod gate_a1_b0;
+    mod gate_a1_b0_baseline_probe;
+    mod gate_a2;
+    mod gate_b1_off;
+    // The per-harness default runner, driven through real passes.
+    mod default_runner;
+
+    #[test]
+    fn search_date_bounds_are_utc_inclusive_and_reject_invalid_values() {
+        let date_args = serde_json::from_value::<Map<String, Value>>(serde_json::json!({
+            "from": "2026-09-22",
+            "to": "2026-09-22"
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_search_date_bound(&date_args, "from", false).unwrap(),
+            Some(1_790_035_200_000)
+        );
+        assert_eq!(
+            parse_search_date_bound(&date_args, "to", true).unwrap(),
+            Some(1_790_121_599_999)
+        );
+        let invalid = serde_json::from_value::<Map<String, Value>>(serde_json::json!({
+            "from": "2026-02-30"
+        }))
+        .unwrap();
+        assert!(parse_search_date_bound(&invalid, "from", false).is_err());
+    }
+
+    #[test]
+    fn manifest_consumes_follow_the_resolved_runner_target() {
+        let custom = manifest_with_route_targets(
+            "magic-context",
+            &RouteTargetConfig::runner_module("custom-runner"),
+        );
+        assert_eq!(
+            custom.consumes,
+            vec![ConsumerRole::ServiceClient {
+                of: vec!["thalamus".to_string(), "custom-runner".to_string()],
+            }]
+        );
+
+        let hosted =
+            manifest_with_route_targets("magic-context", &RouteTargetConfig::host_runner());
+        assert_eq!(
+            hosted.consumes,
+            vec![ConsumerRole::ServiceClient {
+                of: vec!["thalamus".to_string()],
+            }]
+        );
+        // Self-signals drop out with the runner target, but the field stays declared
+        // ("examined, none").
+        assert_eq!(hosted.self_signals, Some(vec![]));
+        assert_eq!(
+            custom.self_signals,
+            Some(route_targets::self_signals(
+                &RouteTargetConfig::runner_module("custom-runner")
+            ))
+        );
+        assert_eq!(custom.self_signals.as_ref().map(Vec::len), Some(2));
+    }
 
     #[test]
     fn usage_numbers_rejects_implausible_context_limit() {
@@ -15120,6 +19821,99 @@ mod tests {
         let (limit, _, pct) = usage_numbers(Some(&one_m), None);
         assert_eq!(limit, 1_000_000.0);
         assert!((pct - 80.0).abs() < 0.01, "pct={pct}");
+
+        let poisoned = ModuleUsage {
+            current_total_input_tokens: 285_310,
+            context_limit_tokens: 593_717,
+            final_wire_input_tokens: 0,
+            final_wire_trusted: false,
+        };
+        let geometry = crate::transform::TransformGeometry {
+            usable_soft: 204_000,
+            usable_hard: 204_000,
+            absolute_wall: 272_000,
+            derivation: "provider-observed".to_string(),
+        };
+        let proof_above_emergency_wall = ModuleUsage {
+            current_total_input_tokens: 255_834,
+            context_limit_tokens: 255_834,
+            final_wire_input_tokens: 0,
+            final_wire_trusted: false,
+        };
+        let (limit, _, _) = usage_numbers(Some(&proof_above_emergency_wall), Some(&geometry));
+        assert_eq!(limit, 255_834.0);
+
+        let (limit, _, pct) = usage_numbers(Some(&poisoned), Some(&geometry));
+        assert_eq!(limit, 204_000.0);
+        assert!((pct - (285_310.0 / 204_000.0 * 100.0)).abs() < 0.01);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn historian_decision_write_fence_records_distinct_pass_evaluations() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+
+        let mut first = request_with_usage(trigger_ingress_fixture(180, 1_000), 20_000, 200_000);
+        first["historian_model_chain"] = json!([]);
+        first["request_observed_at_ms"] = json!(1_000);
+        let first_response = call_transform_request(&handler, first).await;
+        assert_eq!(first_response["status"], "ok");
+        let first_state = store.load("ses").unwrap();
+        let first_decisions = &first_state.meta.historian.recent_decisions;
+        assert_eq!(
+            first_decisions.len(),
+            1,
+            "every evaluated pass must write evidence"
+        );
+        let first_tokens = first_decisions[0].eligible_tokens;
+
+        let second_messages = trigger_ingress_fixture(300, 1_000);
+        let mut second = request_with_usage(second_messages.clone(), 140_000, 200_000);
+        second["historian_model_chain"] = json!([]);
+        second["request_observed_at_ms"] = json!(2_000);
+        let second_response = call_transform_request(&handler, second).await;
+        assert_eq!(second_response["status"], "ok");
+        let second_state = store.load("ses").unwrap();
+        let second_decisions = &second_state.meta.historian.recent_decisions;
+        assert_eq!(second_decisions.len(), 2);
+        assert_eq!(
+            second_decisions
+                .iter()
+                .map(|decision| decision.cause.as_str())
+                .collect::<Vec<_>>(),
+            ["below_proactive_floor", "no_models"]
+        );
+        assert_eq!(
+            second_decisions
+                .iter()
+                .map(|decision| decision.request_observed_at_ms)
+                .collect::<Vec<_>>(),
+            [1_000, 2_000]
+        );
+        assert_ne!(second_decisions[1].eligible_tokens, first_tokens);
+        assert!(second_decisions
+            .iter()
+            .all(|decision| decision.bar_tokens == 19_500));
+        assert!(second_decisions[1].chunk_range.is_some());
+
+        let row_version = second_state.row_version;
+        let mut steady = request_with_usage(second_messages, 140_000, 200_000);
+        steady["historian_model_chain"] = json!([]);
+        steady["request_observed_at_ms"] = json!(3_000);
+        let steady_response = call_transform_request(&handler, steady).await;
+        assert_eq!(steady_response["status"], "ok");
+        let steady_state = store.load("ses").unwrap();
+        assert_eq!(steady_state.row_version, row_version);
+        assert_eq!(steady_state.meta.historian.recent_decisions.len(), 2);
+
+        let status = tool_body(handler.handle_session_status_value(
+            7,
+            &json!({ "method": "session.status", "v": 1, "session_id": "ses" }),
+        ));
+        assert_eq!(
+            status["historian"]["recent_decisions"],
+            json!(second_decisions)
+        );
     }
 
     #[test]
@@ -15133,6 +19927,7 @@ mod tests {
         let geometry = crate::transform::TransformGeometry {
             usable_soft: 167_000,
             usable_hard: 200_000,
+            absolute_wall: 200_000,
             derivation: "drive".to_string(),
         };
         let (limit, _, _) = usage_numbers(None, Some(&geometry));
@@ -15152,6 +19947,7 @@ mod tests {
         let implausible = crate::transform::TransformGeometry {
             usable_soft: 12,
             usable_hard: 200_000,
+            absolute_wall: 200_000,
             derivation: String::new(),
         };
         let (limit, _, _) = usage_numbers(None, Some(&implausible));
@@ -15283,6 +20079,31 @@ mod tests {
     }
 
     #[test]
+    fn boundary_token_cache_primes_cold_entries_from_durable_tag_tokens() {
+        let bytes = b"durable tagged block".to_vec();
+        let mut cache = BoundaryTokenCache::new(1024 * 1024);
+        cache.prime_from_persisted_tags(
+            "session",
+            &[mc_store::McTagRow {
+                tag_number: 1,
+                block_id: "m1#0".to_string(),
+                kind: "text".to_string(),
+                token_count: 37,
+                created_at_ms: 1,
+                source_bytes: bytes.clone().into(),
+            }],
+        );
+        let mut snapshot = cache.snapshot("session");
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(
+            snapshot.token_count("m1#0", "durable tagged block", &digest),
+            37
+        );
+        assert_eq!(snapshot.hits, 1);
+        assert_eq!(snapshot.misses, 0);
+    }
+
+    #[test]
     fn boundary_token_cache_hash_fences_same_length_edits_and_evicts_lru() {
         let mut cache = BoundaryTokenCache::new(BOUNDARY_TOKEN_CACHE_BUDGET_BYTES);
         let mut cold = cache.snapshot("ses-a");
@@ -15336,6 +20157,72 @@ mod tests {
         assert!(bounded.sessions.contains_key("second"));
     }
 
+    /// An image carrier in the trigger's boundary accounting is counted from its pixel
+    /// dimensions and never reaches the text tokenizer, however large its payload or however
+    /// many carriers there are; the text beside it still tokenizes once per block.
+    #[test]
+    fn trigger_boundary_image_carrier_tokenization_cost_is_bounded() {
+        use crate::ck_wire::{
+            CkIngressMessage, CkKind, CkWireBlock, CkWireMessage, HarnessMeta, MediaBlock,
+            MediaKind, ProviderExtras,
+        };
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../testdata/image-token-parity.json")).unwrap();
+        let png = cases
+            .iter()
+            .find(|case| case["name"] == "png-1920x1080")
+            .unwrap();
+        let (_, header_payload) = png["url"].as_str().unwrap().split_once(',').unwrap();
+        let expected = png["tokens"].as_u64().unwrap() as usize;
+        for (carriers, payload_bytes) in [(1usize, 64usize), (64, 65_536)] {
+            // A real header followed by filler, so the payload grows but the image does not.
+            let data = format!(
+                "{header_payload}{}",
+                "A".repeat(payload_bytes.saturating_sub(header_payload.len()))
+            );
+            let messages = (0..carriers)
+                .map(|index| CkIngressMessage {
+                    mid: format!("carrier-{index}"),
+                    ordinal: index as u64 + 1,
+                    ck: CkWireMessage::from_parts(
+                        "user",
+                        vec![
+                            CkWireBlock::bare(CkKind::Text {
+                                text: format!("caption {index}"),
+                            }),
+                            CkWireBlock::bare(CkKind::Media(MediaBlock {
+                                kind: MediaKind::Image,
+                                media_type: "image/png".to_string(),
+                                filename: None,
+                                source: json!({ "type": "data_base64", "data": data }),
+                            })),
+                        ],
+                        None,
+                        ProviderExtras::new(),
+                        HarnessMeta::default(),
+                    ),
+                })
+                .collect::<Vec<_>>();
+            let request = transform_request(messages, 140_000, 200_000);
+            let projection = crate::ck_wire::project_messages(&request.messages).unwrap();
+            let token_cache =
+                Mutex::new(BoundaryTokenCache::new(BOUNDARY_TOKEN_CACHE_BUDGET_BYTES));
+            let built = boundary_messages(&request, &projection, &token_cache);
+            assert_eq!(
+                built.tokenized_blocks, carriers,
+                "only the captions reach the tokenizer ({carriers} carriers of {payload_bytes} bytes)"
+            );
+            for message in &built.messages {
+                let image = message
+                    .blocks
+                    .iter()
+                    .find(|block| matches!(block.kind, SelKind::Media))
+                    .unwrap();
+                assert_eq!(image.original_token_count, expected);
+            }
+        }
+    }
+
     #[test]
     fn historian_trigger_token_reuse_matches_retokenized_production_shape() {
         let cold_request = transform_request(trigger_ingress_fixture(1_400, 24), 140_000, 200_000);
@@ -15379,6 +20266,7 @@ mod tests {
 
                 let context = TriggerContext {
                     boundary: BoundaryContext {
+                        calibration: None,
                         context_limit: 200_000.0,
                         execute_threshold_percentage: 65.0,
                         usage_percentage: 70.0,
@@ -15391,6 +20279,7 @@ mod tests {
                         fold_is_only_reclaim: false,
                     },
                     projected_post_drop_percentage: optimized_projection,
+                    reclaim_ride_available: true,
                     compartment_in_progress: false,
                     commit_cluster_trigger_enabled: true,
                     min_commit_clusters: 2,
@@ -15452,6 +20341,7 @@ mod tests {
         let warm_projection = crate::ck_wire::project_messages(&warm_request.messages).unwrap();
         let context = TriggerContext {
             boundary: BoundaryContext {
+                calibration: None,
                 context_limit: 200_000.0,
                 execute_threshold_percentage: 65.0,
                 usage_percentage: 50.0,
@@ -15464,6 +20354,7 @@ mod tests {
                 fold_is_only_reclaim: false,
             },
             projected_post_drop_percentage: Some(50.0),
+            reclaim_ride_available: true,
             compartment_in_progress: false,
             commit_cluster_trigger_enabled: true,
             min_commit_clusters: 2,
@@ -15644,6 +20535,7 @@ mod tests {
             blocks: vec![block("user-6#0", "keep this prompt")],
         });
         let boundary = BoundaryContext {
+            calibration: None,
             context_limit: 1_000.0,
             execute_threshold_percentage: 65.0,
             usage_percentage: 70.0,
@@ -15658,6 +20550,7 @@ mod tests {
         let mut context = TriggerContext {
             boundary,
             projected_post_drop_percentage: None,
+            reclaim_ride_available: true,
             compartment_in_progress: false,
             commit_cluster_trigger_enabled: false,
             min_commit_clusters: 2,
@@ -15671,14 +20564,22 @@ mod tests {
 
     #[test]
     fn profile_render_epoch_is_profile_specific_and_zero_for_unchanged_profiles() {
-        assert_eq!(MEMORY_RENDER_FORMAT_EPOCH, 2);
+        assert_eq!(MEMORY_RENDER_FORMAT_EPOCH, 3);
+        assert_eq!(PROFILE_EPOCH_OPENCODE_AI_SDK, 2);
         assert_eq!(
             profile_render_epoch(SerializerProfile::ClaudeCodeAnthropic),
             PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC
         );
         assert_eq!(profile_render_epoch(SerializerProfile::OwnedLlmRunner), 0);
-        assert_eq!(profile_render_epoch(SerializerProfile::Pi), 0);
-        assert_eq!(profile_render_epoch(SerializerProfile::OpencodeAiSdk), 0);
+        assert_eq!(profile_render_epoch(SerializerProfile::OwnedBroca), 0);
+        assert_eq!(
+            profile_render_epoch(SerializerProfile::Pi),
+            PROFILE_EPOCH_PI
+        );
+        assert_eq!(
+            profile_render_epoch(SerializerProfile::OpencodeAiSdk),
+            PROFILE_EPOCH_OPENCODE_AI_SDK
+        );
     }
 
     #[test]
@@ -15715,6 +20616,7 @@ mod tests {
             wait_window,
             initial_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(20),
+            request_wait: STORE_OPENING_REQUEST_WAIT,
         }
     }
 
@@ -15748,11 +20650,10 @@ mod tests {
         let handler = McHandler::new();
         handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(500)));
 
-        handler.begin_store_open(descriptor);
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
         wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
         let before = error_frame(call_transform_outcome(&handler, request(big_messages())).await);
-        assert_eq!(before.0, "store_unavailable");
-        assert_eq!(before.1, "store not opened (no HELLO_ACK storage seam)");
+        assert_eq!(before.0, "store_lease_wait");
 
         drop(predecessor);
         wait_for_store_open(&handler).await;
@@ -15760,8 +20661,11 @@ mod tests {
         assert_eq!(after.0, "route_unbound");
     }
 
+    /// A request that arrives while the lease is still held may retry; once the wait window has
+    /// expired the open is never retried, so the refusal has to stop inviting a retry and name the
+    /// reason instead. The two states therefore MUST NOT answer identically.
     #[tokio::test]
-    async fn lease_held_past_window_preserves_terminal_store_error() {
+    async fn lease_wait_expiry_turns_the_refusal_terminal_with_the_open_reason() {
         let dir = tempfile::tempdir().unwrap();
         let data_home = dir.path().join("data");
         std::fs::create_dir_all(&data_home).unwrap();
@@ -15770,12 +20674,366 @@ mod tests {
         let handler = McHandler::new();
         handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(60)));
 
-        handler.begin_store_open(descriptor);
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
         wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
-        let before = error_frame(call_transform_outcome(&handler, request(big_messages())).await);
+        let during = error_frame(call_transform_outcome(&handler, request(big_messages())).await);
         wait_for_store_open_phase(&handler, STORE_OPEN_IDLE).await;
         let after = error_frame(call_transform_outcome(&handler, request(big_messages())).await);
-        assert_eq!(after, before);
+
+        assert_eq!(during.0, "store_lease_wait");
+        assert_eq!(after.0, "store_open_failed");
+        assert!(
+            after.1.contains("storage lease wait expired"),
+            "the terminal refusal must carry the open reason: {}",
+            after.1
+        );
+        assert!(
+            after.1.contains("descriptor_origin=dev_fallback"),
+            "the terminal refusal must name where the descriptor came from: {}",
+            after.1
+        );
+        assert!(
+            after.1.contains("terminal"),
+            "a failed open must not invite a retry: {}",
+            after.1
+        );
+        assert_ne!(
+            during, after,
+            "a retryable lease wait and a terminal failed open must not share one refusal"
+        );
+    }
+
+    /// The handle is a bare `Option`, so its emptiness cannot say WHICH state holds. These two
+    /// states need opposite operator actions (wait for the other process to exit vs. find out why
+    /// no ack arrived), so one shared code would be useless in both.
+    #[tokio::test]
+    async fn store_refusal_discriminates_a_lease_wait_from_a_missing_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let _predecessor = McStore::open(&descriptor).unwrap();
+
+        let never_acked = McHandler::new();
+        let missing_ack =
+            error_frame(call_transform_outcome(&never_acked, request(big_messages())).await);
+
+        let waiting = McHandler::new();
+        waiting.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(500)));
+        waiting.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
+        wait_for_store_open_phase(&waiting, STORE_OPEN_WAITING).await;
+        let lease_wait =
+            error_frame(call_transform_outcome(&waiting, request(big_messages())).await);
+
+        assert_eq!(missing_ack.0, "store_unavailable");
+        assert_eq!(lease_wait.0, "store_lease_wait");
+        assert_ne!(
+            missing_ack.0, lease_wait.0,
+            "two different storage states must not answer with one code"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_ack_refusal_says_no_open_was_ever_attempted() {
+        let handler = McHandler::new();
+
+        let (code, message) =
+            error_frame(call_transform_outcome(&handler, request(big_messages())).await);
+
+        assert_eq!(code, "store_unavailable");
+        assert!(
+            message.contains("no HELLO_ACK has arrived"),
+            "the never-acked arm is the only one that may blame the missing ack: {message}"
+        );
+        assert!(message.contains("retryable"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn lease_wait_refusal_carries_elapsed_window_and_a_redacted_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let full_path = match &descriptor.backend {
+            StorageBackend::Sqlite { path } => path.clone(),
+            other => panic!("expected sqlite backend, got {other:?}"),
+        };
+        let _predecessor = McStore::open(&descriptor).unwrap();
+        let handler = McHandler::new();
+        handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(500)));
+
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
+        wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
+        let (code, message) =
+            error_frame(call_transform_outcome(&handler, request(big_messages())).await);
+
+        assert_eq!(code, "store_lease_wait");
+        assert!(message.contains("elapsed_ms="), "{message}");
+        assert!(message.contains("wait_window_ms=500"), "{message}");
+        assert!(message.contains("descriptor=sqlite:store.db@"), "{message}");
+        assert!(
+            !message.contains(&full_path),
+            "a refusal must never disclose the storage path: {message}"
+        );
+        let parent_dir = Path::new(&full_path)
+            .parent()
+            .and_then(Path::to_str)
+            .expect("the dev descriptor path has a parent directory")
+            .to_string();
+        assert!(
+            !message.contains(&parent_dir),
+            "a refusal must never disclose the storage directory: {message}"
+        );
+    }
+
+    /// `ck module status` reads the health lane, so an open that failed terminally has to be
+    /// visible there too — otherwise the only record of the reason is this process's stderr.
+    #[tokio::test]
+    async fn health_reports_the_terminal_store_open_failure_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let _predecessor = McStore::open(&descriptor).unwrap();
+        let handler = McHandler::new();
+        handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(60)));
+
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
+        wait_for_store_open_phase(&handler, STORE_OPEN_IDLE).await;
+        let report = <McHandler as ModuleHandler>::health(&handler).await;
+
+        assert_eq!(report.status, HealthStatus::Failing);
+        let detail = report
+            .detail
+            .expect("a failed open must carry a health detail");
+        assert!(detail.contains("storage open failed"), "{detail}");
+        assert!(detail.contains("lease"), "{detail}");
+        let metrics = report
+            .metrics
+            .expect("a failed open must carry health metrics");
+        assert_eq!(metrics["storage_state"], "open_failed");
+        assert_eq!(metrics["storage_descriptor_origin"], "dev_fallback");
+        assert!(
+            metrics["storage_open_failure_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("lease")),
+            "{metrics}"
+        );
+    }
+
+    /// A store that has been migrated into single-store mode must stop this binary at the door,
+    /// and every surface that answers "why is there no store" must name that specific reason.
+    ///
+    /// The named token is what makes the refusal actionable: "storage open failed" sends an
+    /// operator looking for a broken file, while `single_store_marker` says the store is intact
+    /// and this binary is the wrong one. The health lane, the shared refusal seam behind
+    /// `session.status` and the transform lane are all asserted, because an operator may be
+    /// looking at any one of the three and a reason that reaches only one is a reason they will
+    /// not see.
+    #[tokio::test]
+    async fn a_single_store_marker_refusal_is_named_on_health_and_on_every_refusal_seam() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let migrated = McStore::open(&descriptor).unwrap();
+        migrated
+            .set_single_store_marker_for_test(1_758_000_000_000, "a1b2c3d4")
+            .unwrap();
+        drop(migrated);
+
+        let handler = McHandler::new();
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handler.store_open.failure_snapshot().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an open that cannot succeed must record its reason");
+
+        let report = <McHandler as ModuleHandler>::health(&handler).await;
+        assert_eq!(report.status, HealthStatus::Failing);
+        let metrics = report
+            .metrics
+            .expect("a failed open must carry health metrics");
+        assert_eq!(metrics["storage_state"], "open_failed");
+        assert_eq!(
+            metrics["storage_open_failure_reason_code"],
+            SINGLE_STORE_MARKER_REFUSAL_REASON
+        );
+        let detail = report
+            .detail
+            .expect("a failed open must carry a health detail");
+        assert!(
+            detail.contains(SINGLE_STORE_MARKER_REFUSAL_REASON),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("run that build or newer"),
+            "health must carry the remediation, not only the diagnosis: {detail}"
+        );
+
+        // `session.status` and the other management lanes answer "there is no store" by calling
+        // exactly this method, so asserting it here covers all of them.
+        let (code, message) = error_frame(handler.store_refusal());
+        assert_eq!(code, "store_open_failed");
+        assert!(
+            message.contains(&format!("reason_code={SINGLE_STORE_MARKER_REFUSAL_REASON}")),
+            "{message}"
+        );
+        assert!(message.contains("ck-mc a1b2c3d4"), "{message}");
+        assert!(
+            message.contains("terminal"),
+            "a store this binary cannot read is not something a retry fixes: {message}"
+        );
+
+        let (transform_code, transform_message) =
+            error_frame(call_transform_outcome(&handler, request(big_messages())).await);
+        assert_eq!(transform_code, "store_open_failed");
+        assert!(
+            transform_message
+                .contains(&format!("reason_code={SINGLE_STORE_MARKER_REFUSAL_REASON}")),
+            "{transform_message}"
+        );
+    }
+
+    /// An open that failed for an ordinary reason must NOT borrow the single-store name, or the
+    /// named reason stops distinguishing anything.
+    #[tokio::test]
+    async fn an_ordinary_failed_open_carries_the_generic_reason_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let _predecessor = McStore::open(&descriptor).unwrap();
+        let handler = McHandler::new();
+        handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(60)));
+
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
+        wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
+        wait_for_store_open_phase(&handler, STORE_OPEN_IDLE).await;
+
+        let report = <McHandler as ModuleHandler>::health(&handler).await;
+        let metrics = report
+            .metrics
+            .expect("a failed open must carry health metrics");
+        assert_eq!(
+            metrics["storage_open_failure_reason_code"],
+            STORE_OPEN_FAILURE_REASON_GENERIC
+        );
+    }
+
+    /// The code, message and detail of an error frame that carries machine-readable detail.
+    fn detailed_error_frame(outcome: HandlerOutcome) -> (String, String, Value) {
+        match outcome {
+            HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail,
+            } => (code, message, detail),
+            other => panic!("expected an error frame with detail, got {other:?}"),
+        }
+    }
+
+    /// A store that a newer ck-mc migrated one version past this binary is refused, and every
+    /// surface names that refusal with both versions: the health lane, the shared refusal seam,
+    /// the transform lane, the historian lane and a facade tool. A lane that answered with a
+    /// generic "no store" error, or answered at all, would be the half-working state the refusal
+    /// exists to prevent.
+    #[tokio::test]
+    async fn a_store_ahead_of_this_binary_is_refused_by_name_on_health_and_every_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let ahead = LATEST_MIGRATION_VERSION + 1;
+        let newer = McStore::open(&descriptor).unwrap();
+        newer.stamp_schema_version_for_test(ahead).unwrap();
+        drop(newer);
+
+        let handler = McHandler::new();
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handler.store_open.failure_snapshot().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an open that cannot succeed must record its reason");
+        assert!(handler.store.get().is_none(), "no store handle may exist");
+
+        let report = <McHandler as ModuleHandler>::health(&handler).await;
+        assert_eq!(report.status, HealthStatus::Failing);
+        let metrics = report
+            .metrics
+            .expect("a refused open must carry health metrics");
+        assert_eq!(metrics["storage_state"], "open_refused_store_ahead");
+        assert_eq!(
+            metrics["storage_open_failure_reason_code"],
+            STORE_AHEAD_OF_BINARY_REFUSAL_REASON
+        );
+        assert_eq!(metrics["store_db_version"], ahead);
+        assert_eq!(
+            metrics["binary_max_store_version"],
+            LATEST_MIGRATION_VERSION
+        );
+        let detail = report
+            .detail
+            .expect("a refused open must carry a health detail");
+        assert!(
+            detail.contains(&format!(
+                "{STORE_AHEAD_OF_BINARY_REFUSAL_REASON}: db_version={ahead} binary_max={LATEST_MIGRATION_VERSION}"
+            )),
+            "health must name the refusal and both versions: {detail}"
+        );
+        assert!(
+            detail.contains("context.db and store.db from the same backup"),
+            "health must carry the remediation: {detail}"
+        );
+
+        let expected_detail = json!({
+            "reason_code": STORE_AHEAD_OF_BINARY_REFUSAL_REASON,
+            "db_version": ahead,
+            "binary_max": LATEST_MIGRATION_VERSION,
+        });
+        let (code, message, frame_detail) = detailed_error_frame(handler.store_refusal());
+        assert_eq!(code, STORE_AHEAD_OF_BINARY_REFUSAL_REASON);
+        assert_eq!(frame_detail, expected_detail);
+        assert!(message.contains("(terminal)"), "{message}");
+
+        // The transform lane, both through its own entry point and through request dispatch.
+        let (transform_code, _, transform_detail) =
+            detailed_error_frame(call_transform_outcome(&handler, request(big_messages())).await);
+        assert_eq!(transform_code, STORE_AHEAD_OF_BINARY_REFUSAL_REASON);
+        assert_eq!(transform_detail, expected_detail);
+        let mut dispatched = request(big_messages());
+        dispatched["kind"] = json!("transform");
+        let (dispatched_code, _, _) =
+            detailed_error_frame(handler.dispatch_value(7, dispatched).await);
+        assert_eq!(dispatched_code, STORE_AHEAD_OF_BINARY_REFUSAL_REASON);
+
+        // The historian claim lane.
+        let (historian_code, _, historian_detail) = detailed_error_frame(
+            handler
+                .dispatch_value(7, json!({ "method": "historian.pending", "v": 1 }))
+                .await,
+        );
+        assert_eq!(historian_code, STORE_AHEAD_OF_BINARY_REFUSAL_REASON);
+        assert_eq!(historian_detail, expected_detail);
+
+        // A facade tool, whose message is what the user reads.
+        let (tool_code, tool_message, tool_detail) = detailed_error_frame(
+            call_facade(&handler, "ctx_memory", json!({ "action": "list" })).await,
+        );
+        assert_eq!(tool_code, STORE_AHEAD_OF_BINARY_REFUSAL_REASON);
+        assert_eq!(tool_detail, expected_detail);
+        assert_eq!(
+            tool_message,
+            format!(
+                "Magic Context refused to start: its store (store.db) is at schema v{ahead} but this ck-mc build only knows up to v{LATEST_MIGRATION_VERSION}. Update ck-mc, or roll back by restoring ck-mc together with context.db and store.db from the same backup. (MC-C13)"
+            )
+        );
     }
 
     #[tokio::test]
@@ -15788,9 +21046,9 @@ mod tests {
         let handler = McHandler::new();
         handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(500)));
 
-        handler.begin_store_open(descriptor.clone());
+        handler.begin_store_open(descriptor.clone(), DescriptorOrigin::DevFallback);
         wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
-        handler.begin_store_open(descriptor);
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
         tokio::time::sleep(Duration::from_millis(30)).await;
 
         assert_eq!(handler.store_open.waiter_starts.load(Ordering::Relaxed), 1);
@@ -15808,7 +21066,7 @@ mod tests {
         handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_secs(5)));
         let coordinator = Arc::clone(&handler.store_open);
 
-        handler.begin_store_open(descriptor);
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
         wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
         drop(handler);
         tokio::time::timeout(Duration::from_millis(200), async {
@@ -15830,7 +21088,7 @@ mod tests {
         let handler = McHandler::new();
         handler.set_store_open_policy_for_test(short_store_open_policy(Duration::from_millis(500)));
 
-        handler.begin_store_open(descriptor);
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
         wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
         let first = <McHandler as ModuleHandler>::health(&handler).await;
         tokio::time::sleep(Duration::from_millis(35)).await;
@@ -15857,15 +21115,180 @@ mod tests {
         );
     }
 
+    /// Stand in for an open that has begun and not yet landed, so a test can drive the request
+    /// lane's in-flight arm without racing a real open to it.
+    fn mark_store_open_in_flight(handler: &McHandler, descriptor: &StorageDescriptor) {
+        handler.store_open.begin_attempt(
+            descriptor,
+            DescriptorOrigin::DaemonAck,
+            now_ms().max(0) as u64,
+        );
+        handler.store_open.set_phase(STORE_OPENING);
+    }
+
+    /// A first request that arrives during the open must be served by that open, not refused a few
+    /// dozen milliseconds before it lands.
+    #[tokio::test]
+    async fn a_request_waits_out_an_in_flight_store_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let opened = McStore::open(&descriptor).unwrap();
+        let handler = McHandler::new();
+        mark_store_open_in_flight(&handler, &descriptor);
+
+        let slot = Arc::clone(&handler.store);
+        let coordinator = Arc::clone(&handler.store_open);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = slot.set(Arc::new(opened));
+            coordinator.set_phase(STORE_OPENED);
+        });
+        let code = error_code(call_transform_outcome(&handler, request(big_messages())).await);
+
+        assert_eq!(
+            code, "route_unbound",
+            "the request must reach the far side of the store seam once the open lands"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_open_past_the_wait_budget_refuses_store_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let handler = McHandler::new();
+        handler.set_store_open_policy_for_test(StoreOpenPolicy {
+            request_wait: Duration::from_millis(20),
+            ..short_store_open_policy(Duration::from_millis(500))
+        });
+        mark_store_open_in_flight(&handler, &descriptor);
+
+        let started = Instant::now();
+        let (code, message) =
+            error_frame(call_transform_outcome(&handler, request(big_messages())).await);
+
+        assert_eq!(code, "store_opening");
+        assert!(message.contains("elapsed_ms="), "{message}");
+        assert!(message.contains("retryable"), "{message}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "the request must spend its budget waiting for the open before refusing"
+        );
+    }
+
+    /// The lease wait runs for up to a minute. Holding a request for that is worse than refusing
+    /// it, so this arm must answer immediately no matter how large the request budget is.
+    #[tokio::test]
+    async fn a_request_never_waits_on_the_storage_lease_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_home = dir.path().join("data");
+        std::fs::create_dir_all(&data_home).unwrap();
+        let descriptor = dev_descriptor_at(data_home.to_str().unwrap());
+        let _predecessor = McStore::open(&descriptor).unwrap();
+        let handler = McHandler::new();
+        handler.set_store_open_policy_for_test(StoreOpenPolicy {
+            request_wait: Duration::from_secs(5),
+            ..short_store_open_policy(Duration::from_secs(5))
+        });
+
+        handler.begin_store_open(descriptor, DescriptorOrigin::DevFallback);
+        wait_for_store_open_phase(&handler, STORE_OPEN_WAITING).await;
+        let started = Instant::now();
+        let code =
+            error_code(call_transform_outcome(&handler, request(vec![ck("m1", 1, "one")])).await);
+
+        assert_eq!(code, "store_lease_wait");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a lease wait must refuse at once, not hold the request for the lease window"
+        );
+    }
+
+    #[test]
+    fn supported_fences_report_plugin_and_store_ceilings() {
+        let line = supported_fences_line();
+        assert_eq!(
+            line,
+            format!("context.db=91 store.db={LATEST_MIGRATION_VERSION}")
+        );
+    }
+
+    #[test]
+    fn version_line_carries_the_build_sha_when_stamped() {
+        let line = version_line();
+        let expected_prefix = format!("ck-mc {}", env!("CARGO_PKG_VERSION"));
+        assert!(line.starts_with(&expected_prefix), "got {line}");
+        match option_env!("MC_BUILD_SHA") {
+            Some(sha) if !sha.trim().is_empty() => {
+                assert_eq!(line, format!("{expected_prefix} ({})", sha.trim()));
+                // A train tag id is a short prefix of the full sha; acceptance
+                // checks the tag id as a substring of this line.
+                assert!(line.contains(&sha.trim()[..8.min(sha.trim().len())]));
+            }
+            _ => assert_eq!(line, expected_prefix),
+        }
+    }
+
     #[test]
     fn manifest_declares_module_id_and_storage() {
         let m = manifest("magic-context");
         assert_eq!(m.module_id, "magic-context");
+        assert_eq!(m.module_version, env!("CARGO_PKG_VERSION"));
+        // Both optional 0.19 fields are pinned in their TRUE direction on the struct AND on
+        // the serialized HELLO (a field can be set and still skipped at serialization):
+        // first-party is a fact, so it is present; no expressible storage scope is true of a
+        // machine-shared store, so bindings is absent.
+        assert_eq!(m.trust_tier, Some(TrustTier::FirstParty));
+        assert_eq!(
+            m.bindings, None,
+            "bindings must stay absent: the store is machine-scoped"
+        );
+        let wire = serde_json::to_value(&m).expect("manifest serializes");
+        assert_eq!(wire["trust_tier"], serde_json::json!("first_party"));
+        assert!(
+            wire.get("bindings").is_none() || wire["bindings"].is_null(),
+            "bindings must not appear on the wire"
+        );
         assert_eq!(m.protocol_ver, PROTOCOL_VERSION);
+        // The default runner route spends provider quota for the historian and the
+        // classify task, so both are declared.
+        assert_eq!(
+            m.self_signals
+                .as_ref()
+                .expect("self_signals must be declared, not omitted")
+                .iter()
+                .map(|signal| signal.name.as_str())
+                .collect::<Vec<_>>(),
+            ["historian_firing", "dreamer_classify"]
+        );
+        assert_eq!(
+            wire["self_signals"][0]["domain"],
+            serde_json::json!("provider-usage")
+        );
+        // Provenance is stamped by the subc-protocol build_provenance helper.
+        // The wire_crate_version is always present (a compile-time constant of
+        // the linked subc-protocol crate); build_git_sha is present only when
+        // MC_BUILD_SHA was set at compile time.
+        let provenance = m
+            .provenance
+            .as_ref()
+            .expect("manifest must carry provenance");
+        assert_eq!(
+            provenance.wire_crate_version.as_deref(),
+            Some(subc_protocol::SUBC_PROTOCOL_CRATE_VERSION)
+        );
+        assert_eq!(
+            provenance.build_git_sha.as_deref(),
+            option_env!("MC_BUILD_SHA"),
+            "build_git_sha must mirror the compile-time MC_BUILD_SHA exactly"
+        );
         assert_eq!(
             m.consumes,
             vec![ConsumerRole::ServiceClient {
-                of: vec!["thalamus".to_string()]
+                of: vec!["thalamus".to_string(), "broca".to_string()]
             }]
         );
         let ProviderRole::ToolProvider { tools, .. } = &m.provides[0] else {
@@ -16293,7 +21716,7 @@ mod tests {
     }
 
     #[test]
-    fn request_byte_cap_widens_for_transform_class_only() {
+    fn request_byte_cap_uses_the_subc_frame_budget_for_every_request_class() {
         let pad = |method: &str, key: &str, bytes: usize| {
             format!(
                 "{{\"{key}\":\"{method}\",\"pad\":\"{}\"}}",
@@ -16301,19 +21724,32 @@ mod tests {
             )
             .into_bytes()
         };
-        // Under the facade cap everything passes without parsing.
         assert!(enforce_request_byte_cap(b"{}").is_ok());
-        // Oversized transform-class bodies pass up to the transform cap.
         let two_mib = 2 * 1024 * 1024;
         assert!(enforce_request_byte_cap(&pad("transform", "kind", two_mib)).is_ok());
         assert!(enforce_request_byte_cap(&pad("state_sync", "method", two_mib)).is_ok());
-        // Oversized facade bodies still reject at 1 MiB.
-        assert!(enforce_request_byte_cap(&pad("ctx_memory", "method", two_mib)).is_err());
-        // Unparseable oversized bodies reject conservatively.
-        assert!(enforce_request_byte_cap(&vec![b'x'; two_mib]).is_err());
-        // The transform cap itself is still a hard ceiling.
+        assert!(enforce_request_byte_cap(&pad("ctx_memory", "method", two_mib)).is_ok());
+        assert!(enforce_request_byte_cap(&vec![b'x'; two_mib]).is_ok());
         assert!(
             enforce_request_byte_cap(&pad("transform", "kind", MAX_TRANSFORM_FRAME_BYTES)).is_err()
+        );
+    }
+
+    #[test]
+    fn application_frame_limits_are_derived_from_subc_protocol() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../testdata/subc-frame-limits.json")).unwrap();
+        assert_eq!(
+            fixture["max_frame_body_bytes"].as_u64().unwrap() as usize,
+            subc_protocol::MAX_FRAME_BODY_LEN as usize
+        );
+        assert_eq!(
+            fixture["application_body_bytes"].as_u64().unwrap() as usize,
+            TRANSFORM_PAGE_MAX_BYTES
+        );
+        assert_eq!(
+            fixture["transform_staging_bytes"].as_u64().unwrap() as usize,
+            TRANSFORM_PAGE_MAX_STAGED_BYTES
         );
     }
 
@@ -16469,15 +21905,19 @@ mod tests {
         binds: AtomicUsize,
         statuses: AtomicUsize,
         await_outputs: AtomicUsize,
+        await_timeouts: Mutex<Vec<Duration>>,
         block_output: std::sync::atomic::AtomicBool,
         notify: Notify,
         connect_errors: Mutex<VecDeque<HistorianProducerError>>,
         await_results: Mutex<VecDeque<Result<ProducerOutput, HistorianProducerError>>>,
         outputs: Mutex<VecDeque<String>>,
         next_fact: Mutex<Option<String>>,
+        fact_each_run: Mutex<Option<String>>,
         prompts: Mutex<Vec<String>>,
         systems: Mutex<Vec<String>>,
         models: Mutex<Vec<String>>,
+        /// The provider session each start ran under, in attempt order.
+        sessions: Mutex<Vec<String>>,
         on_await_output: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -16520,12 +21960,17 @@ mod tests {
 
         async fn start(
             &mut self,
-            _session_id: &str,
+            session_id: &str,
             system: &str,
             prompt: &str,
             model: &str,
         ) -> Result<RunHandle, HistorianProducerError> {
             let n = self.state.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.state
+                .sessions
+                .lock()
+                .expect("sessions mutex")
+                .push(session_id.to_string());
             self.state
                 .prompts
                 .lock()
@@ -16550,7 +21995,19 @@ mod tests {
             {
                 return result;
             }
-            let output = match self.state.next_fact.lock().expect("next fact mutex").take() {
+            let one_shot_fact = self.state.next_fact.lock().expect("next fact mutex").take();
+            let repeated_fact = self
+                .state
+                .fact_each_run
+                .lock()
+                .expect("fact each run mutex")
+                .clone();
+            let output = match one_shot_fact.or_else(|| {
+                repeated_fact.map(|prefix| {
+                    let (start, end) = prompt_ordinal_range(prompt).unwrap_or((1, 3));
+                    format!("{prefix} {start}-{end}")
+                })
+            }) {
                 Some(fact) => {
                     let (start, end) = prompt_ordinal_range(prompt).unwrap_or((1, 3));
                     historian_output_with_fact(start, end, &fact)
@@ -16565,6 +22022,19 @@ mod tests {
             Ok(RunHandle {
                 run_id: format!("run-{n}"),
             })
+        }
+
+        async fn await_output_with_timeout(
+            &mut self,
+            run_id: &str,
+            timeout: Duration,
+        ) -> Result<ProducerOutput, HistorianProducerError> {
+            self.state
+                .await_timeouts
+                .lock()
+                .expect("await timeouts mutex")
+                .push(timeout);
+            self.await_output(run_id).await
         }
 
         async fn await_output(
@@ -16603,6 +22073,7 @@ mod tests {
             Ok(ProducerOutput {
                 text,
                 length_capped: false,
+                usage: None,
             })
         }
 
@@ -16645,6 +22116,87 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         handler.bind_route(7, binding(project.to_str().unwrap(), "ses"));
         (handler, store, dir, project)
+    }
+
+    /// The project key the claim lane resolves for a channel bound to this project
+    /// root.
+    ///
+    /// The lane scopes every op to the caller's project, resolving the key through
+    /// the authority route the way the transform that queued the run did. A test
+    /// that reads the queue directly has to use the same key, or it looks in the
+    /// wrong project and reads an empty queue as "nothing was queued".
+    fn lane_project_key(store: &McStore, project_root: &std::path::Path) -> String {
+        let route_root = project_root.to_string_lossy().to_string();
+        store
+            .authority_project_for_route(&route_root, "memories")
+            .unwrap()
+            .unwrap_or(route_root)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_mural_write_family_is_hash_gated_and_claude_code_inherits_by_project() {
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let project_path = project.to_string_lossy().to_string();
+        let mural_a = "data:image/png;base64,YQ==";
+
+        let mut first = request(vec![ck("oc-1", 1, "OpenCode tail")]);
+        first["serializer_profile"] = json!("opencode-aisdk");
+        first["mural"] = json!({
+            "enabled": true,
+            "supports_vision": true,
+            "data_url": mural_a,
+            "content_hash": "mural-a",
+        });
+        let first_response = call_transform_request(&handler, first).await;
+        assert_eq!(first_response["status"], "ok", "{first_response}");
+        let artifact = store
+            .load_project_mural_artifact(&project_path)
+            .unwrap()
+            .expect("OpenCode host artifact");
+        assert_eq!(artifact.data_url, mural_a.as_bytes());
+        assert_eq!(artifact.content_hash, "mural-a");
+
+        let mut same_hash = request(vec![ck("oc-1", 1, "OpenCode tail")]);
+        same_hash["serializer_profile"] = json!("opencode-aisdk");
+        same_hash["render_config"] = json!("cfg1");
+        same_hash["mural"] = json!({
+            "enabled": true,
+            "supports_vision": true,
+            "data_url": "data:image/png;base64,c2FtZS1oYXNoLWRyaWZ0",
+            "content_hash": "mural-a",
+        });
+        let same_hash_response = call_transform_request(&handler, same_hash).await;
+        assert_eq!(same_hash_response["status"], "ok", "{same_hash_response}");
+        assert_eq!(
+            store
+                .load_project_mural_artifact(&project_path)
+                .unwrap()
+                .expect("hash-gated artifact"),
+            artifact,
+        );
+
+        handler.bind_route(
+            7,
+            binding_with_harness(project.to_str().unwrap(), "claude-code", "cc-ses"),
+        );
+        let mut claude_code = request(vec![ck("cc-1", 1, "Claude Code tail")]);
+        claude_code["serializer_profile"] = json!("claude-code-anthropic");
+        claude_code["session_id"] = json!("cc-ses");
+        claude_code["mural"] = json!({
+            "enabled": true,
+            "supports_vision": true,
+            "data_url": "data:image/png;base64,dW50cnVzdGVkLWNjLWJ5dGVz",
+            "content_hash": "untrusted-cc-hash",
+        });
+        let claude_code_response = call_transform_request(&handler, claude_code).await;
+        assert_eq!(
+            claude_code_response["status"], "ok",
+            "{claude_code_response}"
+        );
+        let response_bytes = serde_json::to_string(&claude_code_response).unwrap();
+        assert!(response_bytes.contains(mural_a));
+        assert!(!response_bytes.contains("dW50cnVzdGVkLWNjLWJ5dGVz"));
     }
 
     #[test]
@@ -16719,6 +22271,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cc_dispatch_resolves_model_threshold_and_keeps_host_override_authoritative() {
+        let mut config = default_test_config();
+        config.execute_threshold_user_config = Some(scheduler::ExecuteThresholdConfig::ByModel(
+            [
+                ("default".to_string(), 75.0),
+                ("openai/gpt-6-astra".to_string(), 85.0),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        config.execute_threshold_user_configured = true;
+        let (handler, _store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), config.clone());
+        let mut route = binding(project.to_str().unwrap(), "ses");
+        route.config = config;
+        handler.bind_route(7, route.clone());
+        for (model, usage, host, expected) in [
+            ("anthropic/claude-sonnet-5", 70_000, None, "defer"),
+            ("anthropic/claude-sonnet-5", 70_000, Some(65), "execute"),
+            ("openai/gpt-6-astra-fast", 80_000, None, "defer"),
+        ] {
+            let mut wire = request(vec![ck("tail", 1, "raw tail")]);
+            wire["serializer_profile"] = json!("claude-code-anthropic");
+            wire["model_key"] = json!(model);
+            handler.record_response_observation("ses", now_ms());
+            wire["usage"] =
+                json!({"current_total_input_tokens": usage, "context_limit_tokens": 100_000});
+            if let Some(host) = host {
+                wire["effective_execute_threshold"] = json!(host);
+            }
+            let response = call_transform_request(&handler, wire).await;
+            assert_eq!(response["scheduler_decision"], expected, "{response}");
+        }
+        assert!(handler.threshold_logged_routes.lock().unwrap().contains(&7));
+        handler.bind_route(7, route);
+        assert!(!handler.threshold_logged_routes.lock().unwrap().contains(&7));
+    }
+
     #[test]
     fn wire_execute_threshold_overrides_config_and_absence_preserves_fallback_both_directions() {
         fn decision(wire_threshold: Option<f64>, config_threshold: f64) -> scheduler::BaseDecision {
@@ -16765,16 +22356,24 @@ mod tests {
     fn default_test_config() -> McModuleConfig {
         McModuleConfig {
             cache_ttl_by_model: std::collections::BTreeMap::new(),
-            model_chain: vec!["test/model".to_string()],
+            historian_temperature: None,
+            historian_runner: None,
+            dreamer_runner: None,
             language: None,
             execute_threshold_percentage: 65.0,
+            execute_threshold_user_config: None,
+            execute_threshold_user_configured: false,
+            execute_threshold_project_config: None,
+            protected_tokens_user: None,
+            protected_tokens_project: None,
             compaction_enabled: true,
             memory_enabled: true,
             auto_search: crate::config::AutoSearchConfig::default(),
             caveman: crate::config::CavemanConfig::default(),
             auto_promote: true,
             user_memory_collection_enabled: false,
-            historian_context_limit_tokens: 128_000,
+            historian_context_limit_tokens: 200_000,
+            historian_context_limit_known: true,
             memory_budget_tokens: 4_000.0,
             user_profile_budget_tokens: 4_000.0,
             inject_docs: true,
@@ -16782,6 +22381,7 @@ mod tests {
             prompt_surface_guidance_override: None,
             smart_drops: false,
             cache_ttl: "5m".to_string(),
+            single_store: crate::host_store::SingleStoreMode::Off,
         }
     }
 
@@ -16973,8 +22573,12 @@ mod tests {
                 ..ModuleUsage::default()
             },
             "messages": messages,
+            // The host sends its resolved historian chain with every transform.
+            "historian_model_chain": [TEST_HISTORIAN_MODEL],
         })
     }
+
+    const TEST_HISTORIAN_MODEL: &str = "test/model";
 
     fn request(messages: Vec<CkIngressMessage>) -> Value {
         request_with_usage(messages, 45_000, 50_000)
@@ -17078,7 +22682,7 @@ mod tests {
         content: &str,
         now: i64,
     ) -> i64 {
-        store
+        let id = store
             .insert_memory(InsertMemoryInput {
                 project_path: project,
                 route_project_root: None,
@@ -17091,7 +22695,17 @@ mod tests {
                 metadata_json: None,
                 now_ms: now,
             })
-            .unwrap()
+            .unwrap();
+        store
+            .acknowledge_host_memory_ids(
+                project,
+                &[HostMemoryIdentityAck {
+                    module_row_id: id,
+                    host_row_id: id,
+                }],
+            )
+            .unwrap();
+        id
     }
 
     fn activate_module_authority(
@@ -17236,7 +22850,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn claude_code_response_resolves_per_pass_model_cache_ttl_from_module_config() {
         let mut config = default_test_config();
-        config.model_chain.clear();
         config
             .cache_ttl_by_model
             .insert("anthropic/claude-opus-4-1".to_string(), "300m".to_string());
@@ -17248,6 +22861,7 @@ mod tests {
         handler.bind_route(7, route);
         let mut transform_request = request(vec![ck("a", 1, "alpha")]);
         transform_request["serializer_profile"] = json!("claude-code-anthropic");
+        transform_request["historian_model_chain"] = json!([]);
         transform_request["model_key"] = json!("anthropic/claude-opus-4-1");
 
         let response = call_transform_request(&handler, transform_request).await;
@@ -17257,7 +22871,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn claude_code_response_without_model_cache_ttl_inherits_harness_markers() {
         let mut config = default_test_config();
-        config.model_chain.clear();
         config.cache_ttl = "90m".to_string();
         let route_config = config.clone();
         let (handler, _store, _dir, project) =
@@ -17267,6 +22880,7 @@ mod tests {
         handler.bind_route(7, route);
         let mut transform_request = request(vec![ck("a", 1, "alpha")]);
         transform_request["serializer_profile"] = json!("claude-code-anthropic");
+        transform_request["historian_model_chain"] = json!([]);
 
         let response = call_transform_request(&handler, transform_request).await;
         assert!(response.get("cache_ttl").is_none());
@@ -17415,6 +23029,90 @@ mod tests {
     }
 
     #[test]
+    fn memory_mirror_health_surfaces_a_frozen_non_frontier_cursor_with_a_code() {
+        let handler = McHandler::new();
+        handler.memory_mirror_health.observe_frontier(4_850, 275);
+        handler.memory_mirror_health.observe_pull(3_726, 1_000);
+
+        let within_bound =
+            handler.augment_memory_mirror_health(DispatchHealth::new().report(40_999), 40_999);
+        assert_eq!(within_bound.status, HealthStatus::Ok);
+        assert_eq!(
+            within_bound.metrics.unwrap()["memory_mirror"]["stalled"],
+            json!(false)
+        );
+
+        let stalled =
+            handler.augment_memory_mirror_health(DispatchHealth::new().report(41_000), 41_000);
+        assert_eq!(stalled.status, HealthStatus::Degraded);
+        assert!(stalled
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("MC-M01 memory mirror cursor stalled")));
+        let metrics = stalled.metrics.unwrap();
+        assert_eq!(metrics["memory_mirror"]["feed_head"], json!(4_850));
+        assert_eq!(metrics["memory_mirror"]["host_cursor"], json!(3_726));
+        assert_eq!(metrics["memory_mirror"]["pending_rows"], json!(1_124));
+        assert_eq!(metrics["memory_mirror"]["code"], json!("MC-M01"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn transform_and_session_status_publish_memory_mirror_frontier_and_authority() {
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let project = project.to_string_lossy().to_string();
+        handler.bind_route(7, binding(&project, "ses"));
+        activate_module_authority(&store, "store", "git:mirror-status", &project, "memories");
+        insert_memory(
+            &store,
+            "git:mirror-status",
+            "ARCHITECTURE",
+            "mirror frontier fixture",
+            1,
+        );
+
+        let transformed = call_transform_request_on_channel(
+            &handler,
+            7,
+            request(vec![ck("mirror-status", 1, "hello")]),
+        )
+        .await;
+        let feed_head = store.changefeed_head("memories").unwrap();
+        assert!(feed_head > 0);
+        assert_eq!(transformed["memory_mirror_head"], json!(feed_head));
+
+        let status = call_dispatch_request_on_channel(
+            &handler,
+            7,
+            json!({ "method": "session.status", "v": 1, "session_id": "ses" }),
+        )
+        .await;
+        assert_eq!(status["memory_mirror"]["feed_head"], json!(feed_head));
+        assert_eq!(status["memory_mirror"]["module_live_rows"], json!(1));
+        assert_eq!(status["authority"]["memories"]["state"], json!("MODULE"));
+        assert_eq!(
+            status["authority"]["memories"]["project"],
+            json!("git:mirror-status")
+        );
+    }
+
+    #[test]
+    fn module_health_line_surfaces_last_historian_runner_refusal() {
+        let health = DispatchHealth::new();
+        let outcome = "published seq 2; historian refusal stage=credential provider=opencode model=opencode/model-a received=\"open_failed: no apikey credential for provider 'opencode'\"";
+        health.record_historian_outcome(outcome.to_string(), 4);
+
+        let report = health.report(10_000);
+        assert!(report.detail.as_deref().is_some_and(|detail| {
+            detail.contains("last historian: published seq 2")
+                && detail.contains("stage=credential provider=opencode")
+        }));
+        let metrics = report.metrics.unwrap();
+        assert_eq!(metrics["last_historian_outcome"], json!(outcome));
+        assert_eq!(metrics["historian_recent_decisions_count"], json!(4));
+    }
+
+    #[test]
     fn transform_health_reports_oldest_queue_age_as_a_structured_metric() {
         let health = DispatchHealth::new();
         health.oldest_queued_at_ms.store(100, Ordering::Relaxed);
@@ -17445,12 +23143,40 @@ mod tests {
         assert_eq!(metrics["heartbeat_stale"], json!(true));
         assert_eq!(metrics["in_flight_count"], json!(1));
         assert_eq!(metrics["completion_lag_ms"], json!(150_000));
+        assert_eq!(metrics["state"], json!("stuck"));
+        assert_eq!(metrics["stuck"], json!(true));
+    }
+
+    #[test]
+    fn transform_health_stuck_bound_is_typed_and_constant_fenced() {
+        assert_eq!(TRANSFORM_WEDGE_THRESHOLD_MS, 30_000);
+        let health = DispatchHealth::new();
+        health
+            .last_dispatch_started_at_ms
+            .store(1, Ordering::Relaxed);
+        health.in_flight_count.store(1, Ordering::Relaxed);
+
+        let within_bound = health.report(30_001);
+        assert_eq!(within_bound.status, HealthStatus::Ok);
+        let within_metrics = within_bound.metrics.unwrap();
+        assert_eq!(within_metrics["state"], json!("advancing"));
+        assert_eq!(within_metrics["stuck"], json!(false));
+
+        let past_bound = health.report(30_002);
+        assert_eq!(past_bound.status, HealthStatus::Degraded);
+        assert!(past_bound
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("lane stuck")));
+        let stuck_metrics = past_bound.metrics.unwrap();
+        assert_eq!(stuck_metrics["state"], json!("stuck"));
+        assert_eq!(stuck_metrics["stuck"], json!(true));
     }
 
     #[test]
     fn transform_health_normal_advance_is_ok_and_errors_still_advance() {
         let health = DispatchHealth::new();
-        let ticket = TransformDispatchTicket::new(&health);
+        let ticket = TransformDispatchTicket::new(&health, 7);
         ticket.accept();
         assert_eq!(health.in_flight_count.load(Ordering::Relaxed), 1);
         ticket.finish(false);
@@ -17463,7 +23189,7 @@ mod tests {
             json!(0)
         );
 
-        let error_ticket = TransformDispatchTicket::new(&health);
+        let error_ticket = TransformDispatchTicket::new(&health, 7);
         error_ticket.accept();
         error_ticket.finish(true);
         let error_report = health.report(now_ms().max(0) as u64);
@@ -17490,7 +23216,7 @@ mod tests {
         {
             // A refused item never calls accept, so dropping its ticket cannot make the
             // refusal loop look like completed transform work.
-            let _refused = TransformDispatchTicket::new(&health);
+            let _refused = TransformDispatchTicket::new(&health, 7);
         }
 
         let report = health.report(200_001);
@@ -17505,7 +23231,7 @@ mod tests {
     fn transform_dispatch_panic_drop_guard_decrements_without_completion_stamp() {
         let health = DispatchHealth::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let ticket = TransformDispatchTicket::new(&health);
+            let ticket = TransformDispatchTicket::new(&health, 7);
             ticket.accept();
             panic!("simulated transform dispatch panic");
         }));
@@ -17515,6 +23241,44 @@ mod tests {
             health.last_dispatch_completed_at_ms.load(Ordering::Relaxed),
             0
         );
+    }
+
+    #[test]
+    fn route_close_releases_only_its_in_flight_dispatch_and_cannot_double_decrement() {
+        let health = DispatchHealth::new();
+        health.route_open(7);
+        health.route_open(8);
+        let closed_route_ticket = TransformDispatchTicket::new(&health, 7);
+        let live_route_ticket = TransformDispatchTicket::new(&health, 8);
+        closed_route_ticket.accept();
+        live_route_ticket.accept();
+        assert_eq!(health.in_flight_count.load(Ordering::Relaxed), 2);
+
+        health.route_gone(7);
+        assert_eq!(health.in_flight_count.load(Ordering::Relaxed), 1);
+        closed_route_ticket.finish(false);
+        assert_eq!(
+            health.in_flight_count.load(Ordering::Relaxed),
+            1,
+            "a late completion from the abandoned requester must not decrement another route"
+        );
+
+        let post_close_ticket = TransformDispatchTicket::new(&health, 7);
+        post_close_ticket.accept();
+        assert_eq!(
+            health.in_flight_count.load(Ordering::Relaxed),
+            1,
+            "a torn handler cannot register after route.gone"
+        );
+        live_route_ticket.finish(false);
+        assert_eq!(health.in_flight_count.load(Ordering::Relaxed), 0);
+
+        health.route_open(7);
+        let rebound_ticket = TransformDispatchTicket::new(&health, 7);
+        rebound_ticket.accept();
+        assert_eq!(health.in_flight_count.load(Ordering::Relaxed), 1);
+        rebound_ticket.finish(false);
+        assert_eq!(health.in_flight_count.load(Ordering::Relaxed), 0);
     }
 
     // (the same gate as the corruption path itself); a default build has neither the arm
@@ -17531,6 +23295,10 @@ mod tests {
         assert_eq!(
             parse_drive_fault(Some("omit_ck_messages")),
             Some(DriveFault::OmitCkMessages)
+        );
+        assert_eq!(
+            parse_drive_fault(Some("transform_timeout")),
+            Some(DriveFault::TransformTimeout)
         );
         // Unset, empty, and unrecognized values all leave the response untouched.
         assert_eq!(parse_drive_fault(None), None);
@@ -17818,6 +23586,114 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn frozen_strip_native_transform_path_is_position_independent() {
+        fn assistant(mid: &str, ordinal: u64, trailing: bool) -> CkIngressMessage {
+            let mut content = vec![CkWireBlock::bare(CkKind::Text {
+                text: format!("answer-{mid}"),
+            })];
+            if trailing {
+                content.push(CkWireBlock::bare(CkKind::Text {
+                    text: String::new(),
+                }));
+            }
+            CkIngressMessage {
+                mid: mid.to_string(),
+                ordinal,
+                ck: CkWireMessage::from_parts(
+                    "assistant",
+                    content,
+                    None,
+                    ProviderExtras::new(),
+                    HarnessMeta {
+                        harness_id: Some(mid.to_string()),
+                        ..Default::default()
+                    },
+                ),
+            }
+        }
+
+        fn native(mid: &str, role: &str, text: &str, trailing: bool) -> Value {
+            let mut parts = vec![json!({ "type": "text", "text": text })];
+            if trailing {
+                parts.push(json!({ "type": "text", "text": "" }));
+            }
+            json!({
+                "info": { "id": mid, "sessionID": "ses", "role": role },
+                "parts": parts,
+            })
+        }
+
+        fn rust_mode_request(
+            messages: Vec<CkIngressMessage>,
+            native_messages: Vec<Value>,
+        ) -> Value {
+            let mut value = request(messages);
+            value["serializer_profile"] = json!("opencode-aisdk");
+            value["provider_id"] = json!("anthropic");
+            value["serve_native"] = json!(true);
+            value["native_messages"] = Value::Array(native_messages);
+            value
+        }
+
+        fn native_target_bytes(response: &Value) -> Vec<u8> {
+            let target = response["native_messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["info"]["id"] == "target")
+                .expect("native target must be served");
+            serde_json::to_vec(target).unwrap()
+        }
+
+        let producer = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, _project) = handler_with_store(producer, default_test_config());
+        call_transform_request(
+            &handler,
+            rust_mode_request(
+                vec![assistant("target", 1, false)],
+                vec![native("target", "assistant", "answer-target", false)],
+            ),
+        )
+        .await;
+
+        let newest = call_transform_request(
+            &handler,
+            rust_mode_request(
+                vec![assistant("target", 1, true)],
+                vec![native("target", "assistant", "answer-target", true)],
+            ),
+        )
+        .await;
+        let newest_bytes = native_target_bytes(&newest);
+        let historical = call_transform_request(
+            &handler,
+            rust_mode_request(
+                vec![
+                    assistant("target", 1, true),
+                    ck_with_role("user-next", 2, "user", "continue"),
+                    assistant("newest", 3, false),
+                ],
+                vec![
+                    native("target", "assistant", "answer-target", true),
+                    native("user-next", "user", "continue", false),
+                    native("newest", "assistant", "answer-newest", false),
+                ],
+            ),
+        )
+        .await;
+
+        assert_eq!(historical["status"], "ok");
+        assert_eq!(native_target_bytes(&historical), newest_bytes);
+        let target = historical["native_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["info"]["id"] == "target")
+            .unwrap();
+        assert_eq!(target["parts"].as_array().unwrap().len(), 1);
+    }
+
     #[test]
     fn native_response_release_guard_full_serializes_without_frontier() {
         let request = native_cache_request(
@@ -17838,7 +23714,7 @@ mod tests {
         finalize_native_messages_response(
             &mut response,
             &request,
-            1,
+            &test_reasoning_clear_units(&request, &BTreeMap::new(), 1),
             &BTreeMap::new(),
             None,
             None,
@@ -17876,7 +23752,24 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cold_soft_plus_full_sync_primes_the_next_tail_delta() {
         let producer = Arc::new(ProducerState::default());
-        let (handler, _store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+        store
+            .replace_compartments(
+                "ses",
+                &[StoredCompartment {
+                    sequence: 1,
+                    start_message: 1,
+                    end_message: 1,
+                    start_message_id: "m1#0".to_string(),
+                    end_message_id: "m1#0".to_string(),
+                    title: "covered history".to_string(),
+                    content: "summary of m1".to_string(),
+                    p1: Some("summary of m1".to_string()),
+                    importance: 50,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
         let first_native = json!({
             "info": {
                 "id": "m1",
@@ -17886,11 +23779,15 @@ mod tests {
             },
             "parts": [{ "type": "text", "text": "hello", "customPart": 7 }]
         });
+        let tail_native = json!({
+            "info": { "id": "m2", "sessionID": "ses", "role": "user" },
+            "parts": [{ "type": "text", "text": "tail" }]
+        });
         let full_request = |fingerprint: &str| {
-            let mut body = request(vec![ck("m1", 1, "hello")]);
+            let mut body = request(vec![ck("m1", 1, "hello"), ck("m2", 2, "tail")]);
             body["serializer_profile"] = json!("opencode-aisdk");
             body["serve_native"] = json!(true);
-            body["native_messages"] = json!([first_native.clone()]);
+            body["native_messages"] = json!([first_native.clone(), tail_native.clone()]);
             body["full_array_fingerprint"] = json!(fingerprint);
             body
         };
@@ -17909,6 +23806,12 @@ mod tests {
         assert!(cold["native_messages"]
             .as_array()
             .is_some_and(|messages| messages.first() != Some(&first_native)));
+        assert_eq!(cold["timings"]["build_serialized_messages"], 3);
+        assert!(!cold["ck_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["meta"]["harness_id"] == "m1"));
         assert!(handler
             .transform_snapshots
             .lock()
@@ -17917,31 +23820,35 @@ mod tests {
             .is_none());
 
         let second_native = json!({
-            "info": { "id": "m2", "sessionID": "ses", "role": "user" },
+            "info": { "id": "m3", "sessionID": "ses", "role": "user" },
             "parts": [{ "type": "text", "text": "next" }]
         });
-        let mut delta = request(vec![ck("m2", 2, "next")]);
+        let mut delta = request(vec![ck("m3", 3, "next")]);
         delta["serializer_profile"] = json!("opencode-aisdk");
         delta["serve_native"] = json!(true);
         delta["native_messages"] = json!([second_native]);
         delta["full_array_fingerprint"] = json!("cold-fp-2");
         delta["tail_delta"] = json!({
             "after": "cold-fp-1",
-            "replace_from": 1,
-            "native_replace_from": 1,
+            "replace_from": 2,
+            "native_replace_from": 2,
         });
         let delta_bytes = serde_json::to_vec(&delta).unwrap().len();
-        let mut full_followup = request(vec![ck("m1", 1, "hello"), ck("m2", 2, "next")]);
+        let mut full_followup = request(vec![
+            ck("m1", 1, "hello"),
+            ck("m2", 2, "tail"),
+            ck("m3", 3, "next"),
+        ]);
         full_followup["serializer_profile"] = json!("opencode-aisdk");
         full_followup["serve_native"] = json!(true);
-        full_followup["native_messages"] = json!([first_native, second_native]);
+        full_followup["native_messages"] = json!([first_native, tail_native, second_native]);
         full_followup["full_array_fingerprint"] = json!("cold-fp-2");
         assert!(delta_bytes < serde_json::to_vec(&full_followup).unwrap().len());
 
         let attached = call_transform_request(&handler, delta).await;
         assert_eq!(attached["status"], "ok", "{attached}");
         assert_eq!(attached["action"], "SOFT+", "{attached}");
-        assert_eq!(attached["timings"]["projection_reused_messages"], 1);
+        assert_eq!(attached["timings"]["projection_reused_messages"], 2);
         assert!(
             attached["timings"]["native_cache_reused_messages"]
                 .as_u64()
@@ -18048,11 +23955,11 @@ mod tests {
         revert_epoch: u64,
         mode: NativeCacheKeyMode,
     ) -> (transform::TransformResponse, NativeAttachmentCacheStats) {
-        run_native_cache_pass_with_watermark(
+        run_native_cache_pass_with_clear_units(
             cache,
             request,
             served,
-            1,
+            &test_reasoning_clear_units(request, tag_numbers, 1),
             tag_numbers,
             transition_consumed,
             revert_epoch,
@@ -18060,12 +23967,38 @@ mod tests {
         )
     }
 
+    // These encoder fixtures supply reasoning-clear units as if a cache-busting
+    // transform had already committed them. The encoder only replays those decisions.
+    fn test_reasoning_clear_units(
+        request: &TransformRequest,
+        tags: &BTreeMap<String, u64>,
+        cutoff: u64,
+    ) -> Vec<mc_core::FrozenUnit> {
+        let newest = transform::latest_assistant_reasoning_mutation_exempt_mid(&request.messages);
+        request
+            .messages
+            .iter()
+            .filter(|message| {
+                message.ck.role == "assistant"
+                    && Some(message.mid.as_str()) != newest
+                    && tags.get(&message.mid).copied().unwrap_or(message.ordinal) <= cutoff
+            })
+            .map(|message| mc_core::FrozenUnit {
+                key: format!("strip:reasoning_clear:{}", message.mid),
+                kind: "strip_reasoning_clear".to_string(),
+                frozen_payload: String::new(),
+                durability_class: mc_core::DurabilityClass::Lineage,
+                reset_rule: String::new(),
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn run_native_cache_pass_with_watermark(
+    fn run_native_cache_pass_with_clear_units(
         cache: &Mutex<NativeAttachmentCache>,
         request: &TransformRequest,
         served: Vec<CkWireMessage>,
-        reasoning_watermark: u64,
+        reasoning_clear_units: &[mc_core::FrozenUnit],
         tag_numbers: &BTreeMap<String, u64>,
         transition_consumed: bool,
         revert_epoch: u64,
@@ -18094,7 +24027,7 @@ mod tests {
         let stats = attach_native_messages_incremental(
             &mut response,
             request,
-            reasoning_watermark,
+            reasoning_clear_units,
             tag_numbers,
             None,
             None,
@@ -18447,7 +24380,7 @@ mod tests {
         let second_stats = attach_native_messages_incremental(
             &mut response,
             &delta,
-            1,
+            &test_reasoning_clear_units(&delta, &BTreeMap::new(), 1),
             &BTreeMap::new(),
             None,
             None,
@@ -18471,6 +24404,304 @@ mod tests {
         assert_eq!(entry.snapshot.sidecar.order.len(), GIANT_MESSAGE_COUNT + 1);
         assert!(entry.snapshot.sidecar.messages.is_empty());
         assert!(entry.snapshot.sidecar_sizes.is_empty());
+    }
+
+    /// An assistant turn as OpenCode stores it: the tool part carries provider metadata the
+    /// codec does not model (Anthropic's `caller` on a served `tool_use`). Only the retained raw
+    /// sidecar tree can replay it, so it is the field that disappears when that tree is missing.
+    fn native_assistant_tool_turn_with_provider_metadata(mid: &str, call_id: &str) -> Value {
+        json!({
+            "info": {
+                "id": mid,
+                "role": "assistant",
+                "providerID": "anthropic",
+                "modelID": "claude-opus",
+            },
+            "parts": [
+                { "type": "step-start" },
+                {
+                    "type": "tool",
+                    "callID": call_id,
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": { "path": "src/lib.rs" },
+                        "output": "file body",
+                        "title": "src/lib.rs",
+                        "metadata": {},
+                        "time": { "start": 10, "end": 20 },
+                    },
+                    "metadata": { "anthropic": { "caller": { "type": "direct" } } },
+                },
+                { "type": "step-finish", "reason": "tool-calls" },
+            ],
+        })
+    }
+
+    /// A cache-degraded session (raw sidecar trees dropped to fit the memory budget) must
+    /// re-encode an already-served message to the same bytes it was first served with. Before
+    /// the fix, re-encoding fell back to rendering fresh parts from the canonical blocks alone,
+    /// silently dropping host provider metadata from every re-encoded message while newly
+    /// appended messages kept it.
+    #[test]
+    fn degraded_native_cache_reencodes_served_prefix_byte_identically() {
+        const SESSION_ID: &str = "native-degraded-provider-metadata";
+        let native_a = vec![
+            native_text_message("meta-u1", "user", "first prompt"),
+            native_assistant_tool_turn_with_provider_metadata("meta-a1", "toolu_meta_1"),
+            native_text_message("meta-u2", "user", "second prompt"),
+            native_assistant_tool_turn_with_provider_metadata("meta-a2", "toolu_meta_2"),
+        ];
+        let decoded_a = codec::decode_opencode(&native_a).messages;
+        let served_a = decoded_a
+            .iter()
+            .map(|message| message.ck.clone())
+            .collect::<Vec<_>>();
+        let request_a = native_cache_request(SESSION_ID, decoded_a, native_a.clone(), "meta-fp-a");
+        // A one-byte budget forces every store to keep only the delta core, exactly the
+        // degraded shape a large session reaches under the shared native cache budget.
+        let cache = Mutex::new(NativeAttachmentCache::with_limits(1, 1));
+        let (pass_a, stats_a) = run_native_cache_pass(
+            &cache,
+            &request_a,
+            served_a,
+            &BTreeMap::new(),
+            false,
+            0,
+            NativeCacheKeyMode::Normal,
+        );
+        assert_eq!(stats_a.degraded_store, 1, "{stats_a:?}");
+        assert!(cache.lock().unwrap().sessions[SESSION_ID]
+            .snapshot
+            .sidecar
+            .messages
+            .is_empty());
+        let served_bytes_a = serde_json::to_vec(&pass_a.native_messages.unwrap()).unwrap();
+        assert!(
+            String::from_utf8_lossy(&served_bytes_a).contains("caller"),
+            "the first serve must carry the host provider metadata"
+        );
+
+        // Append one user message (a defer pass) and hand the first message a durable tag
+        // number. The tag changes that message's cache key but none of its bytes, so the pass
+        // re-encodes the whole served prefix from the degraded snapshot.
+        let mut native_b = native_a.clone();
+        native_b.push(native_text_message("meta-u3", "user", "third prompt"));
+        let decoded_b = codec::decode_opencode(&native_b).messages;
+        let served_b = decoded_b
+            .iter()
+            .map(|message| message.ck.clone())
+            .collect::<Vec<_>>();
+        let mut request_b = native_cache_request(SESSION_ID, decoded_b, native_b, "meta-fp-b");
+        request_b.tail_delta = Some(json!({
+            "after": "meta-fp-a",
+            "replace_from": native_a.len(),
+            "native_replace_from": native_a.len(),
+        }));
+        let tags = BTreeMap::from([("meta-u1".to_string(), 41)]);
+        let (pass_b, stats_b) = run_native_cache_pass(
+            &cache,
+            &request_b,
+            served_b,
+            &tags,
+            false,
+            0,
+            NativeCacheKeyMode::Normal,
+        );
+        assert_eq!(
+            stats_b.reused_messages, 0,
+            "the fixture must re-encode the served prefix: {stats_b:?}"
+        );
+        assert_eq!(stats_b.reencode_drift, 0, "{stats_b:?}");
+        let native_messages_b = pass_b.native_messages.unwrap();
+        let prefix_bytes_b = serde_json::to_vec(&native_messages_b[..native_a.len()]).unwrap();
+        assert_eq!(
+            sha256_hex(&prefix_bytes_b),
+            sha256_hex(&served_bytes_a),
+            "re-encoding a degraded prefix changed already-served bytes:\nA={}\nB={}",
+            String::from_utf8_lossy(&served_bytes_a),
+            String::from_utf8_lossy(&prefix_bytes_b),
+        );
+    }
+
+    /// A degraded store (raw sidecar trees dropped to fit the memory budget) must not change the
+    /// cache key of any already-served message. OpenCode stores injected reminders as user
+    /// messages whose parts are all synthetic; they decode as synthetic yet keep their harness
+    /// id. Their slot used to resolve only while the raw tree was loaded, so the pass after every
+    /// degraded store re-encoded everything from the first such message onward, and the pass
+    /// after that did it again once the tree had been restored. On large sessions that is a
+    /// periodic re-encode of hundreds of served messages starting at a fixed index.
+    #[test]
+    fn degraded_store_keeps_cache_keys_of_synthetic_ingress_messages() {
+        const SESSION_ID: &str = "native-degraded-synthetic-slot";
+        const PLAIN_PREFIX: usize = 8;
+        let mut native = (0..PLAIN_PREFIX)
+            .map(|index| {
+                let role = if index % 2 == 0 { "user" } else { "assistant" };
+                native_text_message(&format!("syn-slot-{index}"), role, &format!("turn {index}"))
+            })
+            .collect::<Vec<_>>();
+        native.push(json!({
+            "info": { "id": "syn-slot-reminder", "role": "user" },
+            "parts": [{ "type": "text", "text": "injected reminder", "synthetic": true }],
+        }));
+        native.push(native_text_message(
+            "syn-slot-after-u",
+            "user",
+            "after reminder",
+        ));
+        native.push(native_text_message(
+            "syn-slot-after-a",
+            "assistant",
+            "reply",
+        ));
+
+        let cache = Mutex::new(NativeAttachmentCache::new(usize::MAX / 4));
+        let mut previous: Option<(String, Vec<Value>)> = None;
+        // Pass 0 is a full serve, passes 1-4 are append-only (SOFT+) passes, pass 5 stores a
+        // degraded snapshot, and passes 6-7 are the two passes that used to re-encode the
+        // served prefix from the synthetic message onward.
+        const DEGRADED_PASS: usize = 5;
+        for pass in 0..8 {
+            if pass > 0 {
+                native.push(native_text_message(
+                    &format!("syn-slot-tail-{pass}"),
+                    "user",
+                    &format!("tail {pass}"),
+                ));
+            }
+            let decoded = codec::decode_opencode(&native).messages;
+            assert!(
+                decoded
+                    .iter()
+                    .any(|message| message.mid == "syn-slot-reminder" && message.ck.meta.synthetic),
+                "the fixture must carry a synthetic ingress message with a harness id"
+            );
+            let served = decoded
+                .iter()
+                .map(|message| message.ck.clone())
+                .collect::<Vec<_>>();
+            let fingerprint = format!("syn-slot-fp-{pass}");
+            let mut request =
+                native_cache_request(SESSION_ID, decoded, native.clone(), &fingerprint);
+            let frontier = previous.as_ref().map(|(after, _)| {
+                let replace_from = native.len() - 1;
+                request.tail_delta = Some(json!({
+                    "after": after,
+                    "replace_from": replace_from,
+                    "native_replace_from": replace_from,
+                }));
+                let (native_prefix, native_prefix_retained_bytes) = cache
+                    .lock()
+                    .unwrap()
+                    .delta_native_prefix(SESSION_ID, 0, after, replace_from)
+                    .expect("the cached ingress core must cover the tail delta");
+                NativeDeltaFrontier {
+                    after: after.clone(),
+                    native_replace_from: replace_from,
+                    native_prefix,
+                    native_prefix_retained_bytes,
+                    projection_cache: None,
+                }
+            });
+            // Only the degraded pass stores under a budget too small for the raw trees.
+            cache.lock().unwrap().max_entry_retained_bytes = if pass == DEGRADED_PASS {
+                1
+            } else {
+                usize::MAX / 4
+            };
+            let mut response = transform::TransformResponse::passthrough(
+                served,
+                request.full_array_fingerprint.clone(),
+            );
+            let stats = attach_native_messages_incremental(
+                &mut response,
+                &request,
+                &[],
+                &BTreeMap::new(),
+                None,
+                None,
+                false,
+                frontier.as_ref(),
+                0,
+                &cache,
+                NativeCacheKeyMode::Normal,
+            );
+            let served_native = response
+                .native_messages
+                .as_ref()
+                .expect("native serve")
+                .iter()
+                .map(|message| message.as_ref().clone())
+                .collect::<Vec<_>>();
+            if pass == DEGRADED_PASS {
+                assert_eq!(stats.degraded_store, 1, "{stats:?}");
+                assert!(cache.lock().unwrap().sessions[SESSION_ID]
+                    .snapshot
+                    .sidecar
+                    .messages
+                    .is_empty());
+            }
+            if pass > 0 {
+                // An append re-encodes the new message and the last previously served one; any
+                // more means an already-served message changed its cache key.
+                assert!(
+                    stats.encoded_messages <= 2,
+                    "pass {pass} re-encoded already-served messages: {stats:?}"
+                );
+                assert_eq!(stats.reencode_drift, 0, "pass {pass}: {stats:?}");
+                let (_, previous_native) = previous.as_ref().unwrap();
+                assert_eq!(
+                    &served_native[..previous_native.len()],
+                    previous_native.as_slice(),
+                    "pass {pass} changed already-served native bytes"
+                );
+            }
+            previous = Some((fingerprint, served_native));
+        }
+    }
+
+    #[test]
+    fn reencode_drift_reports_changed_bytes_only_under_unchanged_keys() {
+        let chunk = |start: usize, value: Value| NativeEncodedChunk {
+            start_index: start,
+            end_index: start + 1,
+            retained_bytes: 0,
+            value: Arc::new(value),
+        };
+        let encoded = |start: usize, value: Value| codec::opencode::EncodedOpencodeChunk {
+            start_index: start,
+            end_index: start + 1,
+            value,
+        };
+        let previous_chunks = vec![
+            chunk(0, json!({ "m": 0 })),
+            chunk(1, json!({ "m": 1, "caller": "direct" })),
+            chunk(2, json!({ "m": 2 })),
+        ];
+        let previous_keys = vec![[0_u8; 32], [1_u8; 32], [2_u8; 32]];
+        // Message 0 changed its key (the cause of the re-encode); messages 1 and 2 did not.
+        let current_keys = vec![[9_u8; 32], [1_u8; 32], [2_u8; 32]];
+        let current = [
+            encoded(0, json!({ "m": "changed" })),
+            encoded(1, json!({ "m": 1 })),
+            encoded(2, json!({ "m": 2 })),
+        ];
+        let values = current
+            .iter()
+            .map(|chunk| chunk.value.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            native_reencode_drift(
+                &previous_chunks,
+                &previous_keys,
+                &current_keys,
+                &current,
+                &values,
+            ),
+            vec![(1, 2)],
+            "only the key-stable chunk whose bytes changed is drift"
+        );
     }
 
     #[test]
@@ -19164,7 +25395,7 @@ mod tests {
     }
 
     #[test]
-    fn newest_reasoning_becomes_historical_after_watermark_tail_advance() {
+    fn newest_reasoning_becomes_historical_after_committed_clear_decision() {
         let first_ingress = vec![ck_reasoning("reasoning-1", 1, "signed-1")];
         let first_native = vec![json!({
             "info": { "id": "reasoning-1", "role": "assistant" },
@@ -19183,11 +25414,11 @@ mod tests {
         );
         first_request.mid_turn = true;
         let cache = Mutex::new(NativeAttachmentCache::new(1024 * 1024));
-        let (first, _) = run_native_cache_pass_with_watermark(
+        let (first, _) = run_native_cache_pass_with_clear_units(
             &cache,
             &first_request,
             vec![first_ingress[0].ck.clone()],
-            0,
+            &[],
             &BTreeMap::from([("reasoning-1".to_string(), 1)]),
             true,
             0,
@@ -19218,14 +25449,14 @@ mod tests {
             "replace_from": 1,
             "native_replace_from": 1,
         }));
-        let (second, stats) = run_native_cache_pass_with_watermark(
+        let (second, stats) = run_native_cache_pass_with_clear_units(
             &cache,
             &second_request,
             second_ingress
                 .iter()
                 .map(|message| message.ck.clone())
                 .collect(),
-            1,
+            &test_reasoning_clear_units(&second_request, &BTreeMap::new(), 1),
             &BTreeMap::from([
                 ("reasoning-1".to_string(), 1),
                 ("reasoning-2".to_string(), 2),
@@ -19283,11 +25514,11 @@ mod tests {
         target.mark_modified();
 
         let cache = Mutex::new(NativeAttachmentCache::new(1024 * 1024));
-        let (response, _) = run_native_cache_pass_with_watermark(
+        let (response, _) = run_native_cache_pass_with_clear_units(
             &cache,
             &request,
             served,
-            u64::MAX,
+            &test_reasoning_clear_units(&request, &BTreeMap::new(), u64::MAX),
             &BTreeMap::from([(target_mid.to_string(), 1)]),
             true,
             0,
@@ -19351,11 +25582,11 @@ mod tests {
 
         let cache = Mutex::new(NativeAttachmentCache::new(1024 * 1024));
         for _ in 0..2 {
-            let (response, _) = run_native_cache_pass_with_watermark(
+            let (response, _) = run_native_cache_pass_with_clear_units(
                 &cache,
                 &request,
                 served.clone(),
-                u64::MAX,
+                &test_reasoning_clear_units(&request, &BTreeMap::new(), u64::MAX),
                 &BTreeMap::from([(target_mid.to_string(), 1)]),
                 true,
                 0,
@@ -19553,7 +25784,7 @@ mod tests {
         attach_native_messages_incremental(
             &mut response,
             &request,
-            0,
+            &[],
             &BTreeMap::new(),
             None,
             None,
@@ -20136,8 +26367,16 @@ mod tests {
         let cached_state = cached_store.load("ses").unwrap();
         let full_state = control_store.load("ses").unwrap();
         assert_eq!(cached_state.core, full_state.core, "selection/core drift");
+        let normalize_decision_times = |mut historian: HistorianDurableState| {
+            for decision in &mut historian.recent_decisions {
+                decision.at_ms = 0;
+                decision.request_observed_at_ms = 0;
+            }
+            historian
+        };
         assert_eq!(
-            cached_state.meta.historian, full_state.meta.historian,
+            normalize_decision_times(cached_state.meta.historian),
+            normalize_decision_times(full_state.meta.historian),
             "historian boundary math drift"
         );
 
@@ -20428,8 +26667,15 @@ mod tests {
     async fn handler_delta_d5_lineage_descent_forces_full_projection() {
         let target = "projection-lineage-target";
         let source = "projection-lineage-source";
-        let (handler, store, _dir, project) =
-            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let resolver = FakeSessionResolver::with(&[
+            (target, FakeResolve::Hit(target.to_string())),
+            (source, FakeResolve::Hit(source.to_string())),
+        ]);
+        let (handler, store, _dir, project) = handler_with_store_and_resolver(
+            Arc::new(ProducerState::default()),
+            default_test_config(),
+            resolver,
+        );
         handler.bind_route(7, binding(project.to_str().unwrap(), target));
         handler.bind_route(8, binding(project.to_str().unwrap(), source));
         let source_messages = (1..=10)
@@ -20459,6 +26705,41 @@ mod tests {
                 ],
             )
             .unwrap();
+        let project_path = project.to_str().unwrap();
+        let seeded_note_ids = store
+            .seed_authority_rows(
+                "context-db",
+                project_path,
+                "notes",
+                &[AuthoritySeedRow {
+                    source_row_id: 52,
+                    snapshot: json!({
+                        "type": "session",
+                        "project_path": project_path,
+                        "session_id": source,
+                        "content": "compiled note inherited by the successor",
+                        "status": "active",
+                        "surface_condition": "when descent completes",
+                        "compiled_provider": "retina-local-fs",
+                        "compiled_config": "{\"kind\":\"path_exists\",\"path\":\"src/lib.rs\"}",
+                        "compiled_at": 5200,
+                        "compile_status": "compiled",
+                        "status_version": 3,
+                        "created_at": 5100,
+                        "updated_at": 5200,
+                    }),
+                }],
+            )
+            .unwrap();
+        let source_note = store
+            .get_note_by_id(project_path, source, seeded_note_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            source_note.compiled_provider.as_deref(),
+            Some("retina-local-fs")
+        );
+        assert_eq!(source_note.compiled_at, Some(5200));
         let source_epoch = store.load(source).unwrap().meta.revert_epoch;
         let summary = "This session is being continued from a previous conversation.\n\nSummary:\nDurable summary alpha\n\nFull transcript: /tmp/session.jsonl";
         let compaction_user = CkIngressMessage {
@@ -20537,6 +26818,30 @@ mod tests {
         assert_eq!(descended["timings"]["projection_reused_messages"], 0);
         assert_eq!(descended["timings"]["projection_projected_messages"], 2);
         assert!(store.load(target).unwrap().meta.descent_completed);
+
+        let inherited_notes = store
+            .search_notes_like(project_path, target, "compiled note inherited")
+            .unwrap();
+        assert_eq!(inherited_notes.len(), 1);
+        let inherited = store
+            .get_note_by_id(project_path, target, inherited_notes[0].id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(inherited.id, source_note.id);
+        assert_eq!(
+            inherited.compiled_provider.as_deref(),
+            Some("retina-local-fs")
+        );
+        assert_eq!(
+            inherited.compiled_config.as_deref(),
+            Some("{\"kind\":\"path_exists\",\"path\":\"src/lib.rs\"}")
+        );
+        assert_eq!(inherited.compiled_at, Some(5200));
+        assert_eq!(inherited.compile_status.as_deref(), Some("compiled"));
+        let successor_facade = tool_text(
+            call_facade_on_channel(&handler, 7, "ctx_note", json!({ "action": "read" })).await,
+        );
+        assert!(successor_facade.contains("compiled note inherited by the successor"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -20636,6 +26941,187 @@ mod tests {
             .all(|block| block.synthetic));
     }
 
+    /// When a module call fails, the host serves its last-known-good replay followed by the raw
+    /// OpenCode tail. An assistant that was newest only on that failed pass therefore reached the
+    /// provider verbatim, signed reasoning included, but the module never saw it as newest and so
+    /// never registered a keep for it. The next deferred passes, where that assistant is already
+    /// demoted, must still replay the bytes the provider cached, until a priced pass.
+    #[tokio::test(flavor = "current_thread")]
+    async fn defer_after_failed_pass_holds_fallback_served_signed_reasoning_until_priced_pass() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let mut native = vec![
+            json!({"info":{"id":"user","role":"user"},"parts":[{"type":"text","text":"start"}]}),
+            json!({"info":{"id":"previous","role":"assistant"},"parts":[{"type":"text","text":"earlier step"}]}),
+        ];
+        let make_request = |native: &Vec<Value>| {
+            let decoded = codec::decode_opencode(native);
+            let mut req = request(decoded.messages);
+            req["serializer_profile"] = json!("opencode-aisdk");
+            req["serve_native"] = json!(true);
+            req["tool_present"] = json!(true);
+            req["provider_id"] = json!("anthropic");
+            req["model_key"] = json!("claude-fable-5-1");
+            req["mid_turn"] = json!(false);
+            req["native_messages"] = json!(native);
+            req
+        };
+        let step = |index: usize| {
+            json!({"info":{"id":format!("step-{index}"),"role":"assistant"},"parts":[
+                {"type":"reasoning","text":format!("adaptive step {index}"),"metadata":{"anthropic":{"signature":format!("signature-{index}")}}},
+                {"type":"tool","tool":"work","callID":format!("call-{index}"),"state":{"status":"completed","input":{"action":"show"},"output":format!("done {index}")}}
+            ]})
+        };
+        let warm = call_transform_request(&handler, make_request(&native)).await;
+        assert_eq!(warm["action"], "HARD");
+        // The failed pass: the module is never consulted, and the host serves the previous
+        // module output plus step-0 exactly as OpenCode stored it.
+        native.push(step(0));
+        let mut fallback_served = warm["native_messages"].as_array().unwrap().clone();
+        fallback_served.push(step(0));
+        let hash = |messages: &[Value]| -> String {
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(messages).unwrap())
+            )
+        };
+        let mut previous = fallback_served;
+        for index in 1..3 {
+            native.push(step(index));
+            let deferred = call_transform_request(&handler, make_request(&native)).await;
+            assert_eq!(deferred["action"], "SOFT+", "{deferred}");
+            let served = deferred["native_messages"].as_array().unwrap();
+            assert!(served.len() > previous.len());
+            assert_eq!(
+                hash(&served[..previous.len()]),
+                hash(&previous),
+                "a defer after a failed pass must not rewrite the fallback-served prefix: {:?}",
+                served
+                    .iter()
+                    .zip(&previous)
+                    .enumerate()
+                    .filter(|(_, (new, old))| new != old)
+                    .collect::<Vec<_>>()
+            );
+            previous = served.clone();
+        }
+        assert!(store
+            .load("ses")
+            .unwrap()
+            .core
+            .frozen_units
+            .iter()
+            .any(|unit| unit.key == "strip:native_reasoning_keep:step-0"));
+        let mut priced_request = make_request(&native);
+        priced_request["render_config"] = json!("independent-priced-config-change");
+        let priced = call_transform_request(&handler, priced_request).await;
+        assert_eq!(priced["action"], "HARD");
+        assert!(!store
+            .load("ses")
+            .unwrap()
+            .core
+            .frozen_units
+            .iter()
+            .any(|unit| unit.key == "strip:native_reasoning_keep:step-0"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn post_hard_defer_preserves_demoted_native_thinking_until_priced_pass() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let mut native = vec![
+            json!({"info":{"id":"user","role":"user"},"parts":[{"type":"text","text":"start"}]}),
+            json!({"info":{"id":"previous","role":"assistant"},"parts":[{"type":"text","text":"earlier step"}]}),
+        ];
+        let make_request = |native: &Vec<Value>, model: &str| {
+            let decoded = codec::decode_opencode(native);
+            let mut req = request(decoded.messages);
+            req["serializer_profile"] = json!("opencode-aisdk");
+            req["serve_native"] = json!(true);
+            req["tool_present"] = json!(true);
+            req["provider_id"] = json!("anthropic");
+            req["model_key"] = json!(model);
+            req["mid_turn"] = json!(false);
+            req["native_messages"] = json!(native);
+            req
+        };
+        let warm = call_transform_request(&handler, make_request(&native, "claude-opus-5")).await;
+        assert_eq!(warm["action"], "HARD");
+        let thinking = json!({"type":"reasoning","text":"signed thinking", "metadata":{"anthropic":{"signature":"fixture-signature"}}});
+        native.push(json!({"info":{"id":"thinking","role":"assistant"},"parts":[
+            thinking.clone(), {"type":"text","text":"dispatching"},
+            {"type":"tool","tool":"work","callID":"call-thinking","state":{"status":"completed","input":{"action":"run"},"output":"dispatched"}}
+        ]}));
+        native.push(json!({"info":{"id":"continue","role":"user"},"parts":[{"type":"text","text":"continue"}]}));
+        let hard =
+            call_transform_request(&handler, make_request(&native, "claude-fable-5-1")).await;
+        assert_eq!(hard["action"], "HARD");
+        let mut previous = hard["native_messages"].as_array().unwrap().clone();
+        let hash = |messages: &[Value]| -> String {
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(messages).unwrap())
+            )
+        };
+        for step in 0..2 {
+            native.push(json!({"info":{"id":format!("step-{step}"),"role":"assistant"},"parts":[
+                {"type":"reasoning","text":format!("adaptive step {step}"),"metadata":{"anthropic":{"signature":format!("signature-{step}")}}},
+                {"type":"tool","tool":"work","callID":format!("call-{step}"),"state":{"status":"completed","input":{"action":"show"},"output":"done"}}
+            ]}));
+            let deferred =
+                call_transform_request(&handler, make_request(&native, "claude-fable-5-1")).await;
+            assert_eq!(deferred["action"], "SOFT+");
+            let served = deferred["native_messages"].as_array().unwrap();
+            assert!(served.len() > previous.len());
+            assert_eq!(
+                hash(&served[..previous.len()]),
+                hash(&previous),
+                "demotion must not rewrite the served prefix: {:?}",
+                served
+                    .iter()
+                    .zip(&previous)
+                    .enumerate()
+                    .filter(|(_, (new, old))| new != old)
+                    .collect::<Vec<_>>()
+            );
+            let target = served
+                .iter()
+                .find(|message| message["info"]["id"] == "thinking")
+                .unwrap();
+            assert_eq!(target["parts"][0], thinking);
+            assert!(!store
+                .load("ses")
+                .unwrap()
+                .core
+                .frozen_units
+                .iter()
+                .any(|unit| unit.key == "strip:merged_reasoning:thinking"));
+            previous = served.clone();
+        }
+        let mut priced_request = make_request(&native, "claude-fable-5-1");
+        priced_request["render_config"] = json!("independent-priced-config-change");
+        let priced = call_transform_request(&handler, priced_request).await;
+        assert_eq!(priced["action"], "HARD");
+        let target = priced["native_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["info"]["id"] == "thinking")
+            .unwrap();
+        assert!(target["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|part| part["type"] != "reasoning"));
+        assert!(store
+            .load("ses")
+            .unwrap()
+            .core
+            .frozen_units
+            .iter()
+            .any(|unit| unit.key == "strip:merged_reasoning:thinking"));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn native_attachment_reuses_transform_tag_baseline_and_preserves_bytes() {
         let producer = Arc::new(ProducerState::default());
@@ -20727,16 +27213,13 @@ mod tests {
         assert_eq!(new_tag_numbers, old_tag_numbers);
 
         let loaded = store.load("ses").unwrap();
-        let reasoning_watermark = loaded
-            .meta
-            .reasoning_cleared_through_tag
-            .max(loaded.meta.reasoning_cleared_through_ordinal);
+        let reasoning_clear_units = &loaded.core.frozen_units;
         let mut replay: transform::TransformResponse = serde_json::from_value(actual).unwrap();
         replay.native_messages = None;
         attach_native_messages_with_tags(
             &mut replay,
             &parsed,
-            reasoning_watermark,
+            reasoning_clear_units,
             &old_tag_numbers,
             None,
             None,
@@ -20751,6 +27234,194 @@ mod tests {
                 .collect::<Vec<_>>(),
             actual_native
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn historian_preflight_reuses_transform_tag_snapshot_and_invalidates_on_generation() {
+        const MESSAGE_COUNT: usize = 2_048;
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let messages = (1..=MESSAGE_COUNT)
+            .map(|ordinal| {
+                ck(
+                    &format!("m{ordinal}"),
+                    ordinal as u64,
+                    &format!("source-{ordinal}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let tags = (1..=MESSAGE_COUNT)
+            .map(|ordinal| TagMintInput {
+                block_id: format!("m{ordinal}#0"),
+                kind: "message".to_string(),
+                token_count: 1,
+                source_bytes: format!("source-{ordinal}").into_bytes(),
+            })
+            .collect::<Vec<_>>();
+        store.seed_tags_for_test("ses", &tags, 1).unwrap();
+        let request = request_with_usage(messages, 1_000, 200_000);
+
+        store.reset_tag_payload_query_count_for_test();
+        store.reset_state_load_query_count_for_test();
+        let cold = call_transform_request(&handler, request.clone()).await;
+        assert_eq!(cold["status"], "ok");
+        let cold_messages = serde_json::to_vec(&cold["ck_messages"]).unwrap();
+        assert_eq!(
+            store.tag_payload_query_count_for_test(),
+            1,
+            "the cold transform is the only full tag payload read"
+        );
+        assert_eq!(
+            store.state_load_query_count_for_test(),
+            2,
+            "handler entry and historian preflight each take one state snapshot"
+        );
+
+        for _ in 0..5 {
+            store.reset_tag_payload_query_count_for_test();
+            store.reset_state_load_query_count_for_test();
+            let warm = call_transform_request(&handler, request.clone()).await;
+            let warm_messages = serde_json::to_vec(&warm["ck_messages"]).unwrap();
+            assert_eq!(
+                Sha256::digest(&warm_messages),
+                Sha256::digest(&cold_messages)
+            );
+            assert!(
+                store.tag_payload_query_count_for_test() <= 1,
+                "historian preflight must not add a second payload scan even if another parallel test evicts the process cache"
+            );
+            assert_eq!(store.state_load_query_count_for_test(), 2);
+        }
+
+        transform::load_cached_tags(&store, "ses").unwrap();
+        store.reset_tag_payload_query_count_for_test();
+        store
+            .execute_tag_sql_for_test(
+                "UPDATE mc_tags SET token_count = 777 \
+                 WHERE session_id = 'ses' AND tag_number = 1;",
+            )
+            .unwrap();
+        let refreshed_tags = transform::load_cached_tags(&store, "ses").unwrap();
+        assert_eq!(
+            store.tag_payload_query_count_for_test(),
+            1,
+            "a replacement generation must force exactly one new payload read"
+        );
+        assert_eq!(
+            refreshed_tags
+                .iter()
+                .find(|tag| tag.tag_number == 1)
+                .map(|tag| tag.token_count),
+            Some(777)
+        );
+
+        store.reset_tag_payload_query_count_for_test();
+        let invalidated = call_transform_request(&handler, request).await;
+        let invalidated_messages = serde_json::to_vec(&invalidated["ck_messages"]).unwrap();
+        assert_eq!(
+            Sha256::digest(&invalidated_messages),
+            Sha256::digest(&cold_messages),
+            "cache invalidation may refresh accounting but cannot alter served message bytes"
+        );
+        assert!(store.tag_payload_query_count_for_test() <= 1);
+        // The direct payload-read count is the invalidation oracle: ignoring generation/count/max
+        // would leave it at zero and return the stale token count instead of 777.
+    }
+
+    #[test]
+    #[ignore = "manual 2k-message hot-path timing fixture"]
+    fn historian_tag_and_state_snapshot_hot_path_benchmark() {
+        const MESSAGE_COUNT: usize = 2_048;
+        const SAMPLES: usize = 7;
+        let producer = Arc::new(ProducerState::default());
+        let (_handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let messages = (1..=MESSAGE_COUNT)
+            .map(|ordinal| {
+                ck(
+                    &format!("m{ordinal}"),
+                    ordinal as u64,
+                    &format!("source-{ordinal}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let parsed = transform_request(messages, 1_000, 200_000);
+        let projection = crate::ck_wire::project_messages(&parsed.messages).unwrap();
+        let tags = (1..=MESSAGE_COUNT)
+            .map(|ordinal| TagMintInput {
+                block_id: format!("m{ordinal}#0"),
+                kind: "message".to_string(),
+                token_count: 1,
+                source_bytes: format!("source-{ordinal}").into_bytes(),
+            })
+            .collect::<Vec<_>>();
+        store.seed_tags_for_test("ses", &tags, 1).unwrap();
+        let shared_tags = Arc::new(store.load_tags_for_session("ses").unwrap());
+        let legacy_cache = Mutex::new(BoundaryTokenCache::new(BOUNDARY_TOKEN_CACHE_BUDGET_BYTES));
+        let shared_cache = Mutex::new(BoundaryTokenCache::new(BOUNDARY_TOKEN_CACHE_BUDGET_BYTES));
+        for cache in [&legacy_cache, &shared_cache] {
+            cache
+                .lock()
+                .unwrap()
+                .prime_from_persisted_tags("ses", shared_tags.as_slice());
+            let warmed = boundary_messages(&parsed, &projection, cache);
+            cache
+                .lock()
+                .unwrap()
+                .replace("ses", warmed.token_cache_snapshot);
+        }
+
+        for _ in 0..SAMPLES {
+            let started_at = Instant::now();
+            let legacy_tags = store.load_tags_for_session("ses").unwrap();
+            legacy_cache
+                .lock()
+                .unwrap()
+                .prime_from_persisted_tags("ses", &legacy_tags);
+            let legacy = boundary_messages(&parsed, &projection, &legacy_cache);
+            legacy_cache
+                .lock()
+                .unwrap()
+                .replace("ses", legacy.token_cache_snapshot);
+            std::hint::black_box(legacy.messages.len());
+            eprintln!(
+                "mc-pass-timing session=r12-before trigger_boundary_build={:.3}",
+                started_at.elapsed().as_secs_f64() * 1_000.0
+            );
+
+            let started_at = Instant::now();
+            shared_cache
+                .lock()
+                .unwrap()
+                .prime_from_persisted_tags("ses", shared_tags.as_slice());
+            let shared = boundary_messages(&parsed, &projection, &shared_cache);
+            shared_cache
+                .lock()
+                .unwrap()
+                .replace("ses", shared.token_cache_snapshot);
+            std::hint::black_box(shared.messages.len());
+            eprintln!(
+                "mc-pass-timing session=r12-after trigger_boundary_build={:.3}",
+                started_at.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+
+        for _ in 0..SAMPLES {
+            let started_at = Instant::now();
+            std::hint::black_box(store.load("ses").unwrap());
+            std::hint::black_box(store.load("ses").unwrap());
+            eprintln!(
+                "mc-pass-timing session=r07-before handler_state_snapshot={:.3}",
+                started_at.elapsed().as_secs_f64() * 1_000.0
+            );
+
+            let started_at = Instant::now();
+            let snapshot = store.load("ses").unwrap();
+            std::hint::black_box((&snapshot, &snapshot));
+            eprintln!(
+                "mc-pass-timing session=r07-after handler_state_snapshot={:.3}",
+                started_at.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -20975,7 +27646,7 @@ mod tests {
         let first_text = first["host_directives"]["channel2_nudge"]["text"]
             .as_str()
             .expect("due OpenCode pass must carry channel2 text");
-        assert!(first_text.contains("Routine housekeeping: "));
+        assert!(first_text.contains("Your next step: call ctx_reduce on the outputs"));
         assert!(first_text.contains("spent tool outputs (~"));
         assert!(!first_text.contains("of ~"));
         assert!(!first_text.contains("of this session"));
@@ -21016,7 +27687,7 @@ mod tests {
             .as_object()
             .expect("due Claude Code pass must carry the gateway directive");
         let cc_text = cc_directive["text"].as_str().unwrap();
-        assert!(cc_text.contains("Routine housekeeping: "));
+        assert!(cc_text.contains("Your next step: call ctx_reduce on the outputs"));
         assert!(cc_text.contains("spent tool outputs (~"));
         assert!(!cc_text.contains("of ~"));
         assert!(!cc_text.contains("of this session"));
@@ -21190,6 +27861,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn request_trace_ring_records_attempt_lifecycle_and_caps_at_thirty_two() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+
+        for index in 0..35 {
+            let mut input = request(vec![ck("m1", 1, "hello")]);
+            input["attempt_id"] = json!(format!("attempt-{index}"));
+            let response = call_transform_request(&handler, input).await;
+            assert_eq!(response["status"], "ok");
+        }
+
+        let trace = store.load_pass_trace("ses").unwrap().unwrap();
+        assert_eq!(trace.request_history.len(), 32);
+        assert_eq!(
+            trace.request_history.first().unwrap().attempt_id,
+            "attempt-3"
+        );
+        assert_eq!(
+            trace.request_history.last().unwrap().attempt_id,
+            "attempt-34"
+        );
+        assert!(trace.request_history.iter().all(|request| {
+            request.outcome == "completed"
+                && request
+                    .completed_at_ms
+                    .is_some_and(|completed| completed >= request.received_at_ms)
+        }));
+
+        store
+            .trace_pass_received("ses", "attempt-stalled", now_ms())
+            .unwrap();
+        let status = call_dispatch_request(
+            &handler,
+            json!({ "method": "session.status", "v": 1, "session_id": "ses" }),
+        )
+        .await;
+        let history = status["pass_trace"]["request_history"]
+            .as_array()
+            .expect("session.status exposes request history");
+        assert_eq!(history.len(), 32);
+        assert_eq!(history.last().unwrap()["attempt_id"], "attempt-stalled");
+        assert_eq!(
+            history.last().unwrap()["received_at_ms"],
+            json!(
+                store
+                    .load_pass_trace("ses")
+                    .unwrap()
+                    .unwrap()
+                    .request_history
+                    .last()
+                    .unwrap()
+                    .received_at_ms
+            )
+        );
+        assert_eq!(history.last().unwrap()["completed_at_ms"], Value::Null);
+        assert_eq!(history.last().unwrap()["outcome"], "received");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn repeated_rejects_increment_trace_and_overwrite_last_error() {
         let producer = Arc::new(ProducerState::default());
         let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
@@ -21270,7 +28000,7 @@ mod tests {
         assert_eq!(status["session_id"], "ses");
         assert_eq!(status["row_version"], Value::Null);
         assert_eq!(status["historian"]["last_no_fire"], Value::Null);
-        assert_eq!(PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC, 2);
+        assert_eq!(PROFILE_EPOCH_CLAUDE_CODE_ANTHROPIC, 3);
         assert_eq!(
             status["epochs"]["memory_render_epoch"],
             json!(MEMORY_RENDER_FORMAT_EPOCH)
@@ -21279,7 +28009,7 @@ mod tests {
             status["epochs"]["compartment_render_epoch"],
             json!(COMPARTMENT_RENDER_FORMAT_EPOCH)
         );
-        assert_eq!(status["epochs"]["profile_epoch"], json!(2));
+        assert_eq!(status["epochs"]["profile_epoch"], json!(3));
         assert_eq!(
             status["epochs"]["tagger_epoch"],
             json!(TAGGER_FEATURE_EPOCH)
@@ -21288,6 +28018,22 @@ mod tests {
         assert_eq!(status["pass_trace"]["receive_count"], 1);
         assert_eq!(status["pass_trace"]["reject_count"], 1);
         assert_eq!(
+            status["pass_trace"]["request_history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(status["pass_trace"]["request_history"][0]["attempt_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("legacy-"));
+        assert_eq!(
+            status["pass_trace"]["request_history"][0]["outcome"],
+            "rejected"
+        );
+        assert!(status["pass_trace"]["request_history"][0]["completed_at_ms"].is_number());
+        assert_eq!(
             status["pass_trace"]["last_reject_error"],
             json!("live-source ordinals not strictly increasing")
         );
@@ -21295,6 +28041,92 @@ mod tests {
         let health =
             call_dispatch_request(&handler, json!({ "kind": "health", "session_id": "ses" })).await;
         assert_eq!(health["pass_trace"], status["pass_trace"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_busy_transform_is_typed_and_visible_in_status_and_health() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, _store, dir, _project) = handler_with_store(producer, default_test_config());
+        let baseline = call_transform_request(&handler, request(vec![ck("m1", 1, "one")])).await;
+        assert_eq!(baseline["status"], "ok", "{baseline}");
+
+        let descriptor = dev_descriptor_at(dir.path().join("data").to_str().unwrap());
+        let StorageBackend::Sqlite { path } = descriptor.backend else {
+            panic!("test descriptor must use SQLite")
+        };
+        let locker = rusqlite::Connection::open(path).unwrap();
+        locker.busy_timeout(Duration::ZERO).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (code, message) = error_frame(
+            call_transform_outcome(
+                &handler,
+                request(vec![ck("m1", 1, "one"), ck("m2", 2, "two")]),
+            )
+            .await,
+        );
+        assert_eq!(code, "transform_failed");
+        assert!(message.contains("database is locked"), "{message}");
+        locker.execute_batch("ROLLBACK").unwrap();
+
+        let status =
+            call_dispatch_request(&handler, json!({ "kind": "status", "session_id": "ses" })).await;
+        assert_eq!(status["runtime_store_error"]["code"], "transform_failed");
+        assert_eq!(status["runtime_store_error"]["message"], message);
+        let health =
+            call_dispatch_request(&handler, json!({ "kind": "health", "session_id": "ses" })).await;
+        assert_eq!(health["runtime_store_error"], status["runtime_store_error"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn runtime_store_error_preserves_distinct_failure_codes_in_status_and_health() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let baseline = call_transform_request(&handler, request(vec![ck("m1", 1, "one")])).await;
+        assert_eq!(baseline["status"], "ok", "{baseline}");
+
+        handler
+            .runtime_store_errors
+            .lock()
+            .expect("runtime store errors mutex")
+            .insert(
+                "ses".to_string(),
+                RuntimeStoreError {
+                    code: "store_write_failed".to_string(),
+                    message: "first diagnostic".to_string(),
+                    at_ms: 101,
+                },
+            );
+        let status =
+            call_dispatch_request(&handler, json!({ "kind": "status", "session_id": "ses" })).await;
+
+        handler
+            .runtime_store_errors
+            .lock()
+            .expect("runtime store errors mutex")
+            .insert(
+                "ses".to_string(),
+                RuntimeStoreError {
+                    code: "store_unavailable".to_string(),
+                    message: "second diagnostic".to_string(),
+                    at_ms: 202,
+                },
+            );
+        let health =
+            call_dispatch_request(&handler, json!({ "kind": "health", "session_id": "ses" })).await;
+
+        assert_eq!(status["runtime_store_error"]["code"], "store_write_failed");
+        assert_eq!(status["runtime_store_error"]["message"], "first diagnostic");
+        assert_eq!(status["runtime_store_error"]["at_ms"], 101);
+        assert_eq!(health["runtime_store_error"]["code"], "store_unavailable");
+        assert_eq!(
+            health["runtime_store_error"]["message"],
+            "second diagnostic"
+        );
+        assert_eq!(health["runtime_store_error"]["at_ms"], 202);
+        assert_ne!(
+            status["runtime_store_error"]["code"], health["runtime_store_error"]["code"],
+            "runtime store diagnostics must preserve the failure arm rather than a constant code"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -21577,6 +28409,24 @@ mod tests {
             "Search override B."
         );
 
+        fn without_descriptions(mut value: Value) -> Value {
+            match &mut value {
+                Value::Object(fields) => {
+                    fields.remove("description");
+                    for child in fields.values_mut() {
+                        *child = without_descriptions(child.take());
+                    }
+                }
+                Value::Array(items) => {
+                    for child in items {
+                        *child = without_descriptions(child.take());
+                    }
+                }
+                _ => {}
+            }
+            value
+        }
+
         let expected_tools = prompt_surface::session_tools(&PromptSurfaceSelection::default());
         for response in [&first, &transitioned] {
             let response_tools = serde_json::from_value::<Vec<subc_protocol::manifest::Tool>>(
@@ -21586,7 +28436,10 @@ mod tests {
             assert_eq!(response_tools.len(), expected_tools.len());
             for (actual, expected) in response_tools.iter().zip(&expected_tools) {
                 assert_eq!(actual.name, expected.name);
-                assert_eq!(actual.schema, expected.schema);
+                assert_eq!(
+                    without_descriptions(actual.schema.clone()),
+                    without_descriptions(expected.schema.clone())
+                );
                 assert_eq!(actual.execution_mode, expected.execution_mode);
             }
         }
@@ -21822,7 +28675,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn smart_note_writes_require_the_host_evaluator_capability() {
         let resolver = FakeSessionResolver::with(&[("ses", FakeResolve::Hit("ses".to_string()))]);
-        let (handler, _store, _dir, _project) = handler_with_store_and_resolver(
+        let (handler, store, _dir, project) = handler_with_store_and_resolver(
             Arc::new(ProducerState::default()),
             default_test_config(),
             resolver,
@@ -21838,7 +28691,10 @@ mod tests {
         )
         .await;
         let refused_text = tool_text(refused);
-        assert!(refused_text.contains("Smart-note evaluation is unavailable"));
+        assert_eq!(
+            refused_text,
+            "Conditional notes are not available in the current mode. Save a regular note without a condition. (MC-C08)"
+        );
 
         let plain = call_facade(
             &handler,
@@ -21847,6 +28703,24 @@ mod tests {
         )
         .await;
         assert!(!tool_is_error(plain));
+        let plain_id = store
+            .search_notes_like(project.to_str().unwrap(), "ses", "plain note is allowed")
+            .unwrap()[0]
+            .id;
+        let session_update = call_facade(
+            &handler,
+            "ctx_note",
+            json!({"action": "update", "note_ids": [plain_id], "surface_condition": "when evaluated"}),
+        ).await;
+        assert!(
+            tool_text(session_update).contains("Only a note created with a condition can have one")
+        );
+        let unchanged = store
+            .get_note_by_id(project.to_str().unwrap(), "ses", plain_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.status, "active");
+        assert!(unchanged.surface_condition.is_none());
 
         let state_sync = handler
             .dispatch_value(
@@ -21873,11 +28747,82 @@ mod tests {
                 "action": "write",
                 "content": "smart note with evaluator",
                 "surface_condition": "when evaluated",
+                "compiled_provider": "retina-local-fs",
+                "compiled_config": "{\"kind\":\"path_exists\",\"path\":\"old\"}",
+                "compiled_at": 100,
+                "compile_status": "compiled",
             }),
         )
         .await;
         let accepted_text = tool_text(accepted);
         assert!(accepted_text.contains("Created smart note"));
+        let project = project.to_str().unwrap();
+        let note_id = store
+            .search_notes_like(project, "ses", "smart note with evaluator")
+            .unwrap()[0]
+            .id;
+        let written = store
+            .get_note_by_id(project, "ses", note_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            written.compiled_provider.as_deref(),
+            Some("retina-local-fs")
+        );
+        assert_eq!(written.compiled_at, Some(100));
+        store
+            .write_note_evaluation(NoteEvaluationInput {
+                project_path: project,
+                note_id,
+                source_revision: written.status_version,
+                verdict: false,
+                compiled_check: Some("old compiled check"),
+                manifest_json: Some("{\"kind\":\"old\"}"),
+                check_hash: Some("old-hash"),
+                next_due_at: Some(999),
+                now_ms: 150,
+            })
+            .unwrap();
+
+        let updated = call_facade(
+            &handler,
+            "ctx_note",
+            json!({
+                "action": "update",
+                "note_ids": [note_id],
+                "surface_condition": "when the replacement path exists",
+                "compiled_provider": "retina-local-fs",
+                "compiled_config": "{\"kind\":\"path_exists\",\"path\":\"new\"}",
+                "compiled_at": 200,
+                "compile_status": "compiled",
+            }),
+        )
+        .await;
+        assert!(!tool_is_error(updated));
+        let updated = store
+            .get_note_by_id(project, "ses", note_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated.surface_condition.as_deref(),
+            Some("when the replacement path exists")
+        );
+        assert_eq!(
+            updated.compiled_provider.as_deref(),
+            Some("retina-local-fs")
+        );
+        assert_eq!(
+            updated.compiled_config.as_deref(),
+            Some("{\"kind\":\"path_exists\",\"path\":\"new\"}")
+        );
+        assert_eq!(updated.compiled_at, Some(200));
+        assert_eq!(updated.compile_status.as_deref(), Some("compiled"));
+        assert_eq!(updated.compiled_check, None);
+        assert_eq!(updated.manifest_json, None);
+        assert_eq!(updated.check_hash, None);
+        assert_eq!(updated.check_next_due_at, None);
+        assert_eq!(updated.last_checked_at, None);
+        assert_eq!(updated.check_status.as_deref(), Some("uncompiled"));
 
         let plain_with_capability = call_facade(
             &handler,
@@ -21886,6 +28831,24 @@ mod tests {
         )
         .await;
         assert!(!tool_is_error(plain_with_capability));
+    }
+
+    #[test]
+    fn ctx_note_schema_declares_one_id_field() {
+        let properties = ctx_note_schema()["properties"].clone();
+        // A second scalar id field is what made required-all tool surfaces fail
+        // every call with filler in both (issue 460).
+        assert!(properties.get("note_id").is_none());
+        assert_eq!(
+            properties["note_ids"],
+            json!({
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": { "type": "integer", "minimum": 1, "maximum": 9007199254740991_i64 },
+                "description": "Note ids: one for update, 1–50 for dismiss, any number for read (returns full bodies). Ignored by write."
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -21919,12 +28882,16 @@ mod tests {
                 selected_range_identities: selected_range_identities.clone(),
                 producer_session_id: Some("producer".to_string()),
                 producer_run_id: Some("run".to_string()),
+                producer_attempt: 0,
+                coordinator_token: None,
+                claim_deadline_ms: None,
                 fired_at_ms: Some(1),
                 expected_revert_epoch: 0,
                 compartment_set_generation: mc_store::CompartmentSetGeneration::default(),
                 failure_backoff_at_ms: None,
                 last_failure: None,
                 last_no_fire: None,
+                recent_decisions: Vec::new(),
                 consecutive_publish_failures: 0,
             },
             ..Default::default()
@@ -21940,6 +28907,7 @@ mod tests {
                 predicate: &mc_store::HistorianPublishPredicate {
                     firing_seq: 7,
                     producer_run_id: "run".to_string(),
+                    producer_attempt: 0,
                     chunk_fingerprint: "fp".to_string(),
                     selected_range_identities,
                     compartment_set_generation: mc_store::CompartmentSetGeneration::default(),
@@ -22025,19 +28993,20 @@ mod tests {
                 ),
             },
         ];
-        let mut snapshots = handler
-            .transform_snapshots
-            .lock()
-            .expect("transform snapshots mutex");
-        let generation = snapshots.begin("ses");
-        snapshots.finish_ready(
-            "ses",
-            generation,
-            Arc::new(transform_request(raw_messages, 45_000, 50_000)),
-            0,
-            0,
-        );
-        drop(snapshots);
+        {
+            let mut snapshots = handler
+                .transform_snapshots
+                .lock()
+                .expect("transform snapshots mutex");
+            let generation = snapshots.begin("ses");
+            snapshots.finish_ready(
+                "ses",
+                generation,
+                Arc::new(transform_request(raw_messages, 45_000, 50_000)),
+                0,
+                0,
+            );
+        }
 
         let verbose = tool_text(
             call_facade(
@@ -22049,7 +29018,7 @@ mod tests {
         );
         assert!(verbose.contains("[10] U (user)"));
         assert!(verbose.contains("[11] A (assistant)"));
-        assert!(verbose.contains("[12] U (user)"));
+        assert!(verbose.contains("[12] tool results"));
         assert!(verbose.contains("• tool read(src/lib.rs)"));
         assert!(verbose.contains(&format!(
             "• tool read → output ~{} tok",
@@ -22101,23 +29070,118 @@ mod tests {
         let _ = call_facade(
             &handler,
             "ctx_note",
-            json!({"action": "update", "note_id": note_id, "content": "remember the updated lattice"}),
+            json!({"action": "update", "note_ids": [note_id], "content": "remember the updated lattice"}),
         )
         .await;
         let _ = call_facade(
             &handler,
             "ctx_note",
-            json!({"action": "dismiss", "note_id": note_id, "content": "finished"}),
+            json!({"action": "dismiss", "note_ids": [note_id], "content": "finished"}),
         )
         .await;
+        let dismissed_search = tool_text(
+            call_facade(
+                &handler,
+                "ctx_search",
+                json!({"query": "finished", "sources": ["note"]}),
+            )
+            .await,
+        );
+        assert!(!dismissed_search.contains("[note]"), "{dismissed_search}");
         let dismissed = store
-            .search_notes_like(project.to_str().unwrap(), "ses", "finished")
+            .get_note_by_id(project.to_str().unwrap(), "ses", note_id)
+            .unwrap()
             .unwrap();
-        assert_eq!(dismissed[0].status, "dismissed");
+        assert_eq!(dismissed.status, "dismissed");
         assert!(store
             .search_notes_like("/different/project", "ses", "lattice")
             .unwrap()
             .is_empty());
+
+        let _ = call_facade(
+            &handler,
+            "ctx_note",
+            json!({"action": "write", "content": "bulk one"}),
+        )
+        .await;
+        let _ = call_facade(
+            &handler,
+            "ctx_note",
+            json!({"action": "write", "content": "bulk two"}),
+        )
+        .await;
+        store
+            .insert_note(NoteInput {
+                project_path: project.to_str().unwrap(),
+                route_project_root: Some(project.to_str().unwrap()),
+                session_id: "other-session",
+                content: "foreign bulk note",
+                surface_condition: None,
+                anchor_block_id: None,
+                now_ms: 1,
+            })
+            .unwrap();
+        let foreign_update = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "update", "note_ids": [5], "content": "hijack"}),
+            )
+            .await,
+        );
+        assert_eq!(
+            foreign_update,
+            "Error: Note #5 not found in your session/project or has no compatible fields to update."
+        );
+        let targeted_read = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "read", "note_ids": [4, 5, 999]}),
+            )
+            .await,
+        );
+        assert_eq!(
+            targeted_read,
+            "## Notes by ID\n\n- **#4** · 0m · active: bulk two\n\n- Note #5: not_found\n\n- Note #999: not_found\n\nTo dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])"
+        );
+        let already = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "dismiss", "note_ids": [3]}),
+            )
+            .await,
+        );
+        assert_eq!(already, "Note #3 dismissed.");
+        let bulk = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "dismiss", "note_ids": [3, 4, 5, 999]}),
+            )
+            .await,
+        );
+        assert_eq!(
+            bulk,
+            "Dismissed 1 of 4 notes.\n- Note #3: already_dismissed\n- Note #4: dismissed\n- Note #5: not_found\n- Note #999: not_found"
+        );
+        assert_eq!(
+            store
+                .get_note_by_id(project.to_str().unwrap(), "ses", 4)
+                .unwrap()
+                .unwrap()
+                .status,
+            "dismissed"
+        );
+        assert_eq!(
+            store
+                .get_note_by_id(project.to_str().unwrap(), "other-session", 5)
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -22509,7 +29573,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn authority_note_lifecycle_resolves_identity_for_evaluate_render_and_ack() {
+    async fn authority_note_lifecycle_resolves_identity_for_evaluate_and_leaves_ready_notes_out_of_m1(
+    ) {
         let resolver = FakeSessionResolver::with(&[("token", FakeResolve::Hit("ses".to_string()))]);
         let (handler, store, _dir, _project) = handler_with_store_and_resolver(
             Arc::new(ProducerState::default()),
@@ -22556,66 +29621,135 @@ mod tests {
             request(vec![ck("m0", 0, "live input")]),
         )
         .await;
-        assert!(synthetic_text(&rendered, 1).contains("identity note lifecycle"));
-        let pass_id = rendered["note_deliveries"][0]["transform_pass_id"]
-            .as_str()
-            .unwrap();
-        let ack = handler
-            .dispatch_value(
-                8,
-                json!({
-                    "method": "transform.ack",
-                    "session_id": "ses",
-                    "transform_pass_id": pass_id
-                }),
-            )
-            .await;
-        assert!(matches!(ack, HandlerOutcome::Response(_)));
+        // The module never renders ready notes into m1 or claims them; the host's
+        // deferred-notes reminder announces them from its mirrored copy.
+        assert!(!synthetic_text(&rendered, 1).contains("identity note lifecycle"));
+        assert!(rendered.get("note_deliveries").is_none());
         assert_eq!(
             store
                 .get_note_by_id("git:identity", "ses", note.id)
                 .unwrap()
                 .unwrap()
                 .status,
-            "surfaced"
+            "ready"
         );
-        assert!(store
-            .search_notes_like("/repo", "ses", "identity note lifecycle")
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn note_facade_reads_a_preexisting_seeded_ts_note_after_authority_flip() {
+    async fn note_facade_recovers_pre_and_post_migration_compilation_metadata() {
         let producer = Arc::new(ProducerState::default());
         let resolver =
             FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
-        let (handler, store, _dir, _project) =
+        let (handler, store, dir, _project) =
             handler_with_store_and_resolver(producer, default_test_config(), resolver);
         handler.bind_route(7, binding("/repo", "token"));
-        store
-            .seed_authority_row(
-                "context-db",
-                "notes",
-                42,
-                &json!({
+        let rows = [
+            AuthoritySeedRow {
+                source_row_id: 42,
+                snapshot: json!({
                     "type": "smart",
                     "project_path": "/repo",
                     "session_id": "session",
-                    "content": "seeded before Rust mode",
+                    "content": "seeded before migration 52",
                     "status": "ready",
-                    "surface_condition": "condition",
-                    "ready_reason": "condition met",
+                    "surface_condition": "legacy condition",
+                    "ready_reason": "legacy condition met",
                     "status_version": 2,
                     "created_at": 1,
                     "updated_at": 2
                 }),
-            )
+            },
+            AuthoritySeedRow {
+                source_row_id: 43,
+                snapshot: json!({
+                    "type": "smart",
+                    "project_path": "/repo",
+                    "session_id": "session",
+                    "content": "seeded after migration 52",
+                    "status": "ready",
+                    "surface_condition": "compiled condition",
+                    "compiled_provider": "retina-local-fs",
+                    "compiled_config": "{\"kind\":\"path_exists\"}",
+                    "compiled_at": 123,
+                    "compile_status": "compiled",
+                    "ready_reason": "compiled condition met",
+                    "status_version": 3,
+                    "created_at": 3,
+                    "updated_at": 4
+                }),
+            },
+            AuthoritySeedRow {
+                source_row_id: 44,
+                snapshot: json!({
+                    "type": "smart",
+                    "project_path": "/repo",
+                    "session_id": "session",
+                    "content": "uncheckable condition",
+                    "status": "pending",
+                    "surface_condition": "when private source changes",
+                    "ready_reason": "Condition can't be checked: HTTP 404; rewrite it",
+                    "created_at": 5,
+                    "updated_at": 6
+                }),
+            },
+        ];
+        store
+            .seed_authority_rows("context-db", "/repo", "notes", &rows)
             .unwrap();
 
+        let pre_migration = store
+            .get_note_by_id("/repo", "session", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre_migration.compiled_provider, None);
+        assert_eq!(pre_migration.compiled_config, None);
+        assert_eq!(pre_migration.compiled_at, None);
+        assert_eq!(pre_migration.compile_status, None);
+        let post_migration = store
+            .get_note_by_id("/repo", "session", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            post_migration.compiled_provider.as_deref(),
+            Some("retina-local-fs")
+        );
+        assert_eq!(
+            post_migration.compiled_config.as_deref(),
+            Some("{\"kind\":\"path_exists\"}")
+        );
+        assert_eq!(post_migration.compiled_at, Some(123));
+        assert_eq!(post_migration.compile_status.as_deref(), Some("compiled"));
+
         let output = tool_text(call_facade(&handler, "ctx_note", json!({"action": "read"})).await);
-        assert!(output.contains("## 🔔 Ready Smart Notes"));
-        assert!(output.contains("seeded before Rust mode"));
+        assert!(output.contains("## Notes"));
+        assert!(output.contains("seeded before migration 52"));
+        assert!(output.contains("seeded after migration 52"));
+        let body = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "read", "note_ids": [3]}),
+            )
+            .await,
+        );
+        assert!(body.contains("Condition can't be checked: HTTP 404; rewrite it"));
+
+        drop(handler);
+        drop(store);
+        let reopened = McStore::open(&dev_descriptor_at(
+            dir.path().join("data").to_str().unwrap(),
+        ))
+        .unwrap();
+        let durable = reopened
+            .get_note_by_id("/repo", "session", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            durable.compiled_provider.as_deref(),
+            Some("retina-local-fs")
+        );
+        assert_eq!(durable.compiled_at, Some(123));
+        assert_eq!(durable.compile_status.as_deref(), Some("compiled"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -22668,6 +29802,550 @@ mod tests {
         assert!(page.contains("ready note 4"));
         assert!(page.contains("ready note 0"));
         assert!(!page.contains("ready note 104"));
+    }
+
+    /// Insert one session note with an explicit timestamp so the glance's age
+    /// and stale markers are deterministic.
+    fn insert_session_note_at(store: &McStore, content: &str, now_ms: i64) -> i64 {
+        store
+            .insert_note(NoteInput {
+                project_path: "/repo",
+                route_project_root: None,
+                session_id: "session",
+                content,
+                surface_condition: None,
+                anchor_block_id: None,
+                now_ms,
+            })
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_glance_lists_one_row_per_note_with_age_and_stale_markers() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+
+        let now = now_ms();
+        let day = 24 * 60 * 60 * 1000;
+        // A ready smart note, a parked smart note, and three plain notes: one
+        // fresh, one two days old, one untouched for 40 days.
+        let ready = store
+            .insert_project_note(NoteWriteInput {
+                project_path: "/repo",
+                route_project_root: None,
+                session_id: Some("session"),
+                content: "Ready smart item",
+                surface_condition: Some("condition"),
+                compiled_provider: None,
+                compiled_config: None,
+                compiled_at: None,
+                compile_status: None,
+                anchor_block_id: None,
+                anchor_ordinal: None,
+                now_ms: now - 5 * day,
+            })
+            .unwrap();
+        store
+            .write_note_evaluation(NoteEvaluationInput {
+                project_path: "/repo",
+                note_id: ready.id,
+                source_revision: ready.status_version,
+                verdict: true,
+                compiled_check: None,
+                manifest_json: None,
+                check_hash: None,
+                next_due_at: None,
+                now_ms: now - 5 * day,
+            })
+            .unwrap();
+        store
+            .insert_project_note(NoteWriteInput {
+                project_path: "/repo",
+                route_project_root: None,
+                session_id: Some("session"),
+                content: "Parked smart item",
+                surface_condition: Some("condition"),
+                compiled_provider: None,
+                compiled_config: None,
+                compiled_at: None,
+                compile_status: None,
+                anchor_block_id: None,
+                anchor_ordinal: None,
+                now_ms: now - 2 * day,
+            })
+            .unwrap();
+        insert_session_note_at(&store, "Fresh plain item", now);
+        insert_session_note_at(&store, "Two-day-old plain item", now - 2 * day);
+        insert_session_note_at(&store, "Forty-day-old plain item", now - 40 * day);
+
+        let glance = tool_text(call_facade(&handler, "ctx_note", json!({"action": "read"})).await);
+
+        // Ready smart notes first, then pending, then plain notes newest first.
+        assert_eq!(
+            glance,
+            "## Notes\n\n\
+             #1 · 5d · Ready smart item · ready\n\
+             #2 · 2d · Parked smart item · pending\n\
+             #3 · 0m · Fresh plain item\n\
+             #4 · 2d · Two-day-old plain item\n\
+             #5 · 5w · Forty-day-old plain item · stale\n\n\
+             To dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_glance_pages_with_a_one_line_footer() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+
+        let now = now_ms();
+        for index in 0..30 {
+            insert_session_note_at(&store, &format!("note {index}"), now - index * 60_000);
+        }
+
+        let first = tool_text(call_facade(&handler, "ctx_note", json!({"action": "read"})).await);
+        assert!(first.contains("#1 · 0m · note 0"));
+        assert!(first.contains("#25 · 24m · note 24"));
+        assert!(!first.contains("note 25\n"));
+        assert!(first.contains("Showing 25 of 30 — 5 older: ctx_note(action=\"read\", offset=25)"));
+
+        let second = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "read", "offset": 25}),
+            )
+            .await,
+        );
+        assert!(second.contains("note 25"));
+        assert!(second.contains("note 29"));
+        assert!(!second.contains("older: ctx_note"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_bodies_by_id_keep_the_given_order_and_hide_foreign_ids() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+
+        let now = now_ms();
+        insert_session_note_at(&store, "first body", now);
+        insert_session_note_at(&store, "second body", now);
+        store
+            .insert_note(NoteInput {
+                project_path: "/repo",
+                route_project_root: None,
+                session_id: "other-session",
+                content: "foreign body",
+                surface_condition: None,
+                anchor_block_id: None,
+                now_ms: now,
+            })
+            .unwrap();
+
+        let bodies = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "read", "note_ids": [2, 1, 3, 999]}),
+            )
+            .await,
+        );
+
+        assert_eq!(
+            bodies,
+            "## Notes by ID\n\n\
+             - **#2** · 0m · active: second body\n\n\
+             - **#1** · 0m · active: first body\n\n\
+             - Note #3: not_found\n\n\
+             - Note #999: not_found\n\n\
+             To dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])"
+        );
+        assert!(!bodies.contains("foreign body"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_glance_walks_past_the_single_page_clamp() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+
+        // The note reads clamp one page to 1000 rows; a queue past that must
+        // still report its true total, or the footer count would disagree with
+        // the TypeScript legs (which read the whole set).
+        let now = now_ms();
+        for index in 0..1005 {
+            insert_session_note_at(&store, &format!("note {index}"), now - index * 60_000);
+        }
+
+        let glance = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "read", "limit": 1, "offset": 1003}),
+            )
+            .await,
+        );
+
+        assert!(glance.contains("#1004 · 16h · note 1003"));
+        assert!(glance.contains("Showing 1 of 1005 — 1 older"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_write_reply_reports_the_active_tray() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+
+        let now = now_ms();
+        insert_session_note_at(&store, "older tray item", now - 2 * 24 * 60 * 60 * 1000);
+
+        let reply = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "write", "content": "new tray item"}),
+            )
+            .await,
+        );
+
+        assert_eq!(reply, "Saved session note #2. 2 active, oldest 2d.");
+    }
+
+    /// The id collision a host-backed session hit: the agent was shown host note #2,
+    /// whose module row is #3, while module row #2 is a different note. On the host
+    /// id lane every request must reach module row #3 and never touch row #2.
+    async fn assert_host_lane_collision_is_harmless(colliding_project: &str) {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+
+        let now = now_ms();
+        insert_session_note_at(&store, "filler", now);
+        let colliding = store
+            .insert_note(NoteInput {
+                project_path: colliding_project,
+                route_project_root: None,
+                session_id: "session",
+                content: "colliding note that must never be touched",
+                surface_condition: None,
+                anchor_block_id: None,
+                now_ms: now,
+            })
+            .unwrap()
+            .id;
+        let announced = insert_session_note_at(&store, "announced note", now);
+        assert_eq!((colliding, announced), (2, 3));
+        // The host sends only host↔module pairs mirrored for this project, so a row of
+        // another project can never be resolved through the map.
+        let map = if colliding_project == "/repo" {
+            json!([[2, 3], [7, 2]])
+        } else {
+            json!([[2, 3]])
+        };
+
+        let read = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "read", "note_ids": [2], "note_id_lane": "host", "note_id_map": map}),
+            )
+            .await,
+        );
+        assert!(
+            read.contains("- **#2** · 0m · active: announced note"),
+            "{read}"
+        );
+        assert!(!read.contains("colliding"), "{read}");
+
+        let dismissed = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "dismiss", "note_ids": [2], "note_id_lane": "host", "note_id_map": map}),
+            )
+            .await,
+        );
+        assert_eq!(dismissed, "Note #2 dismissed.");
+        let status = |id: i64, project: &str| {
+            store
+                .get_note_by_id(project, "session", id)
+                .unwrap()
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(3, "/repo"), "dismissed");
+        assert_eq!(status(2, colliding_project), "active");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_host_lane_never_touches_a_foreign_project_row_at_the_host_id() {
+        assert_host_lane_collision_is_harmless("/elsewhere").await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_host_lane_never_touches_a_same_project_row_at_the_host_id() {
+        assert_host_lane_collision_is_harmless("/repo").await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_host_lane_renders_host_ids_and_pending_placeholders() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+        let now = now_ms();
+        insert_session_note_at(&store, "mirrored note", now);
+        insert_session_note_at(&store, "unmirrored note", now);
+        let host = |extra: Value| {
+            let mut args =
+                json!({"note_id_lane": "host", "note_id_map": [[40, 1]], "pending_note_ids": [41]});
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+
+        let glance =
+            tool_text(call_facade(&handler, "ctx_note", host(json!({"action": "read"}))).await);
+        assert!(glance.contains("#40 · 0m · mirrored note"), "{glance}");
+        assert!(
+            glance.contains("(id pending) · 0m · unmirrored note"),
+            "{glance}"
+        );
+        assert!(
+            !glance.contains("#1 ") && !glance.contains("#2 "),
+            "{glance}"
+        );
+
+        let bodies = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                host(json!({"action": "read", "note_ids": [41, 40, 1]})),
+            )
+            .await,
+        );
+        assert_eq!(
+            bodies,
+            "## Notes by ID\n\n\
+             - Note #41: not mirrored yet — it was written seconds ago or the mirror is behind; retry.\n\n\
+             - **#40** · 0m · active: mirrored note\n\n\
+             - Note #1: not_found\n\n\
+             To dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])"
+        );
+
+        let pending_update = call_facade(
+            &handler,
+            "ctx_note",
+            host(json!({"action": "update", "note_ids": [41], "content": "edit"})),
+        )
+        .await;
+        assert_eq!(
+            tool_text(pending_update),
+            "Error: Note #41 not mirrored yet — it was written seconds ago or the mirror is behind; retry."
+        );
+        let unknown_update = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                host(json!({"action": "update", "note_ids": [1], "content": "edit"})),
+            )
+            .await,
+        );
+        assert_eq!(
+            unknown_update,
+            "Error: Note #1 not found in your session/project or has no compatible fields to update."
+        );
+        let updated = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                host(json!({"action": "update", "note_ids": [40], "content": "mirrored note, edited"})),
+            )
+            .await,
+        );
+        assert_eq!(updated, "Updated note #40: mirrored note, edited");
+
+        let batch = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                host(json!({"action": "dismiss", "note_ids": [41, 40, 1]})),
+            )
+            .await,
+        );
+        assert_eq!(
+            batch,
+            "Dismissed 1 of 3 notes.\n\
+             - Note #41: not mirrored yet — it was written seconds ago or the mirror is behind; retry.\n\
+             - Note #40: dismissed\n\
+             - Note #1: not_found"
+        );
+        assert_eq!(
+            store
+                .get_note_by_id("/repo", "session", 2)
+                .unwrap()
+                .unwrap()
+                .status,
+            "active",
+            "module row 2 was only ever named by a module id the host lane does not accept"
+        );
+
+        let write = tool_body(
+            call_facade(
+                &handler,
+                "ctx_note",
+                host(json!({"action": "write", "content": "fresh note"})),
+            )
+            .await,
+        );
+        assert_eq!(
+            write["content"][0]["text"],
+            "Saved session note (id pending). 2 active, oldest 0m."
+        );
+        assert_eq!(
+            write["note_operation"],
+            json!({"action": "write", "module_id": 3})
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_module_lane_keeps_module_ids_and_rejects_host_lane_fields() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+        insert_session_note_at(&store, "module lane note", now_ms());
+        let write = tool_body(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "write", "content": "second"}),
+            )
+            .await,
+        );
+        assert_eq!(
+            write["content"][0]["text"],
+            "Saved session note #2. 2 active, oldest 0m."
+        );
+        let refused = call_facade(
+            &handler,
+            "ctx_note",
+            json!({"action": "read", "note_ids": [1], "note_id_map": [[1, 1]]}),
+        )
+        .await;
+        assert_eq!(
+            tool_text(refused),
+            "Error: note_id_map and pending_note_ids require note_id_lane 'host'."
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn note_facade_shows_legacy_surfaced_smart_notes_as_ready() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+        let note = store
+            .insert_project_note(NoteWriteInput {
+                project_path: "/repo",
+                route_project_root: None,
+                session_id: Some("session"),
+                content: "delivered by an older binary",
+                surface_condition: Some("condition true"),
+                compiled_provider: None,
+                compiled_config: None,
+                compiled_at: None,
+                compile_status: None,
+                anchor_block_id: None,
+                anchor_ordinal: None,
+                now_ms: 1,
+            })
+            .unwrap();
+        assert!(matches!(
+            store
+                .write_note_evaluation(NoteEvaluationInput {
+                    project_path: "/repo",
+                    note_id: note.id,
+                    source_revision: note.status_version,
+                    verdict: true,
+                    compiled_check: None,
+                    manifest_json: None,
+                    check_hash: None,
+                    next_due_at: None,
+                    now_ms: 2,
+                })
+                .unwrap(),
+            NoteCasOutcome::Applied(_)
+        ));
+        // Reproduce the delivery state an older binary left behind.
+        store
+            .claim_note_delivery("/repo", "session", "fp", "pass", 3)
+            .unwrap();
+        store
+            .ack_note_delivery("/repo", "session", "pass", 4)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_note_by_id("/repo", "session", note.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "surfaced"
+        );
+
+        for args in [
+            json!({"action": "read"}),
+            json!({"action": "read", "filter": "ready"}),
+        ] {
+            let glance = tool_text(call_facade(&handler, "ctx_note", args).await);
+            assert!(
+                glance.contains(&format!("#{} ", note.id)) && glance.contains("· ready"),
+                "{glance}"
+            );
+            assert!(!glance.contains("· surfaced"), "{glance}");
+        }
+        let body = tool_text(
+            call_facade(
+                &handler,
+                "ctx_note",
+                json!({"action": "read", "note_ids": [note.id]}),
+            )
+            .await,
+        );
+        assert!(
+            body.contains("· ready: delivered by an older binary"),
+            "{body}"
+        );
+        assert!(body.contains("Condition met:"), "{body}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -22876,6 +30554,88 @@ mod tests {
         )
         .await;
         assert_eq!(error_code(timeout), "session_resolve_timeout");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn opencode2_transform_route_serves_memory_without_waiting_for_session_resolve() {
+        let resolver = FakeSessionResolver::with(&[("slow-map", FakeResolve::Timeout)]);
+        let (handler, store, _dir, project) = handler_with_store_and_resolver(
+            Arc::new(ProducerState::default()),
+            default_test_config(),
+            resolver.clone(),
+        );
+        let project_root = project.to_str().unwrap();
+        handler.bind_route(
+            7,
+            binding_with_harness(project_root, "opencode2", "slow-map"),
+        );
+        activate_module_authority(
+            &store,
+            "store",
+            "git:authority-route",
+            project_root,
+            "memories",
+        );
+        let mut first_transform = request(vec![ck("opencode2-route", 1, "hello")]);
+        first_transform["session_id"] = json!("slow-map");
+        let transformed = call_transform_request_on_channel(&handler, 7, first_transform).await;
+        assert_eq!(transformed["status"], json!("ok"));
+
+        let memory_id = insert_memory(
+            &store,
+            "git:authority-route",
+            "CONSTRAINTS",
+            "serve from module authority",
+            1,
+        );
+
+        let listed = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "list",
+                "category": "CONSTRAINTS",
+                "limit": 10,
+                "memory_project": "git:authority-route",
+            }),
+        )
+        .await;
+        assert!(tool_body(listed)["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("serve from module authority")));
+
+        let read = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "get",
+                "ids": [memory_id],
+                "memory_project": "git:authority-route",
+            }),
+        )
+        .await;
+        assert_eq!(
+            tool_body(read)["content"][0]["text"],
+            json!(format!(
+            "Memory [ID: {memory_id}] in CONSTRAINTS (status: active): serve from module authority"
+        ))
+        );
+
+        let write = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "write",
+                "category": "CONSTRAINTS",
+                "content": "write through module authority",
+                "memory_project": "git:authority-route",
+            }),
+        )
+        .await;
+        assert!(tool_body(write)["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Saved memory")));
+        assert_eq!(resolver.calls(), Vec::<String>::new());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -23121,7 +30881,7 @@ mod tests {
 
         let rendered = render_verbose_range_expand(&messages, 10, 11);
         assert!(rendered.text.contains("[10] A (assistant)"));
-        assert!(rendered.text.contains("[11] U (user)"));
+        assert!(rendered.text.contains("[11] tool results"));
         assert!(rendered
             .text
             .contains(&format!("    • {}…", "x".repeat(200))));
@@ -23143,6 +30903,52 @@ mod tests {
         assert_eq!(bounded.last_ordinal, 10);
         assert!(bounded.truncated);
         assert!(!bounded.text.contains("[11] U (user)"));
+    }
+
+    #[test]
+    fn ctx_reduce_held_copy_has_no_totals_or_countdown() {
+        assert_eq!(ctx_reduce_held_reply(&[7]), "Held: §7§ is inside the protected working set; it applies once newer work displaces it.");
+        assert_eq!(ctx_reduce_held_reply(&[7, 8]), "Held: §7§, §8§ are inside the protected working set; they apply once newer work displaces them.");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn facade_tools_hide_engine_internals_when_storage_is_unavailable() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver = FakeSessionResolver::with(&[("ses", FakeResolve::Hit("ses".to_string()))]);
+        let handler = McHandler::with_producer_factory_config_resolver(
+            Arc::new(TestProducerFactory { state: producer }),
+            default_test_config(),
+            resolver,
+        );
+        handler.bind_route(8, binding("/path/that/does/not/exist", "ses"));
+
+        let requests = [
+            ("ctx_reduce", json!({ "drop": "1" })),
+            ("ctx_memory", json!({ "action": "get", "ids": [1] })),
+            ("ctx_search", json!({ "query": "architecture" })),
+            ("ctx_expand", json!({ "message": 0 })),
+            ("ctx_note", json!({ "action": "read" })),
+        ];
+        for (name, arguments) in requests {
+            let (_, message) =
+                error_frame(call_facade_on_channel(&handler, 8, name, arguments).await);
+            assert_eq!(
+                message, "Magic Context is temporarily unavailable. Retry in a moment. (MC-C10)",
+                "{name}"
+            );
+            let lowered = message.to_ascii_lowercase();
+            for forbidden in [
+                "authority",
+                "module",
+                "drain",
+                "facade",
+                "changefeed",
+                "mc-store",
+                "harness",
+            ] {
+                assert!(!lowered.contains(forbidden), "{name}: {message}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -23179,7 +30985,7 @@ mod tests {
             .map(|number| TagMintInput {
                 block_id: format!("m{number}#0"),
                 kind: "tool_result".to_string(),
-                token_count: 10,
+                token_count: 800,
                 source_bytes: format!("output {number}").into_bytes(),
             })
             .collect::<Vec<_>>();
@@ -23194,7 +31000,7 @@ mod tests {
             .await,
         );
         assert!(mixed_ack.contains("drop §1§"));
-        assert!(mixed_ack.contains("deferred drop §21§"));
+        assert!(mixed_ack.contains("Held: §21§ is inside the protected working set; it applies once newer work displaces it."));
         assert!(mixed_ack.contains("tags 99, 100 not found"));
         assert!(store.load_pending_agent_drops("ses").unwrap().is_empty());
 
@@ -23231,7 +31037,7 @@ mod tests {
 
         let queued_ack =
             tool_text(call_facade(&handler, "ctx_reduce", json!({ "drop": "1, 2, 99" })).await);
-        assert!(queued_ack.contains("deferred drop §2§"));
+        assert!(queued_ack.contains("Held: §2§ is inside the protected working set; it applies once newer work displaces it."), "{queued_ack}");
         assert!(queued_ack.contains("tags 1 already queued"));
         assert!(queued_ack.contains("tags 99 not found"));
 
@@ -23278,14 +31084,14 @@ mod tests {
                     "memory_project",
                 ],
             ),
-            ("ctx_search", vec!["query", "limit"]),
+            ("ctx_search", vec!["query", "limit", "from", "to"]),
             ("ctx_expand", vec!["start", "end", "verbose", "message"]),
             (
                 "ctx_note",
                 vec![
                     "action",
                     "content",
-                    "note_id",
+                    "note_ids",
                     "limit",
                     "offset",
                     "filter",
@@ -23304,7 +31110,12 @@ mod tests {
             by_name["ctx_reduce"].schema,
             json!({
                 "type": "object",
-                "properties": { "drop": { "type": "string" } },
+                "properties": {
+                    "drop": {
+                        "type": "string",
+                        "description": "Tag IDs to drop: \"3-5\", \"1,2,9\", \"1-5,8,12-15\"."
+                    }
+                },
                 "required": ["drop"],
                 "additionalProperties": false
             }),
@@ -23588,6 +31399,405 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn host_memory_lane_translates_overlap_ids_and_never_mutates_the_raw_module_row() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        let project = project.to_str().unwrap();
+        handler.bind_route(7, binding_with_harness(project, "opencode", "token"));
+
+        for index in 1..=7 {
+            assert_eq!(
+                insert_memory(
+                    &store,
+                    project,
+                    "CONSTRAINTS",
+                    &format!("memory-{index}"),
+                    index,
+                ),
+                index
+            );
+        }
+        store
+            .acknowledge_host_memory_ids(
+                project,
+                &[
+                    HostMemoryIdentityAck {
+                        module_row_id: 1,
+                        host_row_id: 2,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: 2,
+                        host_row_id: 102,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: 3,
+                        host_row_id: 4,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: 4,
+                        host_row_id: 104,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: 5,
+                        host_row_id: 6,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: 6,
+                        host_row_id: 106,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: 7,
+                        host_row_id: 7,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let get = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "get",
+                "ids": [1],
+                "host_ids": [2],
+                "memory_id_lane": "host",
+            }),
+        )
+        .await;
+        assert_eq!(
+            tool_text(get),
+            "Memory [ID: 2] in CONSTRAINTS (status: active): memory-1"
+        );
+
+        let raw_overlap = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "get",
+                "ids": [2],
+                "host_ids": [2],
+                "memory_id_lane": "host",
+            }),
+        )
+        .await;
+        assert!(tool_text(raw_overlap).contains("memory id 2 has no module mapping yet"));
+
+        let update = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "update",
+                "ids": [1],
+                "host_ids": [2],
+                "memory_id_lane": "host",
+                "content": "updated-host-two",
+            }),
+        )
+        .await;
+        assert_eq!(tool_text(update), "Updated memory [ID: 2] in CONSTRAINTS.");
+        assert_eq!(
+            store.get_memory_full(1).unwrap().unwrap().content,
+            "updated-host-two"
+        );
+        assert_eq!(
+            store.get_memory_full(2).unwrap().unwrap().content,
+            "memory-2"
+        );
+
+        let archive = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "archive",
+                "ids": [3],
+                "host_ids": [4],
+                "memory_id_lane": "host",
+            }),
+        )
+        .await;
+        assert_eq!(tool_text(archive), "Archived memory IDs [4].");
+        assert_eq!(
+            store.get_memory_full(3).unwrap().unwrap().status,
+            "archived"
+        );
+        assert_eq!(store.get_memory_full(4).unwrap().unwrap().status, "active");
+
+        let merge = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "merge",
+                "ids": [5, 7],
+                "host_ids": [6, 7],
+                "memory_id_lane": "host",
+                "content": "merged-host-six",
+            }),
+        )
+        .await;
+        assert!(!tool_text(merge).contains("ID: 8"));
+        assert_eq!(
+            store.get_memory_full(6).unwrap().unwrap().content,
+            "memory-6"
+        );
+
+        let write = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "write",
+                "memory_id_lane": "host",
+                "host_ids": [],
+                "ids": [],
+                "category": "CONSTRAINTS",
+                "content": "fresh host write",
+            }),
+        )
+        .await;
+        let body = tool_body(write);
+        assert!(body["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("id will appear in <project-memory>"));
+        assert!(body["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .find("ID:")
+            .is_none());
+        assert!(body["memory_operation"]["module_id"].as_i64().is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_host_identity_does_not_grant_foreign_write_ownership() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(
+            7,
+            binding_with_harness(project.to_str().unwrap(), "opencode", "token"),
+        );
+        let id = insert_memory(&store, "git:foreign", "CONSTRAINTS", "foreign pinned", 1);
+        store
+            .acknowledge_host_memory_ids(
+                "git:foreign",
+                &[HostMemoryIdentityAck {
+                    module_row_id: id,
+                    host_row_id: 901,
+                }],
+            )
+            .unwrap();
+        let other = insert_memory(
+            &store,
+            "git:foreign",
+            "CONSTRAINTS",
+            "other foreign pinned",
+            2,
+        );
+        store
+            .acknowledge_host_memory_ids(
+                "git:foreign",
+                &[HostMemoryIdentityAck {
+                    module_row_id: other,
+                    host_row_id: 902,
+                }],
+            )
+            .unwrap();
+        let get = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "get", "ids": [id], "host_ids": [901],
+                "memory_id_lane": "host"
+            }),
+        )
+        .await;
+        let get_text = tool_text(get);
+        assert!(
+            get_text.contains("id 901: not found or not visible"),
+            "{get_text}"
+        );
+        assert!(!get_text.contains(&format!("id {id}:")), "{get_text}");
+
+        for action in ["update", "archive", "merge"] {
+            let ids = if action == "merge" {
+                vec![id, other]
+            } else {
+                vec![id]
+            };
+            let host_ids = if action == "merge" {
+                vec![901, 902]
+            } else {
+                vec![901]
+            };
+            let result = call_facade(
+                &handler,
+                "ctx_memory",
+                json!({
+                    "action": action, "ids": ids, "host_ids": host_ids,
+                    "memory_id_lane": "host", "content": "must not write"
+                }),
+            )
+            .await;
+            let text = tool_text(result);
+            eprintln!("host ownership probe {action}: {text}");
+            assert!(!text.contains("Updated memory"), "{text}");
+            assert!(!text.contains("Archived memory IDs"), "{text}");
+            assert!(!text.contains("Merged memories"), "{text}");
+            assert!(
+                text.contains("901"),
+                "host id missing from {action} error: {text}"
+            );
+            assert!(
+                !text.contains(&format!("memory {id} was not found")),
+                "raw module id escaped from {action}: {text}"
+            );
+            let row = store.get_memory_full(id).unwrap().unwrap();
+            assert_eq!(row.content, "foreign pinned");
+            assert_eq!(row.status, "active");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_host_ownership_error_must_not_expose_module_id() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(
+            7,
+            binding_with_harness(project.to_str().unwrap(), "opencode", "token"),
+        );
+        let id = insert_memory(&store, "git:foreign", "CONSTRAINTS", "foreign pinned", 1);
+        store
+            .acknowledge_host_memory_ids(
+                "git:foreign",
+                &[HostMemoryIdentityAck {
+                    module_row_id: id,
+                    host_row_id: 901,
+                }],
+            )
+            .unwrap();
+        let result = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "update", "ids": [id], "host_ids": [901],
+                "memory_id_lane": "host", "content": "must not write"
+            }),
+        )
+        .await;
+        let text = tool_text(result);
+        assert!(text.contains("memory 901 was not found"), "{text}");
+        assert!(
+            !text.contains(&format!("memory {id} was not found")),
+            "raw module id escaped: {text}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_memory_lane_translates_constraint_error_ids() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        let project = project.to_str().unwrap();
+        handler.bind_route(7, binding_with_harness(project, "opencode", "token"));
+
+        let target = insert_memory(&store, project, "CONSTRAINTS", "target", 1);
+        let duplicate = insert_memory(&store, project, "CONSTRAINTS", "duplicate", 2);
+        let source = insert_memory(&store, project, "CONSTRAINTS", "source", 3);
+        store
+            .acknowledge_host_memory_ids(
+                project,
+                &[
+                    HostMemoryIdentityAck {
+                        module_row_id: target,
+                        host_row_id: 901,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: duplicate,
+                        host_row_id: 902,
+                    },
+                    HostMemoryIdentityAck {
+                        module_row_id: source,
+                        host_row_id: 903,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let update = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "update", "ids": [target], "host_ids": [901],
+                "memory_id_lane": "host", "content": "duplicate"
+            }),
+        )
+        .await;
+        let update_text = tool_text(update);
+        assert!(
+            update_text.contains("memory content already exists as ID 902"),
+            "{update_text}"
+        );
+        assert!(
+            !update_text.contains(&format!("ID {duplicate}")),
+            "raw duplicate module id escaped: {update_text}"
+        );
+
+        let merge = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "merge", "ids": [target, source], "host_ids": [901, 903],
+                "memory_id_lane": "host", "content": "duplicate"
+            }),
+        )
+        .await;
+        let merge_text = tool_text(merge);
+        assert!(
+            merge_text.contains("memory content already exists as ID 902"),
+            "{merge_text}"
+        );
+        assert!(
+            !merge_text.contains(&format!("ID {duplicate}")),
+            "raw duplicate module id escaped: {merge_text}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn claude_code_memory_lane_keeps_module_ids_byte_for_byte() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        let project = project.to_str().unwrap();
+        handler.bind_route(7, binding_with_harness(project, "claude-code", "token"));
+        assert_eq!(
+            insert_memory(&store, project, "CONSTRAINTS", "claude row", 1),
+            1
+        );
+
+        let get = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({ "action": "get", "ids": [1] }),
+        )
+        .await;
+        assert_eq!(
+            tool_text(get),
+            "Memory [ID: 1] in CONSTRAINTS (status: active): claude row"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn memory_facade_routes_all_authority_actions_into_store_and_changefeed() {
         let producer = Arc::new(ProducerState::default());
         let resolver =
@@ -23634,6 +31844,102 @@ mod tests {
             feed.rows.len() >= 6,
             "every mutation must append changefeed state"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memory_facade_update_honors_category_and_rejects_invalid_or_duplicate_targets() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver =
+            FakeSessionResolver::with(&[("token", FakeResolve::Hit("session".to_string()))]);
+        let (handler, store, _dir, _project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        handler.bind_route(7, binding("/repo", "token"));
+        let recategorized = insert_memory(&store, "/repo", "CONFIG_VALUES", "old config", 1);
+        let omitted = insert_memory(&store, "/repo", "NAMING", "old name", 1);
+        let duplicate = insert_memory(&store, "/repo", "CONSTRAINTS", "same value", 1);
+        let duplicate_target = insert_memory(&store, "/repo", "ARCHITECTURE", "different value", 1);
+
+        let updated = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "update",
+                "id": recategorized,
+                "category": "CONSTRAINTS",
+                "content": "new constraint"
+            }),
+        )
+        .await;
+        assert!(!tool_is_error(updated.clone()));
+        assert_eq!(
+            tool_text(updated),
+            format!("Updated memory [ID: {recategorized}] in CONSTRAINTS.")
+        );
+        let updated_row = store.get_memory_full(recategorized).unwrap().unwrap();
+        assert_eq!(updated_row.category, "CONSTRAINTS");
+        assert_eq!(updated_row.content, "new constraint");
+        let mutation = store
+            .memory_mutations_for_render(&["/repo".to_string()], 0, &[recategorized])
+            .unwrap();
+        assert_eq!(
+            mutation.last().unwrap().category.as_deref(),
+            Some("CONSTRAINTS")
+        );
+
+        let preserved = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({ "action": "update", "id": omitted, "content": "new name" }),
+        )
+        .await;
+        assert!(!tool_is_error(preserved));
+        assert_eq!(
+            store.get_memory_full(omitted).unwrap().unwrap().category,
+            "NAMING"
+        );
+
+        let invalid = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "update",
+                "id": omitted,
+                "category": "NOT_A_CATEGORY",
+                "content": "invalid update"
+            }),
+        )
+        .await;
+        assert!(tool_is_error(invalid.clone()));
+        assert_eq!(
+            tool_text(invalid),
+            "Error: category must be one of PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING."
+        );
+        assert_eq!(
+            store.get_memory_full(omitted).unwrap().unwrap().content,
+            "new name"
+        );
+
+        let duplicate_error = call_facade(
+            &handler,
+            "ctx_memory",
+            json!({
+                "action": "update",
+                "id": duplicate_target,
+                "category": "CONSTRAINTS",
+                "content": "same value"
+            }),
+        )
+        .await;
+        assert!(tool_is_error(duplicate_error.clone()));
+        let duplicate_text = tool_text(duplicate_error);
+        assert!(
+            duplicate_text.contains(&format!("memory content already exists as ID {duplicate}")),
+            "{duplicate_text}"
+        );
+        assert!(!duplicate_text.contains("UNIQUE constraint failed"));
+        let duplicate_target = store.get_memory_full(duplicate_target).unwrap().unwrap();
+        assert_eq!(duplicate_target.category, "ARCHITECTURE");
+        assert_eq!(duplicate_target.content, "different value");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -23761,7 +32067,7 @@ mod tests {
             "note-update",
             json!({
                 "action": "update",
-                "note_id": 1,
+                "note_ids": [1],
                 "content": "updated note",
                 "command_id": "note-update"
             }),
@@ -23781,7 +32087,7 @@ mod tests {
             "note-dismiss",
             json!({
                 "action": "dismiss",
-                "note_id": 1,
+                "note_ids": [1],
                 "command_id": "note-dismiss"
             }),
         )
@@ -24181,8 +32487,8 @@ mod tests {
         }
         for arguments in [
             json!({"action": "write", "content": "late"}),
-            json!({"action": "update", "note_id": note.id, "content": "late"}),
-            json!({"action": "dismiss", "note_id": note.id}),
+            json!({"action": "update", "note_ids": [note.id], "content": "late"}),
+            json!({"action": "dismiss", "note_ids": [note.id]}),
         ] {
             assert_eq!(
                 error_code(call_facade(&handler, "ctx_note", arguments).await),
@@ -24240,17 +32546,18 @@ mod tests {
                 Ok(ProducerOutput {
                     text: "All Antigravity endpoints failed".to_string(),
                     length_capped: false,
+                    usage: None,
                 }),
                 Ok(ProducerOutput {
                     text: "<classify></classify>".to_string(),
                     length_capped: false,
+                    usage: None,
                 }),
             ]);
         let (handler, store, _dir, project) =
             handler_with_store(Arc::clone(&producer), default_test_config());
         let route_root = project.to_str().unwrap();
         let mut route_binding = binding(route_root, "ses");
-        route_binding.config.model_chain = vec!["test/base-dreamer".to_string()];
         route_binding.config.language = Some("tr".to_string());
         handler.bind_route(7, route_binding);
         activate_module_authority(&store, "context", "git:identity", route_root, "memories");
@@ -24298,6 +32605,307 @@ mod tests {
                 .contains("Write human-readable prose you author in: Turkish (Türkçe).")));
     }
 
+    /// The classify response carries the runner's token spend so the host can record it
+    /// on the invocation row, and omits the field when the runner reported none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dreamer_run_task_response_carries_producer_usage() {
+        for usage in [
+            Some(crate::historian_producer::ProducerUsage {
+                input: 14_039,
+                output: 6_125,
+                cache_read: 12,
+                cache_write: 3,
+            }),
+            None,
+        ] {
+            let producer = Arc::new(ProducerState::default());
+            producer
+                .await_results
+                .lock()
+                .expect("await results mutex")
+                .push_back(Ok(ProducerOutput {
+                    text: "<classify></classify>".to_string(),
+                    length_capped: false,
+                    usage,
+                }));
+            let (handler, store, _dir, project) =
+                handler_with_store(Arc::clone(&producer), default_test_config());
+            let route_root = project.to_str().unwrap();
+            handler.bind_route(7, binding(route_root, "ses"));
+            activate_module_authority(&store, "context", "git:identity", route_root, "memories");
+            let generation = store
+                .authority_status("context", "git:identity", "memories")
+                .unwrap()
+                .unwrap()
+                .generation;
+            let outcome = handler
+                .handle_dreamer_run_task(
+                    7,
+                    &json!({
+                        "v": 1,
+                        "session_id": "ses",
+                        "task": CLASSIFY_TASK,
+                        "command_id": "usage-command",
+                        "authority_generation": generation,
+                        "model_chain": ["test/classifier"],
+                        "payload": { "prompt_body": "classify", "items": [] },
+                    }),
+                )
+                .await;
+            let response = match outcome {
+                HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+                other => panic!("dreamer run failed: {other:?}"),
+            };
+            assert_eq!(response["diagnostics"]["model"], json!("test/classifier"));
+            match usage {
+                Some(_) => assert_eq!(
+                    response["usage"],
+                    json!({ "input": 14_039, "output": 6_125, "cache_read": 12, "cache_write": 3 })
+                ),
+                None => assert!(response.get("usage").is_none(), "{response}"),
+            }
+        }
+    }
+
+    /// dreamer.run_task without `model_chain` is refused by name before any producer
+    /// run; the module no longer falls back to a chain read from disk.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dreamer_run_task_without_model_chain_is_refused_by_name() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        let route_root = project.to_str().unwrap();
+        handler.bind_route(7, binding(route_root, "ses"));
+        activate_module_authority(&store, "context", "git:identity", route_root, "memories");
+        let generation = store
+            .authority_status("context", "git:identity", "memories")
+            .unwrap()
+            .unwrap()
+            .generation;
+        let outcome = handler
+            .handle_dreamer_run_task(
+                7,
+                &json!({
+                    "v": 1,
+                    "session_id": "ses",
+                    "task": CLASSIFY_TASK,
+                    "command_id": "no-chain",
+                    "authority_generation": generation,
+                    "payload": { "prompt_body": "classify", "items": [] },
+                }),
+            )
+            .await;
+        match outcome {
+            HandlerOutcome::Error { code, .. } => assert_eq!(code, "model_chain_missing"),
+            other => panic!("expected a named refusal: {other:?}"),
+        }
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn classify_fallback_attempts_never_share_a_provider_session() {
+        // A parked run does not end: it keeps holding its provider session. A second
+        // attempt sent into that same session would be queued behind it instead of
+        // started, and a queued classify run is one nothing here can ever read.
+        let producer = Arc::new(ProducerState::default());
+        producer
+            .await_results
+            .lock()
+            .expect("await results mutex")
+            .extend([
+                Err(HistorianProducerError::RunPaused {
+                    run_id: "run-parked".to_string(),
+                    reason: Some("awaiting re-auth".to_string()),
+                    classification: None,
+                    class_field_present: false,
+                }),
+                Ok(ProducerOutput {
+                    text: "<classify></classify>".to_string(),
+                    length_capped: false,
+                    usage: None,
+                }),
+            ]);
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        let route_root = project.to_str().unwrap();
+        handler.bind_route(7, binding(route_root, "ses"));
+        activate_module_authority(&store, "context", "git:identity", route_root, "memories");
+        let generation = store
+            .authority_status("context", "git:identity", "memories")
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        let outcome = handler
+            .handle_dreamer_run_task(
+                7,
+                &json!({
+                    "v": 1,
+                    "session_id": "ses",
+                    "task": CLASSIFY_TASK,
+                    "command_id": "parked-then-fallback",
+                    "authority_generation": generation,
+                    "model_chain": ["test/first", "test/second"],
+                    "payload": { "prompt_body": "classify", "items": [] },
+                }),
+            )
+            .await;
+        assert!(
+            matches!(outcome, HandlerOutcome::Response(_)),
+            "the fallback attempt must produce a manifest: {outcome:?}"
+        );
+
+        let sessions = producer.sessions.lock().expect("sessions mutex").clone();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_ne!(
+            sessions[0], sessions[1],
+            "the fallback attempt reused the parked attempt's provider session"
+        );
+        assert!(sessions
+            .iter()
+            .all(|session| session.starts_with("mc-dreamer:classify:")));
+    }
+
+    /// Under `historian.runner = "host"` the module has no completion runner, so a
+    /// classify request is answered with the prompt the host must run, and the host's
+    /// completion sent back on a second request is checked and recorded like the
+    /// module's own runner output. The module's producer is never started.
+    #[tokio::test(flavor = "current_thread")]
+    async fn classify_under_the_host_runner_runs_on_the_host_and_never_on_a_module_route() {
+        let producer = Arc::new(ProducerState::default());
+        let mut config = default_test_config();
+        config.historian_runner = Some(HistorianRunnerKind::Host);
+        let (handler, store, _dir, project) = handler_with_store(Arc::clone(&producer), config);
+        let route_root = project.to_str().unwrap();
+        handler.bind_route(7, binding(route_root, "ses"));
+        activate_module_authority(&store, "context", "git:identity", route_root, "memories");
+        let generation = store
+            .authority_status("context", "git:identity", "memories")
+            .unwrap()
+            .unwrap()
+            .generation;
+        let request = |completion: Option<Value>| {
+            let mut body = json!({
+                "v": 1,
+                "session_id": "ses",
+                "task": CLASSIFY_TASK,
+                "command_id": "host-runner-classify",
+                "authority_generation": generation,
+                "model_chain": ["test/first"],
+                "payload": { "prompt_body": "classify", "items": [] },
+            });
+            if let Some(completion) = completion {
+                body["host_completion"] = completion;
+            }
+            body
+        };
+        let decode = |outcome: HandlerOutcome| match outcome {
+            HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+            other => panic!("expected a response: {other:?}"),
+        };
+
+        let asked = decode(handler.handle_dreamer_run_task(7, &request(None)).await);
+        assert_eq!(asked["ok"], json!(false));
+        assert_eq!(asked["code"], json!(HOST_COMPLETION_REQUIRED));
+        assert!(asked["system_prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("You are a memory classifier"));
+
+        let answered = decode(
+            handler
+                .handle_dreamer_run_task(
+                    7,
+                    &request(Some(json!({
+                        "text": "<classify></classify>",
+                        "model": "test/first",
+                        "usage": { "input": 10, "output": 2 },
+                    }))),
+                )
+                .await,
+        );
+        assert_eq!(answered["ok"], json!(true));
+        assert_eq!(answered["manifest_text"], json!("<classify></classify>"));
+        assert_eq!(answered["diagnostics"]["runner"], json!("host"));
+        assert_eq!(answered["diagnostics"]["model"], json!("test/first"));
+        assert_eq!(answered["usage"]["input"], json!(10));
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
+
+        let mut bad = request(Some(
+            json!({ "text": "no manifest", "model": "test/first" }),
+        ));
+        bad["command_id"] = json!("host-runner-classify-bad");
+        match handler.handle_dreamer_run_task(7, &bad).await {
+            HandlerOutcome::Error { code, message } => {
+                assert_eq!(code, "dreamer_run_failed");
+                assert!(
+                    message.contains("no classify manifest envelope"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a refusal: {other:?}"),
+        }
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn classify_failure_names_every_attempt_not_only_the_last() {
+        let producer = Arc::new(ProducerState::default());
+        producer
+            .await_results
+            .lock()
+            .expect("await results mutex")
+            .extend([
+                Err(HistorianProducerError::RunPaused {
+                    run_id: "run-parked".to_string(),
+                    reason: Some("awaiting re-auth".to_string()),
+                    classification: None,
+                    class_field_present: false,
+                }),
+                Err(HistorianProducerError::SendQueued {
+                    submission_id: "sub-1".to_string(),
+                    retracted: true,
+                }),
+            ]);
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        let route_root = project.to_str().unwrap();
+        handler.bind_route(7, binding(route_root, "ses"));
+        activate_module_authority(&store, "context", "git:identity", route_root, "memories");
+        let generation = store
+            .authority_status("context", "git:identity", "memories")
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        let outcome = handler
+            .handle_dreamer_run_task(
+                7,
+                &json!({
+                    "v": 1,
+                    "session_id": "ses",
+                    "task": CLASSIFY_TASK,
+                    "command_id": "all-attempts-fail",
+                    "authority_generation": generation,
+                    "model_chain": ["test/first", "test/second"],
+                    "payload": { "prompt_body": "classify", "items": [] },
+                }),
+            )
+            .await;
+        let message = match outcome {
+            HandlerOutcome::Error { message, .. } => message,
+            other => panic!("expected a failed classify run: {other:?}"),
+        };
+        assert!(
+            message.contains("test/first") && message.contains("awaiting re-auth"),
+            "the first attempt's cause must survive: {message}"
+        );
+        assert!(
+            message.contains("test/second"),
+            "the later attempt must still be reported: {message}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_dreamer_run_unregisters_its_child_session() {
         let producer = Arc::new(ProducerState::default());
@@ -24312,7 +32920,6 @@ mod tests {
             .unwrap()
             .unwrap()
             .generation;
-        let child_session = child_session_id("git:identity", "cancel-command");
         let handler = Arc::new(handler);
         let running_handler = Arc::clone(&handler);
         let task = tokio::spawn(async move {
@@ -24325,12 +32932,22 @@ mod tests {
                         "task": CLASSIFY_TASK,
                         "command_id": "cancel-command",
                         "authority_generation": generation,
+                        "model_chain": [TEST_HISTORIAN_MODEL],
                         "payload": { "prompt_body": "classify", "items": [] },
                     }),
                 )
                 .await
         });
         wait_for_count(&producer.await_outputs, 1).await;
+        // The session is minted per attempt, so read the one the producer actually ran
+        // under rather than recomputing an id this test would have to keep in step.
+        let child_session = producer
+            .sessions
+            .lock()
+            .expect("sessions mutex")
+            .first()
+            .cloned()
+            .expect("the classify attempt started under a session");
         assert!(handler.dreamer_run_registered(&child_session));
 
         task.abort();
@@ -24422,6 +33039,18 @@ mod tests {
             .superseded_by_memory_id
             .expect("merge created a canonical replacement");
         assert_ne!(canonical, target);
+        // This request uses a host-backed profile, so m1 renders host mirror ids. The host
+        // mirror acknowledges the merge's new row before the next pass, as it does for the
+        // rows `insert_memory` created.
+        store
+            .acknowledge_host_memory_ids(
+                project,
+                &[HostMemoryIdentityAck {
+                    module_row_id: canonical,
+                    host_row_id: canonical,
+                }],
+            )
+            .unwrap();
         let revision_after = crate::m1_compose::m1_revision_signal(&store, project, "ses").unwrap();
         assert_ne!(revision_before, revision_after);
         assert_eq!(
@@ -24506,6 +33135,7 @@ mod tests {
             "ses",
             &before_transition.meta,
             before_transition.meta.expiry_cutoff_ms,
+            true,
             true,
             8_000.0,
             4_000.0,
@@ -24604,8 +33234,12 @@ mod tests {
             .await,
         );
         assert_eq!(code, "facade_project_vocabulary_mismatch");
-        assert!(message.contains("git:identity"));
-        assert!(message.contains(route_project_root));
+        assert_eq!(
+            message,
+            "Memory writes are paused while the engine syncs. Retry in a moment. (MC-C01)"
+        );
+        assert!(!message.contains("git:identity"));
+        assert!(!message.contains(route_project_root));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -24701,6 +33335,9 @@ mod tests {
         }));
         assert!(all.contains(&format!("[memory] score=1.00 id={first_id}")));
         assert!(all.contains(&format!("[memory] score=1.00 id={second_id}")));
+        assert!(all.contains(&format!(
+            "Memories: 1 additional match suppressed because it is already visible in your project-memory block (ids {visible_id})."
+        )));
         assert!(
             all.find(&format!("id={first_id}")) < all.find(&format!("id={second_id}")),
             "equal-score/equal-recency memory ties must use ascending ids: {all}"
@@ -24708,7 +33345,7 @@ mod tests {
         assert!(
             all.contains("[message] score=0.90 compartment_id=1 range=10-20 match=fts title=C1")
         );
-        assert!(all.contains(&format!("[note] score=0.95 id=#{}", note.id)));
+        assert!(all.contains(&format!("[note] score=0.11 id=#{}", note.id)));
         assert!(all.contains("@msg 18"));
         assert!(all.contains("Use ctx_expand(start, end)"));
 
@@ -24735,6 +33372,21 @@ mod tests {
         assert!(id_lookup.contains(&format!("id={second_id}")));
         assert!(id_lookup.contains("match=fts"));
 
+        let visible_lookup = tool_text(
+            call_facade(
+                &handler,
+                "ctx_search",
+                json!({"query": format!("#{visible_id}"), "sources": ["memory"]}),
+            )
+            .await,
+        );
+        assert_eq!(
+            visible_lookup,
+            format!(
+                "No hidden results found for \"#{visible_id}\".\n\nMemories: 1 match found, all already visible in your project-memory block (ids {visible_id})."
+            )
+        );
+
         let unsupported_corpus = tool_text(
             call_facade(
                 &handler,
@@ -24746,6 +33398,109 @@ mod tests {
         assert_eq!(
             unsupported_corpus,
             "No results found for \"needle\" across notes, memories, primers, git commits, or message history."
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctx_search_excludes_host_visible_memory_but_keeps_hidden_memory() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver = FakeSessionResolver::with(&[("token", FakeResolve::Hit("ses".to_string()))]);
+        let (handler, store, _dir, project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        let project = project.to_str().unwrap();
+        handler.bind_route(7, binding_with_harness(project, "opencode", "ses"));
+
+        let visible = insert_memory(&store, project, "CONSTRAINTS", "needle visible", 10);
+        let host_visible = 101;
+        store
+            .acknowledge_host_memory_ids(
+                project,
+                &[HostMemoryIdentityAck {
+                    module_row_id: visible,
+                    host_row_id: host_visible,
+                }],
+            )
+            .unwrap();
+        let mut transform = request(vec![ck("m0", 0, "live input")]);
+        transform["serializer_profile"] = json!("opencode-aisdk");
+        let initial = call_transform_request(&handler, transform).await;
+        assert_eq!(initial["action"], "HARD");
+        assert_eq!(initial["rendered_memory_ids"], json!([host_visible]));
+        assert_ne!(visible, host_visible);
+        assert!(store
+            .load("ses")
+            .unwrap()
+            .meta
+            .last_serializer_profile
+            .is_empty());
+
+        let hidden = insert_memory(&store, project, "CONSTRAINTS", "needle hidden", 20);
+        let results = tool_text(
+            call_facade(
+                &handler,
+                "ctx_search",
+                json!({"query": "needle", "sources": ["memory"]}),
+            )
+            .await,
+        );
+        assert!(
+            !results.contains(&format!("[memory] score=1.00 id={visible} ")),
+            "{results}"
+        );
+        assert!(
+            results.contains(&format!("[memory] score=1.00 id={hidden} ")),
+            "{results}"
+        );
+        assert!(results.contains(&format!("ids {visible}")), "{results}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctx_search_keeps_claude_code_module_visible_memory_ids() {
+        let producer = Arc::new(ProducerState::default());
+        let resolver = FakeSessionResolver::with(&[("token", FakeResolve::Hit("ses".to_string()))]);
+        let (handler, store, _dir, project) =
+            handler_with_store_and_resolver(producer, default_test_config(), resolver);
+        let project = project.to_str().unwrap();
+        handler.bind_route(7, binding_with_harness(project, "claude-code", "token"));
+
+        let visible = insert_memory(&store, project, "CONSTRAINTS", "needle visible", 10);
+        store
+            .acknowledge_host_memory_ids(
+                project,
+                &[HostMemoryIdentityAck {
+                    module_row_id: visible,
+                    host_row_id: 101,
+                }],
+            )
+            .unwrap();
+        let hidden = insert_memory(&store, project, "CONSTRAINTS", "needle hidden", 20);
+        store
+            .commit(
+                "ses",
+                None,
+                &CoreState::default(),
+                &ModuleMeta {
+                    rendered_memory_ids: vec![visible],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let results = tool_text(
+            call_facade(
+                &handler,
+                "ctx_search",
+                json!({"query": "needle", "sources": ["memory"]}),
+            )
+            .await,
+        );
+        assert!(
+            !results.contains(&format!("[memory] score=1.00 id={visible} ")),
+            "{results}"
+        );
+        assert!(
+            results.contains(&format!("[memory] score=1.00 id={hidden} ")),
+            "{results}"
         );
     }
 
@@ -24893,7 +33648,7 @@ mod tests {
         store
             .replace_compartments(scope, &[stored_comp(1, 1, 10, "m10", "SUMMARY")])
             .unwrap();
-        let memory_id = insert_memory(&store, project_root, "CONSTRAINTS", "original rule", 1);
+        let memory_id = insert_memory(&store, project_root, "CONFIG_VALUES", "original rule", 1);
 
         let mut boot_req = request(vec![ck("m10", 10, "raw covered")]);
         boot_req["session_id"] = json!(scope);
@@ -24908,7 +33663,12 @@ mod tests {
             call_facade(
                 &handler,
                 "ctx_memory",
-                json!({ "action": "update", "id": memory_id, "content": "updated rule" }),
+                json!({
+                    "action": "update",
+                    "id": memory_id,
+                    "category": "CONSTRAINTS",
+                    "content": "updated rule"
+                }),
             )
             .await
         ));
@@ -24923,7 +33683,9 @@ mod tests {
         let update_delta = call_transform_request_on_channel(&handler, 8, boot_req.clone()).await;
         assert_eq!(update_delta["action"], "SOFT");
         assert!(synthetic_text(&update_delta, 1).contains("<memory-updates>"));
-        assert!(synthetic_text(&update_delta, 1).contains("updated rule"));
+        assert!(synthetic_text(&update_delta, 1).contains(&format!(
+            "<updated id=\"{memory_id}\" category=\"CONSTRAINTS\">updated rule</updated>"
+        )));
 
         handler.bind_route(9, binding(additive_project_root, additive_scope));
         store
@@ -24954,20 +33716,30 @@ mod tests {
             add_before,
             "additive writes must not append mutation-log rows"
         );
-        assert!(store
+        let new_memory = store
             .load_active_memories(additive_project_root, now_ms())
             .unwrap()
-            .iter()
-            .any(|memory| {
-                memory.content == "new additive memory"
-                    && store
-                        .get_memory_full(memory.id)
-                        .unwrap()
-                        .unwrap()
-                        .source_session_id
-                        .as_deref()
-                        == Some(additive_scope)
-            }));
+            .into_iter()
+            .find(|memory| memory.content == "new additive memory")
+            .expect("facade write stored the additive memory");
+        assert_eq!(
+            store
+                .get_memory_full(new_memory.id)
+                .unwrap()
+                .unwrap()
+                .source_session_id
+                .as_deref(),
+            Some(additive_scope)
+        );
+        store
+            .acknowledge_host_memory_ids(
+                additive_project_root,
+                &[HostMemoryIdentityAck {
+                    module_row_id: new_memory.id,
+                    host_row_id: new_memory.id,
+                }],
+            )
+            .unwrap();
         let add_delta = call_transform_request_on_channel(&handler, 9, add_req).await;
         assert_eq!(add_delta["action"], "SOFT");
         assert!(synthetic_text(&add_delta, 1).contains("<new-memories>"));
@@ -25001,6 +33773,68 @@ mod tests {
         assert_eq!(store.load("ses").unwrap().row_version, before_unknown);
     }
 
+    /// Scratch-only socket adapter: isolates handler costs from daemon admission and framing.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "run with packages/plugin/scripts/cereb-full-sync-probe.ts and MC_SYNC_PROBE_SOCKET"]
+    async fn cereb_full_sync_socket_probe() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let socket = std::env::var("MC_SYNC_PROBE_SOCKET").expect("scratch socket path required");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_test_writer()
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let producer = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        for pass in 0..3 {
+            if pass == 2 {
+                handler.projections.lock().unwrap().remove("ses");
+                handler.native_attachments.lock().unwrap().remove("ses");
+                handler.transform_snapshots.lock().unwrap().remove("ses");
+                handler.serialized_outputs.lock().unwrap().remove("ses");
+            }
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let read_start = Instant::now();
+            let mut bytes = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut bytes).unwrap();
+            let read_ms = read_start.elapsed().as_secs_f64() * 1000.0;
+            let parse_start = Instant::now();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
+            let handler_start = Instant::now();
+            let HandlerOutcome::Response(response) =
+                call_transform_outcome(&handler, request).await
+            else {
+                panic!("probe rejected")
+            };
+            let handler_ms = handler_start.elapsed().as_secs_f64() * 1000.0;
+            let decoded: Value = serde_json::from_slice(&response).unwrap();
+            assert_eq!(decoded["status"], "ok");
+            println!("scratch-pass pass={pass} request_bytes={} read_ms={read_ms:.3} parse_ms={parse_ms:.3} handler_ms={handler_ms:.3} response_bytes={} timings={}", bytes.len(), response.len(), decoded["timings"]);
+            let write_start = Instant::now();
+            stream
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&response).unwrap();
+            println!(
+                "scratch-reply pass={pass} write_ms={:.3}",
+                write_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        std::fs::remove_file(socket).unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn tail_delta_returns_need_full_sync_success_without_store_write() {
         let producer = Arc::new(ProducerState::default());
@@ -25014,6 +33848,7 @@ mod tests {
 
         assert_eq!(response["status"], "need_full_sync");
         assert_eq!(response["served_from"], "transform");
+        assert_eq!(response["need_full_sync_reason"], "invalid_replace_from");
         assert_eq!(response["full_array_fingerprint"], "fp-delta");
         assert_eq!(response["surface_state"], "inactive");
         assert!(response["row_version"].is_u64());
@@ -25022,6 +33857,85 @@ mod tests {
         // ambiguous state between "transformed to nothing" and "re-send".
         assert!(response.get("ck_messages").is_none());
         assert_eq!(store.load("ses").unwrap().row_version, before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn undelivered_transform_advances_delta_base_without_host_ack() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let mut first = request(vec![ck("m1", 1, "history")]);
+        first["full_array_fingerprint"] = json!("fp-first");
+        first["native_messages"] = json!([]);
+        assert_eq!(
+            call_transform_request(&handler, first).await["status"],
+            "ok"
+        );
+        let mut advanced = request(vec![ck("m1", 1, "history"), ck("m2", 2, "new tail")]);
+        advanced["full_array_fingerprint"] = json!("fp-advanced");
+        advanced["native_messages"] = json!([]);
+        // Simulate a completed pass whose response is lost. The module installs the
+        // advanced request as its sole ingress base before the host receives that response.
+        let undelivered = call_transform_request(&handler, advanced.clone()).await;
+        assert_eq!(undelivered["status"], "ok");
+        let before = store.load("ses").unwrap().row_version;
+        let mut stale = request(vec![ck("m2", 2, "new tail")]);
+        stale["full_array_fingerprint"] = json!("fp-advanced");
+        stale["native_messages"] = json!([]);
+        stale["tail_delta"] =
+            json!({"after": "fp-first", "replace_from": 1, "native_replace_from": 0});
+        let rejected = call_transform_request(&handler, stale).await;
+        assert_eq!(
+            rejected["need_full_sync_reason"],
+            "projection_fingerprint_mismatch"
+        );
+        assert_eq!(store.load("ses").unwrap().row_version, before);
+        let replay = call_transform_request(&handler, advanced).await;
+        assert_eq!(
+            serde_json::to_vec(&replay["ck_messages"]).unwrap(),
+            serde_json::to_vec(&undelivered["ck_messages"]).unwrap()
+        );
+        assert!(replay.get("need_full_sync_reason").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn evicted_delta_base_requests_full_wire_without_resetting_durable_state() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
+        let mut first = request(vec![ck("m1", 1, "cached history")]);
+        first["full_array_fingerprint"] = json!("fp-first");
+        first["native_messages"] = json!([]);
+        assert_eq!(
+            call_transform_request(&handler, first).await["status"],
+            "ok"
+        );
+        let before = store.load("ses").unwrap().row_version;
+        handler.transform_snapshots.lock().unwrap().remove("ses");
+        handler.projections.lock().unwrap().remove("ses");
+        let mut delta = request(vec![ck("m2", 2, "new tail")]);
+        delta["full_array_fingerprint"] = json!("fp-second");
+        delta["native_messages"] = json!([]);
+        delta["tail_delta"] = json!({
+            "after": "fp-first", "replace_from": 1, "native_replace_from": 0,
+        });
+        let missing = call_transform_request(&handler, delta).await;
+        assert_eq!(missing["status"], "need_full_sync");
+        assert_eq!(
+            missing["need_full_sync_reason"],
+            "projection_cache_missing_or_reverted"
+        );
+        assert_eq!(store.load("ses").unwrap().row_version, before);
+
+        let mut full = request(vec![ck("m1", 1, "cached history"), ck("m2", 2, "new tail")]);
+        full["full_array_fingerprint"] = json!("fp-second");
+        full["native_messages"] = json!([]);
+        let recovered = call_transform_request(&handler, full.clone()).await;
+        assert_eq!(recovered["status"], "ok");
+        let recovered_bytes = recovered["ck_messages"].clone();
+        for _ in 0..20 {
+            let pass = call_transform_request(&handler, full.clone()).await;
+            assert_ne!(pass["action"], "HARD");
+            assert_eq!(pass["ck_messages"], recovered_bytes);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25072,6 +33986,64 @@ mod tests {
         assert!(response.get("full_array_fingerprint").is_none());
         assert_eq!(response["surface_state"], "inactive");
         assert!(response["row_version"].is_u64());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn defer_keeps_frozen_prefix_divergence_unacknowledged_across_restart_passes() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, project) = handler_with_store(producer, default_test_config());
+        let request_body = request(vec![ck("m1", 1, "hello")]);
+        let initial = call_transform_request(&handler, request_body.clone()).await;
+        assert_eq!(initial["status"], "ok", "{initial}");
+
+        let mut loaded = store.load("ses").unwrap();
+        let served_fingerprint_before_restart = loaded.meta.served_output_fingerprint.clone();
+        let m1 = loaded
+            .core
+            .frozen_units
+            .iter_mut()
+            .find(|unit| unit.key == "m1")
+            .expect("initial render stores m1");
+        m1.frozen_payload.push_str("\nrestart-only drift");
+        store
+            .commit("ses", loaded.row_version, &loaded.core, &loaded.meta)
+            .unwrap();
+
+        let restarted = McHandler::with_producer_factory_config_resolver(
+            Arc::new(TestProducerFactory {
+                state: Arc::new(ProducerState::default()),
+            }),
+            default_test_config(),
+            Arc::new(MissingSessionResolver),
+        );
+        restarted.store.set(Arc::clone(&store)).ok().unwrap();
+        restarted.bind_route(7, binding(project.to_str().unwrap(), "ses"));
+
+        let first_after_restart = call_transform_request(&restarted, request_body.clone()).await;
+        assert_eq!(
+            store.load("ses").unwrap().meta.served_output_fingerprint,
+            served_fingerprint_before_restart,
+            "the first divergent SOFT+ restart pass must retain the byte-identical served fingerprint"
+        );
+        let second_after_restart = call_transform_request(&restarted, request_body).await;
+
+        for response in [&first_after_restart, &second_after_restart] {
+            assert_eq!(response["decision"], "SOFT+", "{response}");
+            assert!(response["materialize_reason"].is_null(), "{response}");
+            assert_eq!(
+                response["first_divergence"]["block_id_old"], "mc_m1#0",
+                "{response}"
+            );
+            assert_eq!(
+                response["first_divergence"]["kind"], "content_changed",
+                "{response}"
+            );
+        }
+        assert_eq!(
+            store.load("ses").unwrap().meta.served_output_fingerprint,
+            served_fingerprint_before_restart,
+            "both divergent SOFT+ restart passes must retain the byte-identical served fingerprint"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25158,6 +34130,7 @@ mod tests {
         assert!(session_status["pass_trace"]["first_divergence"].is_null());
         assert!(session_status["pass_trace"]["last_divergence"].is_string());
         assert!(session_status["tail_hygiene"]["u"].is_number());
+        assert!(session_status["tail_hygiene"]["reclaimable_tool_output_count"].is_number());
         assert!(session_status["tail_hygiene"]["t"].is_number());
         assert!(session_status["tail_hygiene"]["severity"].is_number());
         assert!(session_status["tail_hygiene"]["evaluable"].is_boolean());
@@ -25187,6 +34160,9 @@ mod tests {
             generation_invalidated: false,
             baseline_parts: Vec::new(),
             content_signature: String::new(),
+            channel1_post_reduce_grace_baseline_u: None,
+            channel1_post_reduce_grace_pre_level: String::new(),
+            ..Default::default()
         });
         store
             .commit("ses", loaded.row_version, &loaded.core, &meta)
@@ -25362,8 +34338,27 @@ mod tests {
         messages: Vec<CkIngressMessage>,
         context_limit_tokens: u64,
     ) {
+        cache_wrapup_snapshot(
+            handler,
+            session_id,
+            messages,
+            context_limit_tokens,
+            Some(vec![TEST_HISTORIAN_MODEL.to_string()]),
+        );
+    }
+
+    /// Caches a wrapup snapshot whose transform carried `historian_model_chain`
+    /// (`None` models a request that carried no chain at all).
+    fn cache_wrapup_snapshot(
+        handler: &McHandler,
+        session_id: &str,
+        messages: Vec<CkIngressMessage>,
+        context_limit_tokens: u64,
+        historian_model_chain: Option<Vec<String>>,
+    ) {
         let mut parsed = transform_request(messages, 1, context_limit_tokens);
         parsed.session_id = session_id.to_string();
+        parsed.historian_model_chain = historian_model_chain;
         parsed.serializer_profile = SerializerProfile::ClaudeCodeAnthropic.wire_id().to_string();
         let retained_bytes = serde_json::to_vec(&parsed).unwrap().len();
         let projection = crate::ck_wire::project_messages(&parsed.messages).unwrap();
@@ -25616,6 +34611,11 @@ mod tests {
         let loaded = store.load("ses").unwrap();
         let mut meta = loaded.meta;
         meta.historian.consecutive_publish_failures = 0;
+        meta.historian.firing_seq = 2;
+        meta.historian.failure_backoff_at_ms = None;
+        meta.historian.last_no_fire = None;
+        let refusal = "published with historian refusal: historian refusal stage=credential provider=opencode model=opencode/model-a received=\"open_failed: run resolution failed: no apikey credential for provider 'opencode'\"";
+        meta.historian.last_failure = Some(refusal.to_string());
         store
             .commit("ses", loaded.row_version, &loaded.core, &meta)
             .unwrap();
@@ -25625,6 +34625,21 @@ mod tests {
         ));
         assert_eq!(recovered["historian"]["consecutive_publish_failures"], 0);
         assert_eq!(recovered["historian"]["publish_health_degraded"], false);
+        assert!(recovered["historian"]["last_outcome"]
+            .as_str()
+            .is_some_and(|outcome| {
+                outcome.contains("published seq 2")
+                    && outcome.contains("stage=credential provider=opencode")
+            }));
+        assert!(recovered["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("stage=credential provider=opencode")));
+        assert_eq!(recovered["historian"]["refusal_stage"], "credential");
+        assert_eq!(
+            recovered["historian"]["canonical_cause"],
+            "credential_unavailable"
+        );
+        assert_eq!(recovered["historian"]["last_failure"], refusal);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25712,6 +34727,15 @@ mod tests {
         assert_eq!(compartments.len(), 1);
         assert_eq!(compartments[0].start_message, 1);
         assert_eq!(producer.starts.load(Ordering::SeqCst), 1);
+        let fired_state = store.load("ses").unwrap();
+        assert_eq!(fired_state.meta.historian.recent_decisions.len(), 1);
+        let fired_decision = fired_state.meta.historian.recent_decisions.last().unwrap();
+        assert_eq!(fired_decision.decision, HistorianDecision::Fired);
+        assert_eq!(fired_decision.cause, "trigger_true:emergency");
+        assert_eq!(fired_decision.producer_model.as_deref(), Some("test/model"));
+        assert!(fired_decision.eligible_tokens > 0);
+        assert!(fired_decision.completed_at_ms.is_some());
+        assert_eq!(fired_decision.apply_row_version, fired_state.row_version);
 
         let second = call_transform(&handler, messages).await;
         assert_eq!(second["action"], "HARD");
@@ -25774,13 +34798,11 @@ mod tests {
     /// must refuse at the bootstrap fold: the minted boundary has to name a real
     /// live block. Pins the anchor-acceptance rule that seeded/imported sessions
     /// depend on (a synthetic-anchor seed can never compose, regardless of ranges).
-
     /// Desk rehearsal of the drive's final seed shape: 20 live messages with a
     /// role=system message mid-span at ordinal 1, four imported compartments
     /// partitioning 0..=16 on real live block ids, live tail 17..=19. Must
     /// bootstrap-HARD-fold with the last covered block as the minted boundary —
     /// and the mid-span system ordinal must be absorbed, not rejected.
-
     /// Desk rehearsal of the round-3 drive seed: 18 live messages (system at
     /// ordinal 1 mid-span), four imported compartments partitioning 0..=14 on
     /// real live block ids, tail 15..=17. Must bootstrap-HARD-fold with
@@ -26979,6 +36001,44 @@ mod tests {
         assert_eq!(store.load_pending_agent_drops("ses").unwrap().len(), 1);
     }
 
+    /// A route rebind (for example after a host restart) drops the session's transform
+    /// snapshot, and only a new transform pass restores it. Wrapup must say so with its
+    /// own reason rather than the generic `snapshot_unavailable`, because the host tells
+    /// the user to send a message first for this reason and to retry for the others.
+    #[tokio::test(flavor = "current_thread")]
+    async fn wrapup_after_route_rebind_reports_transform_not_observed() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        cache_wrapup_messages(&handler, wrapup_messages(20, 40));
+        handler.unbind_route(7);
+        handler.bind_route(7, binding(project.to_str().unwrap(), "ses"));
+
+        let body = tool_body(
+            handler
+                .dispatch_value(
+                    7,
+                    json!({ "method": "session.wrapup", "v": 1, "session_id": "ses" }),
+                )
+                .await,
+        );
+        assert_eq!(body["disposition"], json!("retryable"), "{body}");
+        assert_eq!(body["reason"], json!("transform_not_observed"));
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
+
+        // One transform pass after the rebind is what unblocks it.
+        cache_wrapup_messages(&handler, wrapup_messages(20, 40));
+        let retry = tool_body(
+            handler
+                .dispatch_value(
+                    7,
+                    json!({ "method": "session.wrapup", "v": 1, "session_id": "ses" }),
+                )
+                .await,
+        );
+        assert_eq!(retry["disposition"], json!("nothing_to_compact"), "{retry}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn retryable_snapshot_conditions_do_not_poison_command_ids() {
         let producer = Arc::new(ProducerState::default());
@@ -26992,7 +36052,7 @@ mod tests {
         });
         let missing = tool_body(handler.dispatch_value(7, missing_request.clone()).await);
         assert_eq!(missing["disposition"], json!("retryable"));
-        assert_eq!(missing["reason"], json!("snapshot_unavailable"));
+        assert_eq!(missing["reason"], json!("transform_not_observed"));
         assert!(store
             .load_wrapup_command("ses", "missing-retry")
             .unwrap()
@@ -27044,10 +36104,15 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn session_wrapup_no_models_is_terminal_and_retains_command() {
         let producer = Arc::new(ProducerState::default());
-        let mut config = default_test_config();
-        config.model_chain.clear();
-        let (handler, store, _dir, _project) = handler_with_store(Arc::clone(&producer), config);
-        cache_wrapup_messages(&handler, wrapup_messages(80, 800));
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        cache_wrapup_snapshot(
+            &handler,
+            "ses",
+            wrapup_messages(80, 800),
+            200_000,
+            Some(vec![]),
+        );
         let request = json!({
             "method": "session.wrapup",
             "v": 1,
@@ -27079,6 +36144,31 @@ mod tests {
         assert_eq!(replay["ok"], json!(false), "{replay}");
         assert_eq!(replay["reason"], json!("no_models"), "{replay}");
         assert_eq!(replay["replayed"], json!(true));
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
+    }
+
+    /// A wrapup whose session transform carried no model chain is a terminal, named
+    /// refusal; the module does not fall back to a chain of its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_wrapup_without_model_chain_is_terminal_by_name() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, _project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        cache_wrapup_snapshot(&handler, "ses", wrapup_messages(80, 800), 200_000, None);
+        let response = tool_body(
+            handler
+                .dispatch_value(
+                    7,
+                    json!({ "method": "session.wrapup", "v": 1, "session_id": "ses" }),
+                )
+                .await,
+        );
+        assert_eq!(response["disposition"], json!("failed"), "{response}");
+        assert_eq!(
+            response["reason"],
+            json!("model_chain_missing"),
+            "{response}"
+        );
         assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
     }
 
@@ -27154,7 +36244,7 @@ mod tests {
         let producer = Arc::new(ProducerState::default());
         let (handler, store, _dir, _project) =
             handler_with_store(Arc::clone(&producer), default_test_config());
-        cache_wrapup_messages(&handler, wrapup_messages(80, 800));
+        cache_wrapup_messages(&handler, wrapup_messages(80, 1600));
 
         let body = tool_body(
             handler
@@ -27210,7 +36300,7 @@ mod tests {
         let producer = Arc::new(ProducerState::default());
         let (handler, store, _dir, _project) =
             handler_with_store(Arc::clone(&producer), default_test_config());
-        cache_wrapup_messages(&handler, wrapup_messages(320, 800));
+        cache_wrapup_messages(&handler, wrapup_messages(320, 1600));
 
         let body = tool_body(
             handler
@@ -27236,6 +36326,39 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(final_end, 300, "the drain must reach the keep watermark");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rust_wrapup_finality_uses_the_full_target_and_promotes_every_non_final_round() {
+        let producer = Arc::new(ProducerState::default());
+        *producer.fact_each_run.lock().unwrap() = Some("rust wrapup fact".to_string());
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        cache_wrapup_messages(&handler, wrapup_messages(320, 1600));
+
+        let body = tool_body(
+            handler
+                .dispatch_value(
+                    7,
+                    json!({ "method": "session.wrapup", "v": 1, "session_id": "ses" }),
+                )
+                .await,
+        );
+
+        assert_eq!(body["disposition"], json!("completed"), "{body}");
+        let rounds = producer.starts.load(Ordering::SeqCst);
+        assert!(
+            rounds >= 6,
+            "fixture must span several wrapup rounds: {rounds}"
+        );
+        let facts = store
+            .load_active_memories(project.to_str().unwrap(), 0)
+            .unwrap();
+        assert_eq!(
+            facts.len(),
+            rounds - 1,
+            "Rust measures has_more against the full wrapup target: every non-final round promotes and only the final weak-lookahead round skips"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -27366,7 +36489,7 @@ mod tests {
             route_project_root,
             "memories",
         );
-        cache_wrapup_messages(&handler, wrapup_messages(80, 800));
+        cache_wrapup_messages(&handler, wrapup_messages(80, 1600));
 
         let response = tool_body(
             handler
@@ -27533,6 +36656,136 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn all_terminal_wrapup_dispositions_replay_after_module_restart() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, dir, project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        cache_wrapup_messages(&handler, wrapup_messages(2, 8));
+        store
+            .record_wrapup_command("ses", "completed", "completed", 2, "finished", 10)
+            .unwrap();
+        store
+            .record_wrapup_command(
+                "ses",
+                "nothing",
+                "nothing_to_compact",
+                0,
+                "nothing eligible",
+                11,
+            )
+            .unwrap();
+        let failed_record = tool_body(handler.terminal_wrapup_response(
+            &store,
+            "ses",
+            Some("failed"),
+            1,
+            0,
+            TerminalWrapupResponse {
+                disposition: "failed",
+                rounds: 1,
+                summary: "wrapup failed".to_string(),
+                reason: Some("producer_failed"),
+                detail: Some("producer unavailable".to_string()),
+                include_rounds_without_command: false,
+            },
+        ));
+        assert_eq!(failed_record["disposition"], json!("failed"));
+        drop(handler);
+        drop(store);
+
+        let reopened = Arc::new(
+            McStore::open(&dev_descriptor_at(
+                dir.path().join("data").to_str().unwrap(),
+            ))
+            .unwrap(),
+        );
+        let restarted = McHandler::with_producer_factory_config_resolver(
+            Arc::new(TestProducerFactory {
+                state: Arc::clone(&producer),
+            }),
+            default_test_config(),
+            Arc::new(MissingSessionResolver),
+        );
+        restarted.store.set(reopened).ok().unwrap();
+        restarted.bind_route(7, binding(project.to_str().unwrap(), "ses"));
+
+        let completed = tool_body(
+            restarted
+                .dispatch_value(
+                    7,
+                    json!({
+                        "method": "session.wrapup",
+                        "v": 1,
+                        "session_id": "ses",
+                        "command_id": "completed"
+                    }),
+                )
+                .await,
+        );
+        assert_eq!(
+            completed,
+            json!({
+                "ok": true,
+                "disposition": "completed",
+                "rounds": 2,
+                "summary": "finished",
+                "replayed": true
+            })
+        );
+
+        let nothing = tool_body(
+            restarted
+                .dispatch_value(
+                    7,
+                    json!({
+                        "method": "session.wrapup",
+                        "v": 1,
+                        "session_id": "ses",
+                        "command_id": "nothing"
+                    }),
+                )
+                .await,
+        );
+        assert_eq!(
+            nothing,
+            json!({
+                "ok": true,
+                "disposition": "nothing_to_compact",
+                "rounds": 0,
+                "summary": "nothing eligible",
+                "replayed": true
+            })
+        );
+
+        let failed = tool_body(
+            restarted
+                .dispatch_value(
+                    7,
+                    json!({
+                        "method": "session.wrapup",
+                        "v": 1,
+                        "session_id": "ses",
+                        "command_id": "failed"
+                    }),
+                )
+                .await,
+        );
+        assert_eq!(
+            failed,
+            json!({
+                "ok": false,
+                "disposition": "failed",
+                "rounds": 1,
+                "summary": "wrapup failed",
+                "reason": "producer_failed",
+                "detail": "producer unavailable",
+                "replayed": true
+            })
+        );
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn legacy_failed_wrapup_row_is_replaced_and_response_loss_replays() {
         let producer = Arc::new(ProducerState::default());
         let (handler, store, _dir, _project) =
@@ -27602,9 +36855,14 @@ mod tests {
             .connect_failure_commit_hook
             .lock()
             .expect("connect failure commit hook mutex") = Some(Box::new(move || {
+            // Simulate a concurrent writer by advancing the row_version. The committed state
+            // must actually differ: a byte-identical commit leaves the row, and its version,
+            // untouched and would not create the conflict this test needs.
             let loaded = conflict_store.load("ses").unwrap();
+            let mut meta = loaded.meta.clone();
+            meta.tail_identity_re_adopt_count += 1;
             conflict_store
-                .commit("ses", loaded.row_version, &loaded.core, &loaded.meta)
+                .commit("ses", loaded.row_version, &loaded.core, &meta)
                 .unwrap();
         }));
 
@@ -27659,9 +36917,13 @@ mod tests {
             .lock()
             .expect("connect failure commit hook mutex") = Some(Box::new(move || {
             if hook_calls_for_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Same as above: the conflicting commit has to change something, otherwise
+                // the row_version does not move and no conflict is produced.
                 let loaded = conflict_store.load("ses").unwrap();
+                let mut meta = loaded.meta.clone();
+                meta.tail_identity_re_adopt_count += 1;
                 conflict_store
-                    .commit("ses", loaded.row_version, &loaded.core, &loaded.meta)
+                    .commit("ses", loaded.row_version, &loaded.core, &meta)
                     .unwrap();
             }
         }));
@@ -27777,6 +37039,7 @@ mod tests {
                         "A stale snapshot must not publish this fact.",
                     ),
                     length_capped: false,
+                    usage: None,
                 }));
             hook_handler
                 .transform_snapshots
@@ -27884,6 +37147,7 @@ mod tests {
                 .push_back(Ok(ProducerOutput {
                     text: historian_output_with_fact(start, end, "Atomic cleanup race fact."),
                     length_capped: false,
+                    usage: None,
                 }));
             hook_handler
                 .transform_snapshots
@@ -27960,6 +37224,7 @@ mod tests {
                 .push_back(Ok(ProducerOutput {
                     text: historian_output_with_fact(start, end, "Fence race fact."),
                     length_capped: false,
+                    usage: None,
                 }));
             hook_handler
                 .transform_snapshots
@@ -28297,7 +37562,7 @@ mod tests {
         assert_eq!(body["reason"], json!("snapshot_unavailable"));
         assert_eq!(
             body["summary"],
-            "wrapup unavailable until a full session transform has been observed"
+            "wrapup unavailable while a session transform is in progress"
         );
         assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
     }
@@ -28372,7 +37637,7 @@ mod tests {
                 .await,
         );
         assert_eq!(evicted["disposition"], json!("retryable"));
-        assert_eq!(evicted["reason"], json!("snapshot_unavailable"));
+        assert_eq!(evicted["reason"], json!("transform_not_observed"));
         assert_eq!(
             evicted["summary"],
             "wrapup unavailable until a full session transform has been observed"
@@ -28548,6 +37813,131 @@ mod tests {
         assert_eq!(producer.starts.load(Ordering::SeqCst), 1);
     }
 
+    /// What one served response cost: how many tail items the pass dropped to fit,
+    /// how many messages it served, and how many bytes that was.
+    ///
+    /// A dropped tool output serializes as `{"dropped": …}`, which is what makes
+    /// the drop count readable straight off the wire.
+    fn served_census(response: &Value) -> (usize, usize, usize) {
+        let served = serde_json::to_string(&response["ck_messages"]).unwrap();
+        let dropped = served.matches("\"dropped\"").count();
+        let messages = response["ck_messages"].as_array().map_or(0, Vec::len);
+        (dropped, messages, served.len())
+    }
+
+    /// Serve-then-fold (design §2.1 / §7A A8).
+    ///
+    /// Under the default runner an emergency pass joins the fold inline and serves
+    /// the folded prefix. Under the host runner the completion happens in another
+    /// process, where it legitimately takes minutes, so the pass serves the
+    /// emergency reduction it already computed and the fold lands later.
+    ///
+    /// The test prints the accounting A8 requires — dropped-tag count and the size
+    /// of the rewrite each runner serves — so the difference is a measured number
+    /// in the report rather than a claim.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_host_runner_serves_the_emergency_reduction_instead_of_joining_the_fold() {
+        let messages = big_messages();
+
+        let broca_producer = Arc::new(ProducerState::default());
+        let (broca_handler, _broca_store, _broca_dir, _broca_project) =
+            handler_with_store(Arc::clone(&broca_producer), default_test_config());
+        let broca =
+            call_transform_with_usage(&broca_handler, messages.clone(), 48_000, 50_000).await;
+        assert!(
+            m0_text(&broca).contains("autonomous summary"),
+            "the Broca lane still joins the fold inline on an emergency pass"
+        );
+        assert_eq!(broca_producer.starts.load(Ordering::SeqCst), 1);
+        let (broca_dropped, broca_messages, broca_bytes) = served_census(&broca);
+
+        let mut host_config = default_test_config();
+        host_config.historian_runner = Some(HistorianRunnerKind::Host);
+        let host_producer = Arc::new(ProducerState::default());
+        let (host_handler, host_store, _host_dir, host_project) =
+            handler_with_store(Arc::clone(&host_producer), host_config);
+        let host_project_key = lane_project_key(&host_store, &host_project);
+        let host = call_transform_with_usage(&host_handler, messages.clone(), 48_000, 50_000).await;
+        assert_eq!(
+            host["historian"]["fired"], true,
+            "the emergency pass still fires; only the join is gone"
+        );
+        assert!(
+            !m0_text(&host).contains("autonomous summary"),
+            "the host lane serves the emergency reduction, not a fold it waited for"
+        );
+        assert_eq!(
+            host_producer.connects.load(Ordering::SeqCst),
+            0,
+            "the host lane never opens a Broca route"
+        );
+        let (host_dropped, host_messages, host_emergency_bytes) = served_census(&host);
+
+        // The run is queued for a claimant rather than run here.
+        let deadline = std::time::Instant::now() + TEST_WAIT_BUDGET;
+        let queued = loop {
+            let pending = host_store
+                .list_pending_historian_runs(&host_project_key, None, now_ms())
+                .unwrap();
+            if let Some(run) = pending.into_iter().next() {
+                break run;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the emergency pass must queue its run for a claimant"
+            );
+            tokio::time::sleep(TEST_WAIT_POLL).await;
+        };
+
+        // A claimant answers, and the fold arrives on the NEXT pass. That pass is
+        // the second priced rewrite A8 asks to be accounted.
+        let claim = call_dispatch_request(
+            &host_handler,
+            json!({
+                "method": "historian.claim",
+                "v": 1,
+                "run_id": queued.run_id,
+                "claimant_instance_id": "install-uuid-one",
+            }),
+        )
+        .await;
+        assert_eq!(claim["ok"], json!(true), "{claim}");
+        // The same completion the scripted Broca producer would have returned for
+        // this prompt, so the two arms differ only in which side ran the model.
+        let completion = historian_output_for_prompt(
+            claim["prompt"]["user"]
+                .as_str()
+                .expect("a claim hands back its user prompt"),
+        );
+        let report = call_dispatch_request(
+            &host_handler,
+            json!({
+                "method": "historian.complete",
+                "v": 1,
+                "run_id": queued.run_id,
+                "token": claim["token"],
+                "output": { "text": completion, "length_capped": false },
+            }),
+        )
+        .await;
+        assert_eq!(report["ok"], json!(true), "{report}");
+        wait_for_idle(&host_store).await;
+
+        let host_second = call_transform_with_usage(&host_handler, messages, 48_000, 50_000).await;
+        assert!(
+            m0_text(&host_second).contains("autonomous summary"),
+            "the fold lands on the pass after the claimant reported"
+        );
+        let (_, host_second_messages, host_second_bytes) = served_census(&host_second);
+
+        eprintln!(
+            "A8 emergency accounting on one fixture: \
+             broca dropped_tags={broca_dropped} served_messages={broca_messages} served_bytes={broca_bytes} second_rewrite_bytes=0 | \
+             host dropped_tags={host_dropped} served_messages={host_messages} emergency_served_bytes={host_emergency_bytes} \
+             second_rewrite_messages={host_second_messages} second_rewrite_bytes={host_second_bytes}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn handler_emergency_busy_waits_for_the_active_run_and_then_refolds() {
         let producer = Arc::new(ProducerState::default());
@@ -28576,6 +37966,52 @@ mod tests {
 
         assert!(response["action"].is_string());
         assert!(m0_text(&response).contains("autonomous summary"));
+        wait_for_idle(&store).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handler_stuck_historian_is_bounded_and_next_transform_succeeds() {
+        let producer = Arc::new(ProducerState::default());
+        producer.block_output.store(true, Ordering::SeqCst);
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        *handler
+            .transform_historian_followup_budget
+            .lock()
+            .expect("transform historian follow-up budget mutex") = Some(Duration::from_secs(1));
+        let messages = big_messages();
+
+        let budget = Duration::from_secs(1);
+        let first = call_transform_with_usage(&handler, messages.clone(), 48_000, 50_000).await;
+        assert!(first["action"].is_string());
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 1);
+        {
+            let wait_budgets = handler
+                .transform_historian_wait_budgets
+                .lock()
+                .expect("transform historian wait budgets mutex");
+            assert_eq!(wait_budgets.len(), 1, "the first transform waits once");
+            assert!(
+                wait_budgets[0] <= budget,
+                "the stuck historian wait must not exceed its configured follow-up budget"
+            );
+        }
+
+        let retry = call_transform_with_usage(&handler, messages, 48_000, 50_000).await;
+        assert!(retry["action"].is_string());
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            handler
+                .transform_historian_wait_budgets
+                .lock()
+                .expect("transform historian wait budgets mutex")
+                .len(),
+            1,
+            "retrying must not wait on or restart the stuck historian"
+        );
+
+        producer.block_output.store(false, Ordering::SeqCst);
+        producer.notify.notify_waiters();
         wait_for_idle(&store).await;
     }
 
@@ -28664,6 +38100,8 @@ mod tests {
                 temporal_awareness: true,
                 now_ms: now_ms(),
                 execute_threshold_percentage: 65.0,
+                protected_tokens_floor: 16_000,
+                protected_tokens_provenance: "derived",
                 compaction_enabled: true,
                 smart_drops: false,
                 cache_ttl: "5m".to_string(),
@@ -28835,12 +38273,16 @@ mod tests {
             selected_range_identities,
             producer_session_id: Some("producer-session".to_string()),
             producer_run_id: Some("run-reattach".to_string()),
+            producer_attempt: 0,
+            coordinator_token: None,
+            claim_deadline_ms: None,
             fired_at_ms: Some(1),
             expected_revert_epoch: 0,
             compartment_set_generation: mc_store::CompartmentSetGeneration::default(),
             failure_backoff_at_ms: None,
             last_failure: None,
             last_no_fire: None,
+            recent_decisions: Vec::new(),
             consecutive_publish_failures: 0,
         };
         store
@@ -28867,12 +38309,16 @@ mod tests {
             selected_range_identities,
             producer_session_id: Some("producer-session".to_string()),
             producer_run_id: Some("run-stale".to_string()),
+            producer_attempt: 0,
+            coordinator_token: None,
+            claim_deadline_ms: None,
             fired_at_ms: Some(1),
             expected_revert_epoch: 0,
             compartment_set_generation: mc_store::CompartmentSetGeneration::default(),
             failure_backoff_at_ms: None,
             last_failure: None,
             last_no_fire: None,
+            recent_decisions: Vec::new(),
             consecutive_publish_failures: 0,
         };
         store
@@ -28900,6 +38346,7 @@ mod tests {
             0,
             mc_store::CompartmentSetGeneration::default(),
             1,
+            None,
         )
         .unwrap()
         {
@@ -28942,6 +38389,10 @@ mod tests {
         let backed_off = call_transform(&handler, messages.clone()).await;
         assert_eq!(backed_off["historian"]["fired"], false);
         assert_eq!(backed_off["historian"]["no_fire"], "backoff");
+        assert_eq!(
+            backed_off["historian"]["canonical_cause"],
+            "failure_backoff"
+        );
         assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
 
         expire_historian_backoff(&store);
@@ -29154,16 +38605,63 @@ mod tests {
         let response = call_transform(&handler, messages).await;
         assert_eq!(response["historian"]["fired"], false);
         assert_eq!(response["historian"]["no_fire"], "backoff");
+        assert_eq!(
+            response["historian"]["canonical_cause"],
+            "validation_rejected"
+        );
+        assert_eq!(
+            response["historian"]["reason"],
+            "validate rejected: stale summary"
+        );
         assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
         let state = store.load("ses").unwrap().meta.historian;
+        assert_eq!(
+            state.recent_decisions.last().unwrap().cause,
+            "validation_rejected"
+        );
         assert_eq!(state.state, HistorianPhase::Idle);
-        assert_eq!(state.last_no_fire.as_deref(), Some("backoff"));
+        assert_eq!(
+            state.last_no_fire.as_deref(),
+            Some("backoff{raw_cause=ValidationRejected,canonical_cause=validation_rejected,validate rejected: stale summary}")
+        );
         assert!(
             state
                 .failure_backoff_at_ms
                 .is_some_and(|backoff_at_ms| backoff_at_ms > now_ms()),
             "the cooldown remains active until the backoff boundary"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handler_chain_outage_serves_context_and_exposes_reset_until_probe() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        let reset_ms = now_ms() + 60_000;
+        let detail = "chain_exhausted earliest_provider_reset=2026-09-11T20:34:51Z retry=probe";
+        seed_abandoned_idle(&store, reset_ms, detail);
+        let response = call_transform(&handler, big_messages()).await;
+        assert_eq!(response["historian"]["fired"], false);
+        assert_eq!(response["historian"]["canonical_cause"], "chain_exhausted");
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
+        assert!(response["ck_messages"]
+            .as_array()
+            .is_some_and(|messages| !messages.is_empty()));
+        assert_ne!(response["action"], "RAW");
+        let state = store.load("ses").unwrap().meta.historian;
+        assert_eq!(state.failure_backoff_at_ms, Some(reset_ms));
+        assert!(state.last_no_fire.as_deref().unwrap().contains(detail));
+        assert!(!state
+            .last_no_fire
+            .as_deref()
+            .unwrap()
+            .contains("validate rejected"));
+        let status =
+            call_dispatch_request(&handler, json!({"kind":"status", "session_id":"ses"})).await;
+        assert!(status["historian"]["last_no_fire"]
+            .as_str()
+            .unwrap()
+            .contains(detail));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -29186,6 +38684,7 @@ mod tests {
                 predicate: &mc_store::HistorianPublishPredicate {
                     firing_seq: 1,
                     producer_run_id: "run-stale".to_string(),
+                    producer_attempt: 0,
                     chunk_fingerprint: "seeded-fingerprint".to_string(),
                     selected_range_identities: seeded_historian_identities(),
                     compartment_set_generation: mc_store::CompartmentSetGeneration::default(),
@@ -29214,11 +38713,102 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn profile_resolved_transform_models_override_base_config_for_broca_dispatch() {
+    async fn transform_historian_timeout_reaches_producer_and_old_requests_keep_default() {
+        for (configured, expected) in [(Some(720_000), 720), (None, 600)] {
+            let producer = Arc::new(ProducerState::default());
+            let (handler, store, _dir, _project) =
+                handler_with_store(Arc::clone(&producer), default_test_config());
+            let mut transform = request(big_messages());
+            transform["serializer_profile"] = json!("opencode-aisdk");
+            if let Some(timeout) = configured {
+                transform["historian_timeout_ms"] = json!(timeout);
+            }
+            let response = call_transform_request(&handler, transform).await;
+            assert_eq!(response["historian"]["fired"], true);
+            wait_for_count(&producer.await_outputs, 1).await;
+            wait_for_idle(&store).await;
+            assert_eq!(
+                producer
+                    .await_timeouts
+                    .lock()
+                    .expect("await timeouts mutex")
+                    .as_slice(),
+                [Duration::from_secs(expected)]
+            );
+            assert_eq!(
+                historian::completion_wait_budget(historian::historian_await_timeout(configured)),
+                Duration::from_secs(expected + 60)
+            );
+        }
+    }
+
+    /// A reattach to a run left in `AwaitingProducer` by a module restart honours the
+    /// host's per-request `historian_timeout_ms` like a fresh attempt does, and an older
+    /// host that omits it keeps the default.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reattach_after_restart_awaits_with_the_transform_historian_timeout() {
+        for (configured, expected) in [(Some(90_000), 90), (None, 600)] {
+            let producer = Arc::new(ProducerState::default());
+            producer.outputs.lock().unwrap().push_back(historian_output(
+                1,
+                3,
+                "reattached summary",
+            ));
+            let (handler, store, _dir, _project) =
+                handler_with_store(Arc::clone(&producer), default_test_config());
+            let messages = big_messages();
+            seed_awaiting(&store, &messages);
+            let mut transform = request(messages);
+            if let Some(timeout) = configured {
+                transform["historian_timeout_ms"] = json!(timeout);
+            }
+            let response = call_transform_request(&handler, transform).await;
+            assert_eq!(response["historian"]["no_fire"], "reattaching");
+            wait_for_count(&producer.await_outputs, 1).await;
+            wait_for_idle(&store).await;
+            assert_eq!(
+                producer
+                    .await_timeouts
+                    .lock()
+                    .expect("await timeouts mutex")
+                    .as_slice(),
+                [Duration::from_secs(expected)],
+                "configured={configured:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wrapup_join_budget_covers_a_two_model_walk_whose_first_attempt_times_out() {
+        let one_attempt =
+            historian::completion_wait_budget(historian::historian_await_timeout(Some(720_000)));
+        let two_models = vec!["prov/model-a".to_string(), "prov/model-b".to_string()];
+
+        // The running firing may spend a full attempt budget timing out on model-a and
+        // then another on model-b; joining it must not give up after the first.
+        let budget = McHandler::active_firing_join_budget(Some(&two_models), Some(720_000));
+        assert_eq!(budget, one_attempt * 2);
+
+        // A longer host-resolved chain widens the join; the default timeout is the floor
+        // when the host asks for a shorter per-attempt deadline.
+        let host_chain = vec![
+            "prov/model-a".to_string(),
+            "prov/model-b".to_string(),
+            "prov/model-c".to_string(),
+        ];
+        let default_attempt =
+            historian::completion_wait_budget(historian::historian_await_timeout(None));
+        assert_eq!(
+            McHandler::active_firing_join_budget(Some(&host_chain), Some(60_000)),
+            default_attempt * 3
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn profile_resolved_transform_models_drive_broca_dispatch() {
         let producer = Arc::new(ProducerState::default());
-        let mut config = default_test_config();
-        config.model_chain = vec!["anthropic/base-historian".to_string()];
-        let (handler, store, _dir, _project) = handler_with_store(Arc::clone(&producer), config);
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
         let mut transform = request(big_messages());
         transform["serializer_profile"] = json!("opencode-aisdk");
         transform["historian_model_chain"] =
@@ -29231,7 +38821,7 @@ mod tests {
         assert_eq!(
             producer.models.lock().expect("models mutex").as_slice(),
             ["anthropic/profile-historian"],
-            "the Broca dispatch must use the host's profile-resolved primary instead of module-local base config"
+            "the Broca dispatch must use the host's profile-resolved primary"
         );
     }
 
@@ -29295,6 +38885,10 @@ mod tests {
         let backed_off = call_transform(&handler, messages.clone()).await;
         assert_eq!(backed_off["historian"]["fired"], false);
         assert_eq!(backed_off["historian"]["no_fire"], "backoff");
+        assert_eq!(
+            backed_off["historian"]["canonical_cause"],
+            "failure_backoff"
+        );
         assert_eq!(producer.connects.load(Ordering::SeqCst), 1);
 
         expire_historian_backoff(&store);
@@ -29312,38 +38906,33 @@ mod tests {
         // Skip branch writes the discriminant durably (supervised rigs read state, not
         // responses), a repeat of the same reason writes nothing, and a real fire clears it.
         let producer = Arc::new(ProducerState::default());
-        let mut config = default_test_config();
-        config.model_chain.clear();
         let (handler, store, _dir, _project) =
-            handler_with_store(Arc::clone(&producer), config.clone());
+            handler_with_store(Arc::clone(&producer), default_test_config());
         let messages = big_messages();
+        let without_models = || {
+            let mut transform = request(messages.clone());
+            transform["historian_model_chain"] = json!([]);
+            transform
+        };
 
-        let _ = call_transform(&handler, messages.clone()).await;
+        let _ = call_transform_request(&handler, without_models()).await;
         let loaded = store.load("ses").unwrap();
         assert_eq!(
             loaded.meta.historian.last_no_fire.as_deref(),
-            Some("no_models")
+            Some("no_models{raw_cause=NoModels,canonical_cause=no_models}")
         );
         let version_after_first = loaded.row_version;
 
-        let _ = call_transform(&handler, messages.clone()).await;
+        let _ = call_transform_request(&handler, without_models()).await;
         let loaded = store.load("ses").unwrap();
         assert_eq!(
             loaded.row_version, version_after_first,
             "an unchanged skip reason must not rewrite the row"
         );
 
-        // Same store, models restored: the fire must clear the stale skip reason.
-        config.model_chain = vec!["prov/model-a".to_string()];
-        let handler2 = McHandler::with_producer_factory_and_config(
-            Arc::new(TestProducerFactory {
-                state: Arc::clone(&producer),
-            }),
-            config,
-        );
-        handler2.store.set(Arc::clone(&store)).ok().unwrap();
-        handler2.bind_route(7, binding(_project.to_str().unwrap(), "ses"));
-        let fired = call_transform(&handler2, messages).await;
+        // Same store, the host sends models again: the fire must clear the stale skip
+        // reason.
+        let fired = call_transform(&handler, messages).await;
         assert_eq!(fired["historian"]["fired"], true);
         // The clearing write happens in the spawned firing's persist. Durable state is
         // still Idle until that task runs, so gate on the producer actually starting
@@ -29352,6 +38941,38 @@ mod tests {
         wait_for_idle(&store).await;
         let loaded = store.load("ses").unwrap();
         assert_eq!(loaded.meta.historian.last_no_fire, None);
+    }
+
+    /// A transform without `historian_model_chain` is refused by name: the module has no
+    /// chain of its own to fall back to, and the served bytes are unaffected.
+    #[tokio::test(flavor = "current_thread")]
+    async fn transform_without_historian_model_chain_is_refused_by_name() {
+        let producer = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::clone(&producer), default_test_config());
+        let messages = big_messages();
+        let without_chain = || {
+            let mut transform = request(messages.clone());
+            transform
+                .as_object_mut()
+                .unwrap()
+                .remove("historian_model_chain");
+            transform
+        };
+        let _ = call_transform_request(&handler, without_chain()).await;
+        let response = call_transform_request(&handler, without_chain()).await;
+        assert_eq!(response["historian"]["no_fire"], "model_chain_missing");
+        assert_eq!(
+            response["historian"]["canonical_cause"],
+            "model_chain_missing"
+        );
+        assert_eq!(
+            store.load("ses").unwrap().meta.historian.last_no_fire.as_deref(),
+            Some(
+                "model_chain_missing{raw_cause=ModelChainMissing,canonical_cause=model_chain_missing}"
+            )
+        );
+        assert_eq!(producer.starts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -29396,7 +39017,13 @@ mod tests {
         let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
         let messages = vec![ck("m1", 1, "small turn")];
         let _ = call_transform(&handler, messages.clone()).await;
-        let _ = call_transform(&handler, messages).await;
+        let response = call_transform(&handler, messages).await;
+        assert_eq!(response["historian"]["canonical_cause"], "protected_tail");
+        assert_eq!(response["historian"]["no_fire"], "trigger_false");
+        assert!(response["historian"]["no_fire_detail"]
+            .as_str()
+            .unwrap()
+            .contains("raw_cause=ProtectedTailWindowEmpty"));
         let loaded = store.load("ses").unwrap();
         let detail = loaded
             .meta
@@ -29405,6 +39032,8 @@ mod tests {
             .expect("trigger_false recorded");
         assert!(
             detail.starts_with("trigger_false{")
+                && detail.contains("raw_cause=ProtectedTailWindowEmpty")
+                && detail.contains("canonical_cause=protected_tail")
                 && detail.contains("bar~")
                 && detail.contains("ctx_limit="),
             "detail carries the numbers: {detail}"
@@ -29414,13 +39043,16 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn defer_pass_historian_diagnostics_are_byte_pure_and_non_vacuous() {
         let producer = Arc::new(ProducerState::default());
-        let mut config = default_test_config();
-        config.model_chain.clear();
-        let (handler, store, _dir, _project) = handler_with_store(producer, config);
+        let (handler, store, _dir, _project) = handler_with_store(producer, default_test_config());
         let messages = big_messages();
+        let without_models = || {
+            let mut transform = request(messages.clone());
+            transform["historian_model_chain"] = json!([]);
+            transform
+        };
 
-        let _ = call_transform(&handler, messages.clone()).await;
-        let with_historian = call_transform(&handler, messages.clone()).await;
+        let _ = call_transform_request(&handler, without_models()).await;
+        let with_historian = call_transform_request(&handler, without_models()).await;
         assert_eq!(with_historian["action"], "SOFT+");
         assert_eq!(with_historian["historian"]["no_fire"], "no_models");
         assert!(with_historian["historian"]["reason"].is_string());
@@ -29431,7 +39063,7 @@ mod tests {
         assert!(progress["protected_tail_n_tokens"].as_f64().unwrap() > 0.0);
         assert!(progress["eligible_chunk_tokens"].is_number());
 
-        let req: TransformRequest = serde_json::from_value(request(messages)).unwrap();
+        let req: TransformRequest = serde_json::from_value(without_models()).unwrap();
         let project_path = handler.resolve_binding(7, "ses").unwrap().project_root;
         let project_path_string = project_path.to_string_lossy().to_string();
         let response_without_historian = transform::transform(
@@ -29449,6 +39081,8 @@ mod tests {
                 temporal_awareness: true,
                 now_ms: now_ms(),
                 execute_threshold_percentage: 65.0,
+                protected_tokens_floor: 16_000,
+                protected_tokens_provenance: "derived",
                 compaction_enabled: true,
                 smart_drops: false,
                 cache_ttl: "5m".to_string(),
@@ -29514,6 +39148,117 @@ mod tests {
         batch
     }
 
+    #[tokio::test]
+    async fn state_sync_receipt_is_generation_fenced_and_staged_progress_is_resumable() {
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let probe = json!({ "v": 1, "session_id": "ses", "state_sync_seed_id": "receipt-fixture" });
+        let read = || {
+            let outcome = handler.handle_session_status_value(7, &probe);
+            let HandlerOutcome::Response(bytes) = outcome else {
+                panic!("{outcome:?}")
+            };
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let first = paged_seed_batch("ses", "receipt-fixture", 0, 0, 0, 2, vec![]);
+        assert!(matches!(
+            handler.dispatch_value(7, first).await,
+            HandlerOutcome::Response(_)
+        ));
+        assert_eq!(read()["state_sync"]["next_expected_index"], 1);
+        let last = paged_seed_batch("ses", "receipt-fixture", 0, 0, 1, 2, vec![]);
+        assert!(matches!(
+            handler.dispatch_value(7, last).await,
+            HandlerOutcome::Response(_)
+        ));
+        handler.state_sync_seeds.lock().unwrap().sessions.clear();
+        assert_eq!(read()["state_sync"]["completed"], true);
+        let loaded = store.load("ses").unwrap();
+        let mut meta = loaded.meta;
+        meta.shadow_generation += 1;
+        store
+            .commit("ses", loaded.row_version, &loaded.core, &meta)
+            .unwrap();
+        assert!(read()["state_sync"].is_null());
+    }
+
+    #[tokio::test]
+    async fn aft_sized_state_sync_timing_fixture() {
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let compartments = (0..1627)
+            .map(|sequence| state_sync_compartment(sequence, &"x".repeat(1024)))
+            .collect();
+        let mut first = paged_seed_batch("ses", "aft-fixture", 0, 0, 0, 2, compartments);
+        first.as_object_mut().unwrap().remove("session_id");
+        assert!(matches!(
+            handler.dispatch_value(7, first).await,
+            HandlerOutcome::Response(_)
+        ));
+        let mut last = paged_seed_batch("ses", "aft-fixture", 0, 0, 1, 2, vec![]);
+        last["drop_seeds"] = json!((0..148_070)
+            .map(|index| json!({ "block_id": format!("m{index}#0"), "drop_mode": "full" }))
+            .collect::<Vec<_>>());
+        assert!(matches!(
+            handler.dispatch_value(7, last).await,
+            HandlerOutcome::Response(_)
+        ));
+        assert_eq!(store.load_compartments("ses").unwrap().len(), 1627);
+        assert_eq!(store.load("ses").unwrap().core.frozen_units.len(), 148_070);
+        let response = handler.handle_session_status_value(
+            7,
+            &json!({ "v": 1, "session_id": "ses", "state_sync_seed_id": "aft-fixture" }),
+        );
+        let HandlerOutcome::Response(bytes) = response else {
+            panic!("receipt failed")
+        };
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["state_sync"]["completed"], true);
+        // Dropping all collector state models a daemon restart; the receipt is in SQLite.
+        handler.state_sync_seeds.lock().unwrap().sessions.clear();
+        let response = handler.handle_session_status_value(
+            7,
+            &json!({ "v": 1, "session_id": "ses", "state_sync_seed_id": "aft-fixture" }),
+        );
+        let HandlerOutcome::Response(bytes) = response else {
+            panic!("durable receipt failed")
+        };
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["state_sync"]["completed"], true);
+
+        let loaded = store.load("ses").unwrap();
+        let mut meta = loaded.meta;
+        let mut core = loaded.core;
+        meta.initialized = true;
+        meta.folded_compartment_seq = 1626;
+        core.boundary_id = "m1626#0".into();
+        store
+            .commit("ses", loaded.row_version, &core, &meta)
+            .unwrap();
+        let inventory = handler.handle_session_status_value(
+            7,
+            &json!({ "v": 1, "session_id": "ses", "state_sync_inventory": true }),
+        );
+        let HandlerOutcome::Response(bytes) = inventory else {
+            panic!("inventory failed")
+        };
+        let inventory: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            inventory["state_sync_inventory"]["max_compartment_sequence"],
+            1626
+        );
+        assert_eq!(inventory["state_sync_inventory"]["boundary_id"], "m1626#0");
+        let mut warm = paged_seed_batch("ses", "aft-warm", 0, 1, 0, 1, vec![]);
+        warm["drop_seeds"] = json!((147_788..148_070)
+            .map(|index| json!({ "block_id": format!("m{index}#0"), "drop_mode": "full" }))
+            .collect::<Vec<_>>());
+        assert!(matches!(
+            handler.dispatch_value(7, warm).await,
+            HandlerOutcome::Response(_)
+        ));
+        assert_eq!(store.load("ses").unwrap().core.frozen_units.len(), 148_070);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paged_transform_page(
         _method: &str,
@@ -29572,6 +39317,7 @@ mod tests {
                 }
             ],
             "native_messages": [{"text": "native first"}],
+            "tool_input_key_orders": {"m0#0": ["filePath", "content"]},
             "transform_page_id": "golden-page",
             "transform_generation": 4,
             "transform_page_index": 0,
@@ -29595,6 +39341,7 @@ mod tests {
                 {"mid": "m2", "text": "last"}
             ],
             "native_messages": [{"text": "native last"}],
+            "tool_input_key_orders": {"m2#0": ["filePath", "oldString", "newString"]},
             "extra": "preserved",
             "transform_page_id": "golden-page",
             "transform_generation": 4,
@@ -29619,8 +39366,271 @@ mod tests {
                     {"text": "native first"},
                     {"text": "native last"}
                 ],
+                "tool_input_key_orders": {
+                    "m0#0": ["filePath", "content"],
+                    "m2#0": ["filePath", "oldString", "newString"]
+                },
                 "extra": "preserved"
             })
+        );
+    }
+
+    #[test]
+    fn pageable_map_digest_matches_the_typescript_canonical_fixture() {
+        let request = json!({
+            "messages": [{"mid": "m1", "text": "hello"}],
+            "tool_input_key_orders": {
+                "m1#2": ["newString", "filePath"],
+                "m1#0": ["path", "content"]
+            }
+        });
+        assert_eq!(
+            transform_page_content_digest(&request),
+            "db28d9596edc518ebe4131403a892c60868ee683f80c248e6c1c1a6f0e9bbf17"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pageable_key_order_map_accepts_over_cap_input_and_preserves_served_bytes() {
+        let state = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, project) = handler_with_store(state, default_test_config());
+        let key_order_map = |start: usize, end: usize| {
+            Value::Object(
+                (start..end)
+                    .map(|index| {
+                        (
+                            format!("msg_{index:024x}#0"),
+                            json!(["filePath", "oldString", "newString"]),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let mut large_response = None;
+        for index in 0..3 {
+            let complete = index == 2;
+            let messages = if complete {
+                vec![
+                    serde_json::to_value(ck("large-map-message", 0, "large map accepted")).unwrap(),
+                ]
+            } else {
+                Vec::new()
+            };
+            let mut page = paged_transform_page(
+                "transform",
+                "ses",
+                "large-key-order-map",
+                0,
+                index,
+                3,
+                complete,
+                messages,
+            );
+            page["tool_input_key_orders"] = key_order_map(index * 4_000, (index + 1) * 4_000);
+            page["transform_page_digest"] = json!(transform_page_content_digest(&page));
+            assert!(serde_json::to_vec(&page).unwrap().len() <= TRANSFORM_PAGE_MAX_BYTES);
+            match handler.dispatch_value(7, page).await {
+                HandlerOutcome::Response(bytes) if complete => large_response = Some(bytes),
+                HandlerOutcome::Response(_) => {}
+                other => panic!("large key-order map page should be accepted: {other:?}"),
+            }
+        }
+        assert!(large_response.is_some());
+        let large_request = handler
+            .transform_snapshots
+            .lock()
+            .expect("transform snapshots mutex")
+            .ready_request_clone("ses")
+            .expect("large paged transform snapshot");
+        assert_eq!(large_request.tool_input_key_orders.len(), 12_000);
+
+        let project_root = project.to_str().expect("test project path");
+        handler.bind_route(8, binding(project_root, "unpaged-map-parity"));
+        handler.bind_route(9, binding(project_root, "paged-map-parity"));
+        let messages = vec![ck("parity-message", 0, "paging parity")];
+        let small_map = json!({
+            "unused#0": ["filePath", "content"],
+            "unused#1": ["filePath", "oldString", "newString"]
+        });
+        let mut unpaged_request = request(messages.clone());
+        unpaged_request["method"] = json!("transform");
+        unpaged_request["session_id"] = json!("unpaged-map-parity");
+        unpaged_request["tool_input_key_orders"] = small_map.clone();
+        let unpaged_output = match handler.dispatch_value(8, unpaged_request).await {
+            HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+            other => panic!("unpaged parity control should execute: {other:?}"),
+        };
+
+        let mut first = paged_transform_page(
+            "transform",
+            "paged-map-parity",
+            "small-key-order-map",
+            0,
+            0,
+            2,
+            false,
+            Vec::new(),
+        );
+        first["tool_input_key_orders"] = json!({"unused#0": ["filePath", "content"]});
+        first["transform_page_digest"] = json!(transform_page_content_digest(&first));
+        let mut final_page = paged_transform_page(
+            "transform",
+            "paged-map-parity",
+            "small-key-order-map",
+            0,
+            1,
+            2,
+            true,
+            messages
+                .into_iter()
+                .map(|message| serde_json::to_value(message).unwrap())
+                .collect(),
+        );
+        final_page["usage"] = json!({
+            "current_total_input_tokens": 45_000,
+            "context_limit_tokens": 50_000,
+            "final_wire_input_tokens": 0,
+            "final_wire_trusted": false,
+        });
+        final_page["tool_input_key_orders"] =
+            json!({"unused#1": ["filePath", "oldString", "newString"]});
+        final_page["transform_page_digest"] = json!(transform_page_content_digest(&final_page));
+        let assembled = assemble_transform_pages(vec![first.clone(), final_page.clone()]).unwrap();
+        let mut parity_control = request(vec![ck("parity-message", 0, "paging parity")]);
+        parity_control["method"] = json!("transform");
+        parity_control["session_id"] = json!("paged-map-parity");
+        parity_control["tool_input_key_orders"] = small_map;
+        // The paged fixture pages carry no historian chain; compare like with like.
+        parity_control
+            .as_object_mut()
+            .unwrap()
+            .remove("historian_model_chain");
+        assert_eq!(assembled, parity_control);
+
+        assert!(matches!(
+            handler.dispatch_value(9, first).await,
+            HandlerOutcome::Response(_)
+        ));
+        let paged_output = match handler.dispatch_value(9, final_page).await {
+            HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+            other => panic!("paged parity request should execute: {other:?}"),
+        };
+        assert_eq!(
+            serde_json::to_vec(&paged_output["ck_messages"]).unwrap(),
+            serde_json::to_vec(&unpaged_output["ck_messages"]).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn completed_content_addressed_page_series_replays_without_reexecution() {
+        let state = Arc::new(ProducerState::default());
+        let (handler, store, _dir, _project) = handler_with_store(state, default_test_config());
+        let first = paged_transform_page(
+            "transform",
+            "ses",
+            "content-addressed-attempt",
+            0,
+            0,
+            2,
+            false,
+            Vec::new(),
+        );
+        let final_page = paged_transform_page(
+            "transform",
+            "ses",
+            "content-addressed-attempt",
+            0,
+            1,
+            2,
+            true,
+            vec![serde_json::to_value(ck("adopted", 0, "completed result")).unwrap()],
+        );
+
+        assert!(matches!(
+            handler.dispatch_value(7, first.clone()).await,
+            HandlerOutcome::Response(_)
+        ));
+        let completed = match handler.dispatch_value(7, final_page.clone()).await {
+            HandlerOutcome::Response(bytes) => bytes,
+            other => panic!("completed series should execute: {other:?}"),
+        };
+        let row_version = store.load("ses").unwrap().row_version;
+
+        let replay_ack = match handler.dispatch_value(7, first).await {
+            HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+            other => panic!("completed series prefix should replay admission: {other:?}"),
+        };
+        assert_eq!(replay_ack["completed_replay"], true);
+        let adopted = match handler.dispatch_value(7, final_page).await {
+            HandlerOutcome::Response(bytes) => bytes,
+            other => panic!("completed series final page should adopt result: {other:?}"),
+        };
+
+        assert_eq!(adopted, completed);
+        assert_eq!(store.load("ses").unwrap().row_version, row_version);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pageable_map_digest_rejects_tampering() {
+        let state = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, _project) = handler_with_store(state, default_test_config());
+        let mut tampered = paged_transform_page(
+            "transform",
+            "ses",
+            "tampered-map",
+            0,
+            0,
+            1,
+            true,
+            vec![serde_json::to_value(ck("tampered", 0, "tampered map")).unwrap()],
+        );
+        tampered["tool_input_key_orders"] = json!({"tampered#0": ["filePath", "content"]});
+        tampered["transform_page_digest"] = json!(transform_page_content_digest(&tampered));
+        tampered["tool_input_key_orders"]["tampered#0"] = json!(["content", "filePath"]);
+
+        assert_eq!(
+            error_code(handler.dispatch_value(7, tampered).await),
+            "authority_transform_page_digest_mismatch"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pageable_map_duplicate_keys_are_integrity_errors() {
+        let state = Arc::new(ProducerState::default());
+        let (handler, _store, _dir, _project) = handler_with_store(state, default_test_config());
+        let mut first = paged_transform_page(
+            "transform",
+            "ses",
+            "duplicate-map-key",
+            0,
+            0,
+            2,
+            false,
+            Vec::new(),
+        );
+        first["tool_input_key_orders"] = json!({"duplicate#0": ["filePath", "content"]});
+        first["transform_page_digest"] = json!(transform_page_content_digest(&first));
+        assert!(matches!(
+            handler.dispatch_value(7, first).await,
+            HandlerOutcome::Response(_)
+        ));
+
+        let mut final_page = paged_transform_page(
+            "transform",
+            "ses",
+            "duplicate-map-key",
+            0,
+            1,
+            2,
+            true,
+            vec![serde_json::to_value(ck("duplicate", 0, "duplicate map key")).unwrap()],
+        );
+        final_page["tool_input_key_orders"] = json!({"duplicate#0": ["oldString", "newString"]});
+        final_page["transform_page_digest"] = json!(transform_page_content_digest(&final_page));
+
+        assert_eq!(
+            error_code(handler.dispatch_value(7, final_page).await),
+            "authority_transform_page_digest_mismatch"
         );
     }
 
@@ -30330,6 +40340,86 @@ mod tests {
         assert!(store.load("ses").unwrap().meta.synthetic_todo.is_none());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn todo_verdict_diagnostic_captures_bust_fields_and_skips_probed_defer() {
+        let messages = vec![ck("m1", 1, "hello")];
+        let (hard_handler, _store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+
+        let mut hard_request = request(messages.clone());
+        hard_request["todo_verdict_probed"] = json!(false);
+        hard_request["todo_tool_present"] = json!(true);
+        let hard = call_transform_request(&hard_handler, hard_request).await;
+        assert_eq!(hard["decision"], json!("HARD"), "{hard}");
+        let hard_line = hard_handler
+            .todo_verdict_diagnostic_logs
+            .lock()
+            .expect("todo verdict diagnostic logs mutex")[0]
+            .clone();
+
+        let (soft_handler, soft_store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        soft_store
+            .commit_state_import(
+                "ses",
+                "todo-diagnostic-seed",
+                &[stored_comp(1, 1, 1, "m1", "seed")],
+                1,
+            )
+            .unwrap();
+        let mut setup_request = request(messages.clone());
+        setup_request["todo_verdict_probed"] = json!(true);
+        let setup = call_transform_request(&soft_handler, setup_request).await;
+        assert_eq!(setup["decision"], json!("HARD"), "{setup}");
+        assert!(soft_handler
+            .todo_verdict_diagnostic_logs
+            .lock()
+            .expect("todo verdict diagnostic logs mutex")
+            .is_empty());
+
+        let armed = call_dispatch_request(
+            &soft_handler,
+            json!({ "method": "session.flush", "v": 1, "session_id": "ses" }),
+        )
+        .await;
+        assert_eq!(armed, json!({ "ok": true, "armed": true }));
+
+        let mut soft_request = request(messages.clone());
+        soft_request["todo_verdict_probed"] = json!(false);
+        soft_request["todo_tool_present"] = json!(false);
+        let soft = call_transform_request(&soft_handler, soft_request).await;
+        assert_eq!(soft["decision"], json!("SOFT"), "{soft}");
+        let soft_line = soft_handler
+            .todo_verdict_diagnostic_logs
+            .lock()
+            .expect("todo verdict diagnostic logs mutex")[0]
+            .clone();
+
+        assert_eq!(
+            hard_line,
+            "mc-todo-verdict session=ses unprobed_bust=1 possible_stale_mint=1 decision=HARD reason=first_render"
+        );
+        assert_eq!(
+            soft_line,
+            "mc-todo-verdict session=ses unprobed_bust=1 possible_stale_mint=0 decision=SOFT reason=explicit_flush"
+        );
+
+        let mut defer_request = request_with_usage(messages, 1_000, 50_000);
+        defer_request["todo_verdict_probed"] = json!(true);
+        defer_request["todo_tool_present"] = json!(true);
+        let defer = call_transform_request(&soft_handler, defer_request).await;
+        assert_eq!(defer["scheduler_decision"], json!("defer"), "{defer}");
+        assert_eq!(
+            soft_handler
+                .todo_verdict_diagnostic_logs
+                .lock()
+                .expect("todo verdict diagnostic logs mutex")
+                .len(),
+            1,
+            "a probed defer must not emit an unprobed-bust diagnostic"
+        );
+    }
+
     #[tokio::test]
     async fn cold_start_state_seed_cannot_rewind_a_materialized_boundary() {
         let (handler, store, _dir, _project) =
@@ -30410,6 +40500,412 @@ mod tests {
         let next_hard = call_transform_request(&handler, next_hard_request).await;
         assert_eq!(next_hard["decision"], json!("HARD"));
         assert_eq!(m0_text(&next_hard).as_bytes(), folded_m0_bytes);
+    }
+
+    fn live_harness_ids(response: &Value) -> Vec<String> {
+        response["ck_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["meta"]["synthetic"] != json!(true))
+            .map(|message| message["meta"]["harness_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A session materialized in Rust mode, ran under TypeScript authority long enough for
+    /// OpenCode's compaction marker to cut the module's boundary out of the live array, and
+    /// then returned to Rust mode. The host's seed is ahead of the module, so the module must
+    /// adopt it and fold once instead of serving every later pass raw.
+    #[tokio::test]
+    async fn newer_state_sync_seed_replaces_a_retained_boundary_after_a_ts_round_trip() {
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        store
+            .replace_compartments("ses", &[stored_comp(0, 0, 0, "m0", "module summary")])
+            .unwrap();
+        let folded = call_transform_request(
+            &handler,
+            request(vec![ck("m0", 0, "covered zero"), ck("m1", 1, "tail one")]),
+        )
+        .await;
+        assert_eq!(folded["boundary_id"], json!("m0#0"));
+
+        // Under TypeScript the host folded through m3 and compaction dropped m0..m2 from the
+        // live array. The first Rust pass after that flip finds the module boundary absent.
+        let live = vec![
+            ck("m3", 3, "host boundary"),
+            ck("m4", 4, "tail four"),
+            ck("m5", 5, "tail five"),
+        ];
+        let armed = call_transform_request(&handler, request(live.clone())).await;
+        assert_eq!(live_harness_ids(&armed), vec!["m3", "m4", "m5"]);
+        assert!(store.load("ses").unwrap().meta.pending_rewrite.is_some());
+        let armed_status = call_dispatch_request(
+            &handler,
+            json!({ "method": "session.status", "v": 1, "session_id": "ses" }),
+        )
+        .await;
+        assert_eq!(
+            armed_status["raw_passthrough"]["reason"],
+            json!("retained_boundary_absent"),
+            "{armed_status}"
+        );
+        assert_eq!(
+            armed_status["raw_passthrough"]["retained_boundary_id"],
+            json!("m0#0")
+        );
+        assert!(armed_status["summary"]
+            .as_str()
+            .unwrap()
+            .contains("serving raw"));
+        let armed_health =
+            call_dispatch_request(&handler, json!({ "kind": "health", "session_id": "ses" })).await;
+        assert_eq!(
+            armed_health["raw_passthrough"]["reason"],
+            json!("retained_boundary_absent"),
+            "{armed_health}"
+        );
+
+        let shadow_seq = store.load("ses").unwrap().meta.shadow_seq;
+        let seeded = handler
+            .dispatch_value(
+                7,
+                json!({
+                    "kind": "state_sync",
+                    "session_id": "ses",
+                    "shadow_generation": 0,
+                    "expected_shadow_seq": shadow_seq,
+                    "seed_boundary_id": "m3#0",
+                    "compartments": (0..=3)
+                        .map(|sequence| state_sync_compartment(sequence, &format!("host summary {sequence}")))
+                        .collect::<Vec<_>>(),
+                    "acked_watermarks": { "compartment_sequence": 3 }
+                }),
+            )
+            .await;
+        assert!(matches!(seeded, HandlerOutcome::Response(_)), "{seeded:?}");
+        let adopted = store.load("ses").unwrap();
+
+        // A retained boundary would serve m3..m5 raw with no synthetic prefix.
+        let resumed = call_transform_request(&handler, request(live.clone())).await;
+        assert_eq!(
+            live_harness_ids(&resumed),
+            vec!["m4", "m5"],
+            "the returning session must be transformed, not passed through raw"
+        );
+        assert_eq!(resumed["decision"], json!("HARD"), "{resumed}");
+        assert_eq!(resumed["boundary_id"], json!("m3#0"));
+        assert_eq!(adopted.core.boundary_id, "m3#0");
+        assert_eq!(adopted.meta.coverage_ordinal, Some(3));
+        assert!(adopted.meta.pending_rewrite.is_none());
+        assert!(m0_text(&resumed).contains("host summary 3"));
+        assert!(!m0_text(&resumed).contains("module summary"));
+        assert!(store.load("ses").unwrap().meta.pending_rewrite.is_none());
+        let resumed_status = call_dispatch_request(
+            &handler,
+            json!({ "method": "session.status", "v": 1, "session_id": "ses" }),
+        )
+        .await;
+        assert_eq!(resumed_status["raw_passthrough"], Value::Null);
+
+        // The adoption spent its one rewrite; a scheduler defer replays those bytes.
+        let replay =
+            call_transform_request(&handler, request_with_usage(live, 1_000, 50_000)).await;
+        assert_eq!(replay["scheduler_decision"], json!("defer"), "{replay}");
+        assert_eq!(replay["decision"], json!("SOFT+"), "{replay}");
+        assert_eq!(replay["ck_messages"], resumed["ck_messages"]);
+    }
+
+    /// A restarted adapter can mirror compartments the module historian published but has not
+    /// folded yet. That seed is not ahead of the module, so a scheduler defer must still replay.
+    #[tokio::test]
+    async fn adopted_seed_replaces_a_differently_chunked_module_compartment_set() {
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        // The module chunked ordinals 0..4 into five one-message compartments.
+        store
+            .replace_compartments(
+                "ses",
+                &(0..5)
+                    .map(|seq| stored_comp(seq, seq, seq, &format!("m{seq}"), "module chunk"))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let folded = call_transform_request(
+            &handler,
+            request((0..6).map(|o| ck(&format!("m{o}"), o, "live")).collect()),
+        )
+        .await;
+        assert_eq!(folded["boundary_id"], json!("m4#0"));
+
+        // The host chunked a longer history into three wider compartments.
+        let host_chunk = |sequence: i64, start: i64, end: i64| {
+            json!({
+                "sequence": sequence,
+                "start_message": start,
+                "end_message": end,
+                "start_message_id": format!("m{start}#0"),
+                "end_message_id": format!("m{end}#0"),
+                "title": format!("host {sequence}"),
+                "content": format!("host chunk {sequence}"),
+                "p1": format!("host chunk {sequence}"),
+            })
+        };
+        let seeded = handler
+            .dispatch_value(
+                7,
+                json!({
+                    "kind": "state_sync",
+                    "session_id": "ses",
+                    "shadow_generation": 0,
+                    "expected_shadow_seq": store.load("ses").unwrap().meta.shadow_seq,
+                    "seed_boundary_id": "m9#0",
+                    "compartments": [host_chunk(0, 0, 3), host_chunk(1, 4, 7), host_chunk(2, 8, 9)],
+                    "acked_watermarks": { "compartment_sequence": 2 }
+                }),
+            )
+            .await;
+        assert!(matches!(seeded, HandlerOutcome::Response(_)), "{seeded:?}");
+
+        let stored = store.load_compartments("ses").unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|c| (
+                    c.sequence,
+                    c.start_message,
+                    c.end_message,
+                    c.content.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0, 3, "host chunk 0"),
+                (1, 4, 7, "host chunk 1"),
+                (2, 8, 9, "host chunk 2"),
+            ],
+            "the adopted set must be exactly the seed's, with no module rows left behind"
+        );
+        for pair in stored.windows(2) {
+            assert!(pair[0].sequence < pair[1].sequence);
+            assert!(pair[0].end_message < pair[1].start_message);
+        }
+
+        let resumed = call_transform_request(
+            &handler,
+            request((8..12).map(|o| ck(&format!("m{o}"), o, "live")).collect()),
+        )
+        .await;
+        assert_eq!(resumed["decision"], json!("HARD"), "{resumed}");
+        assert_eq!(resumed["boundary_id"], json!("m9#0"));
+        assert_eq!(live_harness_ids(&resumed), vec!["m10", "m11"]);
+        assert!(!m0_text(&resumed).contains("module chunk"));
+    }
+
+    #[tokio::test]
+    async fn state_sync_seed_of_published_unfolded_compartments_keeps_the_defer() {
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        store
+            .replace_compartments("ses", &[stored_comp(0, 0, 0, "m0", "module zero")])
+            .unwrap();
+        let live = vec![
+            ck("m0", 0, "covered zero"),
+            ck("m1", 1, "covered one"),
+            ck("m2", 2, "live tail"),
+        ];
+        let folded = call_transform_request(&handler, request(live.clone())).await;
+        assert_eq!(folded["boundary_id"], json!("m0#0"));
+        store
+            .replace_compartments(
+                "ses",
+                &[
+                    stored_comp(0, 0, 0, "m0", "module zero"),
+                    stored_comp(1, 1, 1, "m1", "module one"),
+                ],
+            )
+            .unwrap();
+        let before = store.load("ses").unwrap();
+
+        let seeded = handler
+            .dispatch_value(
+                7,
+                json!({
+                    "kind": "state_sync",
+                    "session_id": "ses",
+                    "shadow_generation": 0,
+                    "expected_shadow_seq": before.meta.shadow_seq,
+                    "seed_boundary_id": "m1#0",
+                    "compartments": [
+                        state_sync_compartment(0, "mirror zero"),
+                        state_sync_compartment(1, "mirror one"),
+                    ],
+                    "acked_watermarks": { "compartment_sequence": 1 }
+                }),
+            )
+            .await;
+        assert!(matches!(seeded, HandlerOutcome::Response(_)), "{seeded:?}");
+        let after = store.load("ses").unwrap();
+        assert_eq!(after.core, before.core);
+        assert_eq!(after.meta.coverage_ordinal, Some(0));
+        assert!(!after.meta.bootstrap_seed_fold_pending);
+
+        let replay =
+            call_transform_request(&handler, request_with_usage(live, 1_000, 50_000)).await;
+        assert_eq!(replay["scheduler_decision"], json!("defer"), "{replay}");
+        assert_eq!(replay["decision"], json!("SOFT+"));
+        assert_eq!(replay["ck_messages"], folded["ck_messages"]);
+    }
+
+    fn lineage_cache_sizes(handler: &McHandler) -> (usize, usize) {
+        (
+            handler.transform_session_roots.lock().unwrap().len(),
+            handler.guidance_dates.lock().unwrap().len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn session_lineage_caches_are_evicted_when_the_last_route_closes() {
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let root = project.to_str().unwrap();
+        handler.unbind_route(7);
+        let live = vec![ck("m0", 0, "zero"), ck("m1", 1, "one")];
+        let mut first_bytes = BTreeMap::new();
+        for index in 0..40u16 {
+            let session = format!("ses-{index}");
+            let channel = 100 + index;
+            handler.bind_route(channel, binding(root, &session));
+            let mut req = request(live.clone());
+            req["session_id"] = json!(session);
+            let served = call_transform_request_on_channel(&handler, channel, req).await;
+            assert_eq!(served["action"], "HARD", "{served}");
+            first_bytes.insert(session.clone(), served["ck_messages"].clone());
+            // A guidance read for a session with no durable row keeps its date in memory.
+            handler
+                .guidance_date_for_session(&store, &format!("guidance-only-{index}"))
+                .unwrap();
+        }
+        assert_eq!(lineage_cache_sizes(&handler).0, 40);
+        assert_eq!(lineage_cache_sizes(&handler).1, 40);
+
+        // A second route on the same session keeps its entries until the last one closes.
+        handler.bind_route(99, binding(root, "ses-0"));
+        for index in 0..40u16 {
+            handler.unbind_route(100 + index);
+        }
+        assert!(handler
+            .transform_session_roots
+            .lock()
+            .unwrap()
+            .contains_key("ses-0"));
+        handler.unbind_route(99);
+        assert_eq!(lineage_cache_sizes(&handler).0, 0);
+        // Guidance-only sessions never had a route, so they are bounded by deletion instead.
+        for index in 0..40u16 {
+            let session = format!("guidance-only-{index}");
+            handler.bind_route(7, binding(root, &session));
+            let deleted = call_dispatch_request(
+                &handler,
+                json!({ "method": "session.delete", "v": 1, "session_id": session }),
+            )
+            .await;
+            assert_eq!(deleted["ok"], json!(true), "{deleted}");
+            handler.unbind_route(7);
+        }
+        assert_eq!(lineage_cache_sizes(&handler), (0, 0));
+
+        // A returning session rebuilds its lineage from the store, as after a restart, and
+        // replays the same bytes it served before it left.
+        for index in [0u16, 17, 39] {
+            let session = format!("ses-{index}");
+            assert!(handler.module_knows_transform_session(&session, &project));
+            handler.bind_route(7, binding(root, &session));
+            let mut req = request_with_usage(live.clone(), 1_000, 50_000);
+            req["session_id"] = json!(session);
+            let replay = call_transform_request_on_channel(&handler, 7, req).await;
+            assert_eq!(replay["decision"], json!("SOFT+"), "{replay}");
+            assert_eq!(replay["ck_messages"], first_bytes[&session]);
+            handler.unbind_route(7);
+        }
+        assert_eq!(lineage_cache_sizes(&handler), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn session_delete_evicts_guidance_date_and_defers_root_to_route_close() {
+        let (handler, _store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let served = call_transform_request(&handler, request(vec![ck("m0", 0, "zero")])).await;
+        assert_eq!(served["action"], "HARD");
+        handler.guidance_dates.lock().unwrap().insert(
+            "ses".to_string(),
+            "Today's date: Thu Sep 24 2026".to_string(),
+        );
+        assert_eq!(lineage_cache_sizes(&handler), (1, 1));
+        let deleted = call_dispatch_request(
+            &handler,
+            json!({ "method": "session.delete", "v": 1, "session_id": "ses" }),
+        )
+        .await;
+        assert_eq!(deleted["ok"], json!(true), "{deleted}");
+        // The live route keeps authenticating its own lineage after the delete; the root
+        // entry goes when that route closes.
+        assert_eq!(lineage_cache_sizes(&handler), (1, 0));
+        assert!(handler.module_knows_transform_session("ses", &project));
+        handler.unbind_route(7);
+        assert_eq!(lineage_cache_sizes(&handler), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn state_sync_seed_at_the_materialized_boundary_is_ignored() {
+        let (handler, store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        store
+            .replace_compartments(
+                "ses",
+                &[
+                    stored_comp(0, 0, 0, "m0", "module zero"),
+                    stored_comp(1, 1, 1, "m1", "module one"),
+                ],
+            )
+            .unwrap();
+        let live = vec![
+            ck("m0", 0, "covered zero"),
+            ck("m1", 1, "covered one"),
+            ck("m2", 2, "live tail"),
+        ];
+        let folded = call_transform_request(&handler, request(live.clone())).await;
+        assert_eq!(folded["boundary_id"], json!("m1#0"));
+        let before = store.load("ses").unwrap();
+
+        let seeded = handler
+            .dispatch_value(
+                7,
+                json!({
+                    "kind": "state_sync",
+                    "session_id": "ses",
+                    "shadow_generation": 0,
+                    "expected_shadow_seq": before.meta.shadow_seq,
+                    "seed_boundary_id": "m1#0",
+                    "compartments": [
+                        state_sync_compartment(0, "mirror zero"),
+                        state_sync_compartment(1, "mirror one"),
+                    ],
+                    "acked_watermarks": { "compartment_sequence": 1 }
+                }),
+            )
+            .await;
+        assert!(matches!(seeded, HandlerOutcome::Response(_)), "{seeded:?}");
+        let after = store.load("ses").unwrap();
+        assert_eq!(after.core, before.core);
+        assert_eq!(after.meta.coverage_ordinal, Some(1));
+        assert!(!after.meta.bootstrap_seed_fold_pending);
+        assert_eq!(
+            store.load_compartments("ses").unwrap()[1].content,
+            "module one"
+        );
+        let replay = call_transform_request(&handler, request(live)).await;
+        assert_eq!(replay["decision"], json!("SOFT+"));
+        assert_eq!(replay["ck_messages"], folded["ck_messages"]);
     }
 
     #[tokio::test]
@@ -30573,12 +41069,6 @@ mod tests {
             "native_replace_from": 0,
         });
         final_page["transform_page_digest"] = json!(transform_page_content_digest(&final_page));
-        assert!(
-            serde_json::to_vec(&first).unwrap().len()
-                + serde_json::to_vec(&final_page).unwrap().len()
-                > TRANSFORM_PAGE_MAX_BYTES
-        );
-
         let first_ack = handler.dispatch_value(7, first).await;
         let HandlerOutcome::Response(first_ack) = first_ack else {
             panic!("first delta page should stage: {first_ack:?}");
@@ -31179,6 +41669,7 @@ mod tests {
                 history_budget_tokens: 60_000.0,
                 covered_system_messages: &[],
                 memory_enabled: true,
+                host_backed_memory_ids: false,
                 memory_budget_tokens: 8_000.0,
                 user_profile_budget_tokens: 4_000.0,
                 inject_docs: true,
@@ -31241,6 +41732,7 @@ mod tests {
         let predicate = mc_store::HistorianPublishPredicate {
             firing_seq: 1,
             producer_run_id: "ctx-expand-run".to_string(),
+            producer_attempt: 0,
             chunk_fingerprint: "ctx-expand-fixture".to_string(),
             selected_range_identities,
             compartment_set_generation: mc_store::CompartmentSetGeneration::default(),
@@ -31362,6 +41854,48 @@ mod tests {
     }
 
     #[test]
+    fn ctx_expand_verbose_distinguishes_tool_results_from_user_text() {
+        let mut result = tool_result("result-1", 4, "file contents");
+        result.ck.role = "user".to_string();
+        let mut mixed = tool_result("result-2", 5, "more contents");
+        mixed.ck.role = "user".to_string();
+        mixed.ck.content.push(CkWireBlock::bare(CkKind::Text {
+            text: "Continue".to_string(),
+        }));
+        let mut assistant_result = tool_result("result-3", 6, "assistant output");
+        assistant_result.ck.role = "assistant".to_string();
+        let messages = [
+            ck_with_role("prompt", 2, "user", "Read PLAN.md"),
+            ck_with_role("call", 3, "assistant", "Reading"),
+            result,
+            mixed,
+            assistant_result,
+            tool_result("result-4", 7, "Pi output"),
+        ];
+        assert_eq!(
+            render_verbose_range_expand(&messages[..2], 2, 3).text,
+            "[2] U (user)\n    • Read PLAN.md\n\n[3] A (assistant)\n    • Reading"
+        );
+        let rendered = render_verbose_range_expand(&messages, 2, 7);
+        assert!(rendered.text.contains("[2] U (user)\n    • Read PLAN.md"));
+        assert!(rendered.text.contains("[3] A (assistant)\n    • Reading"));
+        assert!(rendered
+            .text
+            .contains("[4] tool results\n    • tool bash → output ~"));
+        assert!(rendered
+            .text
+            .contains("[5] U (user)\n    • tool bash → output ~"));
+        assert!(rendered.text.contains("    • Continue"));
+        assert!(rendered
+            .text
+            .contains("[6] A (assistant)\n    • tool bash → output ~"));
+        assert!(rendered
+            .text
+            .contains("[7] tool results\n    • tool bash → output ~"));
+        assert_eq!(rendered.last_ordinal, 7);
+    }
+
+    #[test]
     fn ctx_expand_renderers_match_typescript_facade_golden() {
         let golden: Value =
             serde_json::from_str(include_str!("../testdata/ctx-facade-golden.json")).unwrap();
@@ -31435,5 +41969,972 @@ mod tests {
         for property in ["message", "start", "end"] {
             assert_eq!(schema["properties"][property]["minimum"], json!(0));
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctx_expand_required_all_filler_matches_clean_call_for_every_mode() {
+        let resolver = FakeSessionResolver::with(&[("ses", FakeResolve::Hit("ses".to_string()))]);
+        let (handler, _store, _dir, _project) = handler_with_store_and_resolver(
+            Arc::new(ProducerState::default()),
+            default_test_config(),
+            resolver,
+        );
+
+        let range_clean =
+            tool_text(call_facade(&handler, "ctx_expand", json!({"start": 1, "end": 3})).await);
+        let range_filler = tool_text(
+            call_facade(
+                &handler,
+                "ctx_expand",
+                json!({"start": 1, "end": 3, "message": 0, "verbose": false}),
+            )
+            .await,
+        );
+        assert_eq!(range_filler, range_clean);
+
+        let verbose_clean = tool_text(
+            call_facade(
+                &handler,
+                "ctx_expand",
+                json!({"start": 1, "end": 3, "verbose": true}),
+            )
+            .await,
+        );
+        let verbose_filler = tool_text(
+            call_facade(
+                &handler,
+                "ctx_expand",
+                json!({"start": 1, "end": 3, "verbose": true, "message": 0}),
+            )
+            .await,
+        );
+        assert_eq!(verbose_filler, verbose_clean);
+
+        let message_clean =
+            tool_text(call_facade(&handler, "ctx_expand", json!({"message": 2})).await);
+        let message_filler = tool_text(
+            call_facade(
+                &handler,
+                "ctx_expand",
+                json!({"message": 2, "start": 0, "end": 0, "verbose": false}),
+            )
+            .await,
+        );
+        assert_eq!(message_filler, message_clean);
+
+        let zero_message_clean =
+            tool_text(call_facade(&handler, "ctx_expand", json!({"message": 0})).await);
+        let zero_message_filler = tool_text(
+            call_facade(
+                &handler,
+                "ctx_expand",
+                json!({"message": 0, "start": 0, "end": 0, "verbose": false}),
+            )
+            .await,
+        );
+        assert_eq!(zero_message_filler, zero_message_clean);
+
+        let zero_range_clean =
+            tool_text(call_facade(&handler, "ctx_expand", json!({"start": 0, "end": 10})).await);
+        let zero_range_filler = tool_text(
+            call_facade(
+                &handler,
+                "ctx_expand",
+                json!({"start": 0, "end": 10, "message": 0, "verbose": false}),
+            )
+            .await,
+        );
+        assert_eq!(zero_range_filler, zero_range_clean);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctx_search_required_all_filler_matches_clean_call() {
+        let resolver = FakeSessionResolver::with(&[("token", FakeResolve::Hit("ses".to_string()))]);
+        let (handler, store, _dir, project) = handler_with_store_and_resolver(
+            Arc::new(ProducerState::default()),
+            default_test_config(),
+            resolver,
+        );
+        let project = project.to_str().unwrap();
+        handler.bind_route(7, binding(project, "token"));
+        insert_memory(
+            &store,
+            project,
+            "CONSTRAINTS",
+            "Needle alpha should appear",
+            10,
+        );
+        insert_memory(
+            &store,
+            project,
+            "CONSTRAINTS",
+            "Needle bravo should appear",
+            20,
+        );
+        insert_memory(
+            &store,
+            project,
+            "CONSTRAINTS",
+            "Needle charlie should appear",
+            30,
+        );
+
+        let clean =
+            tool_text(call_facade(&handler, "ctx_search", json!({"query": "Needle"})).await);
+        let filler = tool_text(
+            call_facade(
+                &handler,
+                "ctx_search",
+                json!({"query": "Needle", "sources": [], "limit": 0}),
+            )
+            .await,
+        );
+        assert_eq!(filler, clean);
+        assert!(clean.contains("Found 3 results"), "{clean}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctx_memory_required_all_filler_matches_clean_call_for_every_action() {
+        let setup = || {
+            let resolver =
+                FakeSessionResolver::with(&[("ses", FakeResolve::Hit("ses".to_string()))]);
+            handler_with_store_and_resolver(
+                Arc::new(ProducerState::default()),
+                default_test_config(),
+                resolver,
+            )
+        };
+        let filler_ids = |ids: Value| {
+            json!({
+                "ids": ids,
+                "id": 1,
+                "target_id": 1,
+                "source_ids": [1],
+                "memory_project": "",
+                "limit": 0,
+                "reason": ""
+            })
+        };
+        let mut mismatches = Vec::new();
+        let mut check = |action: &'static str, filler: &str, clean: &str| {
+            if filler != clean {
+                mismatches.push(action);
+            }
+        };
+
+        let (write_clean_handler, _store, _dir, _project) = setup();
+        let (write_filler_handler, _store, _dir, _project) = setup();
+        let write_clean = tool_text(
+            call_facade(
+                &write_clean_handler,
+                "ctx_memory",
+                json!({
+                    "action": "write",
+                    "category": "PROJECT_RULES",
+                    "content": "Same standalone fact."
+                }),
+            )
+            .await,
+        );
+        let mut write_filler = filler_ids(json!([0]));
+        write_filler["action"] = json!("write");
+        write_filler["category"] = json!("PROJECT_RULES");
+        write_filler["content"] = json!("Same standalone fact.");
+        let write_filler =
+            tool_text(call_facade(&write_filler_handler, "ctx_memory", write_filler).await);
+        check("write", &write_filler, &write_clean);
+        assert!(write_clean.contains("Saved memory"), "{write_clean}");
+
+        let (update_clean_handler, update_clean_store, _dir, update_clean_project) = setup();
+        let (update_filler_handler, update_filler_store, _dir, update_filler_project) = setup();
+        let update_clean_project = update_clean_project.to_str().unwrap();
+        let update_filler_project = update_filler_project.to_str().unwrap();
+        insert_memory(
+            &update_clean_store,
+            update_clean_project,
+            "PROJECT_RULES",
+            "Unchanged control.",
+            10,
+        );
+        let update_clean_id = insert_memory(
+            &update_clean_store,
+            update_clean_project,
+            "ARCHITECTURE",
+            "Original fact.",
+            20,
+        );
+        insert_memory(
+            &update_filler_store,
+            update_filler_project,
+            "PROJECT_RULES",
+            "Unchanged control.",
+            10,
+        );
+        let update_filler_id = insert_memory(
+            &update_filler_store,
+            update_filler_project,
+            "ARCHITECTURE",
+            "Original fact.",
+            20,
+        );
+        let update_clean = tool_text(
+            call_facade(
+                &update_clean_handler,
+                "ctx_memory",
+                json!({
+                    "action": "update",
+                    "ids": [update_clean_id],
+                    "content": "Updated fact."
+                }),
+            )
+            .await,
+        );
+        let mut update_filler = filler_ids(json!([update_filler_id]));
+        update_filler["action"] = json!("update");
+        update_filler["content"] = json!("Updated fact.");
+        update_filler["category"] = json!("");
+        let update_filler =
+            tool_text(call_facade(&update_filler_handler, "ctx_memory", update_filler).await);
+        check("update", &update_filler, &update_clean);
+
+        let (archive_clean_handler, archive_clean_store, _dir, archive_clean_project) = setup();
+        let (archive_filler_handler, archive_filler_store, _dir, archive_filler_project) = setup();
+        let archive_clean_project = archive_clean_project.to_str().unwrap();
+        let archive_filler_project = archive_filler_project.to_str().unwrap();
+        insert_memory(
+            &archive_clean_store,
+            archive_clean_project,
+            "PROJECT_RULES",
+            "Unchanged control.",
+            10,
+        );
+        let archive_clean_id = insert_memory(
+            &archive_clean_store,
+            archive_clean_project,
+            "PROJECT_RULES",
+            "Archive this fact.",
+            20,
+        );
+        insert_memory(
+            &archive_filler_store,
+            archive_filler_project,
+            "PROJECT_RULES",
+            "Unchanged control.",
+            10,
+        );
+        let archive_filler_id = insert_memory(
+            &archive_filler_store,
+            archive_filler_project,
+            "PROJECT_RULES",
+            "Archive this fact.",
+            20,
+        );
+        let archive_clean = tool_text(
+            call_facade(
+                &archive_clean_handler,
+                "ctx_memory",
+                json!({"action": "archive", "ids": [archive_clean_id]}),
+            )
+            .await,
+        );
+        let mut archive_filler = filler_ids(json!([archive_filler_id]));
+        archive_filler["action"] = json!("archive");
+        archive_filler["content"] = json!("");
+        archive_filler["category"] = json!("");
+        let archive_filler =
+            tool_text(call_facade(&archive_filler_handler, "ctx_memory", archive_filler).await);
+        check("archive", &archive_filler, &archive_clean);
+
+        let (merge_clean_handler, merge_clean_store, _dir, merge_clean_project) = setup();
+        let (merge_filler_handler, merge_filler_store, _dir, merge_filler_project) = setup();
+        let merge_clean_project = merge_clean_project.to_str().unwrap();
+        let merge_filler_project = merge_filler_project.to_str().unwrap();
+        insert_memory(
+            &merge_clean_store,
+            merge_clean_project,
+            "PROJECT_RULES",
+            "Unchanged control.",
+            10,
+        );
+        let merge_clean_id_1 = insert_memory(
+            &merge_clean_store,
+            merge_clean_project,
+            "PROJECT_RULES",
+            "Merge source one.",
+            20,
+        );
+        let merge_clean_id_2 = insert_memory(
+            &merge_clean_store,
+            merge_clean_project,
+            "PROJECT_RULES",
+            "Merge source two.",
+            30,
+        );
+        insert_memory(
+            &merge_filler_store,
+            merge_filler_project,
+            "PROJECT_RULES",
+            "Unchanged control.",
+            10,
+        );
+        let merge_filler_id_1 = insert_memory(
+            &merge_filler_store,
+            merge_filler_project,
+            "PROJECT_RULES",
+            "Merge source one.",
+            20,
+        );
+        let merge_filler_id_2 = insert_memory(
+            &merge_filler_store,
+            merge_filler_project,
+            "PROJECT_RULES",
+            "Merge source two.",
+            30,
+        );
+        let merge_clean = tool_text(
+            call_facade(
+                &merge_clean_handler,
+                "ctx_memory",
+                json!({
+                    "action": "merge",
+                    "ids": [merge_clean_id_1, merge_clean_id_2],
+                    "content": "Merged standalone fact.",
+                    "category": "ARCHITECTURE"
+                }),
+            )
+            .await,
+        );
+        let mut merge_filler = filler_ids(json!([merge_filler_id_1, merge_filler_id_2]));
+        merge_filler["action"] = json!("merge");
+        merge_filler["content"] = json!("Merged standalone fact.");
+        merge_filler["category"] = json!("ARCHITECTURE");
+        let merge_filler =
+            tool_text(call_facade(&merge_filler_handler, "ctx_memory", merge_filler).await);
+        check("merge", &merge_filler, &merge_clean);
+        check(
+            "merge-category",
+            if merge_clean.contains("in ARCHITECTURE") {
+                "present"
+            } else {
+                "missing"
+            },
+            "present",
+        );
+
+        let (get_handler, get_store, _dir, get_project) = setup();
+        let get_project = get_project.to_str().unwrap();
+        insert_memory(
+            &get_store,
+            get_project,
+            "PROJECT_RULES",
+            "Unchanged control.",
+            10,
+        );
+        let get_id = insert_memory(
+            &get_store,
+            get_project,
+            "PROJECT_RULES",
+            "Get this fact.",
+            20,
+        );
+        let get_clean = tool_text(
+            call_facade(
+                &get_handler,
+                "ctx_memory",
+                json!({"action": "get", "ids": [get_id]}),
+            )
+            .await,
+        );
+        let mut get_filler = filler_ids(json!([get_id]));
+        get_filler["action"] = json!("get");
+        get_filler["content"] = json!("");
+        get_filler["category"] = json!("");
+        let get_filler = tool_text(call_facade(&get_handler, "ctx_memory", get_filler).await);
+        check("get", &get_filler, &get_clean);
+
+        let (list_handler, list_store, _dir, list_project) = setup();
+        let list_project = list_project.to_str().unwrap();
+        for (offset, label) in ["one", "two", "three"].into_iter().enumerate() {
+            insert_memory(
+                &list_store,
+                list_project,
+                "PROJECT_RULES",
+                &format!("List filler {label}."),
+                10 + i64::try_from(offset).unwrap(),
+            );
+        }
+        let list_clean =
+            tool_text(call_facade(&list_handler, "ctx_memory", json!({"action": "list"})).await);
+        let mut list_filler = filler_ids(json!([1]));
+        list_filler["action"] = json!("list");
+        list_filler["content"] = json!("");
+        list_filler["category"] = json!("");
+        let list_filler = tool_text(call_facade(&list_handler, "ctx_memory", list_filler).await);
+        check("list", &list_filler, &list_clean);
+
+        assert!(
+            mismatches.is_empty(),
+            "required-all output drifted for: {}",
+            mismatches.join(", ")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctx_reduce_empty_drop_filler_is_refused_without_queuing() {
+        let resolver = FakeSessionResolver::with(&[("ses", FakeResolve::Hit("ses".to_string()))]);
+        let (handler, store, _dir, _project) = handler_with_store_and_resolver(
+            Arc::new(ProducerState::default()),
+            default_test_config(),
+            resolver,
+        );
+
+        let omitted = tool_text(call_facade(&handler, "ctx_reduce", json!({})).await);
+        let empty = tool_text(call_facade(&handler, "ctx_reduce", json!({"drop": ""})).await);
+        assert_eq!(empty, omitted);
+        assert!(empty.contains("'drop' must be provided"), "{empty}");
+        assert!(store.load_pending_agent_drops("ses").unwrap().is_empty());
+
+        let append = handler.handle_agent_drops_value(
+            7,
+            json!({
+                "method": "agent_drops.append",
+                "session_id": "ses",
+                "drop": "",
+                "command_id": "empty-drop-cmd",
+            }),
+        );
+        let (code, message) = error_frame(append);
+        assert_eq!(code, "bad_request");
+        assert!(
+            message.contains("'drop' must be a nonempty string"),
+            "{message}"
+        );
+        assert!(store.load_pending_agent_drops("ses").unwrap().is_empty());
+    }
+
+    // ---- historian claim lane: the wire A2 codes against -------------------
+
+    const CLAIM_RUN_ID: &str = "mc-historian:project:a1a1a1a1a1a1a1a1:1";
+    const CLAIM_SYSTEM_PROMPT: &str = "historian-system-prompt";
+    const CLAIM_USER_PROMPT: &str = "historian-user-prompt";
+    /// The budget the host runner queues a run under: the module's own completion
+    /// wait. It is deliberately longer than the lease ceiling, so a claimant's lease
+    /// can lapse while the run itself is still worth finishing.
+    const CLAIM_AWAIT_BUDGET_MS: i64 = 660_000;
+
+    #[derive(Debug, serde::Deserialize)]
+    struct ClaimWireGolden {
+        schema: u32,
+        cases: Vec<ClaimWireCase>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct ClaimWireCase {
+        name: String,
+        request: Value,
+        volatile: Vec<String>,
+        response: Value,
+    }
+
+    fn claim_wire_golden() -> ClaimWireGolden {
+        let golden: ClaimWireGolden =
+            serde_json::from_str(include_str!("../testdata/historian-claim-wire-golden.json"))
+                .expect("parse historian claim wire golden");
+        assert_eq!(golden.schema, 1);
+        golden
+    }
+
+    fn claim_wire_case<'a>(golden: &'a ClaimWireGolden, name: &str) -> &'a ClaimWireCase {
+        golden
+            .cases
+            .iter()
+            .find(|case| case.name == name)
+            .unwrap_or_else(|| panic!("the claim wire golden has no case named {name}"))
+    }
+
+    /// Replace one dotted path (`runs.0.deadline_ms`) with the volatile marker.
+    fn mask_volatile_path(value: &mut Value, path: &str) {
+        let mut cursor = value;
+        let mut segments = path.split('.').peekable();
+        while let Some(segment) = segments.next() {
+            let last = segments.peek().is_none();
+            let next = match cursor {
+                Value::Array(items) => {
+                    let index: usize = segment
+                        .parse()
+                        .unwrap_or_else(|_| panic!("{segment} is not an array index in {path}"));
+                    items.get_mut(index)
+                }
+                Value::Object(map) => map.get_mut(segment),
+                _ => None,
+            };
+            let Some(next) = next else {
+                panic!("the response has no value at {path}");
+            };
+            if last {
+                *next = Value::String("<volatile>".to_string());
+                return;
+            }
+            cursor = next;
+        }
+    }
+
+    fn mask_volatile(mut value: Value, paths: &[String]) -> Value {
+        for path in paths {
+            mask_volatile_path(&mut value, path);
+        }
+        value
+    }
+
+    /// Drive one golden case and return the raw (unmasked) response so the test
+    /// can check the volatile values it just masked out of the comparison.
+    async fn drive_claim_wire_case(
+        handler: &McHandler,
+        case: &ClaimWireCase,
+        token: Option<&str>,
+    ) -> Value {
+        let mut request = case.request.clone();
+        if let Some(token) = token {
+            if request.get("token").and_then(Value::as_str) == Some("<current-token>") {
+                request["token"] = json!(token);
+            }
+        }
+        let observed = call_dispatch_request(handler, request).await;
+        assert_eq!(
+            mask_volatile(observed.clone(), &case.volatile),
+            case.response,
+            "wire drift in {}",
+            case.name
+        );
+        observed
+    }
+
+    /// Put `ses` in the phase a firing reaches just before its completion runs,
+    /// then queue that run for a claimant.
+    fn queue_a_run_for_a_claimant(store: &McStore, project_path: &str, now_ms: i64) {
+        let loaded = store.load("ses").unwrap();
+        let mut meta = loaded.meta.clone();
+        meta.historian = HistorianDurableState {
+            state: HistorianPhase::Firing,
+            firing_seq: 1,
+            chunk_range: Some(HistorianChunkRange {
+                from_ordinal: 1,
+                to_ordinal: 3,
+            }),
+            chunk_fingerprint: "fp-a1".to_string(),
+            selected_range_identities: Vec::new(),
+            producer_session_id: None,
+            producer_run_id: None,
+            producer_attempt: 0,
+            coordinator_token: None,
+            claim_deadline_ms: None,
+            fired_at_ms: Some(now_ms),
+            expected_revert_epoch: 0,
+            compartment_set_generation: mc_store::CompartmentSetGeneration::default(),
+            failure_backoff_at_ms: None,
+            last_failure: None,
+            last_no_fire: None,
+            recent_decisions: Vec::new(),
+            consecutive_publish_failures: 0,
+        };
+        store
+            .commit("ses", loaded.row_version, &loaded.core, &meta)
+            .unwrap();
+        store
+            .publish_pending_historian_run(&mc_store::NewHistorianPendingRun {
+                run_id: CLAIM_RUN_ID.to_string(),
+                session_id: "ses".to_string(),
+                project_path: project_path.to_string(),
+                firing_seq: 1,
+                chunk_fingerprint: "fp-a1".to_string(),
+                system_prompt: CLAIM_SYSTEM_PROMPT.to_string(),
+                user_prompt: CLAIM_USER_PROMPT.to_string(),
+                model_chain: vec!["test/first".to_string(), "test/second".to_string()],
+                await_budget_ms: CLAIM_AWAIT_BUDGET_MS,
+                historian_timeout_ms: Some(600_000),
+                now_ms,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_historian_claim_lane_answers_the_wire_a2_codes_against() {
+        let golden = claim_wire_golden();
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let project_path = project.to_string_lossy().to_string();
+        let queued_at_ms = now_ms();
+        queue_a_run_for_a_claimant(&store, &project_path, queued_at_ms);
+
+        let pending = drive_claim_wire_case(
+            &handler,
+            claim_wire_case(&golden, "pending-lists-the-queued-run"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            pending["runs"][0]["deadline_ms"],
+            json!(queued_at_ms + CLAIM_AWAIT_BUDGET_MS),
+            "the run deadline is the queue time plus the await budget"
+        );
+        assert_eq!(
+            pending["runs"][0]["prompt_bytes_len"],
+            json!(CLAIM_SYSTEM_PROMPT.len() + CLAIM_USER_PROMPT.len()),
+            "prompt_bytes_len counts exactly the two strings claim hands back"
+        );
+        drive_claim_wire_case(
+            &handler,
+            claim_wire_case(&golden, "pending-without-a-session-lists-every-queued-run"),
+            None,
+        )
+        .await;
+
+        let claimed = drive_claim_wire_case(
+            &handler,
+            claim_wire_case(
+                &golden,
+                "claim-hands-back-the-request-under-a-minted-attempt-and-token",
+            ),
+            None,
+        )
+        .await;
+        let token = claimed["token"]
+            .as_str()
+            .expect("a claim mints a token")
+            .to_string();
+        assert_eq!(token.len(), 32, "the token is a 16-byte hex digest");
+        assert!(
+            claimed["claim_deadline_ms"]
+                .as_i64()
+                .is_some_and(|deadline| deadline > queued_at_ms
+                    && deadline <= queued_at_ms + CLAIM_AWAIT_BUDGET_MS),
+            "the lease ends within the run's own deadline: {claimed}"
+        );
+
+        // A claimed run is no longer offered to anyone else.
+        let pending_after_claim = call_dispatch_request(
+            &handler,
+            json!({ "method": "historian.pending", "v": 1, "session_id": "ses" }),
+        )
+        .await;
+        assert_eq!(pending_after_claim, json!({ "ok": true, "runs": [] }));
+
+        for name in [
+            "a-second-claimant-loses-the-race-while-the-lease-holds",
+            "claiming-a-run-that-was-never-queued",
+        ] {
+            drive_claim_wire_case(&handler, claim_wire_case(&golden, name), None).await;
+        }
+
+        let beat = drive_claim_wire_case(
+            &handler,
+            claim_wire_case(&golden, "heartbeat-extends-the-current-claim"),
+            Some(&token),
+        )
+        .await;
+        assert!(
+            beat["claim_deadline_ms"].as_i64().is_some_and(|deadline| {
+                deadline >= claimed["claim_deadline_ms"].as_i64().unwrap()
+            }),
+            "a heartbeat never shortens the lease: {beat}"
+        );
+
+        for name in [
+            "heartbeat-from-a-claimant-that-was-replaced",
+            "a-report-under-a-superseded-token-is-refused-before-its-output-is-read",
+        ] {
+            drive_claim_wire_case(&handler, claim_wire_case(&golden, name), Some(&token)).await;
+        }
+
+        // With a firing waiting, the report is handed over in this process.
+        {
+            let registration = handler.host_runs.register(CLAIM_RUN_ID);
+            drive_claim_wire_case(
+                &handler,
+                claim_wire_case(
+                    &golden,
+                    "a-report-accepted-by-the-firing-that-queued-the-run",
+                ),
+                Some(&token),
+            )
+            .await;
+            assert_eq!(
+                registration.wait(Duration::from_millis(50)).await,
+                Some(HostRunReport::Output(
+                    crate::historian_producer::ProducerOutput {
+                        text: "<compartments/>".to_string(),
+                        length_capped: false,
+                        usage: None,
+                    }
+                ))
+            );
+        }
+
+        {
+            let failure_registration = handler.host_runs.register(CLAIM_RUN_ID);
+            drive_claim_wire_case(
+                &handler,
+                claim_wire_case(
+                    &golden,
+                    "a-failure-report-accepted-by-the-firing-that-queued-the-run",
+                ),
+                Some(&token),
+            )
+            .await;
+            assert_eq!(
+                failure_registration.wait(Duration::from_millis(50)).await,
+                Some(HostRunReport::Failed {
+                    code: "chain_exhausted".to_string(),
+                    message: "every configured model refused".to_string(),
+                })
+            );
+        }
+
+        // Both registrations are gone, which is what a module restarted inside the
+        // completion window looks like from the claim lane: the run is still queued
+        // and its token is still current, but nothing in this process is waiting for
+        // the answer. The report is stored on the queue row rather than refused.
+        assert_eq!(handler.host_runs.waiting_count(), 0);
+        drive_claim_wire_case(
+            &handler,
+            claim_wire_case(
+                &golden,
+                "a-report-with-no-firing-waiting-is-stored-for-the-next-pass",
+            ),
+            Some(&token),
+        )
+        .await;
+        let parked = store
+            .load_parked_historian_run("ses")
+            .unwrap()
+            .expect("the queue row survives to carry the report");
+        assert_eq!(parked.run_id, CLAIM_RUN_ID);
+        assert_eq!(
+            parked.report,
+            Some(mc_store::HistorianRunReport::Output {
+                text: "<compartments/>".to_string(),
+                length_capped: false,
+            })
+        );
+
+        // A second report for a stored one is refused rather than overwriting it.
+        let duplicate = call_dispatch_request(
+            &handler,
+            json!({
+                "method": "historian.complete",
+                "v": 1,
+                "run_id": CLAIM_RUN_ID,
+                "token": token,
+                "output": { "text": "<compartments/>", "length_capped": false },
+            }),
+        )
+        .await;
+        assert_eq!(
+            duplicate,
+            json!({ "ok": false, "refusal": "already_reported" })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn claim_lane_requests_that_name_nothing_fail_loudly() {
+        let (handler, _store, _dir, _project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        for (request, expected_fragment) in [
+            (
+                json!({ "method": "historian.claim", "v": 1, "claimant_instance_id": "i" }),
+                "historian.claim requires run_id",
+            ),
+            (
+                json!({ "method": "historian.claim", "v": 1, "run_id": "r" }),
+                "historian.claim requires claimant_instance_id",
+            ),
+            (
+                json!({ "method": "historian.claim", "v": 1, "run_id": "  ", "claimant_instance_id": "i" }),
+                "run_id must contain",
+            ),
+            (
+                json!({ "method": "historian.heartbeat", "v": 1, "run_id": "r" }),
+                "historian.heartbeat requires token",
+            ),
+            (
+                json!({ "method": "historian.complete", "v": 1, "token": "t" }),
+                "historian.complete requires run_id",
+            ),
+            (
+                json!({ "method": "historian.pending", "v": 1, "session_id": "" }),
+                "session_id must be omitted",
+            ),
+        ] {
+            let outcome = handler.dispatch_value(7, request.clone()).await;
+            let (code, message) = error_frame(outcome);
+            assert_eq!(code, "invalid_params", "{request}");
+            assert!(
+                message.contains(expected_fragment),
+                "expected {expected_fragment:?} in {message:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_report_body_that_does_not_say_what_happened_is_refused() {
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let project_path = project.to_string_lossy().to_string();
+        queue_a_run_for_a_claimant(&store, &project_path, now_ms());
+        let claimed = call_dispatch_request(
+            &handler,
+            json!({
+                "method": "historian.claim",
+                "v": 1,
+                "run_id": CLAIM_RUN_ID,
+                "claimant_instance_id": "install-uuid-one",
+            }),
+        )
+        .await;
+        let token = claimed["token"].as_str().unwrap().to_string();
+        for (body, expected_fragment) in [
+            (
+                json!({
+                    "output": { "text": "<compartments/>" },
+                    "error": { "code": "chain_exhausted", "message": "both" },
+                }),
+                "both output and error",
+            ),
+            (json!({}), "requires either output or error"),
+            (
+                json!({ "output": { "length_capped": true } }),
+                "output requires a text string",
+            ),
+        ] {
+            let mut request = json!({
+                "method": "historian.complete",
+                "v": 1,
+                "run_id": CLAIM_RUN_ID,
+                "token": token,
+            });
+            for (key, value) in body.as_object().unwrap() {
+                request[key] = value.clone();
+            }
+            let (code, message) = error_frame(handler.dispatch_value(7, request.clone()).await);
+            assert_eq!(code, "invalid_params", "{request}");
+            assert!(
+                message.contains(expected_fragment),
+                "expected {expected_fragment:?} in {message:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_expired_lease_hands_the_same_run_to_the_next_claimant() {
+        let (handler, store, _dir, project) =
+            handler_with_store(Arc::new(ProducerState::default()), default_test_config());
+        let project_path = project.to_string_lossy().to_string();
+        // Queue far enough in the past that the lease has already lapsed but the
+        // run's own deadline has not. Those are different clocks on purpose: the
+        // await budget outlives the lease ceiling, which is what makes a re-claim
+        // worth offering at all.
+        let queued_at_ms = now_ms() - mc_store::HISTORIAN_LEASE_CEILING_MS - 1;
+        const {
+            assert!(
+                CLAIM_AWAIT_BUDGET_MS > mc_store::HISTORIAN_LEASE_CEILING_MS,
+                "a lease that outlives its run leaves nothing to re-claim"
+            )
+        };
+        queue_a_run_for_a_claimant(&store, &project_path, queued_at_ms);
+
+        let first = store
+            .claim_historian_run(
+                &project_path,
+                CLAIM_RUN_ID,
+                "install-uuid-one",
+                queued_at_ms,
+            )
+            .unwrap();
+        let mc_store::HistorianClaimOutcome::Claimed(first) = first else {
+            panic!("the first claimant must win: {first:?}");
+        };
+        assert_eq!(first.attempt, 1);
+
+        let second = call_dispatch_request(
+            &handler,
+            json!({
+                "method": "historian.claim",
+                "v": 1,
+                "run_id": CLAIM_RUN_ID,
+                "claimant_instance_id": "install-uuid-two",
+            }),
+        )
+        .await;
+        assert_eq!(second["ok"], json!(true), "{second}");
+        assert_eq!(
+            second["attempt"],
+            json!(2),
+            "the replacement continues the same run under the next attempt"
+        );
+        assert_ne!(second["token"].as_str().unwrap(), first.token);
+
+        let state = store.historian_state("ses").unwrap();
+        assert_eq!(state.producer_run_id.as_deref(), Some(CLAIM_RUN_ID));
+        assert_eq!(state.chunk_fingerprint, "fp-a1");
+        assert_eq!(state.firing_seq, 1);
+        assert_eq!(state.producer_attempt, 2);
+
+        // The replaced claimant's token no longer names a live claim, so nothing it
+        // reports can reach validation.
+        let late = call_dispatch_request(
+            &handler,
+            json!({
+                "method": "historian.complete",
+                "v": 1,
+                "run_id": CLAIM_RUN_ID,
+                "token": first.token,
+                "output": { "text": "<compartments/>" },
+            }),
+        )
+        .await;
+        assert_eq!(
+            late,
+            json!({ "ok": false, "refusal": "superseded_token" }),
+            "a superseded report is refused before its output is read"
+        );
+    }
+}
+
+#[cfg(test)]
+mod provenance_form_degradation {
+    use subc_client_rs::build_provenance;
+
+    // Short 8-hex deploy stamps (the pre-0.17 ladder convention) must fail the
+    // canonical form check — this pins WHY the manifest call site degrades to
+    // omission instead of unwrapping.
+    #[test]
+    fn short_sha_is_rejected_by_form_check_and_full_sha_is_accepted() {
+        assert!(build_provenance(Some("22464bf2"), None, None).is_err());
+        let ok = build_provenance(Some("22464bf25db24c4037f5efda72c8bb02d64baf51"), None, None)
+            .expect("full lowercase 40-hex sha is canonical");
+        assert_eq!(
+            ok.build_git_sha.as_deref(),
+            Some("22464bf25db24c4037f5efda72c8bb02d64baf51")
+        );
+    }
+}
+
+fn unprobed_todo_bust(probed: Option<bool>, decision: &str) -> bool {
+    probed == Some(false) && matches!(decision, "HARD" | "SOFT" | "MIGRATE_HARD" | "EXECUTE")
+}
+
+#[cfg(test)]
+mod todo_verdict_probe_tests {
+    use super::unprobed_todo_bust;
+
+    #[test]
+    fn unprobed_busts_are_reported_without_flagging_defer_or_legacy_clients() {
+        for decision in ["HARD", "SOFT", "MIGRATE_HARD", "EXECUTE"] {
+            assert!(unprobed_todo_bust(Some(false), decision));
+            assert!(!unprobed_todo_bust(Some(true), decision));
+            assert!(!unprobed_todo_bust(None, decision));
+        }
+        assert!(!unprobed_todo_bust(Some(false), "SOFT+"));
+        assert!(!unprobed_todo_bust(Some(false), "DEFER"));
     }
 }

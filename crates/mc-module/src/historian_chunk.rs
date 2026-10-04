@@ -14,7 +14,9 @@ use serde_json::Value;
 
 use crate::boundary::BoundaryResolution;
 use crate::ck_wire::{CkIngressMessage, CkKind, FlatBlock};
-use crate::historian::{compute_chunk_fingerprint, ChunkSnapshotItem, HistorianFireRequest};
+use crate::historian::{
+    compute_chunk_fingerprint, ChunkSnapshotItem, HistorianFireRequest, HistorianNoFireCause,
+};
 use crate::historian_prompt::{
     build_compartment_agent_prompt, build_reference_blocks_from_stored,
     render_historian_memory_block, CompartmentPromptInputs,
@@ -48,6 +50,7 @@ impl ChunkSnapshotOwnedItem {
 pub struct HistorianBuiltChunk {
     pub text: String,
     pub chunk: HistorianChunk,
+    pub tool_result_boundaries: Vec<HistorianResultBoundary>,
     pub snapshot: Vec<ChunkSnapshotOwnedItem>,
     pub end_message_id: String,
     pub token_estimate: usize,
@@ -75,9 +78,23 @@ struct ChunkBlock {
     start_ordinal: u64,
     end_ordinal: u64,
     parts: Vec<String>,
+    part_meta: Vec<ChunkPartMeta>,
     meta: Vec<MessageMeta>,
     commit_hashes: Vec<String>,
     is_tool_only: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ChunkPartMeta {
+    ordinal: u64,
+    tool_result_body_tokens: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorianResultBoundary {
+    pub ordinal: u64,
+    pub source_offset: usize,
+    pub body_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +117,14 @@ struct Builder {
     commit_cluster_count: usize,
     last_flushed_role: String,
     tool_call_summaries: HashMap<String, String>,
+    completed_tool_arcs: Vec<MessageRange>,
+    completed_tool_components: Vec<MessageRange>,
+    admitted_oversize_component_end: Option<u64>,
+    source_characters: usize,
+    tool_result_boundaries: Vec<HistorianResultBoundary>,
+    current_block_approx_tokens: usize,
+    last_appended_part_tokens: usize,
+    formatted_budget_crossed: bool,
 }
 
 impl Builder {
@@ -107,7 +132,18 @@ impl Builder {
         budget: usize,
         start_ordinal: u64,
         tool_call_summaries: HashMap<String, String>,
+        completed_tool_arcs: Vec<MessageRange>,
     ) -> Self {
+        let mut completed_tool_components: Vec<MessageRange> = Vec::new();
+        for arc in &completed_tool_arcs {
+            if let Some(component) = completed_tool_components.last_mut() {
+                if arc.start <= component.end {
+                    component.end = component.end.max(arc.end);
+                    continue;
+                }
+            }
+            completed_tool_components.push(arc.clone());
+        }
         Self {
             budget,
             total_tokens: 0,
@@ -121,10 +157,58 @@ impl Builder {
             commit_cluster_count: 0,
             last_flushed_role: String::new(),
             tool_call_summaries,
+            completed_tool_arcs,
+            completed_tool_components,
+            admitted_oversize_component_end: None,
+            source_characters: 0,
+            tool_result_boundaries: Vec::new(),
+            current_block_approx_tokens: 0,
+            last_appended_part_tokens: 0,
+            formatted_budget_crossed: false,
         }
     }
 
+    fn accepts_ordinal(&self, ordinal: u64) -> bool {
+        self.admitted_oversize_component_end
+            .is_none_or(|end| ordinal <= end)
+    }
+
+    fn pin_component_when_formatted_budget_crosses(&mut self, ordinal: u64) {
+        if self.admitted_oversize_component_end.is_some() || self.formatted_budget_crossed {
+            return;
+        }
+        let Some(block) = self.current_block.as_ref() else {
+            return;
+        };
+        self.current_block_approx_tokens = self
+            .current_block_approx_tokens
+            .saturating_add(self.last_appended_part_tokens);
+        if self
+            .total_tokens
+            .saturating_add(self.current_block_approx_tokens)
+            .saturating_add(64)
+            <= self.budget
+        {
+            return;
+        }
+        let separator_tokens = usize::from(!self.lines.is_empty()) * estimate_tokens("\n");
+        let preview_tokens = self
+            .total_tokens
+            .saturating_add(estimate_tokens(&format_block(block)))
+            .saturating_add(separator_tokens);
+        if preview_tokens <= self.budget {
+            return;
+        }
+        self.formatted_budget_crossed = true;
+        self.admitted_oversize_component_end = self
+            .completed_tool_components
+            .iter()
+            .find(|component| component.start <= ordinal && component.end >= ordinal)
+            .map(|component| component.end);
+    }
+
     fn push_message(&mut self, message: &FlatMessage<'_>) -> bool {
+        self.last_appended_part_tokens = 0;
         let last_block_id = last_block_id(message);
         let meta = MessageMeta {
             ordinal: message.ordinal,
@@ -143,7 +227,12 @@ impl Builder {
                 self.pending_noise_meta.push(meta);
                 return true;
             }
-            return self.absorb_tool_only(meta, message.ordinal, summaries);
+            return self.absorb_tool_only(
+                meta,
+                message.ordinal,
+                summaries,
+                tool_result_body_tokens(message),
+            );
         }
 
         if message.role == "user" && !has_meaningful_user_text(message) {
@@ -152,7 +241,12 @@ impl Builder {
                 self.pending_noise_meta.push(meta);
                 return true;
             }
-            return self.absorb_tool_only(meta, message.ordinal, tc_summaries);
+            return self.absorb_tool_only(
+                meta,
+                message.ordinal,
+                tc_summaries,
+                tool_result_body_tokens(message),
+            );
         }
 
         let role = compact_role(message.role);
@@ -177,7 +271,13 @@ impl Builder {
             .filter(|block| block.role == role)
         {
             current.end_ordinal = message.ordinal;
+            self.last_appended_part_tokens =
+                estimate_tokens(&compacted.text) + usize::from(!current.parts.is_empty());
             current.parts.push(compacted.text);
+            current.part_meta.push(ChunkPartMeta {
+                ordinal: message.ordinal,
+                tool_result_body_tokens: tool_result_body_tokens(message),
+            });
             current.meta.append(&mut self.pending_noise_meta);
             current.meta.push(meta);
             current.commit_hashes =
@@ -198,11 +298,16 @@ impl Builder {
             .unwrap_or(message.ordinal);
         let mut meta_list = std::mem::take(&mut self.pending_noise_meta);
         meta_list.push(meta);
+        self.last_appended_part_tokens = estimate_tokens(&compacted.text);
         self.current_block = Some(ChunkBlock {
             role,
             start_ordinal: start,
             end_ordinal: message.ordinal,
             parts: vec![compacted.text],
+            part_meta: vec![ChunkPartMeta {
+                ordinal: message.ordinal,
+                tool_result_body_tokens: tool_result_body_tokens(message),
+            }],
             meta: meta_list,
             commit_hashes: compacted.commit_hashes,
             is_tool_only: !msg_has_narrative,
@@ -215,6 +320,7 @@ impl Builder {
         meta: MessageMeta,
         ordinal: u64,
         summaries: Vec<String>,
+        tool_result_body_tokens: usize,
     ) -> bool {
         let tc_text = if summaries.is_empty() {
             String::new()
@@ -228,7 +334,13 @@ impl Builder {
         {
             current.end_ordinal = ordinal;
             if !tc_text.is_empty() {
+                self.last_appended_part_tokens =
+                    estimate_tokens(&tc_text) + usize::from(!current.parts.is_empty());
                 current.parts.push(tc_text);
+                current.part_meta.push(ChunkPartMeta {
+                    ordinal,
+                    tool_result_body_tokens,
+                });
             }
             current.meta.append(&mut self.pending_noise_meta);
             current.meta.push(meta);
@@ -248,12 +360,17 @@ impl Builder {
             self.pending_noise_meta = meta_list;
             return true;
         }
+        self.last_appended_part_tokens = estimate_tokens(&tc_text);
         let parts = vec![tc_text];
         self.current_block = Some(ChunkBlock {
             role: "A".to_string(),
             start_ordinal: start,
             end_ordinal: ordinal,
             parts,
+            part_meta: vec![ChunkPartMeta {
+                ordinal,
+                tool_result_body_tokens,
+            }],
             meta: meta_list,
             commit_hashes: Vec::new(),
             is_tool_only: true,
@@ -273,8 +390,17 @@ impl Builder {
         };
         let block_tokens = estimate_tokens(&block_text) + separator_tokens;
         if self.total_tokens + block_tokens > self.budget && self.total_tokens > 0 {
-            self.current_block = Some(block);
-            return false;
+            // A result can share a user message with large steering text. If the
+            // emitted prefix contains its invocation, include that result before
+            // stopping between formatted blocks, even when that exceeds the budget.
+            let splits_completed_arc = self
+                .completed_tool_arcs
+                .iter()
+                .any(|arc| arc.start <= self.last_ordinal && arc.end > self.last_ordinal);
+            if !splits_completed_arc {
+                self.current_block = Some(block);
+                return false;
+            }
         }
         if block.role == "A" && !block.commit_hashes.is_empty() && self.last_flushed_role != "A" {
             self.commit_cluster_count += 1;
@@ -290,14 +416,31 @@ impl Builder {
             .last()
             .map(|meta| meta.message_id.clone())
             .unwrap_or_default();
+        let line_start = self.source_characters + usize::from(!self.lines.is_empty());
+        let rendered_parts = block.parts.join(" / ");
+        let mut part_offset = line_start + block_text.len().saturating_sub(rendered_parts.len());
+        for (index, part) in block.parts.iter().enumerate() {
+            if let Some(part_meta) = block.part_meta.get(index) {
+                if part_meta.tool_result_body_tokens > 0 {
+                    self.tool_result_boundaries.push(HistorianResultBoundary {
+                        ordinal: part_meta.ordinal,
+                        source_offset: part_offset,
+                        body_tokens: part_meta.tool_result_body_tokens,
+                    });
+                }
+            }
+            part_offset += part.len() + usize::from(index + 1 < block.parts.len()) * 3;
+        }
         self.line_meta
             .extend(block.meta.iter().map(|meta| ChunkLine {
                 ordinal: meta.ordinal,
                 message_id: meta.message_id.clone(),
                 anchorable: meta.anchorable,
             }));
+        self.source_characters = line_start + block_text.len();
         self.lines.push(block_text);
         self.total_tokens += block_tokens;
+        self.current_block_approx_tokens = 0;
         if block.is_tool_only {
             self.tool_only_ranges.push(MessageRange {
                 start: block.start_ordinal,
@@ -375,7 +518,12 @@ pub fn build_historian_chunk(
         .min()
         .unwrap_or(start_ordinal);
     let tool_call_summaries = build_tool_call_summary_lookup(blocks);
-    let mut builder = Builder::new(token_budget, start, tool_call_summaries);
+    let mut builder = Builder::new(
+        token_budget,
+        start,
+        tool_call_summaries,
+        completed_tool_arc_ranges(blocks),
+    );
     let blocks_by_mid = grouped_blocks_by_mid(blocks);
     let mut highest_scanned_ordinal = end_placeholder(start);
     for message in messages.iter().filter(|message| !message.ck.meta.synthetic) {
@@ -397,9 +545,13 @@ pub fn build_historian_chunk(
                 .cloned()
                 .unwrap_or_default(),
         };
+        if !builder.accepts_ordinal(message.ordinal) {
+            break;
+        }
         if !builder.push_message(&flat_message) {
             break;
         }
+        builder.pin_component_when_formatted_budget_crosses(message.ordinal);
         if builder.current_block.is_none() {
             highest_scanned_ordinal = highest_scanned_ordinal.max(
                 builder
@@ -439,8 +591,9 @@ pub fn build_historian_chunk(
             lines: builder.line_meta,
             present_ordinals,
             tool_only_ranges,
-            completed_tool_arcs: completed_tool_arc_ranges(blocks),
+            completed_tool_arcs: builder.completed_tool_arcs,
         },
+        tool_result_boundaries: builder.tool_result_boundaries,
         snapshot,
         end_message_id: builder.last_message_id,
         token_estimate: builder.total_tokens,
@@ -456,7 +609,10 @@ pub struct HistorianAssemblerConfig {
     pub project_path: String,
     pub project_slug: String,
     pub model_chain: Vec<String>,
+    pub model_limits: std::collections::BTreeMap<String, crate::historian::HistorianModelLimits>,
     pub token_budget: usize,
+    pub historian_context_limit_tokens: Option<usize>,
+    pub max_output_tokens: u32,
     pub boundary: BoundaryResolution,
     pub memory_enabled: bool,
     pub auto_promote: bool,
@@ -479,6 +635,10 @@ pub enum HistorianNoFireReason {
         eligible_end_ordinal: u64,
     },
     EmptyChunk,
+    FilteredNoiseSkipped {
+        start_ordinal: u64,
+        end_ordinal: u64,
+    },
     BelowBudget {
         token_estimate: usize,
         minimum: usize,
@@ -488,10 +648,28 @@ pub enum HistorianNoFireReason {
     },
 }
 
+impl HistorianNoFireReason {
+    pub const fn cause(&self) -> HistorianNoFireCause {
+        match self {
+            Self::NoModels => HistorianNoFireCause::NoModels,
+            Self::EmptyEligibleRange { .. } => HistorianNoFireCause::EmptyEligibleRange,
+            Self::EmptyChunk | Self::FilteredNoiseSkipped { .. } => {
+                HistorianNoFireCause::EmptyChunk
+            }
+            Self::BelowBudget { .. } => HistorianNoFireCause::BelowSubstanceFloor,
+            Self::MissingBlockIdentity { .. } => HistorianNoFireCause::MissingBlockIdentity,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AssembledHistorianFiring {
     pub prompt: String,
     pub model_chain: Vec<String>,
+    pub model_limits: std::collections::BTreeMap<String, crate::historian::HistorianModelLimits>,
+    pub producer_source_tokens: usize,
+    pub historian_context_limit_tokens: Option<usize>,
+    pub max_output_tokens: u32,
     pub chunk: HistorianBuiltChunk,
     /// Original CK messages in the compacted interval, serialized for durable ctx_expand.
     pub raw_chunk_messages: String,
@@ -505,6 +683,8 @@ pub struct AssembledHistorianFiring {
     pub to_ordinal: u64,
     pub now_ms: i64,
     pub failure_backoff_at_ms: i64,
+    /// Trigger evidence carried into the firing transition so it can attach the producer model.
+    pub recent_decision: Option<mc_store::HistorianRecentDecision>,
     /// Native message ids mapped to local YYYY-MM-DD dates for temporal headings.
     pub boundary_dates: BTreeMap<String, String>,
 }
@@ -515,6 +695,7 @@ impl AssembledHistorianFiring {
         store: &'a McStore,
         session_id: &'a str,
         project_path: &'a str,
+        harness: &'a str,
         project_slug: &'a str,
         content_language: Option<&'a str>,
     ) -> HistorianFireRequest<'a> {
@@ -522,6 +703,7 @@ impl AssembledHistorianFiring {
             store,
             session_id,
             project_path,
+            harness,
             project_slug,
             // The role-scoped historian system prompt. The assembler builds the USER
             // prompt (chunk + references); content-language guidance belongs only on this
@@ -534,6 +716,13 @@ impl AssembledHistorianFiring {
             content_language,
             prompt: &self.prompt,
             model_chain: &self.model_chain,
+            temperature: None,
+            await_timeout: crate::historian::historian_await_timeout(None),
+            producer_source_tokens: self.producer_source_tokens,
+            historian_context_limit_tokens: self.historian_context_limit_tokens,
+            fallback_context_limits: Default::default(),
+            model_limits: self.model_limits.clone(),
+            max_output_tokens: self.max_output_tokens,
             from_ordinal: self.from_ordinal,
             to_ordinal: self.to_ordinal,
             chunk_fingerprint: &self.chunk_fingerprint,
@@ -549,6 +738,7 @@ impl AssembledHistorianFiring {
             validate_options: self.validate_options,
             now_ms: self.now_ms,
             failure_backoff_at_ms: self.failure_backoff_at_ms,
+            recent_decision: self.recent_decision.clone(),
             completion_now_ms: crate::now_ms,
             publication_fence: None,
         }
@@ -561,6 +751,15 @@ pub enum AssembleHistorianFiringOutcome {
     NoFire(HistorianNoFireReason),
 }
 
+/// Convert a producer allowance before formatted-source splitting; tool summaries use the larger class seed.
+fn producer_source_local_budget(provider_tokens: usize, model_key: Option<&str>) -> usize {
+    let seed = crate::decision_calibration::DecisionCalibration::for_model(model_key);
+    crate::decision_calibration::local_budget(
+        provider_tokens as f64,
+        seed.prose_ratio.max(seed.tools_ratio),
+    ) as usize
+}
+
 pub fn assemble_historian_firing(
     store: &McStore,
     messages: &[CkIngressMessage],
@@ -569,6 +768,10 @@ pub fn assemble_historian_firing(
     config: HistorianAssemblerConfig,
     now_ms: i64,
 ) -> Result<AssembleHistorianFiringOutcome, mc_store::McStoreError> {
+    let producer_key = config.model_chain.first().map(String::as_str);
+    let seed = crate::decision_calibration::DecisionCalibration::for_model(producer_key);
+    let source_ratio = seed.prose_ratio.max(seed.tools_ratio);
+    let source_budget = producer_source_local_budget(config.token_budget, producer_key);
     if config.model_chain.is_empty() {
         return Ok(AssembleHistorianFiringOutcome::NoFire(
             HistorianNoFireReason::NoModels,
@@ -616,14 +819,55 @@ pub fn assemble_historian_firing(
             },
         ));
     }
-    let chunk = build_historian_chunk(
-        messages,
-        live,
-        chunk_start,
-        config.token_budget,
-        eligible_end,
-    );
+    let chunk = build_historian_chunk(messages, live, chunk_start, source_budget, eligible_end);
     if chunk.text.is_empty() || chunk.chunk.lines.is_empty() {
+        // An empty producer input is not necessarily an empty read. Persist only
+        // complete observed ranges so absent raw messages cannot be declared noise.
+        let rows: Vec<_> = messages
+            .iter()
+            .filter(|m| {
+                !m.ck.meta.synthetic && m.ordinal >= chunk_start && m.ordinal < eligible_end
+            })
+            .collect();
+        if chunk.text.is_empty()
+            && chunk.chunk.lines.is_empty()
+            && rows.len() as u64 == eligible_end - chunk_start
+            && rows.iter().enumerate().all(|(i, m)| {
+                m.ordinal == chunk_start + i as u64
+                    && live.iter().filter(|b| b.mid == m.mid).count() == m.ck.content.len()
+            })
+        {
+            let endpoint = |m: &CkIngressMessage| {
+                live.iter()
+                    .rev()
+                    .find(|b| b.ordinal == m.ordinal)
+                    .map(|b| b.id.clone())
+                    .unwrap_or_else(|| m.mid.clone())
+            };
+            let marker = StoredCompartment {
+                start_message: chunk_start as i64,
+                end_message: (eligible_end - 1) as i64,
+                start_message_id: endpoint(rows[0]),
+                end_message_id: endpoint(rows[rows.len() - 1]),
+                episode_type: Some("filtered-noise".to_string()),
+                importance: 1,
+                created_at: now_ms,
+                ..Default::default()
+            };
+            if store.append_filtered_noise_marker(
+                &config.session_id,
+                &marker,
+                expected_revert_epoch,
+                compartment_set_generation,
+            )? {
+                return Ok(AssembleHistorianFiringOutcome::NoFire(
+                    HistorianNoFireReason::FilteredNoiseSkipped {
+                        start_ordinal: chunk_start,
+                        end_ordinal: eligible_end - 1,
+                    },
+                ));
+            }
+        }
         return Ok(AssembleHistorianFiringOutcome::NoFire(
             HistorianNoFireReason::EmptyChunk,
         ));
@@ -636,7 +880,7 @@ pub fn assemble_historian_firing(
     // is no other reducer, so blocking a small chunk leaves the session with zero
     // reclaim at any pressure (CC hard-blocks below ~95%, so emergency alone is
     // insufficient). Where tail reducers exist, keep the floor unless in emergency.
-    if chunk.token_estimate < config.min_chunk_tokens
+    if (chunk.token_estimate as f64 * source_ratio).ceil() < config.min_chunk_tokens as f64
         && !config.in_emergency
         && !config.fold_is_only_reclaim
     {
@@ -686,11 +930,112 @@ pub fn assemble_historian_firing(
     );
     let memories = store.load_active_memories(&config.project_path, now_ms)?;
     let memory_block = render_historian_memory_block(&memories);
+    let oversize_atomic_unit =
+        estimate_tokens(&chunk.text) > source_budget
+            && chunk.chunk.completed_tool_arcs.iter().any(|arc| {
+                arc.start <= chunk.chunk.end_index && arc.end >= chunk.chunk.start_index
+            });
+    let system_tokens = estimate_tokens(crate::historian_prompt::HISTORIAN_SYSTEM_PROMPT) as f64;
+    let primary_limits = config
+        .model_chain
+        .first()
+        .and_then(|model| config.model_limits.get(model));
+    let primary_input = primary_limits.and_then(|limits| limits.input);
+    let primary_context = if primary_input.is_some() {
+        primary_limits.and_then(|limits| limits.context)
+    } else {
+        config.historian_context_limit_tokens
+    };
+    let producer_input_limit = crate::historian::producer_input_token_limit_with_input(
+        primary_context,
+        primary_input,
+        config.max_output_tokens,
+    );
+    // A source-only allowance can consume the entire producer window before the
+    // historian's system instructions, references, and wrapper are counted.
+    let fits_producer_prompt = |source: &str| {
+        let Some(limit) = producer_input_limit else {
+            return false;
+        };
+        let prompt = build_compartment_agent_prompt(&CompartmentPromptInputs {
+            seed_examples: &reference_blocks.seed_examples,
+            session_references: &reference_blocks.session_references,
+            project_memory: &memory_block,
+            input_source: source,
+            memory_enabled: config.memory_enabled,
+            extraction_free: config.extraction_free,
+        });
+        let full_tokens = seed.provider_mass(
+            crate::decision_calibration::LocalMass {
+                system: system_tokens,
+                prose: estimate_tokens(&prompt) as f64,
+                tools: 0.0,
+            },
+            true,
+        );
+        full_tokens.is_finite() && full_tokens > 0.0 && full_tokens <= limit as f64
+    };
+    let fitted_atomic_source = oversize_atomic_unit.then(|| {
+        fit_atomic_historian_source_to_producer_window(
+            &chunk.text,
+            &chunk.tool_result_boundaries,
+            primary_context,
+            primary_input,
+            config.max_output_tokens,
+            &fits_producer_prompt,
+        )
+    });
+    let input_source = if oversize_atomic_unit {
+        fitted_atomic_source
+            .as_ref()
+            .map(|fitted| fitted.text.clone())
+            .unwrap_or_else(|| chunk.text.clone())
+    } else {
+        truncate_historian_input_if_needed(&chunk.text, source_budget)
+    };
+    let producer_source_tokens = estimate_tokens(&input_source);
+    if let Some(fitted) = fitted_atomic_source
+        .as_ref()
+        .filter(|fitted| fitted.removed_tokens > 0)
+    {
+        tracing::info!(
+            "[mc-module][{}] historian pathological component split: range={}-{} resultBoundary={} removedTokens={} producerSourceTokens={} producerInputLimitTokens={}",
+            config.session_id,
+            chunk.chunk.start_index,
+            chunk.chunk.end_index,
+            fitted
+                .split_boundary_ordinal
+                .map_or_else(|| "midpoint".to_string(), |ordinal| ordinal.to_string()),
+            fitted.removed_tokens,
+            producer_source_tokens,
+            fitted
+                .producer_input_limit_tokens
+                .map_or_else(|| "unknown".to_string(), |limit| limit.to_string()),
+        );
+    }
+    if config.boundary.oversize_atomic_unit || oversize_atomic_unit {
+        let raw_chunk_tokens: usize = live
+            .iter()
+            .filter(|block| {
+                !block.synthetic
+                    && block.ordinal >= chunk.chunk.start_index
+                    && block.ordinal <= chunk.chunk.end_index
+            })
+            .map(|block| estimate_tokens(&block.bytes))
+            .sum();
+        let guard_reason = crate::historian::producer_window_failure_reason_with_input(
+            producer_source_tokens,
+            primary_context,
+            primary_input,
+            config.max_output_tokens,
+        );
+        tracing::warn!("[mc-module][{}] historian oversize admission: range={}-{} rawChunkTokens={} producerSourceTokens={} historianChunkTokens={} guardReason={}", config.session_id, chunk.chunk.start_index, chunk.chunk.end_index, raw_chunk_tokens, producer_source_tokens, source_budget, guard_reason.as_deref().unwrap_or("none"));
+    }
     let prompt = build_compartment_agent_prompt(&CompartmentPromptInputs {
         seed_examples: &reference_blocks.seed_examples,
         session_references: &reference_blocks.session_references,
         project_memory: &memory_block,
-        input_source: &truncate_historian_input_if_needed(&chunk.text, config.token_budget),
+        input_source: &input_source,
         memory_enabled: config.memory_enabled,
         extraction_free: config.extraction_free,
     });
@@ -710,8 +1055,12 @@ pub fn assemble_historian_firing(
 
     Ok(AssembleHistorianFiringOutcome::Fire(Box::new(
         AssembledHistorianFiring {
+            model_limits: config.model_limits.clone(),
             prompt,
             model_chain: config.model_chain,
+            producer_source_tokens,
+            historian_context_limit_tokens: config.historian_context_limit_tokens,
+            max_output_tokens: config.max_output_tokens,
             from_ordinal: chunk.chunk.start_index,
             to_ordinal: chunk.chunk.end_index,
             raw_chunk_messages,
@@ -730,6 +1079,7 @@ pub fn assemble_historian_firing(
             },
             now_ms,
             failure_backoff_at_ms: config.failure_backoff_at_ms,
+            recent_decision: None,
             boundary_dates,
             chunk,
         },
@@ -738,6 +1088,104 @@ pub fn assemble_historian_firing(
 
 const HISTORIAN_TRUNCATION_MARKER: &str =
     "\n[… tokens truncated by Magic Context to fit the historian window …]";
+const HISTORIAN_SPLIT_MARKERS: &str = "\n[… tokens truncated by Magic Context to fit the historian window …]\n[… tokens truncated by Magic Context to fit the historian window …]\n";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FittedHistorianSource {
+    text: String,
+    producer_input_limit_tokens: Option<usize>,
+    split_boundary_ordinal: Option<u64>,
+    removed_tokens: usize,
+}
+
+fn floor_char_boundary(input: &str, requested: usize) -> usize {
+    let mut offset = requested.min(input.len());
+    while offset > 0 && !input.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn ceil_char_boundary(input: &str, requested: usize) -> usize {
+    let mut offset = requested.min(input.len());
+    while offset < input.len() && !input.is_char_boundary(offset) {
+        offset += 1;
+    }
+    offset
+}
+
+fn fit_atomic_historian_source_to_producer_window(
+    input: &str,
+    result_boundaries: &[HistorianResultBoundary],
+    context_limit_tokens: Option<usize>,
+    input_limit_tokens: Option<usize>,
+    max_output_tokens: u32,
+    fits_producer_prompt: &impl Fn(&str) -> bool,
+) -> FittedHistorianSource {
+    let producer_input_limit_tokens = crate::historian::producer_input_token_limit_with_input(
+        context_limit_tokens,
+        input_limit_tokens,
+        max_output_tokens,
+    );
+    let original_tokens = estimate_tokens(input);
+    let Some(limit) = producer_input_limit_tokens else {
+        return FittedHistorianSource {
+            text: input.to_string(),
+            producer_input_limit_tokens,
+            split_boundary_ordinal: None,
+            removed_tokens: 0,
+        };
+    };
+    if limit == 0 || (original_tokens < limit && fits_producer_prompt(input)) {
+        return FittedHistorianSource {
+            text: input.to_string(),
+            producer_input_limit_tokens,
+            split_boundary_ordinal: None,
+            removed_tokens: 0,
+        };
+    }
+
+    let boundary = result_boundaries
+        .iter()
+        .filter(|boundary| boundary.source_offset > 0 && boundary.source_offset < input.len())
+        .max_by_key(|boundary| (boundary.body_tokens, std::cmp::Reverse(boundary.ordinal)));
+    let requested_split = boundary
+        .map(|boundary| boundary.source_offset)
+        .unwrap_or(input.len() / 2);
+    let split = floor_char_boundary(input, requested_split);
+    let (left, right) = input.split_at(split);
+    let target = limit;
+    let mut lo = 0usize;
+    let mut hi = 1_000_000usize;
+    let mut best = HISTORIAN_SPLIT_MARKERS.to_string();
+    while lo <= hi {
+        let scale = lo + (hi - lo) / 2;
+        let left_len = floor_char_boundary(left, left.len().saturating_mul(scale) / 1_000_000);
+        let right_len = floor_char_boundary(right, right.len().saturating_mul(scale) / 1_000_000);
+        let right_start = ceil_char_boundary(right, right.len().saturating_sub(right_len));
+        let candidate = format!(
+            "{}{}{}",
+            &left[..left_len],
+            HISTORIAN_SPLIT_MARKERS,
+            &right[right_start..]
+        );
+        if estimate_tokens(&candidate) <= target && fits_producer_prompt(&candidate) {
+            best = candidate;
+            lo = scale.saturating_add(1);
+        } else if scale == 0 {
+            break;
+        } else {
+            hi = scale - 1;
+        }
+    }
+    let fitted_tokens = estimate_tokens(&best);
+    FittedHistorianSource {
+        text: best,
+        producer_input_limit_tokens,
+        split_boundary_ordinal: boundary.map(|boundary| boundary.ordinal),
+        removed_tokens: original_tokens.saturating_sub(fitted_tokens),
+    }
+}
 
 pub fn truncate_historian_input_if_needed(input: &str, token_budget: usize) -> String {
     if estimate_tokens(input) <= token_budget {
@@ -880,6 +1328,15 @@ fn extract_tool_call_summaries(message: &FlatMessage<'_>) -> Vec<String> {
         summaries.push(format_tool_summary(name, input));
     }
     summaries
+}
+
+fn tool_result_body_tokens(message: &FlatMessage<'_>) -> usize {
+    message
+        .blocks
+        .iter()
+        .filter(|block| matches!(&block.wire.kind, CkKind::ToolResult { .. }))
+        .map(|block| block.bytes.len().div_ceil(4))
+        .sum()
 }
 
 fn extract_tool_result_summaries(
@@ -1124,6 +1581,7 @@ mod tests {
     use mc_store::{CkKind, MediaBlock, MediaKind, ProviderExtras, StoredCompartment};
     use serde::Deserialize;
     use serde_json::json;
+    use sha2::Digest;
 
     #[derive(Deserialize)]
     struct GoldenRoot {
@@ -1441,6 +1899,256 @@ mod tests {
     }
 
     #[test]
+    fn issue_424_six_cap_component_reaches_producer_and_validates_whole() {
+        let result = |id: &str| CkKind::ToolResult {
+            id: id.to_string(),
+            tool_name: "read".to_string(),
+            output: mc_store::CkToolOutput::bare(mc_store::CkOutputKind::Text {
+                text: "result value\n".repeat(1667),
+            }),
+            provider_executed: false,
+        };
+        let steering = format!("{}CAPACITY_STEERING_END", "result value\n".repeat(44000));
+        let messages = vec![
+            msg(
+                "a1",
+                1,
+                "assistant",
+                ["call1", "call2"]
+                    .iter()
+                    .map(|id| CkKind::ToolCall {
+                        id: id.to_string(),
+                        name: "read".to_string(),
+                        input: json!({}),
+                        provider_executed: false,
+                    })
+                    .collect(),
+            ),
+            msg("t2", 2, "tool", vec![result("call2")]),
+            msg("u3", 3, "user", vec![text(&steering), result("call1")]),
+            msg("u4", 4, "user", vec![text("protected tail")]),
+        ];
+        let projection = project_messages(&messages).unwrap();
+        let raw_component_tokens: usize = projection
+            .blocks
+            .iter()
+            .filter(|block| block.ordinal < 4)
+            .map(|block| estimate_tokens(&block.bytes))
+            .sum();
+        assert!(raw_component_tokens > 6 * 30970);
+        assert!(raw_component_tokens < 7 * 30970);
+        let built = build_historian_chunk(&messages, &projection.blocks, 1, 32000, 4);
+        assert_eq!(built.chunk.end_index, 3);
+        assert!(!built.has_more);
+        assert!(built.text.contains("CAPACITY_STEERING_END"));
+        let (_dir, store) = store_for_tests();
+        let outcome = assemble_historian_firing(
+            &store,
+            &messages,
+            &projection.blocks,
+            &projection.identity_by_mid,
+            HistorianAssemblerConfig {
+                model_limits: Default::default(),
+                session_id: "issue424-capacity".to_string(),
+                project_path: "/proj".to_string(),
+                project_slug: "proj".to_string(),
+                model_chain: vec!["test/model".to_string()],
+                token_budget: 32000,
+                historian_context_limit_tokens: None,
+                max_output_tokens: 32_000,
+                boundary: crate::boundary::BoundaryResolution {
+                    protected_start_ordinal: 4,
+                    eligible_head: 1..4,
+                    n_tokens: 9910.0,
+                    floored_by_live_prompt: false,
+                    fenced_by_open_arc: false,
+                    true_raw_eligible_tokens: raw_component_tokens as f64,
+                    oversize_atomic_unit: true,
+                    raw_message_count: 4,
+                    boundary_reason: "test".to_string(),
+                },
+                memory_enabled: false,
+                auto_promote: true,
+                user_memory_collection_enabled: false,
+                extraction_free: false,
+                in_emergency: false,
+                force_keep_last_compartment: true,
+                fold_is_only_reclaim: true,
+                failure_backoff_at_ms: 0,
+                min_chunk_tokens: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let AssembleHistorianFiringOutcome::Fire(firing) = outcome else {
+            panic!("expected firing: {outcome:?}");
+        };
+        assert!(
+            firing.prompt.contains(&built.text),
+            "producer must receive the whole formatted component"
+        );
+        let prompt_hash = format!("{:x}", sha2::Sha256::digest(firing.prompt.as_bytes()));
+        assert_eq!(
+            prompt_hash,
+            "90e949d5ecab64b27a84497213d8aa03b450b025d2bf301e0d61593d98f2de27"
+        );
+        let validated = crate::historian_validate::validate_historian_output(
+            &historian_output(1, 3, 4),
+            &firing.chunk.chunk,
+            &firing.prior_compartments,
+            firing.validate_options,
+        )
+        .expect("whole component validates");
+        assert_eq!(validated.compartments[0].end_message, 3);
+    }
+
+    #[test]
+    fn consecutive_completed_arcs_stop_after_the_component_crossing_the_budget() {
+        let mut messages = vec![msg("m1", 1, "user", vec![text("Inspect each target.")])];
+        for index in 0..8u64 {
+            let call_id = format!("chain-{index}");
+            messages.push(msg(
+                &format!("call-{index}"),
+                index * 2 + 2,
+                "assistant",
+                vec![CkKind::ToolCall {
+                    id: call_id.clone(),
+                    name: "read".to_string(),
+                    input: json!({
+                        "description": format!("Inspect target {index}: {}", "detail ".repeat(20))
+                    }),
+                    provider_executed: false,
+                }],
+            ));
+            messages.push(msg(
+                &format!("result-{index}"),
+                index * 2 + 3,
+                "tool",
+                vec![CkKind::ToolResult {
+                    id: call_id,
+                    tool_name: "read".to_string(),
+                    output: mc_store::CkToolOutput::bare(mc_store::CkOutputKind::Text {
+                        text: format!("result {index}"),
+                    }),
+                    provider_executed: false,
+                }],
+            ));
+        }
+        let projection = project_messages(&messages).unwrap();
+        let third_result = 7;
+        let prefix = build_historian_chunk(
+            &messages,
+            &projection.blocks,
+            2,
+            1_000_000,
+            third_result + 1,
+        );
+        let budget = estimate_tokens(&prefix.text).saturating_sub(1);
+        let built = build_historian_chunk(
+            &messages,
+            &projection.blocks,
+            2,
+            budget,
+            messages.len() as u64 + 1,
+        );
+        assert_eq!(built.chunk.end_index, third_result);
+        assert!(built.has_more);
+        assert!(estimate_tokens(&built.text) > budget);
+    }
+
+    #[test]
+    fn atomic_source_over_nominal_window_is_split_below_estimator_margin() {
+        let input = format!(
+            "[2] A: TC: read\n[3] U: {}\n[4] A: TC: read",
+            "oversize steering value\n".repeat(20_000)
+        );
+        let source_tokens = estimate_tokens(&input);
+        let usable_input_tokens = source_tokens * 100 / 102;
+        let max_output_tokens = 32_000;
+        let context_limit_tokens = usable_input_tokens + max_output_tokens as usize;
+        let fits_prompt = |source: &str| {
+            let prompt = build_compartment_agent_prompt(&CompartmentPromptInputs {
+                seed_examples: "",
+                session_references: "",
+                project_memory: "",
+                input_source: source,
+                memory_enabled: false,
+                extraction_free: false,
+            });
+            let calibration = crate::decision_calibration::DecisionCalibration::for_model(Some(
+                "mock-anthropic/mock-sonnet",
+            ));
+            let full_tokens = calibration.provider_mass(
+                crate::decision_calibration::LocalMass {
+                    system: estimate_tokens(crate::historian_prompt::HISTORIAN_SYSTEM_PROMPT)
+                        as f64,
+                    prose: estimate_tokens(&prompt) as f64,
+                    tools: 0.0,
+                },
+                true,
+            );
+            let limit = crate::historian::producer_input_token_limit_with_input(
+                Some(context_limit_tokens),
+                None,
+                max_output_tokens,
+            )
+            .unwrap();
+            full_tokens.is_finite() && full_tokens > 0.0 && full_tokens <= limit as f64
+        };
+        let fitted = fit_atomic_historian_source_to_producer_window(
+            &input,
+            &[HistorianResultBoundary {
+                ordinal: 4,
+                source_offset: input.rfind("[4]").unwrap(),
+                body_tokens: 10_000,
+            }],
+            Some(context_limit_tokens),
+            None,
+            max_output_tokens,
+            &fits_prompt,
+        );
+        let limit = crate::historian::producer_input_token_limit_with_input(
+            Some(context_limit_tokens),
+            None,
+            max_output_tokens,
+        )
+        .unwrap();
+        assert!(source_tokens >= usable_input_tokens * 101 / 100);
+        assert!(estimate_tokens(&fitted.text) <= limit);
+        let wrapped = build_compartment_agent_prompt(&CompartmentPromptInputs {
+            seed_examples: "",
+            session_references: "",
+            project_memory: "",
+            input_source: &fitted.text,
+            memory_enabled: false,
+            extraction_free: false,
+        });
+        let calibration = crate::decision_calibration::DecisionCalibration::for_model(Some(
+            "mock-anthropic/mock-sonnet",
+        ));
+        let full_tokens = calibration.provider_mass(
+            crate::decision_calibration::LocalMass {
+                system: estimate_tokens(crate::historian_prompt::HISTORIAN_SYSTEM_PROMPT) as f64,
+                prose: estimate_tokens(&wrapped) as f64,
+                tools: 0.0,
+            },
+            true,
+        );
+        assert!(
+            full_tokens <= limit as f64,
+            "the system and wrapper must fit with the split source: {full_tokens} > {limit}"
+        );
+        assert_eq!(fitted.split_boundary_ordinal, Some(4));
+        assert_eq!(
+            fitted
+                .text
+                .matches(HISTORIAN_TRUNCATION_MARKER.trim())
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn tool_result_only_message_absorbs_into_preceding_assistant_block() {
         let messages = vec![
             msg(
@@ -1481,6 +2189,149 @@ mod tests {
         assert_eq!(built.chunk.lines[1].message_id, "t2#0");
     }
 
+    #[test]
+    fn filtered_noise_head_persists_progress_without_producer_or_rendered_content() {
+        let (_dir, store) = store_for_tests();
+        store
+            .append_compartments("noise", &[stored_compartment(1, 1, 769, "prior#0")])
+            .unwrap();
+        // OpenCode ingress removes ignored text but retains its message ordinal.
+        let messages = vec![
+            msg("notice", 770, "user", vec![]),
+            msg(
+                "aborted",
+                771,
+                "assistant",
+                vec![CkKind::Reasoning {
+                    text: "aborted thinking".to_string(),
+                    signature: None,
+                }],
+            ),
+            msg(
+                "real",
+                772,
+                "user",
+                vec![text("real protected user content")],
+            ),
+        ];
+        let projection = project_messages(&messages).unwrap();
+        let config = HistorianAssemblerConfig {
+            model_limits: Default::default(),
+            session_id: "noise".to_string(),
+            project_path: "/proj".to_string(),
+            project_slug: "proj".to_string(),
+            model_chain: vec!["p/m".to_string()],
+            token_budget: 32000,
+            historian_context_limit_tokens: None,
+            max_output_tokens: 32000,
+            boundary: crate::boundary::BoundaryResolution {
+                protected_start_ordinal: 772,
+                eligible_head: 770..772,
+                n_tokens: 0.0,
+                floored_by_live_prompt: false,
+                fenced_by_open_arc: false,
+                true_raw_eligible_tokens: 10.0,
+                oversize_atomic_unit: false,
+                raw_message_count: 772,
+                boundary_reason: "test".to_string(),
+            },
+            memory_enabled: false,
+            auto_promote: false,
+            user_memory_collection_enabled: false,
+            extraction_free: false,
+            in_emergency: true,
+            force_keep_last_compartment: false,
+            fold_is_only_reclaim: false,
+            failure_backoff_at_ms: 0,
+            min_chunk_tokens: 0,
+        };
+        let assemble = |cfg| {
+            assemble_historian_firing(
+                &store,
+                &messages,
+                &projection.blocks,
+                &projection.identity_by_mid,
+                cfg,
+                1,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            assemble(config.clone()),
+            AssembleHistorianFiringOutcome::NoFire(HistorianNoFireReason::FilteredNoiseSkipped {
+                start_ordinal: 770,
+                end_ordinal: 771
+            })
+        ));
+        let rows = store
+            .load_historian_assembly_snapshot("noise")
+            .unwrap()
+            .compartments;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].end_message, 771);
+        let snapshot = store.load_historian_assembly_snapshot("noise").unwrap();
+        let next_marker = StoredCompartment {
+            start_message: 772,
+            end_message: 772,
+            ..Default::default()
+        };
+        assert!(!store
+            .append_filtered_noise_marker(
+                "noise",
+                &next_marker,
+                snapshot.revert_epoch + 1,
+                snapshot.compartment_set_generation
+            )
+            .unwrap());
+        assert!(!store
+            .append_filtered_noise_marker(
+                "noise",
+                &next_marker,
+                snapshot.revert_epoch,
+                CompartmentSetGeneration {
+                    max_sequence: 1,
+                    count: 1
+                }
+            )
+            .unwrap());
+        let marker = crate::decay_render::DecayRenderCompartment::from(&rows[1]);
+        assert_eq!(
+            crate::decay_render::render_compartment_at_tier(&marker, 1),
+            ""
+        );
+        assert_eq!(
+            crate::memory_render::render_new_compartments(&[&marker]),
+            ""
+        );
+        let render = |rows: &[StoredCompartment]| {
+            crate::decay_render::render_stored_compartments(rows, 60000.0, estimate_tokens)
+        };
+        assert_eq!(render(&rows), render(&rows[..1]));
+        let references = |rows: &[StoredCompartment]| {
+            build_reference_blocks_from_stored("noise", 772, rows).session_references
+        };
+        assert_eq!(references(&rows), references(&rows[..1]));
+        assert!(matches!(
+            assemble(config.clone()),
+            AssembleHistorianFiringOutcome::NoFire(HistorianNoFireReason::EmptyChunk)
+        ));
+        assert_eq!(
+            store
+                .load_historian_assembly_snapshot("noise")
+                .unwrap()
+                .compartments
+                .len(),
+            2
+        );
+        let mut advanced = config;
+        advanced.boundary.eligible_head = 772..773;
+        advanced.boundary.protected_start_ordinal = 773;
+        let AssembleHistorianFiringOutcome::Fire(firing) = assemble(advanced) else {
+            panic!("real content must now progress")
+        };
+        assert!(firing.chunk.text.contains("real protected user content"));
+    }
+
     fn tiny_chunk_assemble(in_emergency: bool) -> AssembleHistorianFiringOutcome {
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 
@@ -1505,11 +2356,14 @@ mod tests {
             &projection.blocks,
             &projection.identity_by_mid,
             HistorianAssemblerConfig {
+                model_limits: Default::default(),
                 session_id: "ses-below-budget".to_string(),
                 project_path: "/proj".to_string(),
                 project_slug: "proj".to_string(),
                 model_chain: vec!["prov/model".to_string()],
                 token_budget: 32_000,
+                historian_context_limit_tokens: None,
+                max_output_tokens: 32_000,
                 boundary: crate::boundary::BoundaryResolution {
                     protected_start_ordinal: 2,
                     eligible_head: 0..2,
@@ -1560,11 +2414,14 @@ mod tests {
             &projection.blocks,
             &projection.identity_by_mid,
             HistorianAssemblerConfig {
+                model_limits: Default::default(),
                 session_id: "ses-fold-only".to_string(),
                 project_path: "/proj".to_string(),
                 project_slug: "proj".to_string(),
                 model_chain: vec!["prov/model".to_string()],
                 token_budget: 32_000,
+                historian_context_limit_tokens: None,
+                max_output_tokens: 32_000,
                 boundary: crate::boundary::BoundaryResolution {
                     protected_start_ordinal: 2,
                     eligible_head: 0..2,
@@ -1640,11 +2497,14 @@ mod tests {
             &projection.blocks,
             &projection.identity_by_mid,
             HistorianAssemblerConfig {
+                model_limits: Default::default(),
                 session_id: "ses-sparse".to_string(),
                 project_path: "/proj".to_string(),
                 project_slug: "proj".to_string(),
                 model_chain: vec!["prov/model".to_string()],
                 token_budget: 32_000,
+                historian_context_limit_tokens: None,
+                max_output_tokens: 32_000,
                 boundary: crate::boundary::BoundaryResolution {
                     protected_start_ordinal: 10,
                     eligible_head: 0..10,
@@ -1712,13 +2572,48 @@ mod tests {
     }
 
     #[test]
+    fn assembly_no_fire_reasons_preserve_distinct_canonical_causes() {
+        let cases = [
+            (HistorianNoFireReason::NoModels, "no_models"),
+            (
+                HistorianNoFireReason::EmptyEligibleRange {
+                    start_ordinal: 8,
+                    eligible_end_ordinal: 8,
+                },
+                "protected_tail",
+            ),
+            (HistorianNoFireReason::EmptyChunk, "no_new_raw_history"),
+            (
+                HistorianNoFireReason::BelowBudget {
+                    token_estimate: 20,
+                    minimum: 512,
+                },
+                "below_min_chunk",
+            ),
+            (
+                HistorianNoFireReason::MissingBlockIdentity {
+                    message_id: "m1".to_string(),
+                },
+                "invalid_boundary_identity",
+            ),
+        ];
+
+        for (reason, canonical) in cases {
+            assert_eq!(reason.cause().canonical_cause(), canonical);
+        }
+    }
+
+    #[test]
     fn below_budget_when_tail_reclaim_not_fold_only() {
         // Tail reducers exist (owned-llmrunner leg): substance floor blocks below emergency.
         match tiny_chunk_assemble(false) {
-            AssembleHistorianFiringOutcome::NoFire(HistorianNoFireReason::BelowBudget {
-                minimum,
-                ..
-            }) => assert_eq!(minimum, 512),
+            AssembleHistorianFiringOutcome::NoFire(
+                reason @ HistorianNoFireReason::BelowBudget { minimum, .. },
+            ) => {
+                assert_eq!(minimum, 512);
+                assert_eq!(reason.cause(), HistorianNoFireCause::BelowSubstanceFloor);
+                assert_eq!(reason.cause().canonical_cause(), "below_min_chunk");
+            }
             other => panic!("expected BelowBudget no-fire, got {other:?}"),
         }
     }
@@ -1791,6 +2686,43 @@ mod tests {
         );
         let stopped = project_and_build(&messages, 1, 1, 4);
         assert!(stopped.has_more);
+    }
+
+    #[test]
+    fn substance_is_formatted_content_not_scan_saturation() {
+        let messages = vec![
+            msg("u1", 1, "user", vec![text("short")]),
+            msg(
+                "noise2",
+                2,
+                "user",
+                vec![text("<!-- OMO_INTERNAL_INITIATOR -->")],
+            ),
+            msg(
+                "a3",
+                3,
+                "assistant",
+                vec![text(&"long narrative ".repeat(1000))],
+            ),
+        ];
+        let stopped = project_and_build(&messages, 1, 6, 4);
+        assert!(stopped.has_more);
+        assert!(
+            stopped.token_estimate < 512,
+            "a saturated scan is not 512 tokens of substance"
+        );
+        assert!(!stopped.text.contains("OMO_INTERNAL"));
+        let filtered = project_and_build(&messages[..2], 1, 32_000, 3);
+        assert_eq!(stopped.text, filtered.text);
+        assert_eq!(stopped.token_estimate, filtered.token_estimate);
+        assert!(matches!(
+            tiny_chunk_assemble(false),
+            AssembleHistorianFiringOutcome::NoFire(HistorianNoFireReason::BelowBudget { .. })
+        ));
+        let AssembleHistorianFiringOutcome::Fire(firing) = tiny_chunk_assemble(true) else {
+            panic!("emergency escape must still fire")
+        };
+        assert!(firing.chunk.text.contains("tiny prompt"));
     }
 
     #[test]
@@ -1990,5 +2922,20 @@ mod tests {
         let built = project_and_build(&fixture.messages, 1, 1_000, 3);
         assert!(built.text.contains("U: before boundary"));
         assert_eq!(fixture.call_transform()["kind"], "transform");
+    }
+}
+
+#[cfg(test)]
+mod calibration_budget_tests {
+    #[test]
+    fn producer_source_budget_uses_producer_static_seed() {
+        assert_eq!(
+            super::producer_source_local_budget(20000, Some("anthropic/claude-fable-5-1")),
+            12724
+        );
+        assert_eq!(
+            super::producer_source_local_budget(20000, Some("unknown/model")),
+            20000
+        );
     }
 }

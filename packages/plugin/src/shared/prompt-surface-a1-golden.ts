@@ -20,7 +20,10 @@ export const A1_TOOL_SECTION_HEADING = "## 2. Tool surface";
 export const A1_HASH_BASELINE_HEADING = "## 3. System-prompt hash baseline";
 
 export function readA1GoldenDocument(): string {
-    return readFileSync(join(import.meta.dir, "prompt-surface-a1-golden.md"), "utf8");
+    return readFileSync(join(import.meta.dir, "prompt-surface-a1-golden.md"), "utf8").replace(
+        /\r\n/g,
+        "\n",
+    );
 }
 
 /**

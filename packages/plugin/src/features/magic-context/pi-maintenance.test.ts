@@ -1,5 +1,5 @@
-import { AsyncResource } from "node:async_hooks";
 import { describe, expect, test } from "bun:test";
+import { AsyncResource } from "node:async_hooks";
 import { PiMaintenance } from "./pi-maintenance";
 
 const owner = "offline-owner";

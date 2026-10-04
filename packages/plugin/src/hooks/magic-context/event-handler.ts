@@ -1,7 +1,17 @@
 import type { createCompactionHandler } from "../../features/magic-context/compaction";
+import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
 import { scheduleClearAndReindex } from "../../features/magic-context/message-index-async";
-import { detectOverflow } from "../../features/magic-context/overflow-detection";
 import {
+    detectOverflow,
+    detectThinkingBindingMismatch,
+    isPrefixBoundThinkingModel,
+} from "../../features/magic-context/overflow-detection";
+import { observeSessionActivity } from "../../features/magic-context/session-activity";
+import { resolveSessionCacheTtl } from "../../features/magic-context/session-cache-ttl";
+import { recordSessionProjectIdentity } from "../../features/magic-context/session-project-storage";
+import {
+    armThinkingBindingRecovery,
+    clearDetectedContextLimit,
     clearHistorianFailureState,
     clearPendingCompactionMarkerStateIf,
     clearSession,
@@ -36,33 +46,44 @@ import type { ContextUsage, SessionMeta } from "../../features/magic-context/typ
 import { captureWindowReport } from "../../features/magic-context/window-report-ledger";
 import { log, sessionLog } from "../../shared/logger";
 import {
+    getSdkContextLimit,
     refreshModelLimitsAfterAuthOnce,
     refreshModelLimitsFromApi,
 } from "../../shared/models-dev-cache";
+import { hasTrustedAbsoluteWall } from "../../shared/window-geometry";
 import { maybeDeliverChannel2 } from "./channel2-delivery";
 import { removeCompactionMarkerForSession } from "./compaction-marker-manager";
+import { noteContextLimitResolution, provenFloorForModel } from "./context-limit-resolution";
 import {
     getMessageRemovedInfo,
     getMessageUpdatedAssistantInfo,
+    getMessageUpdatedInfo,
     getSessionCreatedInfo,
     getSessionErrorInfo,
     getSessionProperties,
 } from "./event-payloads";
 import {
-    resolveCacheTtl,
     resolveContextLimit,
+    resolveContextWindowGeometry,
     resolveModelKey,
     resolveSessionId,
 } from "./event-resolvers";
 import { dropSlot } from "./lkg-slot";
 import { clearNoteNudgeTriggerOnly } from "./note-nudger";
 import { readRawSessionMessages } from "./read-session-chunk";
+import {
+    clearTrackedOpenCodeSession,
+    findLastAssistantModelFromOpenCodeDb,
+    observeOpenCodeTurnEvent,
+} from "./read-session-db";
 import { invalidateTrueRawTokenCache } from "./read-session-true-raw-tokens";
-import { type NotificationParams, sendIgnoredMessage } from "./send-session-notification";
+import { type NotificationParams, sendStatusNotification } from "./send-session-notification";
 import { clearMessageTokensCache } from "./transform";
 import { resetDegradedCacheCount } from "./transform-postprocess-phase";
 
 const CONTEXT_USAGE_TTL_MS = 60 * 60 * 1000;
+// Session/model pairs whose current run of above-window readings was logged.
+const usageAboveWallLogSeen = new Set<string>();
 
 type CacheTtlConfig = string | Record<string, string>;
 
@@ -87,11 +108,14 @@ export interface EventHandlerDeps {
      * the off-transition clears any persisted intent.
      */
     compactionOff?: boolean;
+    /** The host-side recovery arm is TS-only until the module protocol carries this flag. */
+    thinkingBindingRecoveryEnabled?: boolean;
     onSessionCacheInvalidated?: (sessionId: string) => void;
     onRustWireInvalidated?: (sessionId: string) => void;
-    onSessionDeleted?: (sessionId: string) => void;
+    onSessionDeleted?: (sessionId: string) => Promise<void> | void;
+    rustSessionCleanup?: boolean;
+    allowHomeProject?: boolean;
     config: {
-        protected_tags: number;
         clear_reasoning_age?: number;
         execute_threshold_percentage?: number | { default: number; [modelKey: string]: number };
         execute_threshold_tokens?: { default?: number; [modelKey: string]: number | undefined };
@@ -174,84 +198,94 @@ function cleanupRemovedMessageState(
     sessionId: string,
     messageId: string,
 ): MessageRemovedCleanupResult {
-    return deps.db.transaction(() => {
-        const removedTagNumbers = deleteTagsByMessageId(deps.db, sessionId, messageId);
-        sessionLog(
-            sessionId,
-            `event message.removed: deleted ${removedTagNumbers.length} tag(s) for message ${messageId}`,
-        );
-
-        const strippedPlaceholderRemoved = removeStrippedPlaceholderId(
-            deps.db,
-            sessionId,
-            messageId,
-        );
-        sessionLog(
-            sessionId,
-            strippedPlaceholderRemoved
-                ? `event message.removed: removed ${messageId} from stripped placeholder ids`
-                : `event message.removed: stripped placeholder ids unchanged for ${messageId}`,
-        );
-
-        const removedNoteNudgeAnchor = removeNoteNudgeAnchorByMessageId(
-            deps.db,
-            sessionId,
-            messageId,
-        );
-        const removedAutoSearchDecision = removeAutoSearchHintDecisionByMessageId(
-            deps.db,
-            sessionId,
-            messageId,
-        );
-        const persistedNoteNudge = getPersistedNoteNudge(deps.db, sessionId);
-        const clearedNoteNudgeTrigger = persistedNoteNudge.triggerMessageId === messageId;
-        if (clearedNoteNudgeTrigger) {
-            clearNoteNudgeTriggerOnly(deps.db, sessionId);
-        }
-        const clearedNoteNudge = removedNoteNudgeAnchor || clearedNoteNudgeTrigger;
-        sessionLog(
-            sessionId,
-            clearedNoteNudge
-                ? `event message.removed: pruned note nudge state for ${messageId}`
-                : `event message.removed: note nudge state unchanged for ${messageId}`,
-        );
-        sessionLog(
-            sessionId,
-            removedAutoSearchDecision
-                ? `event message.removed: pruned auto-search decision for ${messageId}`
-                : `event message.removed: auto-search decision unchanged for ${messageId}`,
-        );
-
-        const currentWatermark = getPersistedReasoningWatermark(deps.db, sessionId);
-        const maxRemainingTag = getMaxTagNumberBySession(deps.db, sessionId);
-        if (currentWatermark > maxRemainingTag) {
-            setPersistedReasoningWatermark(deps.db, sessionId, maxRemainingTag);
+    return deps.db
+        .transaction(() => {
+            const removedTagNumbers = deleteTagsByMessageId(deps.db, sessionId, messageId);
             sessionLog(
                 sessionId,
-                `event message.removed: reset reasoning watermark ${currentWatermark}→${maxRemainingTag}`,
+                `event message.removed: deleted ${removedTagNumbers.length} tag(s) for message ${messageId}`,
             );
-        } else {
+
+            const strippedPlaceholderRemoved = removeStrippedPlaceholderId(
+                deps.db,
+                sessionId,
+                messageId,
+            );
             sessionLog(
                 sessionId,
-                `event message.removed: reasoning watermark unchanged at ${currentWatermark} (max tag ${maxRemainingTag})`,
+                strippedPlaceholderRemoved
+                    ? `event message.removed: removed ${messageId} from stripped placeholder ids`
+                    : `event message.removed: stripped placeholder ids unchanged for ${messageId}`,
             );
-        }
 
-        const removedIndexedMessages = deleteIndexedMessage(deps.db, sessionId, messageId);
-        sessionLog(
-            sessionId,
-            `event message.removed: deleted ${removedIndexedMessages} indexed message row(s) for ${messageId}`,
-        );
+            const removedNoteNudgeAnchor = removeNoteNudgeAnchorByMessageId(
+                deps.db,
+                sessionId,
+                messageId,
+            );
+            const removedAutoSearchDecision = removeAutoSearchHintDecisionByMessageId(
+                deps.db,
+                sessionId,
+                messageId,
+            );
+            const persistedNoteNudge = getPersistedNoteNudge(deps.db, sessionId);
+            const clearedNoteNudgeTrigger = persistedNoteNudge.triggerMessageId === messageId;
+            if (clearedNoteNudgeTrigger) {
+                clearNoteNudgeTriggerOnly(deps.db, sessionId);
+            }
+            const clearedNoteNudge = removedNoteNudgeAnchor || clearedNoteNudgeTrigger;
+            sessionLog(
+                sessionId,
+                clearedNoteNudge
+                    ? `event message.removed: pruned note nudge state for ${messageId}`
+                    : `event message.removed: note nudge state unchanged for ${messageId}`,
+            );
+            sessionLog(
+                sessionId,
+                removedAutoSearchDecision
+                    ? `event message.removed: pruned auto-search decision for ${messageId}`
+                    : `event message.removed: auto-search decision unchanged for ${messageId}`,
+            );
 
-        return {
-            clearedNoteNudge,
-        };
-    })();
+            const currentWatermark = getPersistedReasoningWatermark(deps.db, sessionId);
+            const maxRemainingTag = getMaxTagNumberBySession(deps.db, sessionId);
+            if (currentWatermark > maxRemainingTag) {
+                setPersistedReasoningWatermark(deps.db, sessionId, maxRemainingTag);
+                sessionLog(
+                    sessionId,
+                    `event message.removed: reset reasoning watermark ${currentWatermark}→${maxRemainingTag}`,
+                );
+            } else {
+                sessionLog(
+                    sessionId,
+                    `event message.removed: reasoning watermark unchanged at ${currentWatermark} (max tag ${maxRemainingTag})`,
+                );
+            }
+
+            const removedIndexedMessages = deleteIndexedMessage(deps.db, sessionId, messageId);
+            sessionLog(
+                sessionId,
+                `event message.removed: deleted ${removedIndexedMessages} indexed message row(s) for ${messageId}`,
+            );
+
+            return {
+                clearedNoteNudge,
+            };
+        })
+        .immediate();
 }
 
 export function createEventHandler(deps: EventHandlerDeps) {
+    // The newest assistant message whose usage reached the pressure state, per
+    // session. OpenCode delivers events to plugins without waiting for the
+    // previous handler, so the event for one step of a tool turn can reach
+    // this handler after the event for the next step. OpenCode message ids
+    // ascend, so an older id arriving late must not overwrite the newer step's
+    // prompt size.
+    const newestUsageMessageIdBySession = new Map<string, string>();
     return async (input: { event: { type: string; properties?: unknown } }): Promise<void> => {
         evictExpiredUsageEntries(deps.contextUsageMap);
+        observeOpenCodeTurnEvent(input.event.type, input.event.properties);
 
         const properties = getSessionProperties(input.event.properties);
 
@@ -261,8 +295,8 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 return;
             }
 
-            // Flag our own hidden children (historian/dreamer/sidekick/
-            // memory-migration) by their `magic-context-` title prefix so the
+            // Flag our own hidden children (historian/dreamer)
+            // by their `magic-context-` title prefix so the
             // transform + system-prompt hooks can fully exempt them. In-memory
             // only — these sessions never span a restart.
             if (
@@ -279,10 +313,23 @@ export function createEventHandler(deps: EventHandlerDeps) {
             }
 
             try {
+                // The host's creation directory also covers children that never run a transform.
+                if (info.directory) {
+                    recordSessionProjectIdentity(
+                        deps.db,
+                        info.id,
+                        resolveProjectIdentityForSession(info.directory, deps.allowHomeProject),
+                    );
+                }
                 const modelKey = resolveModelKey(info.providerID, info.modelID);
                 updateSessionMeta(deps.db, info.id, {
                     isSubagent: info.parentID.length > 0,
-                    cacheTtl: resolveCacheTtl(deps.config.cache_ttl, modelKey),
+                    cacheTtl: resolveSessionCacheTtl(
+                        deps.db,
+                        info.id,
+                        deps.config.cache_ttl,
+                        modelKey,
+                    ).value,
                 });
             } catch (error) {
                 sessionLog(info.id, "event session.created persistence failed:", error);
@@ -296,6 +343,25 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 return;
             }
             try {
+                const bindingMismatch = detectThinkingBindingMismatch(errInfo.error);
+                if (bindingMismatch.isBindingMismatch) {
+                    const model = findLastAssistantModelFromOpenCodeDb(errInfo.sessionID);
+                    if (
+                        deps.thinkingBindingRecoveryEnabled !== false &&
+                        !deps.compactionOff &&
+                        isPrefixBoundThinkingModel(model?.providerID, model?.modelID)
+                    ) {
+                        armThinkingBindingRecovery(deps.db, errInfo.sessionID);
+                        sessionLog(
+                            errInfo.sessionID,
+                            `thinking binding recovery armed from session.error (provider paths: failing=${bindingMismatch.failingBlockPath ?? "?"} firstChanged=${bindingMismatch.firstChangedPath ?? "?"})`,
+                        );
+                        dropSlot(errInfo.sessionID, "thinking-binding-recovery-arm");
+                        deps.onSessionCacheInvalidated?.(errInfo.sessionID);
+                    }
+                    return;
+                }
+
                 const detection = detectOverflow(errInfo.error);
                 if (!detection.isOverflow) {
                     return;
@@ -303,6 +369,8 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 captureWindowReport({
                     db: deps.db,
                     sessionID: errInfo.sessionID,
+                    providerID: errInfo.providerID,
+                    modelID: errInfo.modelID,
                     matchedPattern: detection.matchedPattern,
                     reportedLimit: detection.reportedLimit,
                     reportedLimitProvenance: detection.reportedLimitProvenance,
@@ -318,6 +386,10 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 // still propagates to OpenCode / the parent agent through the
                 // normal event pipeline; that's the right recovery surface.
                 const sessionMeta = getOrCreateSessionMeta(deps.db, errInfo.sessionID);
+                const overflowModelKey =
+                    resolveModelKey(errInfo.providerID, errInfo.modelID) ??
+                    sessionMeta.lastObservedModelKey ??
+                    undefined;
                 if (sessionMeta.isSubagent) {
                     // Subagents can't run historian, so we skip the recovery
                     // flag — but the reported limit is still useful data for
@@ -331,7 +403,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             deps.db,
                             errInfo.sessionID,
                             detection.reportedLimit,
-                            undefined,
+                            overflowModelKey,
                             detection.reportedLimitProvenance,
                         );
                     }
@@ -357,7 +429,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             deps.db,
                             errInfo.sessionID,
                             detection.reportedLimit,
-                            undefined,
+                            overflowModelKey,
                             detection.reportedLimitProvenance,
                         );
                     }
@@ -372,9 +444,10 @@ export function createEventHandler(deps: EventHandlerDeps) {
                     deps.db,
                     errInfo.sessionID,
                     detection.reportedLimit,
-                    undefined,
+                    overflowModelKey,
                     "provider_overflow",
                     detection.reportedLimitProvenance,
+                    detection.reportedInputTokens,
                 );
                 sessionLog(
                     errInfo.sessionID,
@@ -388,8 +461,31 @@ export function createEventHandler(deps: EventHandlerDeps) {
         }
 
         if (input.event.type === "message.updated") {
+            const message = getMessageUpdatedInfo(input.event.properties);
+            if (message?.sessionID) {
+                try {
+                    const rawInfo = properties?.info;
+                    const time =
+                        rawInfo && typeof rawInfo === "object" && "time" in rawInfo
+                            ? (rawInfo.time as { created?: unknown } | undefined)?.created
+                            : undefined;
+                    observeSessionActivity(
+                        deps.db,
+                        message.sessionID,
+                        typeof time === "number" ? time : Date.now(),
+                    );
+                } catch (error) {
+                    sessionLog(
+                        message.sessionID,
+                        "event message.updated activity persistence failed:",
+                        error,
+                    );
+                }
+            }
             const info = getMessageUpdatedAssistantInfo(input.event.properties);
             if (!info) {
+                const genericInfo = getMessageUpdatedInfo(input.event.properties);
+                if (genericInfo?.role === "user") return;
                 const sessionId = properties ? resolveSessionId(properties) : null;
                 if (sessionId) {
                     sessionLog(
@@ -425,6 +521,32 @@ export function createEventHandler(deps: EventHandlerDeps) {
             }
 
             let messageHadOverflowError = false;
+
+            if (info.error !== undefined && info.error !== null) {
+                const bindingMismatch = detectThinkingBindingMismatch(info.error);
+                if (
+                    bindingMismatch.isBindingMismatch &&
+                    deps.thinkingBindingRecoveryEnabled !== false &&
+                    !deps.compactionOff &&
+                    isPrefixBoundThinkingModel(info.providerID, info.modelID)
+                ) {
+                    try {
+                        armThinkingBindingRecovery(deps.db, info.sessionID);
+                        sessionLog(
+                            info.sessionID,
+                            `thinking binding recovery armed from message.updated (provider paths: failing=${bindingMismatch.failingBlockPath ?? "?"} firstChanged=${bindingMismatch.firstChangedPath ?? "?"})`,
+                        );
+                        dropSlot(info.sessionID, "thinking-binding-recovery-arm");
+                        deps.onSessionCacheInvalidated?.(info.sessionID);
+                    } catch (error) {
+                        sessionLog(
+                            info.sessionID,
+                            "event message.updated thinking binding recovery persistence failed:",
+                            error,
+                        );
+                    }
+                }
+            }
 
             // Secondary overflow-detection path: OpenCode attaches overflow
             // errors to the assistant message itself in addition to emitting
@@ -501,6 +623,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                                 overflowModelKey,
                                 "provider_overflow",
                                 detection.reportedLimitProvenance,
+                                detection.reportedInputTokens,
                             );
                             sessionLog(
                                 info.sessionID,
@@ -545,7 +668,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
 
             sessionLog(
                 info.sessionID,
-                `event message.updated: provider=${info.providerID} model=${info.modelID} hasUsageTokens=${hasUsageTokens} tokens.input=${info.tokens?.input} cache.read=${info.tokens?.cache?.read} cache.write=${info.tokens?.cache?.write}`,
+                `event message.updated: provider=${info.providerID} model=${info.modelID} hasUsageTokens=${hasUsageTokens} tokens.input=${info.tokens?.input} cache.read=${info.tokens?.cache?.read} cache.write=${info.tokens?.cache?.write} message.id=${info.messageID} session.id=${info.sessionID}`,
             );
 
             const hasKnownUsage = hasUsageTokens || deps.contextUsageMap.has(info.sessionID);
@@ -559,113 +682,288 @@ export function createEventHandler(deps: EventHandlerDeps) {
 
             try {
                 const modelKey = resolveModelKey(info.providerID, info.modelID);
-                const updates: Partial<SessionMeta> & { lastResponseTime: number } = {
-                    lastResponseTime: now,
-                };
-
-                if (typeof deps.config.cache_ttl === "string") {
-                    updates.cacheTtl = resolveCacheTtl(deps.config.cache_ttl, modelKey);
-                } else if (modelKey) {
-                    updates.cacheTtl = resolveCacheTtl(deps.config.cache_ttl, modelKey);
+                const updates: Partial<SessionMeta> = {};
+                // last_response_time is the idle clock for the provider cache:
+                // the scheduler's TTL execute and the ttl_idle HARD fold both
+                // measure from it. Only a request the provider served refreshes
+                // that cache, and only such a request reports tokens. OpenCode
+                // creates the assistant message for a new request with zero
+                // tokens before it runs that request's transform, and a request
+                // the provider refuses (a spent quota) ends with zero tokens.
+                // Stamping on those made the first pass after a long idle look
+                // like it followed a fresh response, so it deferred and queued
+                // drops never applied.
+                if (hasUsageTokens) {
+                    updates.lastResponseTime = now;
                 }
 
-                if (hasUsageTokens) {
-                    const totalInputTokens =
-                        (info.tokens?.input ?? 0) +
-                        (info.tokens?.cache?.read ?? 0) +
-                        (info.tokens?.cache?.write ?? 0);
-                    // Auth is provably live now (a request returned usage), so
-                    // re-warm the model-limit cache once per process to overwrite
-                    // any stale pre-auth limit (e.g. gpt-5.5 cached at the raw
-                    // 922k before the OAuth 272k downshift applied, #179). No-op
-                    // after the first successful warm.
-                    if (deps.client) {
-                        await refreshModelLimitsAfterAuthOnce(
-                            deps.client as Parameters<typeof refreshModelLimitsAfterAuthOnce>[0],
+                if (typeof deps.config.cache_ttl === "string") {
+                    updates.cacheTtl = resolveSessionCacheTtl(
+                        deps.db,
+                        info.sessionID,
+                        deps.config.cache_ttl,
+                        modelKey,
+                    ).value;
+                } else if (modelKey) {
+                    updates.cacheTtl = resolveSessionCacheTtl(
+                        deps.db,
+                        info.sessionID,
+                        deps.config.cache_ttl,
+                        modelKey,
+                    ).value;
+                }
+
+                const totalInputTokens =
+                    (info.tokens?.input ?? 0) +
+                    (info.tokens?.cache?.read ?? 0) +
+                    (info.tokens?.cache?.write ?? 0);
+                const baseGeometry = hasUsageTokens
+                    ? resolveContextWindowGeometry(info.providerID, info.modelID)
+                    : undefined;
+                const trustedAbsoluteWall =
+                    baseGeometry && hasTrustedAbsoluteWall(baseGeometry)
+                        ? baseGeometry.derivation.absoluteWall
+                        : undefined;
+                // Provider usage is the prompt size of a request the provider
+                // accepted, so it is real pressure at any size. The trusted
+                // window is configured (overlay or provider metadata) and can be
+                // smaller than what the model actually serves. A reading past it
+                // is real overflow of the user's limit: it counts in full
+                // against the configured usable limit (pressure above 100%
+                // drives the emergency band) but is not recorded as proven
+                // capacity, which would silently widen the configured window.
+                const aboveTrustedWall =
+                    trustedAbsoluteWall !== undefined && totalInputTokens > trustedAbsoluteWall;
+                const aboveWallLogKey = `${info.sessionID}|${modelKey ?? "unknown"}`;
+                if (hasUsageTokens && aboveTrustedWall) {
+                    if (!usageAboveWallLogSeen.has(aboveWallLogKey)) {
+                        usageAboveWallLogSeen.add(aboveWallLogKey);
+                        sessionLog(
+                            info.sessionID,
+                            `provider usage ${totalInputTokens} exceeds configured window ${trustedAbsoluteWall}; counted as real pressure against the configured limit`,
                         );
                     }
-                    let contextLimit = resolveContextLimit(info.providerID, info.modelID, {
-                        db: deps.db,
-                        sessionID: info.sessionID,
-                    });
-                    let percentage = contextLimit > 0 ? (totalInputTokens / contextLimit) * 100 : 0;
-
-                    sessionLog(
-                        info.sessionID,
-                        `event message.updated: totalInputTokens=${totalInputTokens} contextLimit=${contextLimit} percentage=${percentage.toFixed(1)}%`,
-                    );
+                } else {
+                    usageAboveWallLogSeen.delete(aboveWallLogKey);
+                }
+                // Set when this reading needs a model-limit refresh. It runs only
+                // after the reading is recorded (see below).
+                let refreshLimitsAfterRecording: (() => Promise<void>) | undefined;
+                if (hasUsageTokens) {
+                    const pressureInputTokens = totalInputTokens;
+                    const requestSucceeded = !messageHadOverflowError;
+                    const successfulUsageProof = requestSucceeded && !aboveTrustedWall;
+                    // A limit learned from an earlier overflow error is stale
+                    // once the provider accepts a larger request, whatever the
+                    // configured window says, so it is cleared.
+                    if (requestSucceeded) {
+                        const rawOverflow = getOverflowState(deps.db, info.sessionID);
+                        const detectedLimitMatchesModel =
+                            rawOverflow.detectedContextLimitModelKey === null ||
+                            (modelKey !== undefined &&
+                                rawOverflow.detectedContextLimitModelKey === modelKey);
+                        if (
+                            rawOverflow.detectedContextLimit > 0 &&
+                            detectedLimitMatchesModel &&
+                            pressureInputTokens > rawOverflow.detectedContextLimit
+                        ) {
+                            clearDetectedContextLimit(deps.db, info.sessionID);
+                            sessionLog(
+                                info.sessionID,
+                                `detected limit ${rawOverflow.detectedContextLimit} invalidated by a successful ${pressureInputTokens}-token request; using catalog/default`,
+                            );
+                            deps.onSessionCacheInvalidated?.(info.sessionID);
+                        }
+                    }
 
                     const sessionMeta = getOrCreateSessionMeta(deps.db, info.sessionID);
-                    const observedSafeInputTokens = sessionMeta.observedSafeInputTokens ?? 0;
+                    // A proven floor belongs to the model whose accepted request
+                    // proved it, the same rule resolveContextLimit applies. Carrying
+                    // another model's floor over would give this model a limit none
+                    // of its own requests supports.
+                    const observedSafeInputTokens = provenFloorForModel(
+                        sessionMeta.observedSafeInputTokens,
+                        sessionMeta.lastObservedModelKey,
+                        modelKey,
+                    );
+                    const provenSafeInputTokens = successfulUsageProof
+                        ? Math.max(observedSafeInputTokens, pressureInputTokens)
+                        : observedSafeInputTokens;
+                    const readCatalogLimit = () =>
+                        info.providerID && info.modelID
+                            ? getSdkContextLimit(info.providerID, info.modelID)
+                            : undefined;
+                    const resolvePressure = () => {
+                        const resolvedLimit = resolveContextLimit(info.providerID, info.modelID, {
+                            db: deps.db,
+                            sessionID: info.sessionID,
+                        });
+                        const contextLimit = successfulUsageProof
+                            ? Math.max(resolvedLimit, provenSafeInputTokens)
+                            : resolvedLimit;
+                        return {
+                            contextLimit,
+                            catalogLimit: readCatalogLimit(),
+                            percentage:
+                                contextLimit > 0 ? (pressureInputTokens / contextLimit) * 100 : 0,
+                        };
+                    };
+
+                    const newestMessageId = newestUsageMessageIdBySession.get(info.sessionID);
                     if (
-                        percentage > 100 &&
-                        observedSafeInputTokens > 0 &&
-                        totalInputTokens <= observedSafeInputTokens * 2
+                        info.messageID !== undefined &&
+                        newestMessageId !== undefined &&
+                        info.messageID < newestMessageId
                     ) {
-                        const oldLimit = contextLimit;
+                        sessionLog(
+                            info.sessionID,
+                            `event message.updated: usage ${pressureInputTokens} from ${info.messageID} arrived after newer message ${newestMessageId}; keeping the newer reading`,
+                        );
+                        // Nothing is written: the newer event already recorded
+                        // its usage and a later response time.
+                        return;
+                    }
+                    if (info.messageID !== undefined) {
+                        newestUsageMessageIdBySession.set(info.sessionID, info.messageID);
+                    }
+
+                    const recordPressure = (pressure: ReturnType<typeof resolvePressure>) => {
+                        noteContextLimitResolution(info.sessionID, {
+                            modelKey: modelKey ?? null,
+                            limit: pressure.contextLimit,
+                            catalog: pressure.catalogLimit ?? null,
+                            detected: getOverflowState(deps.db, info.sessionID, modelKey)
+                                .detectedContextLimit,
+                            provenFloor: successfulUsageProof
+                                ? provenSafeInputTokens
+                                : observedSafeInputTokens,
+                        });
+                        sessionLog(
+                            info.sessionID,
+                            `event message.updated: totalInputTokens=${pressureInputTokens} contextLimit=${pressure.contextLimit} percentage=${pressure.percentage.toFixed(1)}%`,
+                        );
+                        const entry = {
+                            usage: {
+                                percentage: pressure.percentage,
+                                inputTokens: pressureInputTokens,
+                            },
+                            updatedAt: now,
+                            lastResponseTime: now,
+                            hasUsageTokens: true,
+                        };
+                        deps.contextUsageMap.set(info.sessionID, entry);
+
+                        const historianFailureState = getHistorianFailureState(
+                            deps.db,
+                            info.sessionID,
+                        );
+                        if (historianFailureState.failureCount > 0 && pressure.percentage < 90) {
+                            clearHistorianFailureState(deps.db, info.sessionID);
+                            sessionLog(
+                                info.sessionID,
+                                `event message.updated: cleared historian failure state at ${pressure.percentage.toFixed(1)}%`,
+                            );
+                        }
+                        return entry;
+                    };
+
+                    // The reading is recorded before anything is awaited.
+                    // OpenCode does not wait for this handler before it runs the
+                    // next transform, so a reading recorded after a network
+                    // round trip can miss the pass it describes. That pass is
+                    // the one that must see an over-limit reading to force
+                    // compaction.
+                    const recorded = resolvePressure();
+                    const recordedEntry = recordPressure(recorded);
+
+                    updates.lastContextPercentage = recorded.percentage;
+                    updates.lastInputTokens = pressureInputTokens;
+                    updates.lastUsageContextLimit = recorded.contextLimit;
+                    updates.lastObservedModelKey = modelKey ?? null;
+                    // Stored together with the model key above, so a switch to a
+                    // model with no proof of its own stores no floor for it.
+                    updates.observedSafeInputTokens = successfulUsageProof
+                        ? provenSafeInputTokens
+                        : observedSafeInputTokens;
+
+                    // The model-limit refresh runs after the reading is recorded.
+                    // A limit it changes is applied by recording this reading
+                    // again, and only while it is still the session's latest
+                    // reading. A transform pass reads its usage and its model
+                    // limits together, with nothing awaited in between, so every
+                    // pass sees either the reading before the refresh or the one
+                    // after it, never a mix of the two.
+                    refreshLimitsAfterRecording = async () => {
+                        // Auth is provably live now (a request returned usage), so
+                        // re-warm the model-limit cache once per process to
+                        // overwrite any stale pre-auth limit (e.g. gpt-5.5 cached
+                        // at the raw 922k before the OAuth 272k downshift applied,
+                        // #179). No-op after the first successful warm.
                         if (deps.client) {
+                            await refreshModelLimitsAfterAuthOnce(
+                                deps.client as Parameters<
+                                    typeof refreshModelLimitsAfterAuthOnce
+                                >[0],
+                            );
+                        }
+                        let catalogLimit = readCatalogLimit();
+                        const catalogBelowProof =
+                            successfulUsageProof &&
+                            catalogLimit !== undefined &&
+                            catalogLimit < provenSafeInputTokens;
+                        if (catalogBelowProof && deps.client) {
+                            const oldLimit = catalogLimit;
                             await refreshModelLimitsFromApi(
                                 deps.client as Parameters<typeof refreshModelLimitsFromApi>[0],
                             );
-                            contextLimit = resolveContextLimit(info.providerID, info.modelID, {
-                                db: deps.db,
-                                sessionID: info.sessionID,
-                            });
-                            if (contextLimit >= totalInputTokens) {
-                                percentage = (totalInputTokens / contextLimit) * 100;
+                            catalogLimit = readCatalogLimit();
+                            if (
+                                catalogLimit !== undefined &&
+                                catalogLimit >= provenSafeInputTokens
+                            ) {
                                 sessionLog(
                                     info.sessionID,
-                                    `models-dev-cache: regression recovered for ${info.providerID}/${info.modelID} via refresh (was=${oldLimit}, now=${contextLimit})`,
+                                    `models-dev-cache: regression recovered for ${info.providerID}/${info.modelID} via refresh (was=${oldLimit}, now=${catalogLimit})`,
                                 );
                             }
                         }
 
-                        if (contextLimit < totalInputTokens && !sessionMeta.cacheAlertSent) {
-                            const safeTokens = Math.max(observedSafeInputTokens, totalInputTokens);
-                            const delivery = await sendIgnoredMessage(
+                        const refreshedUpdates: Partial<SessionMeta> = {};
+                        // A newer reading, or a transform that cleared this one,
+                        // replaces the map entry; either way this reading is no
+                        // longer the one to update.
+                        if (
+                            catalogLimit !== recorded.catalogLimit &&
+                            deps.contextUsageMap.get(info.sessionID) === recordedEntry
+                        ) {
+                            const refreshed = resolvePressure();
+                            recordPressure(refreshed);
+                            refreshedUpdates.lastContextPercentage = refreshed.percentage;
+                            refreshedUpdates.lastUsageContextLimit = refreshed.contextLimit;
+                        }
+
+                        if (
+                            catalogBelowProof &&
+                            catalogLimit !== undefined &&
+                            catalogLimit < provenSafeInputTokens &&
+                            !sessionMeta.cacheAlertSent
+                        ) {
+                            const delivery = await sendStatusNotification(
                                 deps.client,
                                 info.sessionID,
-                                `⚠️ Magic Context: OpenCode reports a context limit of ${formatTokens(contextLimit)} tokens for ${info.providerID}/${info.modelID} but you've successfully sent ${formatTokens(safeTokens)} tokens in this session — the cached limit looks wrong. Restart OpenCode if you suspect this is incorrect.`,
+                                `⚠️ Magic Context: OpenCode's catalog reports a context limit of ${formatTokens(catalogLimit)} tokens for ${info.providerID}/${info.modelID}, but this session has sent ${formatTokens(provenSafeInputTokens)} tokens successfully. Magic Context will keep using the larger proven value for its pressure math. If the catalog is wrong for your provider, set provider.<provider-id>.models.<model-id>.limit.context in opencode.json.`,
                                 deps.getNotificationParams?.(info.sessionID) ?? {},
                             );
-                            // The title guard can skip ignored-message posts until a
-                            // session is safely titled; keep the flag unset unless
-                            // the notification actually reached a user-visible surface.
+                            // Retry only if the RPC notification could not be enqueued.
                             if (delivery === "sent") {
-                                updates.cacheAlertSent = true;
+                                refreshedUpdates.cacheAlertSent = true;
                             }
                         }
-                    }
 
-                    deps.contextUsageMap.set(info.sessionID, {
-                        usage: {
-                            percentage,
-                            inputTokens: totalInputTokens,
-                        },
-                        updatedAt: now,
-                        lastResponseTime: now,
-                        hasUsageTokens: true,
-                    });
-
-                    updates.lastContextPercentage = percentage;
-                    updates.lastInputTokens = totalInputTokens;
-                    updates.lastUsageContextLimit = contextLimit;
-                    updates.lastObservedModelKey = modelKey ?? null;
-                    if (!messageHadOverflowError) {
-                        updates.observedSafeInputTokens = Math.max(
-                            observedSafeInputTokens,
-                            totalInputTokens,
-                        );
-                    }
-
-                    const historianFailureState = getHistorianFailureState(deps.db, info.sessionID);
-                    if (historianFailureState.failureCount > 0 && percentage < 90) {
-                        clearHistorianFailureState(deps.db, info.sessionID);
-                        sessionLog(
-                            info.sessionID,
-                            `event message.updated: cleared historian failure state at ${percentage.toFixed(1)}%`,
-                        );
-                    }
+                        if (Object.keys(refreshedUpdates).length > 0) {
+                            updateSessionMeta(deps.db, info.sessionID, refreshedUpdates);
+                        }
+                    };
 
                     // NOTE: the historian trigger decision used to run here on
                     // every message.updated event — but this handler has no
@@ -681,6 +979,9 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 }
 
                 updateSessionMeta(deps.db, info.sessionID, updates);
+                if (refreshLimitsAfterRecording) {
+                    await refreshLimitsAfterRecording();
+                }
             } catch (error) {
                 sessionLog(info.sessionID, "event message.updated persistence failed:", error);
             }
@@ -831,24 +1132,37 @@ export function createEventHandler(deps: EventHandlerDeps) {
             }
 
             dropSlot(sessionId, "session.deleted");
+            clearTrackedOpenCodeSession(sessionId);
             try {
                 // Commit the retry marker before any deletion work. clearSession removes
                 // it in the same transaction as the session data, so a BUSY/rollback
                 // leaves a durable retry for the next maintenance tick.
-                markSessionCleanupPending(deps.db, sessionId);
-                // Read and remove compaction marker BEFORE clearSession destroys session_meta.
-                // Plan v6: pending_compaction_marker_state lives on the same row, so
-                // clearSession's session_meta DELETE wipes it automatically — no
-                // separate CAS-clear needed here.
-                removeCompactionMarkerForSession(deps.db, sessionId);
-                clearSession(deps.db, sessionId);
+                // Rust cleanup is distinguished in the initial durable write. If the
+                // module call fails, the ordinary sweeper must retain both this marker
+                // and the session→project binding needed for a project-scoped retry.
+                const rustCleanupPending = markSessionCleanupPending(
+                    deps.db,
+                    sessionId,
+                    deps.rustSessionCleanup === true,
+                );
+                await deps.onSessionDeleted?.(sessionId);
+                // A duplicate deletion may arrive after cleanup switches to TypeScript.
+                // Preserve host rows until the pending Rust module deletion succeeds.
+                if (!rustCleanupPending || deps.rustSessionCleanup === true) {
+                    // Read and remove compaction marker BEFORE clearSession destroys session_meta.
+                    // Plan v6: pending_compaction_marker_state lives on the same row, so
+                    // clearSession's session_meta DELETE wipes it automatically — no
+                    // separate CAS-clear needed here.
+                    removeCompactionMarkerForSession(deps.db, sessionId);
+                    clearSession(deps.db, sessionId, deps.rustSessionCleanup === true);
+                }
             } catch (error) {
                 sessionLog(sessionId, "event session.deleted persistence failed:", error);
             }
             resetDegradedCacheCount(sessionId);
             deps.onSessionCacheInvalidated?.(sessionId);
-            deps.onSessionDeleted?.(sessionId);
             deps.contextUsageMap.delete(sessionId);
+            newestUsageMessageIdBySession.delete(sessionId);
             deps.tagger.cleanup(sessionId);
             clearTransformDecisionSession(sessionId);
             clearMessageTokensCache(sessionId);

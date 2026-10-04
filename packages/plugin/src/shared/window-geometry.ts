@@ -10,8 +10,18 @@ export const PROMPT_WALL_MARGIN = 4_096;
 export const PI_OUTPUT_FLOOR = 4_096;
 export const OPENCODE_OUTPUT_CAP = 32_000;
 
-const MIN_PLAUSIBLE_CONTEXT_LIMIT = 1_024;
-const OUTPUT_RESERVE_CAP_RATIO = 0.25;
+/**
+ * Smallest context window any served model can plausibly have. Reported or
+ * inferred limits below this are placeholders (0, 1) or corrupt state, never a
+ * real window, so every denominator check shares this one floor.
+ */
+export const MIN_PLAUSIBLE_CONTEXT_LIMIT = 1_024;
+export const OUTPUT_RESERVE_CAP_RATIO = 0.25;
+
+/** Catalog output ceilings are not requested output; reserve at most a quarter of a shared window. */
+export function catalogOutputReserve(window: number, output: number | undefined): number {
+    return Math.min(output ?? 0, Math.floor(window * OUTPUT_RESERVE_CAP_RATIO));
+}
 
 export type WindowGeometry = "shared_upfront" | "shared_truncating" | "separate";
 export type WindowReserveSource = "output_catalog" | "output_config" | "wall_margin" | "none";
@@ -70,11 +80,15 @@ export interface ResolvedWindowOverlayFacts {
     facts: Record<string, WindowOverlayFact>;
 }
 
+export type WindowLimitSource = "catalog" | "overlay" | "provider" | "detected";
+
 export interface WindowDerivation {
     window: number;
     reserve: number;
     reserveSource: WindowReserveSource;
     geometry: WindowGeometry;
+    windowSource: WindowLimitSource;
+    absoluteWall: number;
 }
 
 export interface WindowGeometryResult {
@@ -326,6 +340,15 @@ export function readWindowOverlayFile(
 
 /** Set the user-tier overlay path. Undefined restores the Fusiform data-dir default. */
 export function setWindowOverlayPath(path: string | undefined): void {
+    // Runtime hooks may resolve unchanged config more than once. Preserve the
+    // process snapshot unless the configured path actually changes, so an
+    // external same-path rewrite cannot alter geometry between turns.
+    if (configuredOverlayPath === path) return;
+    reloadWindowOverlay(path);
+}
+
+/** Start a new overlay snapshot at an explicit plugin/extension reload boundary. */
+export function reloadWindowOverlay(path: string | undefined): void {
     configuredOverlayPath = path;
     loadedOverlayPath = undefined;
     loadedOverlay = undefined;
@@ -437,20 +460,22 @@ export function deriveWindowGeometry(
     const catalogContext = isFinitePositive(catalogLimit?.context)
         ? catalogLimit.context
         : undefined;
+    const providerContext = isFinitePositive(providerLimit?.context)
+        ? providerLimit.context
+        : undefined;
     const advertised = numericOverlayFact(options.overlay, "window.advertised");
     const enforced = numericOverlayFact(options.overlay, "window.enforced");
-    let softContext = mergePositive(
-        enforced ?? advertised ?? catalogContext,
-        providerLimit?.context,
-    );
-    let hardContext = mergePositive(enforced ?? softContext, providerLimit?.context);
-    if (isFinitePositive(options.contextCap)) {
+    let softContext = mergePositive(enforced ?? advertised ?? catalogContext, providerContext);
+    let hardContext = mergePositive(enforced ?? softContext, providerContext);
+    const contextCap = isFinitePositive(options.contextCap) ? options.contextCap : undefined;
+    const hasContextCap = contextCap !== undefined;
+    if (contextCap !== undefined) {
         softContext = isFinitePositive(softContext)
-            ? Math.min(softContext, options.contextCap)
-            : options.contextCap;
+            ? Math.min(softContext, contextCap)
+            : contextCap;
         hardContext = isFinitePositive(hardContext)
-            ? Math.min(hardContext, options.contextCap)
-            : options.contextCap;
+            ? Math.min(hardContext, contextCap)
+            : contextCap;
     }
     const input = mergePositive(
         isFinitePositive(catalogLimit?.input) ? catalogLimit.input : undefined,
@@ -564,6 +589,13 @@ export function deriveWindowGeometry(
 
     const hardWindow = hardContext ?? softContext ?? input;
     if (!isFinitePositive(hardWindow)) return undefined;
+    const windowSource: WindowLimitSource = hasContextCap
+        ? "detected"
+        : providerContext !== undefined
+          ? "provider"
+          : enforced !== undefined || advertised !== undefined
+            ? "overlay"
+            : "catalog";
     let usableHard: number;
     if (geometry === "separate") {
         usableHard = hardWindow;
@@ -597,6 +629,69 @@ export function deriveWindowGeometry(
             reserve: Math.floor(Math.max(0, resolvedWindow - usableSoft)),
             reserveSource,
             geometry,
+            windowSource,
+            absoluteWall: Math.floor(hardWindow),
+        },
+    };
+}
+
+export interface ProvenInputFloorResult {
+    geometry: WindowGeometryResult;
+    refused?: { reading: number; absoluteWall: number };
+}
+
+export function hasTrustedAbsoluteWall(geometry: WindowGeometryResult): boolean {
+    return geometry.derivation.windowSource !== "catalog";
+}
+
+/**
+ * Successful requests can disprove static catalog metadata, but do not widen a
+ * provider, overlay, or observed-overflow wall here. A provider or overlay wall
+ * is the configured limit: a reading beyond it is real pressure against that
+ * limit (the usage handlers count it in full), not proof that the geometry
+ * should grow. An observed-overflow wall that a larger accepted request
+ * disproves is cleared by the usage handlers instead.
+ */
+export function applyProvenInputFloor(
+    geometry: WindowGeometryResult,
+    provenInputTokens: number | undefined,
+): ProvenInputFloorResult {
+    if (
+        !isFinitePositive(provenInputTokens) ||
+        provenInputTokens < MIN_PLAUSIBLE_CONTEXT_LIMIT ||
+        provenInputTokens <= geometry.usableSoft
+    ) {
+        return { geometry };
+    }
+    if (hasTrustedAbsoluteWall(geometry) && provenInputTokens > geometry.derivation.absoluteWall) {
+        return {
+            geometry,
+            refused: {
+                reading: provenInputTokens,
+                absoluteWall: geometry.derivation.absoluteWall,
+            },
+        };
+    }
+
+    const trustedAbsoluteWall = hasTrustedAbsoluteWall(geometry);
+    const window = trustedAbsoluteWall
+        ? geometry.derivation.window
+        : Math.max(geometry.derivation.window, provenInputTokens);
+    return {
+        geometry: {
+            ...geometry,
+            usableSoft: provenInputTokens,
+            usableHard: trustedAbsoluteWall
+                ? geometry.usableHard
+                : Math.max(geometry.usableHard, provenInputTokens),
+            derivation: {
+                ...geometry.derivation,
+                window,
+                reserve: Math.max(0, window - provenInputTokens),
+                absoluteWall: trustedAbsoluteWall
+                    ? geometry.derivation.absoluteWall
+                    : Math.max(geometry.derivation.absoluteWall, provenInputTokens),
+            },
         },
     };
 }
@@ -605,14 +700,19 @@ export function formatWindowDerivationLine(
     inputTokens: number,
     result: WindowGeometryResult,
 ): string {
-    const percentage = result.usableSoft > 0 ? (inputTokens / result.usableSoft) * 100 : 0;
     const reserveLabel =
         result.derivation.reserveSource === "wall_margin"
             ? "wall margin"
             : result.derivation.reserveSource === "none"
               ? "reserve"
               : "output reserve";
-    return `Context: ${formatCompactTokens(inputTokens)} / ${formatCompactTokens(result.usableSoft)} usable (${percentage.toFixed(1)}%) — window ${formatCompactTokens(result.derivation.window)} − ${formatCompactTokens(result.derivation.reserve)} ${reserveLabel} [${result.geometry}]`;
+    // One line at the dialog's narrowest width, and no geometry vocabulary: the
+    // bracketed derivation tag (`[shared_truncating]`) names an internal
+    // window-geometry mode, and the percentage is already on the headline row
+    // above this one. The `Context:` prefix is dropped for the same reason — it
+    // pushed the line past the narrowest dialog's content width, where it
+    // wrapped onto a second row.
+    return `${formatCompactTokens(inputTokens)} / ${formatCompactTokens(result.usableSoft)} usable · window ${formatCompactTokens(result.derivation.window)} · ${formatCompactTokens(result.derivation.reserve)} ${reserveLabel}`;
 }
 
 export function formatCompactTokens(value: number): string {

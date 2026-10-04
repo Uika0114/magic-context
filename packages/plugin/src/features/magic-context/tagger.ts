@@ -3,9 +3,9 @@ import type { Database, Statement as PreparedStatement } from "../../shared/sqli
 import {
     adoptNullOwnerToolTag,
     backfillTagTokenCounts,
+    getAssignableTagNumberByMessageId,
     getMaxTagNumberBySession,
     getNullOwnerToolTag,
-    getTagNumberByMessageId,
     getToolTagNumberByOwner,
     insertTag,
     type TagTokenCounts,
@@ -50,6 +50,18 @@ export interface ToolTagAccounting {
     tokenCount: number | null;
     inputByteSize: number;
     inputTokenCount: number | null;
+}
+
+export interface TaggerHeapStats {
+    sessionCount: number;
+    assignmentEntries: number;
+    toolAccountingEntries: number;
+    loadSignatureEntries: number;
+    sessions: Array<{
+        sessionId: string;
+        assignments: number;
+        toolAccounting: number;
+    }>;
 }
 
 export interface Tagger {
@@ -152,10 +164,15 @@ export interface Tagger {
     resetCounter(sessionId: string, db: Database): void;
     getCounter(sessionId: string): number;
     initFromDb(sessionId: string, db: Database, floor?: number): void;
+    /** Returns the database tag version recorded when this session's map was last loaded. */
+    getLoadedTagsVersion?(sessionId: string, db: Database): number | undefined;
     cleanup(sessionId: string): void;
+    /** Present on the production tagger; optional keeps lightweight test doubles source-compatible. */
+    getHeapStats?(): TaggerHeapStats;
 }
 
 const GET_COUNTER_SQL = `SELECT counter FROM session_meta WHERE session_id = ?`;
+const GET_TAGS_VERSION_SQL = `SELECT tags_version FROM session_meta WHERE session_id = ?`;
 // Layer C: pull tool_owner_message_id and type so we can compose the
 // in-memory key correctly. NULL-owner tool rows are intentionally NOT
 // placed in the in-memory map; the lazy-adoption DB path discovers them
@@ -170,27 +187,17 @@ const GET_ASSIGNMENTS_SCOPED_SQL =
     "SELECT message_id, tag_number, type, tool_owner_message_id, byte_size, token_count, input_byte_size, input_token_count FROM tags WHERE session_id = ? AND tag_number >= ? ORDER BY tag_number ASC";
 
 /**
- * SQLite change-detection signal for the `initFromDb` cache.
- *
- * `PRAGMA main.data_version` bumps when ANOTHER connection commits to this
- * DB. It intentionally does NOT bump for writes on the current connection:
- * the tagger is the sole same-connection writer of the assignment mapping,
- * and those write paths update `sessionAssignments`/`counters` in memory in
- * the same call. Non-mapping writes on this connection therefore no longer
- * force a full assignments scan every transform pass.
- *
- * The probe is <0.005ms vs ~15ms for the full assignments scan on a
- * 49k-tag session, so cache hits are effectively free.
+ * Session-local change signal for the `initFromDb` cache. Triggers advance it
+ * only when a tag identity changes, so writes for the other active sessions in
+ * a shared database cannot evict this session's in-memory assignment map.
  */
-const PROBE_DATA_VERSION_SQL = "PRAGMA main.data_version";
+const probeTagsVersionStatements = new WeakMap<Database, PreparedStatement>();
 
-const probeDataVersionStatements = new WeakMap<Database, PreparedStatement>();
-
-function getProbeDataVersionStatement(db: Database): PreparedStatement {
-    let stmt = probeDataVersionStatements.get(db);
+function getProbeTagsVersionStatement(db: Database): PreparedStatement {
+    let stmt = probeTagsVersionStatements.get(db);
     if (!stmt) {
-        stmt = db.prepare(PROBE_DATA_VERSION_SQL);
-        probeDataVersionStatements.set(db, stmt);
+        stmt = db.prepare(GET_TAGS_VERSION_SQL);
+        probeTagsVersionStatements.set(db, stmt);
     }
     return stmt;
 }
@@ -214,7 +221,7 @@ interface AssignmentRow {
  */
 interface LoadSignature {
     db: Database;
-    dataVersion: number;
+    tagsVersion: number;
     /**
      * Live-wire load-scoping floor in effect for the cached map. A floor change
      * (compaction boundary advanced, or a revert lowered it) must force exactly
@@ -305,41 +312,43 @@ function getResetCounterStatement(db: Database): PreparedStatement {
  */
 const MAX_TAG_ALLOC_RETRIES = 5;
 
+class MagicContextTaggerHeapHolder {
+    readonly counters = new Map<string, number>();
+    readonly assignments = new Map<string, Map<string, number>>();
+    readonly toolAccountingBySession = new Map<string, Map<number, ToolTagAccounting>>();
+    readonly loadSignatures = new Map<string, LoadSignature>();
+}
+
 export function createTagger(): Tagger {
-    // per-session monotonic counter
-    const counters = new Map<string, number>();
-    // per-session tag assignments: messageId → tag number
-    const assignments = new Map<string, Map<string, number>>();
-    // Persisted tool accounting is loaded with assignments, avoiding a point query
-    // for every reused result while retaining an authoritative growth baseline.
-    const toolAccountingBySession = new Map<string, Map<number, ToolTagAccounting>>();
+    // Keep durable caches under one named owner because JSC snapshots expose
+    // constructor names but no module/source paths.
+    const heapHolder = new MagicContextTaggerHeapHolder();
     // per-session load signatures: tracks the DB state at the last
     // successful initFromDb() reload. A subsequent initFromDb() call can
     // skip the full DB scan when (a) the signature exists for this session,
     // (b) the recorded `db` object is identical to the current one, and
-    // (c) `data_version` still matches. A different Database object or an
-    // external commit (data_version bump) falls through to the full reload.
+    // (c) the session-local tags version still matches. A different Database
+    // object or a mapping write for this session falls through to a reload.
     // Same-connection tagger writes update this map directly and do not
     // invalidate the signature.
     //
     // Absence of a signature entry means "first load" (or post-cleanup /
     // post-resetCounter) so the next initFromDb is always a full reload.
-    const loadSignatures = new Map<string, LoadSignature>();
 
     function getSessionAssignments(sessionId: string): Map<string, number> {
-        let map = assignments.get(sessionId);
+        let map = heapHolder.assignments.get(sessionId);
         if (!map) {
             map = new Map();
-            assignments.set(sessionId, map);
+            heapHolder.assignments.set(sessionId, map);
         }
         return map;
     }
 
     function getSessionToolAccounting(sessionId: string): Map<number, ToolTagAccounting> {
-        let map = toolAccountingBySession.get(sessionId);
+        let map = heapHolder.toolAccountingBySession.get(sessionId);
         if (!map) {
             map = new Map();
-            toolAccountingBySession.set(sessionId, map);
+            heapHolder.toolAccountingBySession.set(sessionId, map);
         }
         return map;
     }
@@ -360,8 +369,8 @@ export function createTagger(): Tagger {
      */
     function syncCounterAtLeast(sessionId: string, db: Database, value: number): void {
         if (value <= 0) return;
-        const next = Math.max(counters.get(sessionId) ?? 0, value);
-        counters.set(sessionId, next);
+        const next = Math.max(heapHolder.counters.get(sessionId) ?? 0, value);
+        heapHolder.counters.set(sessionId, next);
         getUpsertCounterStatement(db).run(sessionId, next, getHarness());
     }
 
@@ -429,12 +438,16 @@ export function createTagger(): Tagger {
 
         // Allocation loop (see assignTag pre-Layer-C comment for rationale).
         for (let attempt = 0; attempt < MAX_TAG_ALLOC_RETRIES; attempt += 1) {
-            const memCounter = counters.get(sessionId) ?? 0;
+            const memCounter = heapHolder.counters.get(sessionId) ?? 0;
             const dbMax = getMaxTagNumberBySession(db, sessionId);
             const next = Math.max(memCounter, dbMax) + 1;
 
             try {
                 db.transaction(() => {
+                    // Ensure session_meta exists before the tags INSERT fires the
+                    // per-session tags_version trigger. The transaction rolls both
+                    // writes back if tag allocation fails.
+                    getUpsertCounterStatement(db).run(sessionId, next, getHarness());
                     insertTag(
                         db,
                         sessionId,
@@ -449,8 +462,7 @@ export function createTagger(): Tagger {
                         entryFingerprint,
                         tokenCounts,
                     );
-                    getUpsertCounterStatement(db).run(sessionId, next, getHarness());
-                })();
+                }).immediate();
             } catch (error: unknown) {
                 if (!isUniqueConstraintError(error)) {
                     throw error;
@@ -469,12 +481,18 @@ export function createTagger(): Tagger {
                 }
 
                 const advancedDbMax = getMaxTagNumberBySession(db, sessionId);
-                counters.set(sessionId, Math.max(memCounter, advancedDbMax));
+                heapHolder.counters.set(sessionId, Math.max(memCounter, advancedDbMax));
                 continue;
             }
 
-            counters.set(sessionId, next);
+            heapHolder.counters.set(sessionId, next);
             sessionAssignments.set(mapKey, next);
+            const signature = heapHolder.loadSignatures.get(sessionId);
+            if (signature?.db === db) {
+                // The INSERT trigger advanced exactly once. Mirror our own write
+                // so same-connection allocations retain the hot cache path.
+                signature.tagsVersion += 1;
+            }
             if (type === "tool") {
                 getSessionToolAccounting(sessionId).set(next, {
                     byteSize,
@@ -524,7 +542,7 @@ export function createTagger(): Tagger {
             inputByteSize,
             null,
             messageId,
-            () => getTagNumberByMessageId(db, sessionId, messageId),
+            () => getAssignableTagNumberByMessageId(db, sessionId, messageId),
             entryFingerprint,
             tokenThunk,
         );
@@ -648,11 +666,11 @@ export function createTagger(): Tagger {
         // _type is unused at runtime — the parameter exists for compile-
         // time enforcement of the non-tool contract. Any caller passing
         // "tool" gets a TS error before this body runs.
-        return assignments.get(sessionId)?.get(messageId);
+        return heapHolder.assignments.get(sessionId)?.get(messageId);
     }
 
     function getToolTag(sessionId: string, callId: string, ownerMsgId: string): number | undefined {
-        return assignments.get(sessionId)?.get(makeToolCompositeKey(ownerMsgId, callId));
+        return heapHolder.assignments.get(sessionId)?.get(makeToolCompositeKey(ownerMsgId, callId));
     }
 
     function getToolTagAccounting(
@@ -663,7 +681,7 @@ export function createTagger(): Tagger {
         const tagNumber = getToolTag(sessionId, callId, ownerMsgId);
         return tagNumber === undefined
             ? undefined
-            : toolAccountingBySession.get(sessionId)?.get(tagNumber);
+            : heapHolder.toolAccountingBySession.get(sessionId)?.get(tagNumber);
     }
 
     function setToolTagAccounting(
@@ -703,29 +721,27 @@ export function createTagger(): Tagger {
         // Force-reset uses a non-monotonic UPDATE so callers can rebuild a
         // session from scratch (e.g. /ctx-recomp full rebuild). Bypass the
         // monotonic upsert by using a dedicated statement.
-        counters.set(sessionId, 0);
-        assignments.delete(sessionId);
-        toolAccountingBySession.delete(sessionId);
+        heapHolder.counters.set(sessionId, 0);
+        heapHolder.assignments.delete(sessionId);
+        heapHolder.toolAccountingBySession.delete(sessionId);
         // Drop the load signature so the next initFromDb forces a full
         // reload rather than cache-hitting against pre-reset state.
-        loadSignatures.delete(sessionId);
+        heapHolder.loadSignatures.delete(sessionId);
         getResetCounterStatement(db).run(sessionId, getHarness());
     }
 
     function getCounter(sessionId: string): number {
-        return counters.get(sessionId) ?? 0;
+        return heapHolder.counters.get(sessionId) ?? 0;
     }
 
-    /**
-     * Read the current cross-connection change-detection signature for `db`.
-     */
-    function probeSignature(db: Database): { dataVersion: number } {
-        const dvRow = getProbeDataVersionStatement(db).get() as
-            | { data_version: number }
+    /** Read the current mapping version for one session. */
+    function probeSignature(sessionId: string, db: Database): { tagsVersion: number } {
+        const row = getProbeTagsVersionStatement(db).get(sessionId) as
+            | { tags_version: number }
             | null
             | undefined;
         return {
-            dataVersion: dvRow?.data_version ?? 0,
+            tagsVersion: row?.tags_version ?? 0,
         };
     }
 
@@ -733,9 +749,9 @@ export function createTagger(): Tagger {
      * Load (or refresh) per-session tagger state from the DB.
      *
      * Cache-hit fast path: if this session's last successful full reload used
-     * the same `Database` object and the current `data_version` still matches,
-     * trust the in-memory map/counter and skip the full assignments scan
-     * (~0.005 ms vs ~15 ms on a 49k-tag session).
+     * the same `Database` object and the current session-local tags version
+     * still matches, trust the in-memory map/counter and skip the full
+     * assignments scan.
      *
      * Cache-miss slow path: re-read assignments + counter from disk to pick
      * up writes made by sibling connections/processes. Same-connection tagger
@@ -746,25 +762,25 @@ export function createTagger(): Tagger {
      * counts, source content, pending ops, etc.) do not affect what this loader
      * reads, so forcing a reload for them only burns hot-path latency.
      *
-     * The previous `if (counters.has(sessionId)) return` short-circuit had a
+     * The previous `if (heapHolder.counters.has(sessionId)) return` short-circuit had a
      * subtle bug: once the in-memory counter drifted behind the DB max
      * (stale process or concurrent writer), it could never self-heal — every
      * `assignTag` would keep proposing already-claimed tag numbers and either
      * bounce through the collision-recovery path or fail outright. The
-     * data_version signature keeps cross-connection refresh correctness
-     * without the per-pass same-connection rescan.
+     * session-local version keeps cross-connection refresh correctness without
+     * unrelated sessions forcing a per-pass rescan.
      *
      * Record the cached signature only after a successful full reload so a
      * thrown query never leaves fresh signature metadata pointing at stale
      * in-memory state.
      */
     function initFromDb(sessionId: string, db: Database, floor = 0): void {
-        const probe = probeSignature(db);
-        const cached = loadSignatures.get(sessionId);
+        const probe = probeSignature(sessionId, db);
+        const cached = heapHolder.loadSignatures.get(sessionId);
         if (
             cached !== undefined &&
             cached.db === db &&
-            cached.dataVersion === probe.dataVersion &&
+            cached.tagsVersion === probe.tagsVersion &&
             cached.floor === floor
         ) {
             return;
@@ -831,26 +847,59 @@ export function createTagger(): Tagger {
         // claimed), and current in-memory counter (what we already allocated
         // in this process). Taking the max of all three guarantees we never
         // hand out a number some other writer has already taken.
-        const counter = Math.max(row?.counter ?? 0, maxTagNumber, counters.get(sessionId) ?? 0);
-        counters.set(sessionId, counter);
+        const counter = Math.max(
+            row?.counter ?? 0,
+            maxTagNumber,
+            heapHolder.counters.get(sessionId) ?? 0,
+        );
+        heapHolder.counters.set(sessionId, counter);
 
         // Record the signature AFTER the full reload completes successfully
         // so a thrown query never leaves us with a fresh signature pointing
         // at stale in-memory state.
-        loadSignatures.set(sessionId, {
+        heapHolder.loadSignatures.set(sessionId, {
             db,
-            dataVersion: probe.dataVersion,
+            tagsVersion: probe.tagsVersion,
             floor,
         });
     }
 
+    function getLoadedTagsVersion(sessionId: string, db: Database): number | undefined {
+        const signature = heapHolder.loadSignatures.get(sessionId);
+        return signature?.db === db ? signature.tagsVersion : undefined;
+    }
+
     function cleanup(sessionId: string): void {
-        counters.delete(sessionId);
-        assignments.delete(sessionId);
-        toolAccountingBySession.delete(sessionId);
+        heapHolder.counters.delete(sessionId);
+        heapHolder.assignments.delete(sessionId);
+        heapHolder.toolAccountingBySession.delete(sessionId);
         // Drop the load signature so the next initFromDb forces a full
         // reload rather than cache-hitting against pre-cleanup state.
-        loadSignatures.delete(sessionId);
+        heapHolder.loadSignatures.delete(sessionId);
+    }
+
+    function getHeapStats(): TaggerHeapStats {
+        const sessionIds = new Set([
+            ...heapHolder.counters.keys(),
+            ...heapHolder.assignments.keys(),
+            ...heapHolder.toolAccountingBySession.keys(),
+            ...heapHolder.loadSignatures.keys(),
+        ]);
+        const sessions = [...sessionIds].map((sessionId) => ({
+            sessionId,
+            assignments: heapHolder.assignments.get(sessionId)?.size ?? 0,
+            toolAccounting: heapHolder.toolAccountingBySession.get(sessionId)?.size ?? 0,
+        }));
+        return {
+            sessionCount: sessionIds.size,
+            assignmentEntries: sessions.reduce((sum, session) => sum + session.assignments, 0),
+            toolAccountingEntries: sessions.reduce(
+                (sum, session) => sum + session.toolAccounting,
+                0,
+            ),
+            loadSignatureEntries: heapHolder.loadSignatures.size,
+            sessions,
+        };
     }
 
     return {
@@ -868,6 +917,8 @@ export function createTagger(): Tagger {
         resetCounter,
         getCounter,
         initFromDb,
+        getLoadedTagsVersion,
         cleanup,
+        getHeapStats,
     };
 }

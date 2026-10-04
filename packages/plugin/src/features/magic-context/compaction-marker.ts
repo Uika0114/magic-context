@@ -29,9 +29,12 @@
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { getDataDir } from "../../shared/data-path";
+import { harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
+import {
+    assertOpenCodeStoreGeneration,
+    resolveOpenCodeDbPath,
+} from "../../shared/opencode-db-path";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 
@@ -81,7 +84,7 @@ export function generatePartId(timestampMs: number, counter = 0n, identity = "")
 // ── DB Access ────────────────────────────────────────────────────
 
 export function getOpenCodeDbPath(): string {
-    return join(getDataDir(), "opencode", "opencode.db");
+    return resolveOpenCodeDbPath().path;
 }
 
 let cachedWriteDb: { path: string; db: Database } | null = null;
@@ -159,7 +162,11 @@ function isOpenCodeSchemaCompatible(db: Database, dbPath: string): boolean {
 }
 
 function getWritableOpenCodeDb(): Database {
-    const dbPath = getOpenCodeDbPath();
+    if (!harnessOwnsOpenCodeStore()) {
+        throw new Error("OpenCode database is not writable from a Pi-compatible process");
+    }
+    const resolution = resolveOpenCodeDbPath();
+    const dbPath = resolution.path;
     if (cachedWriteDb?.path === dbPath) {
         return cachedWriteDb.db;
     }
@@ -178,9 +185,17 @@ function getWritableOpenCodeDb(): Database {
     // Callers on such installs must not reach this at all (harness-gated);
     // this guard keeps the failure loud and side-effect-free if one does.
     if (!existsSync(dbPath)) {
-        throw new Error(`OpenCode database not found at ${dbPath} (is OpenCode installed?)`);
+        throw new Error(
+            `OpenCode database not found at ${dbPath} (source=${resolution.source}; is OpenCode installed?)`,
+        );
     }
     const db = new Database(dbPath);
+    try {
+        assertOpenCodeStoreGeneration(db, "v1", dbPath);
+    } catch (error) {
+        closeQuietly(db);
+        throw error;
+    }
     // busy_timeout BEFORE journal_mode=WAL: setting WAL can need the file lock, so
     // with the timeout installed first a cold-open while OpenCode holds the lock
     // waits up to 5s instead of throwing SQLITE_BUSY immediately.
@@ -272,7 +287,17 @@ export function findBoundaryUserMessage(
                         AND COALESCE(json_extract(data, '$.finish'), '') = 'stop')
                AND COALESCE(json_extract(data, '$.role'), '') = 'user'
                AND (time_created < ? OR (time_created = ? AND id <= ?))
-             ORDER BY time_created DESC, id DESC
+                AND NOT (
+                    EXISTS (SELECT 1 FROM part p
+                            WHERE p.message_id = message.id AND p.session_id = message.session_id
+                              AND COALESCE(json_extract(p.data, '$.type'), '') <> 'compaction')
+                    AND NOT EXISTS (SELECT 1 FROM part p
+                                    WHERE p.message_id = message.id AND p.session_id = message.session_id
+                                      AND COALESCE(json_extract(p.data, '$.type'), '') <> 'compaction'
+                                      AND COALESCE(json_extract(p.data, '$.synthetic'), 0) <> 1
+                                      AND COALESCE(json_extract(p.data, '$.syntheticTodoMarker'), 0) <> 1)
+                )
+              ORDER BY time_created DESC, id DESC
              LIMIT 1`,
         )
         .get(sessionId, target.timeCreated, target.timeCreated, target.id) as
@@ -377,7 +402,7 @@ function removeLegacyMarkerLineageRows(
                AND EXISTS (
                    SELECT 1
                    FROM part p
-                   WHERE p.session_id = m.session_id
+                   WHERE +p.session_id = m.session_id
                      AND p.message_id = m.id
                      AND COALESCE(json_extract(p.data, '$.type'), '') = 'text'
                      AND COALESCE(json_extract(p.data, '$.text'), '') = ?
@@ -395,7 +420,7 @@ function removeLegacyMarkerLineageRows(
     if (legacySummaryIds.length === 0) return;
 
     const deleteSummaryParts = db.prepare(
-        "DELETE FROM part WHERE session_id = ? AND message_id = ?",
+        "DELETE FROM part WHERE +session_id = ? AND message_id = ?",
     );
     const deleteSummary = db.prepare("DELETE FROM message WHERE session_id = ? AND id = ?");
     for (const summaryMessageId of legacySummaryIds) {
@@ -407,7 +432,7 @@ function removeLegacyMarkerLineageRows(
     // lineage is identified, retain only the deterministic boundary part.
     db.prepare(
         `DELETE FROM part
-         WHERE session_id = ?
+         WHERE +session_id = ?
            AND message_id = ?
            AND id <> ?
            AND COALESCE(json_extract(data, '$.type'), '') = 'compaction'
@@ -463,7 +488,7 @@ export function injectCompactionMarker(
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         modelID: "magic-context",
         providerID: "magic-context",
-        time: { created: boundaryTime + 1 },
+        time: { created: boundaryTime + 1, completed: boundaryTime + 1 },
     });
 
     try {
@@ -525,7 +550,7 @@ export function injectCompactionMarker(
                 boundaryTime + 1,
                 JSON.stringify({ type: "text", text: args.summaryText }),
             );
-        })();
+        }).immediate();
 
         log(
             `[magic-context] compaction-marker: injected boundary at user msg ${boundary.id} (ordinal ~${args.endOrdinal}), summary msg ${summaryMsgId}`,
@@ -540,6 +565,41 @@ export function injectCompactionMarker(
     } catch (error) {
         log(
             `[magic-context] compaction-marker: injection failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return null;
+    }
+}
+
+/**
+ * Replace an existing marker and inject its successor under one host-store
+ * write lock. Acquiring that lock before the first DELETE avoids SQLite's
+ * read-to-write upgrade path, where SQLITE_BUSY does not honor busy_timeout.
+ */
+export function replaceCompactionMarker(
+    existing: CompactionMarkerState | null,
+    args: InjectCompactionMarkerArgs,
+): CompactionMarkerState | null {
+    const db = getWritableOpenCodeDb();
+    try {
+        return db
+            .transaction(() => {
+                if (existing) {
+                    db.prepare("DELETE FROM part WHERE id = ?").run(existing.summaryPartId);
+                    db.prepare("DELETE FROM message WHERE id = ?").run(existing.summaryMessageId);
+                    db.prepare("DELETE FROM part WHERE id = ?").run(existing.compactionPartId);
+                }
+                const replacement = injectCompactionMarker(args);
+                if (!replacement) {
+                    throw new Error(
+                        `failed to inject replacement marker at ordinal ${args.endOrdinal}`,
+                    );
+                }
+                return replacement;
+            })
+            .immediate();
+    } catch (error) {
+        log(
+            `[magic-context] compaction-marker: atomic replacement failed: ${error instanceof Error ? error.message : String(error)}`,
         );
         return null;
     }
@@ -566,52 +626,78 @@ export interface SessionCompactionMarkerRows {
 }
 
 /**
- * List every compaction marker present in opencode.db for a session.
+ * List compaction markers that have completed Magic Context summaries.
  *
- * Used by the fork-orphan hygiene pass (#263): OpenCode's `/fork` copies the
- * parent session's message rows — including this plugin's compaction marker
- * rows — into the fork, while magic-context's durable marker state (context.db)
- * is NOT inherited (PARITY.md gap #25). The fork then owns marker rows its
- * state knows nothing about. This scan enumerates all markers so the caller can
- * diff them against the persisted state and repair the ones it does not own.
- *
- * Errors propagate to the caller (the hygiene pass treats any failure as
- * "skip this pass and retry later" — never as a fatal transform error).
+ * The orphan-reconciliation caller cannot act on native or part-only markers.
+ * Discovering completed summaries first bounds part reads to their parent
+ * boundaries and avoids a full-session part scan plus one message scan per row.
  */
 export function listSessionCompactionMarkers(sessionId: string): SessionCompactionMarkerRows[] {
     const db = getWritableOpenCodeDb();
-    const partRows = db
+    const summaryRows = db
         .prepare(
-            `SELECT id, message_id
-             FROM part
+            `SELECT id, json_extract(data, '$.parentID') AS boundary_message_id
+             FROM message
              WHERE session_id = ?
-               AND COALESCE(json_extract(data, '$.type'), '') = 'compaction'`,
+               AND COALESCE(json_extract(data, '$.summary'), 0) = 1
+               AND COALESCE(json_extract(data, '$.finish'), '') = 'stop'
+               AND COALESCE(json_extract(data, '$.providerID'), '') = 'magic-context'
+             ORDER BY time_created ASC, id ASC`,
         )
-        .all(sessionId) as Array<{ id?: unknown; message_id?: unknown }>;
+        .all(sessionId) as Array<{ id?: unknown; boundary_message_id?: unknown }>;
 
-    const markers: SessionCompactionMarkerRows[] = [];
-    const summaryStmt = db.prepare(
-        `SELECT id
-         FROM message
-         WHERE session_id = ?
-           AND COALESCE(json_extract(data, '$.parentID'), '') = ?
-           AND COALESCE(json_extract(data, '$.summary'), 0) = 1
-           AND COALESCE(json_extract(data, '$.finish'), '') = 'stop'
-           AND COALESCE(json_extract(data, '$.providerID'), '') = 'magic-context'`,
-    );
-    for (const row of partRows) {
-        if (typeof row.id !== "string" || typeof row.message_id !== "string") continue;
-        const summaryRows = summaryStmt.all(sessionId, row.message_id) as Array<{ id?: unknown }>;
-        const summaryMessageIds = summaryRows.flatMap((summaryRow) =>
-            typeof summaryRow.id === "string" ? [summaryRow.id] : [],
-        );
-        markers.push({
-            compactionPartId: row.id,
-            boundaryMessageId: row.message_id,
-            summaryMessageIds,
-        });
+    const summaryIdsByBoundary = new Map<string, string[]>();
+    for (const row of summaryRows) {
+        if (typeof row.id !== "string" || typeof row.boundary_message_id !== "string") continue;
+        const summaryIds = summaryIdsByBoundary.get(row.boundary_message_id) ?? [];
+        summaryIds.push(row.id);
+        summaryIdsByBoundary.set(row.boundary_message_id, summaryIds);
     }
-    return markers;
+
+    const boundaryIds = [...summaryIdsByBoundary.keys()];
+    const markers: Array<SessionCompactionMarkerRows & { timeCreated: number }> = [];
+    const chunkSize = 800;
+    for (let offset = 0; offset < boundaryIds.length; offset += chunkSize) {
+        const boundaryChunk = boundaryIds.slice(offset, offset + chunkSize);
+        const placeholders = boundaryChunk.map(() => "?").join(", ");
+        const partRows = db
+            .prepare(
+                `SELECT id, message_id, time_created
+                 FROM part
+                 WHERE +session_id = ?
+                   AND likelihood(message_id IN (${placeholders}), 0.000001)
+                   AND COALESCE(json_extract(data, '$.type'), '') = 'compaction'
+                 ORDER BY time_created ASC, id ASC`,
+            )
+            .all(sessionId, ...boundaryChunk) as Array<{
+            id?: unknown;
+            message_id?: unknown;
+            time_created?: unknown;
+        }>;
+        for (const row of partRows) {
+            if (
+                typeof row.id !== "string" ||
+                typeof row.message_id !== "string" ||
+                typeof row.time_created !== "number"
+            ) {
+                continue;
+            }
+            const summaryMessageIds = summaryIdsByBoundary.get(row.message_id);
+            if (!summaryMessageIds) continue;
+            markers.push({
+                compactionPartId: row.id,
+                boundaryMessageId: row.message_id,
+                summaryMessageIds: [...summaryMessageIds],
+                timeCreated: row.time_created,
+            });
+        }
+    }
+    markers.sort(
+        (left, right) =>
+            left.timeCreated - right.timeCreated ||
+            left.compactionPartId.localeCompare(right.compactionPartId),
+    );
+    return markers.map(({ timeCreated: _, ...marker }) => marker);
 }
 
 /**
@@ -640,7 +726,7 @@ export function removeForeignCompactionMarker(
         const db = getWritableOpenCodeDb();
         db.transaction(() => {
             const deletePartsOfMessage = db.prepare(
-                "DELETE FROM part WHERE session_id = ? AND message_id = ?",
+                "DELETE FROM part WHERE +session_id = ? AND message_id = ?",
             );
             const deleteMessage = db.prepare("DELETE FROM message WHERE session_id = ? AND id = ?");
             for (const summaryMessageId of marker.summaryMessageIds) {
@@ -652,7 +738,7 @@ export function removeForeignCompactionMarker(
                 sessionId,
                 marker.compactionPartId,
             );
-        })();
+        }).immediate();
         return true;
     } catch (error) {
         log(
@@ -794,7 +880,7 @@ export function removeMcOwnedCompactionMarkers(
                AND EXISTS (
                    SELECT 1
                    FROM part p
-                   WHERE p.session_id = m.session_id
+                   WHERE +p.session_id = m.session_id
                      AND p.message_id = m.id
                      AND COALESCE(json_extract(p.data, '$.type'), '') = 'text'
                      AND COALESCE(json_extract(p.data, '$.text'), '') = ?
@@ -879,7 +965,7 @@ export function removeMcOwnedCompactionMarkers(
     let retainedLineages = 0;
 
     const deletePartsOfMessage = db.prepare(
-        "DELETE FROM part WHERE session_id = ? AND message_id = ?",
+        "DELETE FROM part WHERE +session_id = ? AND message_id = ?",
     );
     const deleteMessage = db.prepare("DELETE FROM message WHERE session_id = ? AND id = ?");
     const deletePart = db.prepare("DELETE FROM part WHERE session_id = ? AND id = ?");
@@ -927,13 +1013,15 @@ export function removeMcOwnedCompactionMarkers(
         }
 
         // Caveat 1: compaction part + summary rows deleted TOGETHER.
-        const rows = db.transaction(() => {
-            let changed = deleteSummaries(summaryIds);
-            for (const partId of mcPartIds) {
-                changed += deletePart.run(sessionId, partId).changes;
-            }
-            return changed;
-        })();
+        const rows = db
+            .transaction(() => {
+                let changed = deleteSummaries(summaryIds);
+                for (const partId of mcPartIds) {
+                    changed += deletePart.run(sessionId, partId).changes;
+                }
+                return changed;
+            })
+            .immediate();
         if (rows > 0 || summaryIds.size > 0 || mcPartIds.length > 0) {
             removedLineages += 1;
             removedRows += rows;
@@ -952,7 +1040,7 @@ export function removeMcOwnedCompactionMarkers(
         if (survivingPartsReferenceDeletion || messageFieldReferencesDeletion) {
             retainedLineages += 1;
         } else {
-            const rows = db.transaction(() => deleteSummaries(orphanSummaryIds))();
+            const rows = db.transaction(() => deleteSummaries(orphanSummaryIds)).immediate();
             removedLineages += 1;
             removedRows += rows;
         }
@@ -983,7 +1071,7 @@ export function removeCompactionMarker(state: CompactionMarkerState): boolean {
             db.prepare("DELETE FROM part WHERE id = ?").run(state.summaryPartId);
             db.prepare("DELETE FROM message WHERE id = ?").run(state.summaryMessageId);
             db.prepare("DELETE FROM part WHERE id = ?").run(state.compactionPartId);
-        })();
+        }).immediate();
         return true;
     } catch (error) {
         log(

@@ -44,9 +44,8 @@
  */
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { getDataDir } from "../../shared/data-path";
 import { log } from "../../shared/logger";
+import { hasV1MessageTables, resolveOpenCodeDbPath } from "../../shared/opencode-db-path";
 import type { Database } from "../../shared/sqlite";
 
 /**
@@ -85,14 +84,8 @@ interface BackfillResult {
     durationMs: number;
 }
 
-/**
- * Resolve the OpenCode DB path. Mirrors `getOpenCodeDbPath()` in
- * `dreamer/runner.ts` and `compaction-marker.ts` — one source of truth
- * eventually, but staying duplicated for now to avoid an import cycle
- * at startup.
- */
 function resolveOpencodeDbPath(): string {
-    return join(getDataDir(), "opencode", "opencode.db");
+    return resolveOpenCodeDbPath().path;
 }
 
 function ensureBackfillStateTable(db: Database): void {
@@ -159,6 +152,11 @@ export function runToolOwnerBackfill(db: Database): BackfillResult {
     const escapedDbPath = opencodeDbPath.replaceAll("'", "''");
     db.exec(`ATTACH '${escapedDbPath}' AS oc_backfill`);
     try {
+        if (!hasV1MessageTables(db, "oc_backfill")) {
+            throw new Error(
+                `OpenCode store at ${opencodeDbPath} has no v1 message tables; nothing to backfill`,
+            );
+        }
         backfillToolOwnersInChunks(db, result);
     } finally {
         // DETACH is safe even if ATTACH partially failed; SQLite
@@ -454,6 +452,7 @@ function applyOwnersForSession(
            AND tool_owner_message_id = ?
          LIMIT 1`,
     );
+    const ownerForRowStmt = db.prepare("SELECT tool_owner_message_id FROM tags WHERE id = ?");
 
     let rowsUpdated = 0;
     db.transaction(() => {
@@ -465,8 +464,12 @@ function applyOwnersForSession(
             // violate the partial UNIQUE index; leave the ghost NULL so runtime
             // lazy adoption can attach it to the real observed owner later.
             if (existingOwnerStmt.get(sessionId, callId, ownerId)) continue;
-            const result = updateRowStmt.run(ownerId, orphan.id);
-            rowsUpdated += result.changes ?? 0;
+            updateRowStmt.run(ownerId, orphan.id);
+            // Verify the claimed row under the same write lock; tag triggers inflate changes.
+            const updated = ownerForRowStmt.get(orphan.id) as
+                | { tool_owner_message_id: string | null }
+                | undefined;
+            if (updated?.tool_owner_message_id === ownerId) rowsUpdated += 1;
         }
     }).immediate();
 

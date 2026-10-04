@@ -1,10 +1,13 @@
 /// <reference types="bun-types" />
 
 import { beforeEach, describe, expect, it, mock } from "bun:test";
+import markerParity from "../../../../../testdata/marker-only-parity.json";
 import {
     clearOldReasoning,
     findLatestAssistantReasoningMutationExemptMessage,
     findMergedReasoningStripCandidateIds,
+    findMergedReasoningStripDecisions,
+    isMarkerOnlyText,
     replayStrippedInlineThinking,
     stripClearedReasoning,
     stripDroppedPlaceholderMessages,
@@ -524,6 +527,61 @@ describe("strip-content", () => {
     });
 
     describe("stripDroppedPlaceholderMessages (sentinel-based)", () => {
+        it("classifies the shared marker-only parity examples", () => {
+            for (const text of markerParity.positive) expect(isMarkerOnlyText(text)).toBe(true);
+            for (const text of markerParity.negative) expect(isMarkerOnlyText(text)).toBe(false);
+        });
+
+        it("neutralizes the shared blank and marker part combinations", () => {
+            for (const parts of markerParity.positivePartCombinations) {
+                const assistant = message(
+                    "mixed",
+                    "assistant",
+                    parts.map((text) => ({ type: "text", text })),
+                );
+                expect(
+                    stripDroppedPlaceholderMessages([assistant], "openai-compatible").sentineledIds,
+                ).toEqual(["mixed"]);
+                expect(assistant.parts).toEqual([WHOLE_MESSAGE_SENTINEL]);
+            }
+        });
+
+        it("neutralizes only marker-only non-metadata parts and keeps tools and users", () => {
+            const assistant = message("a", "assistant", [
+                { type: "text", text: "§672§ [dropped §672§]" },
+                { type: "reasoning", text: "[cleared]" },
+                { type: "step-start" },
+            ]);
+            const tool = message("t", "assistant", [
+                { type: "text", text: "[cleared]" },
+                { type: "tool", name: "run" },
+            ]);
+            const user = message("u", "user", [{ type: "text", text: "§655§ [cleared]" }]);
+            expect(stripDroppedPlaceholderMessages([assistant, tool, user]).sentineledIds).toEqual([
+                "a",
+            ]);
+            expect(assistant.parts).toEqual([WHOLE_MESSAGE_SENTINEL]);
+            expect(tool.parts).toHaveLength(2);
+            expect(user.parts).toHaveLength(1);
+        });
+
+        for (const [providerID, sentinel] of [
+            ["anthropic", SENTINEL],
+            ["openai-compatible", WHOLE_MESSAGE_SENTINEL],
+        ] as const) {
+            it(`keeps the final marker-only assistant as a provider-safe shell for ${providerID}`, () => {
+                const messages = [
+                    message("u", "user", [{ type: "text", text: "continue" }]),
+                    message("last", "assistant", [{ type: "text", text: "§655§ [cleared]" }]),
+                ];
+                expect(stripDroppedPlaceholderMessages(messages, providerID).sentineledIds).toEqual(
+                    ["last"],
+                );
+                expect(messages).toHaveLength(2);
+                expect(messages.at(-1)?.parts).toEqual([sentinel]);
+            });
+        }
+
         describe("#given a user message whose only text is a dropped placeholder", () => {
             it("#then it keeps the user message shell UNCHANGED (turn boundary preserved)", () => {
                 const user = message("m-u", "user", [{ type: "text", text: "[dropped §5§]" }]);
@@ -1291,5 +1349,84 @@ describe("strip-content", () => {
         expect(guardedInlineCount).toBe(oldInlineCount);
         expect(guardedDropped.stripped).toBe(oldDroppedCount);
         expect(JSON.stringify(guarded)).toBe(JSON.stringify(before));
+    });
+});
+
+describe("frozen merged reasoning parts", () => {
+    it("preserves the pre-deploy bare-id partial-strip bytes", () => {
+        const build = () => [
+            message("legacy", "assistant", [
+                { type: "reasoning", text: "kept first" },
+                { type: "text", text: "between" },
+                { type: "reasoning", text: "stripped second" },
+            ]),
+        ];
+        const legacy = build();
+        stripReasoningFromMergedAssistants(legacy, "anthropic", {
+            frozenMessageIds: new Set(["legacy"]),
+        });
+        expect(legacy[0].parts).toEqual([
+            { type: "reasoning", text: "kept first" },
+            { type: "text", text: "between" },
+            SENTINEL,
+        ]);
+        const fresh = build();
+        stripReasoningFromMergedAssistants(fresh, "anthropic", {
+            frozenMessageIds: new Set(["legacy"]),
+        });
+        expect(JSON.stringify(fresh)).toBe(JSON.stringify(legacy));
+    });
+
+    it("replays only frozen part ids after adjacency and part positions change", () => {
+        const build = () =>
+            message("partial", "assistant", [
+                { id: "first", type: "reasoning", text: "kept first" },
+                { type: "text", text: "between" },
+                { id: "second", type: "reasoning", text: "stripped second" },
+            ]);
+        const first = build();
+        const frozen = new Set(findMergedReasoningStripDecisions([first], "anthropic", new Set()));
+        stripReasoningFromMergedAssistants([first], "anthropic", { frozenMessageIds: frozen });
+        expect(first.parts[0]).toMatchObject({ type: "reasoning", text: "kept first" });
+        expect(first.parts[2]).toEqual(SENTINEL);
+        const fresh = build();
+        fresh.parts.unshift({ type: "text", text: "new framing" });
+        const changedRun = [
+            message("preceding", "assistant", [{ type: "text", text: "prior" }]),
+            fresh,
+        ];
+        expect(findMergedReasoningStripDecisions(changedRun, "anthropic", frozen)).toEqual([]);
+        stripReasoningFromMergedAssistants(changedRun, "anthropic", { frozenMessageIds: frozen });
+        expect(fresh.parts[1]).toMatchObject({ type: "reasoning", text: "kept first" });
+        expect(fresh.parts[3]).toEqual(SENTINEL);
+    });
+
+    it("replays index fallbacks without promoting a newly eligible first thinking part", () => {
+        const build = () =>
+            message("indexed", "assistant", [
+                { type: "reasoning", text: "frozen" },
+                { type: "text", text: "answer" },
+            ]);
+        const first = build();
+        const frozen = new Set(
+            findMergedReasoningStripDecisions(
+                [message("preceding", "assistant", [{ type: "text", text: "prior" }]), first],
+                "anthropic",
+                new Set(),
+            ),
+        );
+        stripReasoningFromMergedAssistants([first], "anthropic", { frozenMessageIds: frozen });
+        expect(first.parts[0]).toEqual(SENTINEL);
+        const exempt = build();
+        expect(
+            stripReasoningFromMergedAssistants([exempt], "anthropic", {
+                frozenMessageIds: frozen,
+                mutationExemptMessage: exempt,
+            }),
+        ).toBe(0);
+        expect(exempt.parts[0]).toMatchObject({ type: "reasoning" });
+        expect(
+            stripReasoningFromMergedAssistants([exempt], "openai", { frozenMessageIds: frozen }),
+        ).toBe(0);
     });
 });

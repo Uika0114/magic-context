@@ -1,8 +1,8 @@
 /**
  * RustTestHarness — facade for the Rust-mode (ck-mc over subc) e2e lane.
  *
- * Reuses the OpenCode e2e machinery UNCHANGED — the mock Anthropic provider and
- * the `opencode serve` subprocess + SDK session driving — and layers on the two
+ * Reuses the OpenCode e2e mock-provider, `opencode serve`, and SDK session-driving
+ * machinery, then layers on the two
  * things Rust mode needs that the TS lane does not:
  *
  *   1. a hermetic subc daemon + ck-mc module (HermeticSubcStack) whose
@@ -23,7 +23,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { MockProvider, type MockResponse } from "./mock-provider/server";
 import {
@@ -35,6 +35,7 @@ import {
 import {
     buildHermeticBinaries,
     detectRustModePrereqs,
+    type HermeticHistorianRunner,
     HermeticSubcStack,
     type RustModePrereqs,
 } from "./rust-runner/hermetic-subc";
@@ -46,8 +47,23 @@ export interface RustTestHarnessOptions {
     openCodeConfigExtra?: Record<string, unknown>;
     /** Override the mock model's context token limit. Default 200000. */
     modelContextLimit?: number;
+    /**
+     * Give the historian its own mock model with this context window instead of
+     * the session model. A scenario that shrinks `modelContextLimit` to build
+     * pressure quickly needs this: the module refuses a historian prompt that does
+     * not fit the historian model's window, and it counts a prompt for a model it has
+     * no tokenizer calibration for (every mock model) at twice its local size. Default: the historian uses the
+     * session model and its window.
+     */
+    historianModelContextLimit?: number;
     /** Default response used when the mock queue is empty. */
     mockDefault?: MockResponse;
+    /** Mock provider id exposed to OpenCode. Defaults to "mock-anthropic". */
+    providerID?: string;
+    /** AI SDK provider package used by the mock. Defaults to "@ai-sdk/anthropic". */
+    providerAPI?: "@ai-sdk/anthropic" | "@ai-sdk/openai";
+    /** Mock model id used for prompts. Defaults to "mock-sonnet". */
+    modelID?: string;
     /**
      * Start opencode in TS mode instead of Rust mode. The hermetic daemon still
      * runs (so a later `restart({ rust: true })` can flip to Rust against the
@@ -62,6 +78,19 @@ export interface RustTestHarnessOptions {
      * Default: true.
      */
     startHistorianProducer?: boolean;
+    /** Copy an existing module store into the isolated data directory before ck-mc starts. */
+    seedModuleStorePath?: string;
+    /** Build the hermetic module with the otherwise-absent drive-fault feature. */
+    driveFaultBinary?: boolean;
+    /** Module-only environment, for scenario-specific logging or fault controls. */
+    moduleEnv?: Record<string, string>;
+    /**
+     * The historian/dreamer runner named in BOTH user tiers (the module's and the
+     * plugin's). Default "broca", which keeps every scenario written against the
+     * Broca producer on that lane now that an unconfigured OpenCode request
+     * defaults to the host runner. `null` names none, so the harness default applies.
+     */
+    historianRunner?: HermeticHistorianRunner;
 }
 
 export interface SdkClient {
@@ -74,10 +103,12 @@ export interface SdkClient {
             path: { id: string };
             body: {
                 model: { providerID: string; modelID: string };
-                parts: Array<{ type: "text"; text: string }>;
+                parts: Array<{ type: "text"; text: string; synthetic?: boolean }>;
                 agent?: string;
+                messageID?: string;
+                variant?: string;
             };
-        }) => Promise<{ data?: unknown }>;
+        }) => Promise<{ data?: unknown; error?: unknown }>;
         revert: (opts: {
             path: { id: string };
             body: { messageID: string; partID?: string };
@@ -87,6 +118,9 @@ export interface SdkClient {
         }) => Promise<{ data?: unknown }>;
     };
 }
+
+/** The historian's own mock model, registered when `historianModelContextLimit` is set. */
+const HISTORIAN_MOCK_MODEL_ID = "mock-historian";
 
 const DEFAULT_MOCK_RESPONSE: MockResponse = {
     text: "ok",
@@ -120,6 +154,18 @@ export interface RustPassLine {
     raw: string;
 }
 
+type TrailingBlankReplayPartRow = {
+    id: string;
+    time_created: number;
+    data: string;
+};
+
+type TrailingBlankReplayRows = {
+    sessionId: string;
+    latestTime: number;
+    blankPartId: string;
+};
+
 export class RustTestHarness {
     readonly mock: MockProvider;
     readonly env: IsolatedEnv;
@@ -130,8 +176,15 @@ export class RustTestHarness {
     private clientInstance: SdkClient;
     private contextDbCached: Database | null = null;
     private modelContextLimit: number | undefined;
+    private readonly historianModelContextLimit: number | undefined;
     private mockDefault: MockResponse;
     private readonly mockBaseURL: string;
+    private readonly providerID: string;
+    private readonly providerAPI: "@ai-sdk/anthropic" | "@ai-sdk/openai";
+    private readonly modelID: string;
+    private readonly historianProducerAvailable: boolean;
+    private readonly historianRunner: HermeticHistorianRunner;
+    private readonly trailingBlankReplayRows = new Map<string, TrailingBlankReplayRows>();
 
     private constructor(args: {
         mock: MockProvider;
@@ -142,7 +195,13 @@ export class RustTestHarness {
         client: SdkClient;
         logPath: string;
         modelContextLimit: number | undefined;
+        historianModelContextLimit: number | undefined;
         mockDefault: MockResponse;
+        providerID: string;
+        providerAPI: "@ai-sdk/anthropic" | "@ai-sdk/openai";
+        modelID: string;
+        historianProducerAvailable: boolean;
+        historianRunner: HermeticHistorianRunner;
     }) {
         this.mock = args.mock;
         this.mockBaseURL = args.mockBaseURL;
@@ -152,7 +211,13 @@ export class RustTestHarness {
         this.clientInstance = args.client;
         this.logPath = args.logPath;
         this.modelContextLimit = args.modelContextLimit;
+        this.historianModelContextLimit = args.historianModelContextLimit;
         this.mockDefault = args.mockDefault;
+        this.providerID = args.providerID;
+        this.providerAPI = args.providerAPI;
+        this.modelID = args.modelID;
+        this.historianProducerAvailable = args.historianProducerAvailable;
+        this.historianRunner = args.historianRunner;
     }
 
     /**
@@ -173,7 +238,9 @@ export class RustTestHarness {
             );
         }
 
-        const { ckMcBin, ckSubcBin } = await buildHermeticBinaries(prereqs.subconsciousRoot);
+        const { ckMcBin, ckSubcBin } = await buildHermeticBinaries(prereqs.subconsciousRoot, {
+            driveFault: options.driveFaultBinary,
+        });
 
         const mock = new MockProvider();
         const { baseURL } = await mock.start();
@@ -184,12 +251,47 @@ export class RustTestHarness {
         // <dataDir>/cortexkit/run/ before opencode boots and the plugin's Rust
         // client connects on the first transform.
         const env = createIsolatedEnv();
+        if (options.seedModuleStorePath) {
+            const moduleStoreDir = join(env.dataDir, "cortexkit", "magic-context");
+            mkdirSync(moduleStoreDir, { recursive: true });
+            const moduleStorePath = join(moduleStoreDir, "store.db");
+            copyFileSync(options.seedModuleStorePath, moduleStorePath);
+            // The copied database retains the source writer's fence epoch, while the isolated
+            // lease starts at epoch one. Reset only lease metadata so ck-mc can claim the copy.
+            const seededStore = new Database(moduleStorePath);
+            try {
+                seededStore.run("UPDATE cortexkit_fence SET epoch = 0 WHERE id = 0");
+            } finally {
+                seededStore.close();
+            }
+        }
         const subc = await HermeticSubcStack.start({
             dataDir: env.dataDir,
             ckMcBin,
             ckSubcBin,
             startProducer: options.startHistorianProducer ?? true,
+            moduleEnv: options.moduleEnv ?? {},
+            historianRunner: RustTestHarness.runnerOption(options),
         });
+        if (options.seedModuleStorePath) {
+            const deadline = Date.now() + 65_000;
+            let lastError: unknown;
+            while (Date.now() < deadline) {
+                try {
+                    await subc.moduleStatus("__seed_store_probe__", env.workdir);
+                    lastError = undefined;
+                    break;
+                } catch (error) {
+                    lastError = error;
+                    await new Promise((resolve) => setTimeout(resolve, 100));
+                }
+            }
+            if (lastError) {
+                const moduleLog = subc.moduleLog();
+                await subc.stop();
+                throw new Error(`seeded module store did not open: ${String(lastError)}\n${moduleLog}`);
+            }
+        }
 
         const logPath = join(env.dataDir, "cortexkit", "magic-context-e2e.log");
 
@@ -221,8 +323,18 @@ export class RustTestHarness {
             client,
             logPath,
             modelContextLimit: options.modelContextLimit,
+            historianModelContextLimit: options.historianModelContextLimit,
             mockDefault,
+            providerID: options.providerID ?? "mock-anthropic",
+            providerAPI: options.providerAPI ?? "@ai-sdk/anthropic",
+            modelID: options.modelID ?? "mock-sonnet",
+            historianProducerAvailable: options.startHistorianProducer ?? true,
+            historianRunner: RustTestHarness.runnerOption(options),
         });
+    }
+
+    private static runnerOption(options: RustTestHarnessOptions): HermeticHistorianRunner {
+        return options.historianRunner === undefined ? "broca" : options.historianRunner;
     }
 
     private static spawnServe(args: {
@@ -233,12 +345,31 @@ export class RustTestHarness {
         options: RustTestHarnessOptions;
         rustMode: boolean;
     }): Promise<SpawnedOpencode> {
+        const providerID = args.options.providerID ?? "mock-anthropic";
+        const modelID = args.options.modelID ?? "mock-sonnet";
+        const historianModel =
+            args.options.historianModelContextLimit === undefined
+                ? undefined
+                : { id: HISTORIAN_MOCK_MODEL_ID, contextLimit: args.options.historianModelContextLimit };
+        const historianModelID = historianModel?.id ?? modelID;
         return spawnOpencode({
             mockProviderURL: args.mockURL,
+            mockProviderID: providerID,
+            mockProviderAPI: args.options.providerAPI,
+            mockModelID: modelID,
             existingEnv: args.env,
             modelContextLimit: args.options.modelContextLimit,
+            historianMockModel: historianModel,
             openCodeConfigExtra: args.options.openCodeConfigExtra,
-            magicContextConfig: args.options.magicContextConfig,
+            magicContextConfig: RustTestHarness.pinPluginRunner(
+                {
+                    ...(args.options.startHistorianProducer ?? true
+                        ? { historian: { opencode: { model: `${providerID}/${historianModelID}` } } }
+                        : {}),
+                    ...(args.options.magicContextConfig ?? {}),
+                },
+                RustTestHarness.runnerOption(args.options),
+            ),
             // The connection_file value is only used to flip `userTierHasSubc`
             // true (the resolver gate). The actual transport still reads the
             // DEFAULT connection path — which this same file happens to be.
@@ -248,6 +379,23 @@ export class RustTestHarness {
             },
             extraEnv: { MAGIC_CONTEXT_LOG_PATH: args.logPath },
         });
+    }
+
+    /**
+     * Name the runner in the plugin's user tier too, so the plugin's pull loop and
+     * the module agree on the lane. A scenario that names its own runner keeps it.
+     */
+    private static pinPluginRunner(
+        config: Record<string, unknown>,
+        runner: HermeticHistorianRunner,
+    ): Record<string, unknown> {
+        if (runner === null) return config;
+        const historian =
+            config.historian && typeof config.historian === "object"
+                ? (config.historian as Record<string, unknown>)
+                : {};
+        if (historian.runner !== undefined) return config;
+        return { ...config, historian: { ...historian, runner } };
     }
 
     get opencode(): SpawnedOpencode {
@@ -281,7 +429,13 @@ export class RustTestHarness {
             logPath: this.logPath,
             options: {
                 modelContextLimit: this.modelContextLimit,
+                historianModelContextLimit: this.historianModelContextLimit,
                 magicContextConfig: opts.magicContextConfig,
+                startHistorianProducer: this.historianProducerAvailable,
+                historianRunner: this.historianRunner,
+                providerID: this.providerID,
+                providerAPI: this.providerAPI,
+                modelID: this.modelID,
             },
             rustMode: opts.rust ?? true,
         });
@@ -308,6 +462,43 @@ export class RustTestHarness {
             );
         }
         throw new Error("session.create failed");
+    }
+
+    /**
+     * Create a child session the way OpenCode's `task` tool does: POST /session with a
+     * `parentID`. The plugin reads that field from the `session.created` event and marks
+     * the row a subagent, which is the only way to drive subagent behaviour end to end.
+     */
+    async createChildSession(parentId: string, title?: string): Promise<string> {
+        const maxAttempts = 5;
+        for (let i = 1; i <= maxAttempts; i++) {
+            const res = await this.clientInstance.session.create({
+                query: { directory: this.env.workdir },
+                body: { parentID: parentId, ...(title ? { title } : {}) },
+            });
+            if (res.data) return res.data.id;
+            if (i < maxAttempts) {
+                await Bun.sleep(200 * i);
+                continue;
+            }
+            throw new Error(
+                `child session.create failed after ${maxAttempts} attempts. stderr:\n${this.opencodeInstance.stderr()}`,
+            );
+        }
+        throw new Error("child session.create failed");
+    }
+
+    /** Read the plugin's persisted subagent flag, or null before the row exists. */
+    isSubagent(sessionId: string): boolean | null {
+        try {
+            const row = this.contextDb()
+                .prepare("SELECT is_subagent FROM session_meta WHERE session_id = ?")
+                .get(sessionId) as { is_subagent?: unknown } | null;
+            if (!row) return null;
+            return row.is_subagent === 1 || row.is_subagent === true;
+        } catch {
+            return null;
+        }
     }
 
     /**
@@ -350,9 +541,9 @@ export class RustTestHarness {
             db.exec("PRAGMA busy_timeout = 30000");
             const row = db
                 .prepare(
-                    "SELECT COALESCE(MAX(time_created), 0) AS latest FROM message WHERE session_id = ?",
+                    "SELECT COALESCE(MIN(time_created), 0) AS earliest FROM message WHERE session_id = ?",
                 )
-                .get(sessionId) as { latest: number };
+                .get(sessionId) as { earliest: number };
             const templateRow = db
                 .prepare(
                     "SELECT m.data AS message_data, p.data AS part_data FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user' AND json_extract(p.data, '$.type') = 'text' ORDER BY m.time_created DESC LIMIT 1",
@@ -375,7 +566,8 @@ export class RustTestHarness {
             // OpenCode orders message IDs generated from descending timestamps. Place the
             // fixture immediately before the live seed messages so a later prompt remains
             // newest while both OpenCode and the raw ordinal reader agree on history order.
-            const firstTimestamp = Math.max(1, row.latest - options.count - 1);
+            // Provider latency must not interleave history with the seeded user/assistant pair.
+            const firstTimestamp = Math.max(1, row.earliest - options.count - 1);
             const descendingId = (
                 prefix: "msg" | "prt",
                 timestamp: number,
@@ -434,18 +626,134 @@ export class RustTestHarness {
         }
     }
 
+    /**
+     * Capture the persisted tool-use assistant that a replay will expose through several
+     * ingress shapes. The original rows are retained so every shape starts from identical data.
+     */
+    prepareTrailingBlankReplay(sessionId: string): string {
+        const dbPath = join(this.env.dataDir, "opencode", "opencode.db");
+        const db = new Database(dbPath);
+        try {
+            db.exec("PRAGMA busy_timeout = 30000");
+            const message = db
+                .prepare(
+                    "SELECT m.id FROM message m WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'assistant' AND EXISTS (SELECT 1 FROM part p WHERE p.message_id = m.id AND json_extract(p.data, '$.type') = 'tool') ORDER BY m.time_created DESC LIMIT 1",
+                )
+                .get(sessionId) as { id: string } | undefined;
+            if (!message) throw new Error("trailing-blank replay did not persist a tool assistant");
+            const rawRows = db
+                .prepare(
+                    "SELECT id, time_created, data FROM part WHERE message_id = ? ORDER BY time_created, id",
+                )
+                .all(message.id) as TrailingBlankReplayPartRow[];
+            const finishPartId = rawRows.find(
+                (row) => (JSON.parse(row.data) as Record<string, unknown>).type === "step-finish",
+            )?.id;
+            if (!finishPartId) {
+                throw new Error("trailing-blank replay requires a completed tool step");
+            }
+            const blankPartId = `prt_zzzzzzzzzzzz${message.id.slice(-12)}`;
+            this.trailingBlankReplayRows.set(message.id, {
+                sessionId,
+                latestTime: Math.max(...rawRows.map((row) => row.time_created)),
+                blankPartId,
+            });
+            return message.id;
+        } finally {
+            db.close();
+        }
+    }
+
+    /** Append the late empty text part without rewriting the assistant's accepted prefix. */
+    appendTrailingBlankReplayPart(messageId: string): void {
+        const captured = this.trailingBlankReplayRows.get(messageId);
+        if (!captured) throw new Error(`trailing-blank replay assistant ${messageId} was not prepared`);
+        const latestTime = captured.latestTime + 1;
+        const dbPath = join(this.env.dataDir, "opencode", "opencode.db");
+        const db = new Database(dbPath);
+        try {
+            db.exec("PRAGMA busy_timeout = 30000");
+            db.prepare(
+                "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)",
+            ).run(
+                captured.blankPartId,
+                messageId,
+                captured.sessionId,
+                latestTime,
+                latestTime,
+                JSON.stringify({ type: "text", text: "" }),
+            );
+        } finally {
+            db.close();
+        }
+    }
+
+    /** Seed the latest isolated tool result for a sanitized provider-wire replay fixture. */
+    seedLatestToolOutputForReplay(sessionId: string, output: string): void {
+        const dbPath = join(this.env.dataDir, "opencode", "opencode.db");
+        const db = new Database(dbPath);
+        try {
+            db.exec("PRAGMA busy_timeout = 30000");
+            const row = db
+                .prepare(
+                    "SELECT id, data FROM part WHERE session_id = ? AND json_extract(data, '$.type') = 'tool' ORDER BY time_created DESC LIMIT 1",
+                )
+                .get(sessionId) as { id: string; data: string } | undefined;
+            if (!row) throw new Error("paired replay setup did not persist a tool result");
+            const data = JSON.parse(row.data) as Record<string, unknown>;
+            const state =
+                data.state && typeof data.state === "object"
+                    ? (data.state as Record<string, unknown>)
+                    : null;
+            data.output = output;
+            if (state) {
+                state.output = output;
+                if (state.metadata && typeof state.metadata === "object") {
+                    (state.metadata as Record<string, unknown>).output = output;
+                }
+            }
+            db.prepare("UPDATE part SET data = ? WHERE id = ?").run(JSON.stringify(data), row.id);
+        } finally {
+            db.close();
+        }
+    }
+
     async sendPrompt(
         sessionId: string,
         text: string,
-        options: { agent?: string; timeoutMs?: number } = {},
+        options: {
+            agent?: string;
+            timeoutMs?: number;
+            providerID?: string;
+            modelID?: string;
+            messageID?: string;
+            /**
+             * OpenCode reasoning variant for this turn. OpenCode hands it to the
+             * plugin's chat.message hook, and the adapter folds it into the render
+             * identity it sends the module.
+             */
+            variant?: string;
+            /**
+             * Send the prompt the way OpenCode's own notice deliveries do: a text part
+             * flagged `synthetic`. The flag keeps the message out of the terminal's
+             * human-turn rendering; OpenCode still persists it as an ordinary user row
+             * and still serializes it to the model on every later pass.
+             */
+            synthetic?: boolean;
+        } = {},
     ): Promise<unknown> {
         const timeoutMs = options.timeoutMs ?? 180_000;
         const promptPromise = this.clientInstance.session.prompt({
             path: { id: sessionId },
             body: {
-                model: { providerID: "mock-anthropic", modelID: "mock-sonnet" },
-                parts: [{ type: "text", text }],
+                model: {
+                    providerID: options.providerID ?? this.providerID,
+                    modelID: options.modelID ?? this.modelID,
+                },
+                parts: [{ type: "text", text, ...(options.synthetic ? { synthetic: true } : {}) }],
                 ...(options.agent ? { agent: options.agent } : {}),
+                ...(options.messageID ? { messageID: options.messageID } : {}),
+                ...(options.variant ? { variant: options.variant } : {}),
             },
         });
         const timeout = new Promise<null>((r) => setTimeout(() => r(null), timeoutMs));
@@ -455,6 +763,14 @@ export class RustTestHarness {
                 `sendPrompt did not complete within ${timeoutMs}ms. stderr:\n${this.opencodeInstance
                     .stderr()
                     .slice(-2000)}\nmodule log:\n${this.subc.moduleLog().slice(-2000)}`,
+            );
+        }
+        if (result.data === undefined) {
+            throw new Error(
+                `sendPrompt returned without session data: ${JSON.stringify(result.error ?? null)}\n` +
+                    `stdout:\n${this.opencodeInstance.stdout().slice(-2000)}\n` +
+                    `stderr:\n${this.opencodeInstance.stderr().slice(-2000)}\n` +
+                    `module log:\n${this.subc.moduleLog().slice(-2000)}`,
             );
         }
         return result;
@@ -473,11 +789,41 @@ export class RustTestHarness {
         });
     }
 
+    /** Fetch the session row via the SDK (revert marker, timestamps). */
+    async getSession(
+        sessionId: string,
+    ): Promise<{ revert?: { messageID?: string }; time?: { updated?: number } } | undefined> {
+        const response = await this.clientInstance.session.get({ path: { id: sessionId } });
+        return (response as { data?: { revert?: { messageID?: string } } }).data ?? undefined;
+    }
+
     /** Fetch the session's messages via the SDK (for choosing a mid-session id to remove). */
-    async listMessages(sessionId: string): Promise<Array<{ info?: { id?: string; role?: string } }>> {
+    async listMessages(
+        sessionId: string,
+    ): Promise<
+        Array<{
+            info?: { id?: string; role?: string; parentID?: string };
+            parts?: Array<{
+                type?: string;
+                text?: string;
+                synthetic?: boolean;
+                ignored?: boolean;
+            }>;
+        }>
+    > {
         const res = await this.clientInstance.session.messages({ path: { id: sessionId } });
         const data = (res as { data?: unknown }).data;
-        return Array.isArray(data) ? (data as Array<{ info?: { id?: string; role?: string } }>) : [];
+        return Array.isArray(data)
+            ? (data as Array<{
+                  info?: { id?: string; role?: string; parentID?: string };
+                  parts?: Array<{
+                type?: string;
+                text?: string;
+                synthetic?: boolean;
+                ignored?: boolean;
+            }>;
+              }>)
+            : [];
     }
 
     // ── wire captures (from the fake provider) ────────────────────────────────
@@ -486,7 +832,7 @@ export class RustTestHarness {
     mainRequests() {
         return this.mock
             .requests()
-            .filter((r) => JSON.stringify(r.body.system ?? "").includes("## Magic Context"));
+            .filter((request) => JSON.stringify(request.body).includes("## Magic Context"));
     }
 
     /** The messages array of the most recent main-agent request. */
@@ -507,10 +853,10 @@ export class RustTestHarness {
         return Buffer.byteLength(stableSerialize(req.body.messages ?? []));
     }
 
-    /** Stable serialization of the most recent main-agent messages array (cache_control stripped). */
-    lastMainWireSerialized(): string {
+    /** Deterministically serialize messages or input from the latest main-provider request. */
+    lastMainWireSerialized(requestField: "messages" | "input" = "messages"): string {
         const req = this.mainRequests().at(-1);
-        return stableSerialize(req?.body.messages ?? []);
+        return stableSerialize(req?.body[requestField] ?? []);
     }
 
     // ── plugin-log rust-pass decisions (secondary signal) ─────────────────────
@@ -574,14 +920,14 @@ export class RustTestHarness {
 
     /** Poll until `predicate` returns truthy or `timeoutMs` elapses. */
     async waitFor<T>(
-        predicate: () => T | null | undefined | false,
+        predicate: () => T | null | undefined | false | Promise<T | null | undefined | false>,
         opts: { timeoutMs?: number; intervalMs?: number; label?: string } = {},
     ): Promise<T> {
         const timeoutMs = opts.timeoutMs ?? 60_000;
         const intervalMs = opts.intervalMs ?? 100;
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
-            const value = predicate();
+            const value = await predicate();
             if (value) return value as T;
             await Bun.sleep(intervalMs);
         }

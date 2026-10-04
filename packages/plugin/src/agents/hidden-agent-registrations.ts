@@ -24,8 +24,8 @@ import { applyDisallowedTools, buildAllowOnlyPermission } from "./permissions";
 
 // Clamp a user-provided step override to the hidden-agent's built-in cap (loop
 // insurance — see buildHiddenAgentConfig). Caps live as inline literals in
-// buildHiddenAgentRegistrations (historian/sidekick=40, dreamer=150): a handful
-// of tool calls for the historian/sidekick, a real multi-step maintenance loop
+// buildHiddenAgentRegistrations (historian=40, dreamer=150): a handful
+// of tool calls for the historian, a real multi-step maintenance loop
 // for the dreamer.
 function clampHiddenAgentStepLimit(value: unknown, cap: number): number {
     return typeof value === "number" && Number.isFinite(value) ? Math.min(value, cap) : cap;
@@ -75,7 +75,7 @@ export interface HiddenAgentRegistration {
 }
 
 /**
- * Hoisted function declaration: returns the four hidden-agent registrations with
+ * Hoisted function declaration: returns the hidden-agent registrations with
  * INLINE id / allow-list / step-cap literals (see {@link HiddenAgentRegistration}
  * for why these must not come from module-level `var` consts). Prompts and
  * computed overrides are passed in by the caller; the historian disallow filter
@@ -87,10 +87,8 @@ export function buildHiddenAgentRegistrations(args: {
     historianPrompt: string | undefined;
     historianRecompPrompt?: string | undefined;
     historianEditorPrompt: string | undefined;
-    sidekickPrompt: string | undefined;
     dreamerOverrides?: Record<string, unknown>;
     historianOverrides?: Record<string, unknown>;
-    sidekickOverrides?: Record<string, unknown>;
     historianDisallowed: readonly string[];
 }): HiddenAgentRegistration[] {
     const historianAllowedTools = applyDisallowedTools(
@@ -104,10 +102,10 @@ export function buildHiddenAgentRegistrations(args: {
             hidden: true,
             description: HIDDEN_AGENT_DESCRIPTION,
             prompt: args.dreamerPrompt,
-            // CURATE-ONLY now. Curate edits the memory store via ctx_memory and
-            // never reads code (a separate verify task owns memory-vs-code
-            // correctness), so it needs only ctx_memory — not the former
-            // bash/write/edit/read/aft/ctx_search/ctx_note surface. maintain-docs
+            // Curate receives its category snapshot in the first message and edits
+            // through ctx_memory; it never reads code because a separate verify task
+            // owns memory-vs-code correctness. No former bash/write/edit/read/aft/
+            // ctx_search/ctx_note surface remains. maintain-docs
             // and review-user-memories moved to their own scoped agents below.
             // (Inline literal — kept byte-identical to DREAMER_CURATE_ALLOWED_TOOLS
             // by agent-registration-drift.test.ts; see the module header for why
@@ -128,23 +126,11 @@ export function buildHiddenAgentRegistrations(args: {
             hidden: true,
             description: HIDDEN_AGENT_DESCRIPTION,
             prompt: args.dreamerPrompt,
-            // maintain-docs: explore code + write/edit ARCHITECTURE.md/STRUCTURE.md
-            // + bash (git log, find). NO ctx_memory/ctx_search/ctx_note — it edits
-            // docs, never the memory store. (Inline literal — kept byte-identical to
-            // DREAMER_DOCS_ALLOWED_TOOLS by agent-registration-drift.test.ts.)
-            allowedTools: [
-                "read",
-                "grep",
-                "glob",
-                "bash",
-                "write",
-                "edit",
-                "aft_outline",
-                "aft_zoom",
-                "aft_search",
-            ],
-            // Docs maintenance reads the tree and writes two files — a bounded loop,
-            // not the whole-pool 150.
+            // Documentation proposals may inspect source files but cannot mutate them.
+            // Keep this list synchronized with DREAMER_DOCS_ALLOWED_TOOLS and locked against overrides.
+            allowedTools: ["read", "grep", "glob", "aft_outline", "aft_zoom", "aft_search"],
+            // Documentation investigation reads the repository tree in a bounded loop,
+            // unlike whole-memory-pool tasks with a 150-step limit.
             maxSteps: 60,
             overrides: args.dreamerOverrides,
             // Lock so a user override can't add the memory surface back.
@@ -286,16 +272,6 @@ export function buildHiddenAgentRegistrations(args: {
             allowedTools: historianAllowedTools,
             maxSteps: 40,
             overrides: args.historianOverrides,
-        },
-        {
-            id: "sidekick",
-            mode: "primary",
-            hidden: true,
-            description: HIDDEN_AGENT_DESCRIPTION,
-            prompt: args.sidekickPrompt,
-            allowedTools: ["ctx_search", "aft_outline", "aft_zoom"],
-            maxSteps: 40,
-            overrides: args.sidekickOverrides,
         },
     ];
 }

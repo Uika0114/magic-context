@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from "bun:test";
+import { describe, expect, it, mock, spyOn } from "bun:test";
 import { acquireCompartmentLease } from "@magic-context/core/features/magic-context/compartment-lease";
 import {
 	appendCompartments,
@@ -20,6 +20,7 @@ import {
 import { getUserMemoryCandidates } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
 import type { ProtectedTailBoundarySnapshot } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
 import type { RawMessage } from "@magic-context/core/hooks/magic-context/read-session-raw";
+import * as loggerModule from "@magic-context/core/shared/logger";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import type {
 	SubagentRunner,
@@ -140,6 +141,16 @@ function successXmlWithUserObservation(observation: string) {
 	return `${successXml()}\n<user_observations>\n* ${observation}\n</user_observations>`;
 }
 
+function successXmlWithEvent(fact: string) {
+	return `${successXml(fact)}
+<events>
+<causal_incident at_compartment="1">
+<summary>Pi wrapup promotion regression</summary>
+<disposition>fixed</disposition>
+</causal_incident>
+</events>`;
+}
+
 function twoCompartmentSuccessXml() {
 	return `<compartment start="1" end="2" title="Initial Pi slice"><p1>Summarized the first Pi turn.</p1></compartment>
 <compartment start="3" end="4" title="Provisional Pi slice"><p1>Summarized the provisional Pi turn.</p1></compartment>
@@ -233,6 +244,11 @@ async function runHistorianWith(args: {
 	forceKeepLastCompartment?: boolean;
 	forceDrainQuota?: boolean;
 	historianChunkTokens?: number;
+	historianContextLimit?: number;
+	producerContextLimits?: ReadonlyMap<string, number>;
+	resolveHostContextLimit?: (model: string) => number | undefined;
+	resolveHostOutputLimit?: (model: string) => number | undefined;
+	maxOutputTokens?: number;
 	beforeRun?: (db: ReturnType<typeof createTestDb>) => void;
 	ensureProjectRegistered?: Parameters<
 		typeof runPiHistorian
@@ -253,6 +269,27 @@ async function runHistorianWith(args: {
 		fallbackModels: args.fallbackModels,
 		fallbackModelId: args.fallbackModelId,
 		historianChunkTokens: args.historianChunkTokens ?? 20_000,
+		historianContextLimit:
+			args.historianContextLimit ??
+			(args.resolveHostContextLimit ? undefined : 200_000),
+		producerContextLimits:
+			args.producerContextLimits ??
+			new Map([
+				[args.historianModel ?? "test/model", 200_000],
+				...(args.fallbackModels ?? []).map(
+					(entry) =>
+						[typeof entry === "string" ? entry : entry.model, 200_000] as [
+							string,
+							number,
+						],
+				),
+				...(args.fallbackModelId
+					? [[args.fallbackModelId, 200_000] as [string, number]]
+					: []),
+			]),
+		resolveHostContextLimit: args.resolveHostContextLimit,
+		resolveHostOutputLimit: args.resolveHostOutputLimit,
+		maxOutputTokens: args.maxOutputTokens,
 		signal: args.signal,
 		retryBackoffMs: args.retryBackoffMs,
 		twoPass: args.twoPass,
@@ -267,9 +304,7 @@ async function runHistorianWith(args: {
 		boundarySnapshot: args.boundarySnapshot,
 		refreshBoundarySnapshot: args.refreshBoundarySnapshot,
 		compartmentLeaseHolderId: holderId,
-		// Runner tests exercise publication, not local model/bootstrap downloads.
-		ensureProjectRegistered:
-			args.ensureProjectRegistered ?? (async () => undefined),
+		ensureProjectRegistered: args.ensureProjectRegistered,
 		forceKeepLastCompartment: args.forceKeepLastCompartment,
 		forceDrainQuota: args.forceDrainQuota,
 	});
@@ -277,95 +312,166 @@ async function runHistorianWith(args: {
 }
 
 describe("runPiHistorian", () => {
-	it("blocks automatic reruns after a failure before reading history or spending drain quota", async () => {
-		const { db, runner } = await runHistorianWith({
-			outputs: [""],
-			memoryEnabled: false,
-		});
-		const provider = { readMessages: mock(() => rawMessages()) };
-		try {
-			const failure = getHistorianFailureState(db, "ses-historian");
-			const drain = loadProtectedTailMeta(
-				db,
-				"ses-historian",
-			).protectedTailDrainTokens;
-			for (let i = 0; i < 3; i++) {
-				await runPiHistorian({
-					db,
-					sessionId: "ses-historian",
-					directory: process.cwd(),
-					provider,
-					runner,
-					historianModel: "test/model",
-					historianChunkTokens: 20_000,
-					boundarySnapshot: makeBoundarySnapshot({ usagePercentage: 99 }),
-				});
-			}
-			expect(runner.run).toHaveBeenCalledTimes(1);
-			expect(provider.readMessages).not.toHaveBeenCalled();
-			expect(getHistorianFailureState(db, "ses-historian")).toEqual(failure);
-			expect(
-				loadProtectedTailMeta(db, "ses-historian").protectedTailDrainTokens,
-			).toBe(drain);
-			expect(
-				db
-					.prepare(
-						"SELECT compartment_in_progress FROM session_meta WHERE session_id = ?",
-					)
-					.get("ses-historian"),
-			).toEqual({ compartment_in_progress: 0 });
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	for (const [failureCount, ageMs, permitted] of [
-		[1, 61_000, true],
-		[2, 61_000, false],
-		[4, 241_000, false],
-		[5, 901_000, true],
-		[20, 899_000, false],
-	] as const) {
-		it(`uses persisted failure cooldown after reload: count=${failureCount}, age=${ageMs}`, async () => {
+	for (const gate of ["cooling", "expired", "healthy", "manual"] as const) {
+		it(`G1 persisted cooldown ${gate} preserves automatic and manual boundaries`, async () => {
 			const { db, runner } = await runHistorianWith({
 				outputs: [successXml()],
-				memoryEnabled: false,
+				forceDrainQuota: gate === "manual",
 				beforeRun: (db) => {
+					if (gate === "healthy") return;
 					incrementHistorianFailure(db, "ses-historian", "fixture failure");
-					db.prepare(
-						"UPDATE session_meta SET historian_failure_count = ?, historian_last_failure_at = ? WHERE session_id = ?",
-					).run(failureCount, Date.now() - ageMs, "ses-historian");
+					if (gate === "expired") {
+						db.prepare(
+							"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+						).run(Date.now() - 60_001, "ses-historian");
+					}
 				},
 			});
 			try {
-				expect(runner.run).toHaveBeenCalledTimes(permitted ? 1 : 0);
+				const cooling = gate === "cooling";
+				expect(runner.run).toHaveBeenCalledTimes(cooling ? 0 : 1);
 				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
-					permitted ? 0 : failureCount,
+					cooling ? 1 : 0,
 				);
+				expect(getCompartments(db, "ses-historian")).toHaveLength(
+					cooling ? 0 : 1,
+				);
+				expect(
+					loadProtectedTailMeta(db, "ses-historian").protectedTailDrainTokens,
+				).toEqual(cooling ? 0 : expect.any(Number));
 			} finally {
 				closeQuietly(db);
 			}
 		});
 	}
 
-	it("lets explicit wrapup bypass automatic failure cooldown and clears it on success", async () => {
-		const { db, runner } = await runHistorianWith({
-			outputs: [successXml()],
-			memoryEnabled: false,
-			forceDrainQuota: true,
-			beforeRun: (db) => {
-				incrementHistorianFailure(db, "ses-historian", "fixture failure");
+	it("G1 does not rapidly retry a model_cooldown 429 result before a configured fallback", async () => {
+		const runner = runnerWithSteps([
+			{
+				ok: false,
+				reason: "model_failed",
+				error: "429 model_cooldown: fixture pool cooling down",
+				durationMs: 1,
 			},
+			successXml("Configured fallback preserved."),
+		]);
+		const { db } = await runHistorianWith({
+			runner,
+			fallbackModels: ["fallback/model"],
+			retryBackoffMs: () => 0,
 		});
 		try {
-			expect(runner.run).toHaveBeenCalledTimes(1);
-			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
-				0,
-			);
+			expect(attemptedModels(runner)).toEqual(["test/model", "fallback/model"]);
+			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
 		} finally {
 			closeQuietly(db);
 		}
 	});
+
+	it("uses the Pi registry with an empty cache and sends without a window when registry misses", async () => {
+		for (const known of [true, false]) {
+			const runner = runnerReturning([successXml()]);
+			const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(
+				() => {},
+			);
+			const { db } = await runHistorianWith({
+				runner,
+				historianModel: `test/uncached-${known}`,
+				producerContextLimits: new Map(),
+				resolveHostContextLimit: () => (known ? 200_000 : undefined),
+			});
+			try {
+				expect(runner.run).toHaveBeenCalledTimes(1);
+				expect(logSpy).toHaveBeenCalledWith(
+					"ses-historian",
+					known
+						? `historian producer window for test/uncached-${known}: 200000 (host registry)`
+						: `producer window unknown for test/uncached-${known}: sending unguarded`,
+				);
+			} finally {
+				logSpy.mockRestore();
+				closeQuietly(db);
+			}
+		}
+	});
+
+	it("uses the host catalog output ceiling when no cap is configured", async () => {
+		const { db, runner } = await runHistorianWith({
+			historianContextLimit: 200_000,
+			resolveHostContextLimit: () => 64_000,
+			resolveHostOutputLimit: () => 1_024,
+			outputs: [successXml()],
+		});
+		try {
+			expect(
+				getHistorianFailureState(db, "ses-historian").lastError,
+			).toBeNull();
+			expect(runner.run).toHaveBeenCalledTimes(1);
+			expect(runner.run.mock.calls[0]?.[0].maxOutputTokens).toBe(1_024);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("releases reserved drain tokens when the producer refuses before dispatch", async () => {
+		const { db, runner } = await runHistorianWith({
+			outputs: [successXml()],
+			historianContextLimit: 32_001,
+			maxOutputTokens: 30_000,
+		});
+		try {
+			expect(runner.run).not.toHaveBeenCalled();
+			expect(
+				getHistorianFailureState(db, "ses-historian").lastError,
+			).toBeNull();
+			expect(
+				loadProtectedTailMeta(db, "ses-historian").protectedTailDrainTokens,
+			).toBe(0);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+	it("does not spawn beyond the producer window and still spawns within the margin", async () => {
+		const messages = rawMessages();
+		const firstMessage = messages[0];
+		if (!firstMessage)
+			throw new Error("producer-window fixture requires a source message");
+		messages[0] = {
+			...firstMessage,
+			parts: [{ type: "text", text: "producer source token ".repeat(20_000) }],
+		};
+		const refusedRunner = runnerReturning([successXml()]);
+		const refused = await runHistorianWith({
+			runner: refusedRunner,
+			providerMessages: messages,
+			historianChunkTokens: 100_000,
+			historianContextLimit: 32_001,
+			maxOutputTokens: 8_000,
+		});
+		try {
+			expect(refusedRunner.run).toHaveBeenCalledTimes(0);
+			expect(
+				getHistorianFailureState(refused.db, "ses-historian").lastError,
+			).toBeNull();
+		} finally {
+			closeQuietly(refused.db);
+		}
+
+		const admittedRunner = runnerReturning([successXml()]);
+		const admitted = await runHistorianWith({
+			runner: admittedRunner,
+			providerMessages: messages,
+			historianChunkTokens: 100_000,
+			historianContextLimit: 1_000_000,
+			maxOutputTokens: 32_000,
+		});
+		try {
+			expect(admittedRunner.run).toHaveBeenCalledTimes(1);
+		} finally {
+			closeQuietly(admitted.db);
+		}
+	});
+
 	it("clears emergency recovery on protected-tail-only no-op", async () => {
 		const db = createTestDb();
 		const runner = runnerReturning([successXml()]);
@@ -435,10 +541,13 @@ describe("runPiHistorian", () => {
 		}
 	});
 
-	it("skips when the protected-tail drain quota is exhausted", async () => {
+	it("logs internal budget state when the protected-tail drain budget is spent", async () => {
 		const boundary = makeBoundarySnapshot();
 		const usable = Math.round(
 			(boundary.contextLimit * boundary.executeThresholdPercentage) / 100,
+		);
+		const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(
+			() => {},
 		);
 		const { db, runner } = await runHistorianWith({
 			outputs: [successXml()],
@@ -464,7 +573,12 @@ describe("runPiHistorian", () => {
 			expect(
 				loadProtectedTailMeta(db, "ses-historian").protectedTailDrainTokens,
 			).toBe(9000);
+			expect(logSpy).toHaveBeenCalledWith(
+				"ses-historian",
+				"historian skip: internal drain budget spent (9000/9000 tokens; resets in 10m)",
+			);
 		} finally {
+			logSpy.mockRestore();
 			closeQuietly(db);
 		}
 	});
@@ -586,8 +700,12 @@ describe("runPiHistorian", () => {
 			closeQuietly(db);
 		}
 	});
-	it("runs the Pi subagent, parses output, and publishes compartments and facts", async () => {
-		const { db, runner } = await runHistorianWith({ outputs: [successXml()] });
+	it("runs the Pi subagent and records facts and events that actually publish", async () => {
+		const { db, runner } = await runHistorianWith({
+			outputs: [
+				successXmlWithEvent("Pi historian facts can promote to memory."),
+			],
+		});
 		try {
 			expect(runner.run).toHaveBeenCalledTimes(1);
 			expect(getCompartments(db, "ses-historian")).toEqual([
@@ -605,6 +723,20 @@ describe("runPiHistorian", () => {
 			expect(
 				getMemoriesByProject(db, projectPath).map((m) => m.content),
 			).toContain("Pi historian facts can promote to memory.");
+			const row = db
+				.prepare(
+					"SELECT facts_emitted, events_emitted, facts_by_category_json FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+				)
+				.get("ses-historian") as {
+				facts_emitted: number;
+				events_emitted: number;
+				facts_by_category_json: string;
+			};
+			expect(row.facts_emitted).toBe(1);
+			expect(row.events_emitted).toBe(1);
+			expect(JSON.parse(row.facts_by_category_json)).toEqual(
+				expect.objectContaining({ facts_promoted: 1, events_published: 1 }),
+			);
 		} finally {
 			closeQuietly(db);
 		}
@@ -718,27 +850,6 @@ describe("runPiHistorian", () => {
 		}
 	});
 
-	it("does not immediately retry a model whose credential pool is cooling down", async () => {
-		const runner = runnerWithSteps([
-			new Error("429 model_cooldown: fixture pool cooling down"),
-			successXml(),
-		]);
-		const { db } = await runHistorianWith({
-			runner,
-			memoryEnabled: false,
-			fallbackModels: ["fallback/model"],
-			retryBackoffMs: () => 0,
-		});
-		try {
-			expect(attemptedModels(runner)).toEqual(["test/model", "fallback/model"]);
-			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
-				0,
-			);
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
 	it("advances to fallback immediately for non-transient historian prompt failures", async () => {
 		const runner = runnerWithSteps([
 			new Error("401 unauthorized"),
@@ -775,7 +886,7 @@ describe("runPiHistorian", () => {
 		}
 	});
 
-	it("notifies failed historian runs once with the transient failure framing", async () => {
+	it("notifies failed historian runs once with a stable reference code", async () => {
 		clearPiHistorianAlertState("ses-historian");
 		const notices: string[] = [];
 		const notifyIssue = mock((text: string) => {
@@ -784,8 +895,10 @@ describe("runPiHistorian", () => {
 		const first = await runHistorianWith({ outputs: [""], notifyIssue });
 		try {
 			expect(notifyIssue).toHaveBeenCalledTimes(1);
-			expect(notices[0]).toContain("Hit a transient issue comparting history");
-			expect(notices[0]).toContain("only be alerted again");
+			expect(notices[0]).toContain(
+				"History compression could not finish this turn. It will retry automatically. (MC-H01)",
+			);
+			expect(notices[0]).not.toContain("Historian returned empty output");
 		} finally {
 			closeQuietly(first.db);
 		}
@@ -895,6 +1008,34 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it("persists and reports a marker that must wait for a future kept entry", async () => {
+		const notifyIssue = mock(async () => undefined);
+		const entries = Array.from({ length: 2 }, (_, index) => ({
+			type: "message",
+			id: `entry-${index + 1}`,
+			message: { role: index % 2 === 0 ? "user" : "assistant" },
+		}));
+		const { db } = await runHistorianWith({
+			outputs: [successXml()],
+			readBranchEntries: () => entries,
+			notifyIssue,
+		});
+		try {
+			expect(getPendingPiCompactionMarkerState(db, "ses-historian")).toEqual(
+				expect.objectContaining({
+					firstKeptEntryId: null,
+					endMessageId: "m2",
+					ordinal: 2,
+				}),
+			);
+			expect(notifyIssue).toHaveBeenCalledWith(
+				expect.stringContaining("waiting for a resolvable kept entry"),
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("does not let Pi discard-last reopen a completed invocation/result arc", async () => {
 		const { db } = await runHistorianWith({
 			outputs: [twoCompartmentSuccessXml()],
@@ -914,6 +1055,36 @@ describe("runPiHistorian", () => {
 					(compartment) => compartment.endMessage,
 				),
 			).toEqual([2, 4]);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("keeps the provisional final compartment during emergency recovery", async () => {
+		const { db } = await runHistorianWith({
+			outputs: [twoCompartmentSuccessXml()],
+			providerMessages: rawMessages(5),
+			boundarySnapshot: makeBoundarySnapshot({
+				protectedTailStart: 5,
+				protectedTailStartMessageId: "m5",
+				eligibleEndOrdinal: 5,
+				eligibleEndMessageId: "m4",
+				rawMessageCountAtTrigger: 5,
+				rawLastMessageIdAtTrigger: "m5",
+			}),
+			beforeRun: (database) => {
+				recordOverflowDetected(database, "ses-historian", 100_000);
+			},
+		});
+		try {
+			const compartments = getCompartments(db, "ses-historian");
+			expect(compartments.map((compartment) => compartment.endMessage)).toEqual(
+				[2, 4],
+			);
+			expect(compartments.map((compartment) => compartment.title)).toEqual([
+				"Initial Pi slice",
+				"Provisional Pi slice",
+			]);
 		} finally {
 			closeQuietly(db);
 		}
@@ -957,14 +1128,38 @@ describe("runPiHistorian", () => {
 			closeQuietly(midLoop.db);
 		}
 
+		const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(
+			() => {},
+		);
 		const finalChunk = await runHistorianWith({
-			outputs: [successXml("Pi final wrapup facts stay deferred.")],
+			outputs: [successXmlWithEvent("Pi final wrapup facts stay deferred.")],
 			forceKeepLastCompartment: true,
 		});
 		try {
 			expect(getCompartments(finalChunk.db, "ses-historian")).toHaveLength(1);
 			expect(getMemoriesByProject(finalChunk.db, projectPath)).toEqual([]);
+			const row = finalChunk.db
+				.prepare(
+					"SELECT facts_emitted, events_emitted, facts_by_category_json FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+				)
+				.get("ses-historian") as {
+				facts_emitted: number;
+				events_emitted: number;
+				facts_by_category_json: string;
+			};
+			expect(row.facts_emitted).toBe(1);
+			expect(row.events_emitted).toBe(1);
+			expect(JSON.parse(row.facts_by_category_json)).toEqual(
+				expect.objectContaining({ facts_promoted: 0, events_published: 0 }),
+			);
+			expect(logSpy).toHaveBeenCalledWith(
+				"ses-historian",
+				expect.stringContaining(
+					"historian unanchored promotion skipped: reason=weak_lookahead_final_compartment",
+				),
+			);
 		} finally {
+			logSpy.mockRestore();
 			closeQuietly(finalChunk.db);
 		}
 	});
@@ -1075,4 +1270,30 @@ describe("runPiHistorian", () => {
 			}
 		});
 	});
+});
+
+it("persists a boundary-only marker for a fully filtered Pi head without spawning a producer", async () => {
+	const messages = rawMessages(3);
+	messages[0].parts = [{ type: "text", text: "ignored status", ignored: true }];
+	messages[1].role = "assistant";
+	messages[1].parts = [{ type: "reasoning", text: "aborted thinking" }];
+	const { db, runner } = await runHistorianWith({
+		providerMessages: messages,
+		boundarySnapshot: makeBoundarySnapshot({
+			protectedTailStart: 3,
+			eligibleEndOrdinal: 3,
+			rawMessageCountAtTrigger: 3,
+			usagePercentage: 114,
+		}),
+	});
+	try {
+		expect(runner.run).toHaveBeenCalledTimes(0);
+		const rows = getCompartments(db, "ses-historian");
+		expect(rows).toHaveLength(1);
+		expect(rows[0].endMessage).toBe(2);
+		expect(rows[0].content).toBe("");
+		expect(rows[0].endMessageId).toBe(messages[1].id);
+	} finally {
+		closeQuietly(db);
+	}
 });

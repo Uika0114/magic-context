@@ -1,10 +1,15 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
+import {
+    getModuleNoteEvaluationBridge,
+    registerModuleNoteEvaluationBridge,
+} from "../../features/magic-context/context-authority";
 import { runMigrations } from "../../features/magic-context/migrations";
 import {
     addProcessedImageStrippedIds,
@@ -14,6 +19,7 @@ import {
     updateSessionMeta,
 } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
+import { setChannel2NudgeState } from "../../features/magic-context/storage-meta-persisted";
 import { setProjectState } from "../../features/magic-context/storage-project-state";
 import {
     insertTag,
@@ -21,9 +27,11 @@ import {
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
 import { insertUserMemory } from "../../features/magic-context/user-memory/storage-user-memory";
+import { flushLogger, getLogFilePath } from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
+    __moduleStateSyncTest,
     buildModuleStateSyncPayload,
     buildPagedModuleStateSyncPayloads,
     loadModuleWatermarks,
@@ -32,6 +40,7 @@ import {
     resetCompartmentMirrorCursorsForTest,
     syncModuleState,
 } from "./module-state-sync";
+import { StateSyncTiming } from "./module-state-sync-timing";
 import {
     MODULE_PAGE_MAX_BYTES,
     moduleWireBodyBytes,
@@ -42,6 +51,7 @@ import { closeReadOnlySessionDb } from "./read-session-db";
 const databases: Database[] = [];
 const tempDirs: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
+const originalLogPath = process.env.MAGIC_CONTEXT_LOG_PATH;
 
 afterEach(() => {
     for (const db of databases.splice(0)) closeQuietly(db);
@@ -50,12 +60,16 @@ afterEach(() => {
     else process.env.XDG_DATA_HOME = originalXdgDataHome;
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
     resetCompartmentMirrorCursorsForTest();
+    __moduleStateSyncTest.setBoundaryDiagnosticObserver(null);
+    if (originalLogPath === undefined) delete process.env.MAGIC_CONTEXT_LOG_PATH;
+    else process.env.MAGIC_CONTEXT_LOG_PATH = originalLogPath;
 });
 
 function useTempDataHome(prefix: string): void {
     const dir = mkdtempSync(join(tmpdir(), prefix));
     tempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
+    process.env.MAGIC_CONTEXT_LOG_PATH = join(dir, "state-sync.log");
 }
 
 function createOpenCodeDb(
@@ -235,6 +249,31 @@ describe("module drop-state cold-start seed", () => {
     });
 });
 
+describe("module Channel-2 lease cold-start seed", () => {
+    it("carries the durable terminal lease into a restarted module", async () => {
+        const db = createContextDb();
+        const sessionId = "ses-channel2-restart-seed";
+        setChannel2NudgeState(db, sessionId, "delivered");
+        const calls: Array<Record<string, unknown>> = [];
+
+        await syncModuleState({
+            client: {
+                async call(args) {
+                    calls.push(args.body as Record<string, unknown>);
+                    return { result: { shadow_seq: 1 } };
+                },
+            },
+            state: syncState(),
+            pass: { db, sessionId, nowMs: 1 },
+            projectRoot: "/tmp/project",
+            force: true,
+        });
+
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.channel2_nudge_state).toBe("delivered");
+    });
+});
+
 describe("module strip-state cold-start seed", () => {
     it("carries frozen placeholder, stale-reduce, and image ids plus the tag watermark", async () => {
         const db = createContextDb();
@@ -393,6 +432,46 @@ describe("module state external epochs", () => {
                 project_user_profile_version: 4,
             }),
         );
+    });
+});
+
+describe("module note evaluation capability sync", () => {
+    it("sends the registered bridge capability and re-sends when it changes", async () => {
+        const db = createContextDb();
+        const sessionId = "ses-note-capability";
+        const projectPath = "/tmp/note-capability-contract";
+        const state = { ...syncState(), lastAckedWatermarks: null };
+        const build = () =>
+            buildModuleStateSyncPayload({
+                state,
+                pass: { db, sessionId, projectPath, nowMs: 1 },
+                force: false,
+            });
+        expect(getModuleNoteEvaluationBridge(projectPath)).toBeUndefined();
+        const before = await build();
+        expect(
+            before && typeof before === "object" && before.params.note_evaluation_available,
+        ).toBe(false);
+        if (!before || typeof before !== "object") throw new Error("missing payload");
+        state.lastAckedWatermarks = before.watermarks;
+        registerModuleNoteEvaluationBridge(
+            projectPath,
+            {} as Parameters<typeof registerModuleNoteEvaluationBridge>[1],
+        );
+        const calls: Array<Record<string, unknown>> = [];
+        await syncModuleState({
+            client: {
+                async call(args) {
+                    calls.push(args.body as Record<string, unknown>);
+                    return { result: { shadow_seq: 1 } };
+                },
+            },
+            state,
+            pass: { db, sessionId, projectPath: "/tmp/a-different-memory-identity", nowMs: 1 },
+            projectRoot: projectPath,
+            force: false,
+        });
+        expect(calls.at(-1)?.note_evaluation_available).toBe(true);
     });
 });
 
@@ -826,6 +905,152 @@ describe("module compartment ordinal serialization", () => {
         ]);
     });
 
+    it("repairs dangling boundaries without refusing the entire cold seed", async () => {
+        useTempDataHome("module-state-sync-dangling-boundary-");
+        const sessionId = "ses-dangling-boundary";
+        createOpenCodeDb(
+            sessionId,
+            Array.from({ length: 8 }, (_, index) => ({
+                id: `m${index + 1}`,
+                role: index % 2 === 0 ? "user" : "assistant",
+            })),
+        );
+        const db = createContextDb();
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 2,
+                startMessageId: "missing-first-start",
+                endMessageId: "m2",
+                title: "First",
+                content: "first",
+            },
+            {
+                sequence: 1,
+                startMessage: 3,
+                endMessage: 3,
+                startMessageId: "m3",
+                endMessageId: "m3",
+                title: "Prior",
+                content: "prior",
+            },
+            {
+                sequence: 2,
+                startMessage: 4,
+                endMessage: 5,
+                startMessageId: "missing-interior-start",
+                endMessageId: "m5",
+                title: "Incident",
+                content: "incident",
+            },
+            {
+                sequence: 3,
+                startMessage: 6,
+                endMessage: 7,
+                startMessageId: "m6",
+                endMessageId: "missing-interior-end",
+                title: "End repair",
+                content: "end repair",
+            },
+            {
+                sequence: 4,
+                startMessage: 8,
+                endMessage: 8,
+                startMessageId: "m8",
+                endMessageId: "m8",
+                title: "Next",
+                content: "next",
+            },
+            {
+                sequence: 5,
+                startMessage: 9,
+                endMessage: 9,
+                startMessageId: "missing-both-start",
+                endMessageId: "missing-both-end",
+                title: "Skipped",
+                content: "skipped",
+            },
+        ]);
+
+        const boundaryDiagnostics: string[] = [];
+        __moduleStateSyncTest.setBoundaryDiagnosticObserver((message) => {
+            boundaryDiagnostics.push(message);
+        });
+        const payload = await buildModuleStateSyncPayload({
+            state: syncState(),
+            pass: { db, sessionId, nowMs: 1 },
+            force: true,
+        });
+
+        expect(payload).toBeObject();
+        if (!payload || typeof payload !== "object") throw new Error("expected state-sync payload");
+        expect(payload.params.compartments).toEqual([
+            expect.objectContaining({ sequence: 0, start_message: 1, end_message: 2 }),
+            expect.objectContaining({ sequence: 1, start_message: 3, end_message: 3 }),
+            expect.objectContaining({ sequence: 2, start_message: 4, end_message: 5 }),
+            expect.objectContaining({ sequence: 3, start_message: 6, end_message: 7 }),
+            expect.objectContaining({ sequence: 4, start_message: 8, end_message: 8 }),
+        ]);
+
+        expect(boundaryDiagnostics).toContain(
+            "state-sync boundary repaired session=ses-dangling-boundary sequence=0 side=start missing_id=missing-first-start resolved_ordinal=1 method=raw_store_first_ordinal",
+        );
+        expect(boundaryDiagnostics).toContain(
+            "state-sync boundary repaired session=ses-dangling-boundary sequence=2 side=start missing_id=missing-interior-start resolved_ordinal=4 method=previous_compartment_end_plus_one",
+        );
+        expect(boundaryDiagnostics).toContain(
+            "state-sync boundary repaired session=ses-dangling-boundary sequence=3 side=end missing_id=missing-interior-end resolved_ordinal=7 method=next_compartment_start_minus_one",
+        );
+        expect(boundaryDiagnostics).toContain(
+            "state-sync compartment skipped session=ses-dangling-boundary sequence=5 missing_start_id=missing-both-start missing_end_id=missing-both-end method=both_boundaries_dangling",
+        );
+    });
+
+    it("pins clean compartment seed bytes when every boundary still resolves", async () => {
+        useTempDataHome("module-state-sync-clean-boundary-");
+        const sessionId = "ses-clean-boundary";
+        createOpenCodeDb(sessionId, [
+            { id: "m1", role: "user" },
+            { id: "m2", role: "assistant" },
+            { id: "m3", role: "user" },
+        ]);
+        const db = createContextDb();
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 2,
+                startMessageId: "m1",
+                endMessageId: "m2",
+                title: "Clean one",
+                content: "first clean summary",
+            },
+            {
+                sequence: 1,
+                startMessage: 3,
+                endMessage: 3,
+                startMessageId: "m3",
+                endMessageId: "m3",
+                title: "Clean two",
+                content: "second clean summary",
+            },
+        ]);
+
+        db.prepare("UPDATE compartments SET created_at = 1234 WHERE session_id = ?").run(sessionId);
+        const payload = await buildModuleStateSyncPayload({
+            state: syncState(),
+            pass: { db, sessionId, nowMs: 1 },
+            force: true,
+        });
+        expect(payload).toBeObject();
+        if (!payload || typeof payload !== "object") throw new Error("expected state-sync payload");
+        const digest = createHash("sha256")
+            .update(JSON.stringify(payload.params.compartments))
+            .digest("hex");
+        expect(digest).toBe("48b79d5c8864fbbc6ffb9c639e5ae058c3f99f81d67ff7bc917ecd8552abe1bf");
+    });
+
     it("keeps canonical ordinal drift fail-loud when the wire resolver finds a conflict", async () => {
         useTempDataHome("module-state-sync-ordinal-drift-");
         const sessionId = "ses-ordinal-drift";
@@ -837,14 +1062,16 @@ describe("module compartment ordinal serialization", () => {
         const state = syncState(3);
         state.idOrdinalMemo.set("m2", 3);
 
+        state.idOrdinalMemo.set("m1", 1);
         const result = await resolveOrdinalsForModule({
             sessionId,
-            messages: [wireMessage(sessionId, "m2")],
+            messages: [wireMessage(sessionId, "m2"), wireMessage(sessionId, "unseen")],
             generation: state.moduleGeneration,
             memoGeneration: state.idOrdinalMemoGeneration,
             memo: state.idOrdinalMemo,
-            memoStoredCount: 3,
-            memoCanonicalCount: 0,
+            memoAnchor: { timeCreated: 1, id: "m1" },
+            memoStoredCount: 1,
+            memoCanonicalCount: 1,
         });
 
         expect(result).toEqual(expect.objectContaining({ ok: false, reason: "mismatch" }));
@@ -988,19 +1215,22 @@ describe("module incremental and paged assembly", () => {
         }) as typeof JSON.stringify;
         let pages: ReturnType<typeof buildPagedModuleStateSyncPayloads> = [];
         try {
-            pages = buildPagedModuleStateSyncPayloads({
-                moduleGeneration: 1,
-                expectedShadowSeq: 0,
-                seedId: "seed",
-                seedBoundaryId: null,
-                compartments: items,
-                memories: [],
-                memoryMutations: [],
-                userProfile: [],
-                workspace: null,
-                lastTodoState: "",
-                watermarks,
-            });
+            pages = buildPagedModuleStateSyncPayloads(
+                {
+                    moduleGeneration: 1,
+                    expectedShadowSeq: 0,
+                    seedId: "seed",
+                    seedBoundaryId: null,
+                    compartments: items,
+                    memories: [],
+                    memoryMutations: [],
+                    userProfile: [],
+                    workspace: null,
+                    lastTodoState: "",
+                    watermarks,
+                },
+                512 * 1024,
+            );
         } finally {
             JSON.stringify = originalStringify;
         }
@@ -1358,4 +1588,344 @@ describe("module compartment mirror-back", () => {
             "module compartment mirror changed while its authoritative set was read",
         );
     });
+});
+
+describe("state-sync resumable series", () => {
+    it("a deadline mid-series resumes only the remaining pages", async () => {
+        useTempDataHome("state-sync-resume-");
+        const sessionId = "ses-resume";
+        createOpenCodeDb(sessionId, [{ id: "m1", role: "user" }]);
+        const db = createContextDb();
+        appendCompartments(
+            db,
+            sessionId,
+            Array.from({ length: 5 }, (_, sequence) => ({
+                sequence,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "m1",
+                endMessageId: "m1",
+                title: "large",
+                content: "x".repeat(20 * 1024 * 1024),
+            })),
+        );
+        const state = syncState();
+        let next = 0;
+        let seedId: unknown;
+        let fail = true;
+        const sent: number[] = [];
+        const client = {
+            getCachedStateSyncCapabilities: () => ({
+                state_sync_deltas: true,
+                state_sync_resume: true,
+            }),
+            async call(args: { method: string; body: unknown }) {
+                const body = args.body as Record<string, unknown>;
+                if (args.method === "session.status")
+                    return {
+                        state_sync: {
+                            seed_id: seedId,
+                            generation: 1,
+                            next_expected_index: next,
+                            shadow_seq: 0,
+                            completed: false,
+                        },
+                    };
+                seedId ??= body.seed_id;
+                expect(body.seed_id).toBe(seedId);
+                const index = body.seed_batch_index as number;
+                sent.push(index);
+                if (index === 1 && fail) {
+                    fail = false;
+                    await new Promise((_resolve, reject) =>
+                        setTimeout(
+                            () =>
+                                reject(
+                                    Object.assign(new Error("state_sync transport timeout"), {
+                                        code: "state_sync_timeout",
+                                    }),
+                                ),
+                            1,
+                        ),
+                    );
+                }
+                next = index + 1;
+                return { ok: true };
+            },
+        };
+        const sync = () =>
+            syncModuleState({
+                client,
+                state,
+                pass: { db, sessionId, nowMs: 1 },
+                projectRoot: "/tmp/project",
+                force: true,
+            });
+        await expect(sync()).rejects.toMatchObject({ code: "state_sync_timeout" });
+        await expect(sync()).resolves.toMatchObject({ status: "acked" });
+        expect(sent).toEqual([0, 1, 1, 2]);
+    });
+});
+
+it("AFT warm inventory sends only boundary-owned seeds with one raw batch", async () => {
+    useTempDataHome("aft-warm-seed-");
+    const sessionId = "ses-aft-warm";
+    createOpenCodeDb(
+        sessionId,
+        Array.from({ length: 770 }, (_, index) => ({ id: `tail${index}`, role: "user" })),
+    );
+    const rawDb = new Database(join(process.env.XDG_DATA_HOME ?? "", "opencode", "opencode.db"));
+    rawDb.exec(
+        `UPDATE message SET time_created=time_created+100000; CREATE INDEX parts_by_owner ON part(session_id, message_id);`,
+    );
+    rawDb
+        .prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000)
+        INSERT INTO message SELECT 'old'||i, ?, i, i, json_object('id','old'||i,'role','user') FROM n`)
+        .run(sessionId);
+    rawDb
+        .prepare(`INSERT INTO part(message_id, session_id, time_created, time_updated, data)
+        SELECT id, session_id, time_created, time_updated, '{"type":"text","text":"old"}' FROM message WHERE id LIKE 'old%'`)
+        .run();
+    closeQuietly(rawDb);
+    const db = createContextDb();
+    appendCompartments(
+        db,
+        sessionId,
+        Array.from({ length: 1500 }, (_, sequence) => ({
+            sequence,
+            startMessage: 1,
+            endMessage: 100000,
+            startMessageId: "old1",
+            endMessageId: "old100000",
+            title: "folded",
+            content: "x".repeat(2048),
+        })),
+    );
+    db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000)
+        INSERT INTO tags(session_id, tag_number, message_id, type, status, byte_size)
+        SELECT ?, i, 'old'||i||':p0', 'message', 'dropped', 100 FROM n`).run(sessionId);
+    for (let index = 0; index < 282; index++) {
+        insertTag(db, sessionId, `tail${index}:p0`, "message", 100, 100001 + index);
+        updateTagStatus(db, sessionId, 100001 + index, "dropped");
+    }
+    const timing = new StateSyncTiming();
+    const bodies: Record<string, unknown>[] = [];
+    const budgets: number[] = [];
+    await syncModuleState({
+        state: syncState(),
+        force: true,
+        pass: { db, sessionId, nowMs: 1 },
+        projectRoot: "/tmp/project",
+        options: { timing },
+        client: {
+            getCachedStateSyncCapabilities: () => ({
+                state_sync_deltas: true,
+                state_sync_resume: true,
+            }),
+            async call(args) {
+                const body = args.body as Record<string, unknown>;
+                if (body.state_sync_inventory)
+                    return {
+                        state_sync_inventory: {
+                            generation: 1,
+                            max_compartment_sequence: 1499,
+                            boundary_id: "tail0#0",
+                        },
+                    };
+                if (args.method === "session.status") return { state_sync: null };
+                bodies.push(body);
+                budgets.push(args.timeoutMs ?? 0);
+                return { ok: true };
+            },
+        },
+    });
+    if (process.env.MC_STATE_SYNC_TIMING_FIXTURE === "1") {
+        flushLogger();
+        console.log(
+            readFileSync(getLogFilePath(), "utf8")
+                .split("\n")
+                .find((line) => line.includes("stage=rust.state_sync_detail")),
+        );
+    }
+    expect(bodies.flatMap((body) => body.compartments as unknown[])).toHaveLength(0);
+    const seeds = bodies.flatMap((body) => body.drop_seeds as Array<{ block_id: string }>);
+    expect(seeds).toHaveLength(282);
+    expect(seeds.every((seed) => seed.block_id.startsWith("tail"))).toBe(true);
+    expect(budgets).toEqual([17_104]);
+    expect(timing.rawReads).toBe(1);
+    expect(timing.rawMessages).toBe(770);
+    expect(timing.tags).toBe(282);
+    expect(timing.bytes).toBeLessThan(30000);
+    if (process.env.MC_STATE_SYNC_TIMING_FIXTURE === "1") {
+        flushLogger();
+        const line = readFileSync(getLogFilePath(), "utf8")
+            .split("\n")
+            .find((line) => line.includes("stage=rust.state_sync_detail"));
+        expect(line).toBeDefined();
+        expect(line).toContain(`collect_ms=${timing.collect.toFixed(3)}`);
+        expect(line).toContain(`serialize_ms=${timing.serialize.toFixed(3)}`);
+        expect(line).toContain(`page_build_ms=${timing.pageBuild.toFixed(3)}`);
+        expect(timing.collect).toBeGreaterThan(0);
+        expect(timing.serialize).toBeGreaterThan(0);
+        expect(timing.pageBuild).toBeGreaterThan(0);
+        console.log(line);
+    }
+});
+
+it("completed series receipts are reusable only in their module generation", async () => {
+    const db = createContextDb();
+    const sessionId = "ses-receipt-generation";
+    let receiptGeneration = 1;
+    let sends = 0;
+    const client = {
+        getCachedStateSyncCapabilities: () => ({
+            state_sync_deltas: true,
+            state_sync_resume: true,
+        }),
+        async call(args: { method: string; body: unknown }) {
+            const body = args.body as Record<string, unknown>;
+            if (body.state_sync_inventory) return {};
+            if (args.method === "session.status")
+                return {
+                    state_sync: {
+                        seed_id: body.state_sync_seed_id,
+                        generation: receiptGeneration,
+                        shadow_seq: 1,
+                        completed: true,
+                    },
+                };
+            sends++;
+            return { ok: true };
+        },
+    };
+    const run = () =>
+        syncModuleState({
+            client,
+            state: syncState(),
+            pass: { db, sessionId, nowMs: 1 },
+            projectRoot: "/tmp/project",
+            force: true,
+        });
+    await expect(run()).resolves.toMatchObject({ status: "acked" });
+    expect(sends).toBe(0);
+    receiptGeneration = 0;
+    await expect(run()).resolves.toMatchObject({ status: "acked" });
+    expect(sends).toBe(1);
+});
+
+it("a committed final-page deadline is adopted after adapter restart without reupload", async () => {
+    useTempDataHome("state-sync-final-receipt-");
+    const sessionId = "ses-final-receipt";
+    createOpenCodeDb(sessionId, [{ id: "m1", role: "user" }]);
+    const db = createContextDb();
+    appendCompartments(db, sessionId, [
+        {
+            sequence: 0,
+            startMessage: 1,
+            endMessage: 1,
+            startMessageId: "m1",
+            endMessageId: "m1",
+            title: "seed",
+            content: "content",
+        },
+    ]);
+    let committedId: unknown;
+    let sends = 0;
+    const client = {
+        getCachedStateSyncCapabilities: () => ({
+            state_sync_deltas: true,
+            state_sync_resume: true,
+        }),
+        async call(args: { method: string; body: unknown }) {
+            const body = args.body as Record<string, unknown>;
+            if (body.state_sync_inventory)
+                return {
+                    state_sync_inventory: {
+                        generation: 1,
+                        max_compartment_sequence: committedId ? 0 : -1,
+                        boundary_id: committedId ? "m1#0" : null,
+                    },
+                };
+            if (args.method === "session.status")
+                return {
+                    state_sync: committedId
+                        ? { seed_id: committedId, generation: 1, shadow_seq: 1, completed: true }
+                        : null,
+                };
+            sends++;
+            committedId = body.seed_id;
+            await new Promise((_resolve, reject) =>
+                setTimeout(
+                    () =>
+                        reject(
+                            Object.assign(new Error("deadline after durable commit"), {
+                                code: "state_sync_timeout",
+                            }),
+                        ),
+                    1,
+                ),
+            );
+        },
+    };
+    const run = () =>
+        syncModuleState({
+            client,
+            state: syncState(),
+            pass: { db, sessionId, nowMs: 1 },
+            projectRoot: "/tmp/project",
+            force: true,
+        });
+    await expect(run()).rejects.toMatchObject({ code: "state_sync_timeout" });
+    await expect(run()).resolves.toMatchObject({ status: "acked" });
+    expect(sends).toBe(1);
+});
+
+it("an old module without state_sync_resume keeps the previous paged protocol", async () => {
+    const db = createContextDb();
+    for (const deltas of [true, false]) {
+        const calls: Record<string, unknown>[] = [];
+        await expect(
+            syncModuleState({
+                state: syncState(),
+                force: true,
+                pass: { db, sessionId: `ses-legacy-${deltas}`, nowMs: 1 },
+                projectRoot: "/tmp/project",
+                client: {
+                    getCachedStateSyncCapabilities: () => ({ state_sync_deltas: deltas }),
+                    async call(args) {
+                        expect(args.method).toBe("state_sync");
+                        calls.push(args.body as Record<string, unknown>);
+                        return { result: { shadow_seq: 1 } };
+                    },
+                },
+            }),
+        ).resolves.toMatchObject({ status: "acked" });
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).toMatchObject({
+            seed_batch_index: 0,
+            seed_batch_total: 1,
+            seed_complete: true,
+            compartments: [],
+            memories: [],
+            memory_mutations: [],
+        });
+    }
+});
+
+it("a batched seed read refuses ordinal drift instead of overwriting the wire memo", async () => {
+    useTempDataHome("state-sync-batch-drift-");
+    const sessionId = "ses-batch-drift";
+    createOpenCodeDb(sessionId, [{ id: "m1", role: "user" }]);
+    const db = createContextDb();
+    const state = syncState();
+    state.idOrdinalMemo.set("m1", 99);
+    await expect(
+        buildModuleStateSyncPayload({
+            state,
+            pass: { db, sessionId, nowMs: 1 },
+            force: true,
+            options: { seedInventory: { maxCompartmentSequence: -1, boundaryId: "m1#0" } },
+        }),
+    ).resolves.toBe("mismatch");
+    expect(state.idOrdinalMemo.get("m1")).toBe(99);
 });

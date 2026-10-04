@@ -1,15 +1,17 @@
 /// <reference types="bun-types" />
 
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import {
+	copyFileSync,
 	mkdirSync,
-	mkdtempSync,
 	realpathSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+
 import {
 	clearCachedModule,
 	defaultLoaders,
@@ -19,6 +21,7 @@ import {
 } from "./pi-session-api";
 
 const PI_SPEC = "@earendil-works/pi-coding-agent";
+const OMP_SPEC = "@oh-my-pi/pi-coding-agent";
 
 /** A fixture module whose listAll returns a unique marker, so tests can tell
  * WHICH copy of pi-coding-agent was resolved through the public API. */
@@ -102,6 +105,10 @@ describe("loadDefaultPiSessionApi", () => {
 	beforeEach(() => {
 		clearCachedModule();
 	});
+	afterEach(() => {
+		// Synthetic loader modules must not become later providers' cached host.
+		clearCachedModule();
+	});
 
 	it("resolves the session APIs from the installed pi-coding-agent", async () => {
 		const api = await loadDefaultPiSessionApi();
@@ -112,7 +119,7 @@ describe("loadDefaultPiSessionApi", () => {
 	it("parses JSONL session entries through the resolved loader", async () => {
 		const api = await loadDefaultPiSessionApi();
 
-		const dir = mkdtempSync(join(tmpdir(), "pi-session-api-test-"));
+		const dir = createTestTempDir("pi-session-api-test-").dir;
 		const file = join(dir, "session.jsonl");
 		const entry = {
 			type: "message",
@@ -133,12 +140,56 @@ describe("loadDefaultPiSessionApi", () => {
 	describe("default loader order", () => {
 		it('first default loader is "Resolve from running Pi binary entry" (prefer the running Pi version)', () => {
 			const names = defaultLoaders.map((l) => l.name);
-			expect(names[0]).toBe("Resolve from running Pi binary entry");
-			expect(names).toContain("Bare import");
+			expect(names).toEqual([
+				"Resolve from running Pi binary entry",
+				"Bare import",
+				"Bare import (OMP)",
+			]);
 		});
 
+		it("loads the OMP package through the final bare-import fallback", async () => {
+			// OMP is not installed in this repo, so the bare import needs a
+			// package to find. A bare specifier resolves from the importing
+			// file's directory, so the resolver source is copied next to a
+			// fixture node_modules/@oh-my-pi/pi-coding-agent and the copy is
+			// imported in this process. That avoids two hazards: mock.module
+			// cannot be undone, so mocking the OMP package here would leak into
+			// every later test in the process; and spawning a `bun -e` child to
+			// contain that mock once hung until the 30 s test timeout on CI.
+			// The resolver imports only node: builtins. If it ever gains a
+			// relative import, the copy fails to load and this test goes red.
+			const dir = createTestTempDir("omp-bare-import-").dir;
+			writeFixturePackage(
+				join(dir, "node_modules", "@oh-my-pi", "pi-coding-agent"),
+				{
+					manifest: {
+						name: OMP_SPEC,
+						version: "18.2.1",
+						exports: { ".": { import: "./index.js" } },
+					},
+					files: { "index.js": fixtureModule("omp-bare-import") },
+				},
+			);
+			const resolverCopy = join(dir, "src", "pi-session-api.ts");
+			mkdirSync(dirname(resolverCopy), { recursive: true });
+			copyFileSync(
+				fileURLToPath(new URL("./pi-session-api.ts", import.meta.url)),
+				resolverCopy,
+			);
+
+			const resolver = (await import(
+				pathToFileURL(resolverCopy).href
+			)) as typeof import("./pi-session-api");
+			const ompLoader = resolver.defaultLoaders.find(
+				(loader) => loader.name === "Bare import (OMP)",
+			);
+			if (!ompLoader) throw new Error("OMP bare-import loader missing");
+			const api = await resolver.loadDefaultPiSessionApi([ompLoader]);
+			expect(await api.listSessions()).toEqual(["omp-bare-import"]);
+		}, 30000);
+
 		it("resolves through a bin-shim symlink when argv[1] is the shim path", async () => {
-			const dir = mkdtempSync(join(tmpdir(), "pi-symlink-test-"));
+			const dir = createTestTempDir("pi-symlink-test-").dir;
 			const pkgRoot = join(
 				dir,
 				"node_modules",
@@ -148,11 +199,19 @@ describe("loadDefaultPiSessionApi", () => {
 			writeFixturePackage(pkgRoot, {
 				files: { "index.js": fixtureModule("fake-9.9.9") },
 			});
-			// bin shim: bin/pi -> <pkgRoot>/index.js (a symlink to the real entry)
+			// Canonicalize a linked entry on both platforms without requiring
+			// privileged Windows file symlinks; POSIX keeps the original bin shim.
 			const binDir = join(dir, "bin");
 			mkdirSync(binDir, { recursive: true });
-			const shim = join(binDir, "pi");
-			symlinkSync(join(pkgRoot, "index.js"), shim);
+			const shim =
+				process.platform === "win32"
+					? join(binDir, "pi", "index.js")
+					: join(binDir, "pi");
+			if (process.platform === "win32") {
+				symlinkSync(pkgRoot, dirname(shim), "junction");
+			} else {
+				symlinkSync(join(pkgRoot, "index.js"), shim);
+			}
 
 			const origCwd = process.cwd();
 			try {
@@ -185,8 +244,83 @@ describe("loadDefaultPiSessionApi", () => {
 	});
 
 	describe("running-Pi resolver layouts", () => {
+		it("resolves the session APIs from the running OMP package", async () => {
+			const dir = createTestTempDir("omp-running-package-").dir;
+			const pkgRoot = join(dir, "node_modules", "@oh-my-pi", "pi-coding-agent");
+			writeFixturePackage(pkgRoot, {
+				manifest: {
+					name: OMP_SPEC,
+					version: "18.2.1",
+					exports: {
+						".": {
+							types: "./dist/types/index.d.ts",
+							import: "./src/index.ts",
+						},
+					},
+				},
+				files: {
+					"dist/cli.js": "// OMP binary entry\n",
+					"src/index.ts": fixtureModule("running-omp-18.2.1"),
+				},
+			});
+
+			await withArgv1(join(pkgRoot, "dist", "cli.js"), async () => {
+				clearCachedModule();
+				const api = await loadDefaultPiSessionApi([defaultLoaders[0]]);
+				expect(await api.listSessions()).toEqual(["running-omp-18.2.1"]);
+			});
+		}, 30000);
+
+		it("loads an OMP manifest whose export already points to TypeScript source", async () => {
+			const dir = createTestTempDir("omp-source-package-").dir;
+			const pkgRoot = join(dir, "pi-coding-agent");
+			writeFixturePackage(pkgRoot, {
+				manifest: {
+					name: OMP_SPEC,
+					exports: {
+						".": {
+							types: "./dist/types/index.d.ts",
+							import: "./src/index.ts",
+						},
+					},
+				},
+				files: {
+					"src/cli.ts": "// OMP source entry\n",
+					"src/index.ts": fixtureModule("running-omp-source"),
+				},
+			});
+
+			await withArgv1(join(pkgRoot, "src", "cli.ts"), async () => {
+				clearCachedModule();
+				const api = await loadDefaultPiSessionApi([defaultLoaders[0]]);
+				expect(await api.listSessions()).toEqual(["running-omp-source"]);
+			});
+		}, 30000);
+
+		it("maps a TypeScript dist export to its source counterpart before importing", async () => {
+			const dir = createTestTempDir("omp-typescript-dist-").dir;
+			const pkgRoot = join(dir, "pi-coding-agent");
+			writeFixturePackage(pkgRoot, {
+				manifest: {
+					name: OMP_SPEC,
+					exports: { ".": { import: "./dist/index.mts" } },
+				},
+				files: {
+					"src/cli.ts": "// OMP source entry\n",
+					"src/index.mts": fixtureModule("fresh-typescript-source"),
+					"dist/index.mts": fixtureModule("stale-typescript-dist"),
+				},
+			});
+
+			await withArgv1(join(pkgRoot, "src", "cli.ts"), async () => {
+				clearCachedModule();
+				const api = await loadDefaultPiSessionApi([defaultLoaders[0]]);
+				expect(await api.listSessions()).toEqual(["fresh-typescript-source"]);
+			});
+		}, 30000);
+
 		it("prefers the running Pi over a stale extension-tree copy", async () => {
-			const dir = mkdtempSync(join(tmpdir(), "pi-running-vs-stale-"));
+			const dir = createTestTempDir("pi-running-vs-stale-").dir;
 			const pkgRoot = join(
 				dir,
 				"node_modules",
@@ -218,7 +352,7 @@ describe("loadDefaultPiSessionApi", () => {
 		}, 30000);
 
 		it("skips Pi's copied dist/package.json and resolves the parent package root", async () => {
-			const dir = mkdtempSync(join(tmpdir(), "pi-dist-metadata-"));
+			const dir = createTestTempDir("pi-dist-metadata-").dir;
 			const pkgRoot = join(dir, "pi-coding-agent");
 			writeFixturePackage(pkgRoot, {
 				entry: "./dist/index.js",
@@ -243,7 +377,7 @@ describe("loadDefaultPiSessionApi", () => {
 		}, 30000);
 
 		it("rejects a manifest entry that escapes the package root", async () => {
-			const dir = mkdtempSync(join(tmpdir(), "pi-traversal-"));
+			const dir = createTestTempDir("pi-traversal-").dir;
 			const pkgRoot = join(dir, "pi-coding-agent");
 			writeFixturePackage(pkgRoot, {
 				entry: "./../../outside.js",
@@ -268,7 +402,7 @@ describe("loadDefaultPiSessionApi", () => {
 		}, 30000);
 
 		it("running from a TypeScript source checkout loads the source entry, not stale dist output", async () => {
-			const dir = mkdtempSync(join(tmpdir(), "pi-source-mode-"));
+			const dir = createTestTempDir("pi-source-mode-").dir;
 			const pkgRoot = join(dir, "pi-coding-agent");
 			writeFixturePackage(pkgRoot, {
 				entry: "./dist/index.js",
@@ -287,7 +421,7 @@ describe("loadDefaultPiSessionApi", () => {
 		}, 30000);
 
 		it("source mode without a source counterpart falls through instead of loading stale dist", async () => {
-			const dir = mkdtempSync(join(tmpdir(), "pi-source-missing-"));
+			const dir = createTestTempDir("pi-source-missing-").dir;
 			const pkgRoot = join(dir, "pi-coding-agent");
 			writeFixturePackage(pkgRoot, {
 				entry: "./dist/index.js",
@@ -339,7 +473,7 @@ describe("loadDefaultPiSessionApi", () => {
 			];
 			for (const { label, manifest } of nonPrefixedCases) {
 				it(`rejects a non-prefixed entry in ${label}`, async () => {
-					const dir = mkdtempSync(join(tmpdir(), "pi-nonprefixed-"));
+					const dir = createTestTempDir("pi-nonprefixed-").dir;
 					const pkgRoot = join(dir, "pi-coding-agent");
 					writeFixturePackage(pkgRoot, {
 						manifest,
@@ -360,7 +494,7 @@ describe("loadDefaultPiSessionApi", () => {
 			}
 
 			it("resolves the default condition when no import condition exists", async () => {
-				const dir = mkdtempSync(join(tmpdir(), "pi-default-cond-"));
+				const dir = createTestTempDir("pi-default-cond-").dir;
 				const pkgRoot = join(dir, "pi-coding-agent");
 				writeFixturePackage(pkgRoot, {
 					manifest: {
@@ -382,7 +516,7 @@ describe("loadDefaultPiSessionApi", () => {
 			}, 30000);
 
 			it("resolves array exports by falling back to the first resolvable target", async () => {
-				const dir = mkdtempSync(join(tmpdir(), "pi-array-exports-"));
+				const dir = createTestTempDir("pi-array-exports-").dir;
 				const pkgRoot = join(dir, "pi-coding-agent");
 				writeFixturePackage(pkgRoot, {
 					manifest: {
@@ -406,7 +540,7 @@ describe("loadDefaultPiSessionApi", () => {
 
 		describe("script entry whitelist", () => {
 			it("accepts an extensionless bin-style entry script", async () => {
-				const dir = mkdtempSync(join(tmpdir(), "pi-extensionless-"));
+				const dir = createTestTempDir("pi-extensionless-").dir;
 				const pkgRoot = join(dir, "pi-coding-agent");
 				writeFixturePackage(pkgRoot, {
 					files: {
@@ -423,7 +557,7 @@ describe("loadDefaultPiSessionApi", () => {
 			}, 30000);
 
 			it("running from a .tsx source checkout loads the source entry, not stale dist", async () => {
-				const dir = mkdtempSync(join(tmpdir(), "pi-tsx-source-"));
+				const dir = createTestTempDir("pi-tsx-source-").dir;
 				const pkgRoot = join(dir, "pi-coding-agent");
 				writeFixturePackage(pkgRoot, {
 					entry: "./dist/index.jsx",
@@ -503,7 +637,7 @@ describe("loadDefaultPiSessionApi", () => {
 
 			expect(error).not.toBeNull();
 			expect(error?.message).toContain(
-				"Failed to resolve @earendil-works/pi-coding-agent via all strategies",
+				"Failed to resolve a Pi/OMP coding-agent module (@earendil-works/pi-coding-agent or @oh-my-pi/pi-coding-agent) via all strategies",
 			);
 			expect(error?.message).toContain("- First: Cannot find module");
 			expect(error?.message).toContain(
@@ -529,7 +663,7 @@ describe("loadDefaultPiSessionApi", () => {
 				}
 				expect(error).not.toBeNull();
 				expect(error?.message).toContain(
-					"Could not locate @earendil-works/pi-coding-agent package.json from",
+					"Could not locate @earendil-works/pi-coding-agent or @oh-my-pi/pi-coding-agent package.json from",
 				);
 				expect(error?.message).toContain(process.execPath);
 				expect(error?.message).not.toContain("from undefined");

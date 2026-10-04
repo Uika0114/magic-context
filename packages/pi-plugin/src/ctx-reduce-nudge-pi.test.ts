@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	captureChannel1PostReduceGraceBaseline,
 	getChannel1NudgeState,
 	getChannel2NudgeClaim,
 	getChannel2NudgeClaimedAt,
@@ -94,6 +95,17 @@ describe("maybeChannel1ReminderForToolResult", () => {
 				tagNumber: tag_number,
 				toolName: tool_name,
 			}));
+			for (const hint of hints)
+				insertTag(
+					db,
+					sessionId,
+					`hint-${hint.tagNumber}`,
+					"tool",
+					9000,
+					hint.tagNumber,
+					0,
+					hint.toolName,
+				);
 			if (reminder.channel === "channel1") {
 				const [baselineU, baselineT] =
 					reminder.level === "gentle"
@@ -103,6 +115,7 @@ describe("maybeChannel1ReminderForToolResult", () => {
 							: [reminder.reclaimable_tokens, 120_000];
 				setPiChannel1Baseline(sessionId, {
 					...channel2BaselineFields(baselineU, baselineT),
+					realUserTurnCount: reminder.sticky ? 6 : 1,
 					reducedSinceRefresh: false,
 					baselineParts: reclaimableToolOutputParts(
 						reminder.reclaimable_tool_outputs,
@@ -204,13 +217,14 @@ describe("maybeChannel1ReminderForToolResult", () => {
 		expect(block?.type).toBe("text");
 		expect(block?.text).toContain("<system-reminder>");
 		expect(block?.text).toContain(
-			"Housekeeping backlog: spent tool outputs (~90k tokens) are reclaimable",
+			"spent tool outputs (~90k tokens) are still unstamped. Call ctx_reduce now, before your next tool call",
 		);
 		clearPiChannel1State(SESSION);
 	});
 
 	it("includes oldest reclaimable hints from the baseline", () => {
 		const db = createTestDb();
+		insertTag(db, SESSION, "hint-123", "tool", 9000, 123, 0, "read");
 		setPiChannel1Baseline(SESSION, {
 			...channel2BaselineFields(90_000, 120_000),
 			reducedSinceRefresh: false,
@@ -327,37 +341,64 @@ describe("maybeChannel1ReminderForToolResult", () => {
 		clearPiChannel1State(SESSION);
 	});
 
-	it("gives an applying drop pass one fire-free baseline before resuming", () => {
+	it("keeps the post-reduce specimen quiet until U regrows by a full delta", () => {
 		const db = createTestDb();
-		setPiChannel1Baseline(SESSION, {
-			...channel2BaselineFields(90_000, 120_000),
-			reducedSinceRefresh: false,
-			agentDropsAppliedThisPass: true,
-			oldestReclaimableToolTags: [],
-		});
-		const applyingPass = maybeChannel1ReminderForToolResult({
-			db,
-			sessionId: SESSION,
-			toolName: "bash",
-			content: [{ type: "text", text: "output on applying pass" }],
-		});
-		expect(applyingPass).toBeNull();
-
-		setPiChannel1Baseline(SESSION, {
-			...channel2BaselineFields(90_000, 120_000),
+		const measured = (baselineU: number, realUserTurnCount: number) => ({
+			...channel2BaselineFields(baselineU, 145_000),
+			realUserTurnCount,
 			reducedSinceRefresh: false,
 			agentDropsAppliedThisPass: false,
 			oldestReclaimableToolTags: [],
 		});
-		const nextPass = maybeChannel1ReminderForToolResult({
+		setPiChannel1Baseline(SESSION, {
+			...measured(30_000, 0),
+			baselineT: 72_000,
+		});
+		const first = maybeChannel1ReminderForToolResult({
 			db,
 			sessionId: SESSION,
 			toolName: "bash",
-			content: [{ type: "text", text: "output on next pass" }],
+			content: [{ type: "text", text: "first output" }],
 		});
-		expect(nextPass?.text).toContain(
-			"Housekeeping backlog: spent tool outputs (~90k tokens)",
-		);
+		expect(first?.text).toContain("Make a ctx_reduce pass now");
+		expect(first?.text).not.toContain("Still unstamped:");
+
+		expect(
+			maybeChannel1ReminderForToolResult({
+				db,
+				sessionId: SESSION,
+				toolName: "ctx_reduce",
+				content: [{ type: "text", text: "queued drops" }],
+			}),
+		).toBeNull();
+		captureChannel1PostReduceGraceBaseline(db, SESSION, 60_000);
+		setPiChannel1Baseline(SESSION, measured(60_000, 0));
+		const immediate = maybeChannel1ReminderForToolResult({
+			db,
+			sessionId: SESSION,
+			toolName: "bash",
+			content: [{ type: "text", text: "immediate next output" }],
+		});
+		expect(immediate).toBeNull();
+
+		setPiChannel1Baseline(SESSION, measured(84_999, 5));
+		expect(
+			maybeChannel1ReminderForToolResult({
+				db,
+				sessionId: SESSION,
+				toolName: "bash",
+				content: [{ type: "text", text: "almost regrown" }],
+			}),
+		).toBeNull();
+		setPiChannel1Baseline(SESSION, measured(85_000, 5));
+		const regrown = maybeChannel1ReminderForToolResult({
+			db,
+			sessionId: SESSION,
+			toolName: "bash",
+			content: [{ type: "text", text: "regrown" }],
+		});
+		expect(regrown?.text).toContain("Still unstamped:");
+		expect(regrown?.text).not.toContain("before your next tool call");
 		clearPiChannel1State(SESSION);
 	});
 
@@ -467,7 +508,7 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "first output" }],
 		});
 		expect(first?.text).toContain(
-			"Housekeeping: spent tool outputs (~50k tokens)",
+			"spent tool outputs (~50k tokens) are reclaimable. Make a ctx_reduce pass now",
 		);
 		expect(
 			db
@@ -479,16 +520,13 @@ describe("maybeChannel1ReminderForToolResult", () => {
 
 		// Live repro: m0/m1 are two synthetic user rows in the same real turn.
 		setPiChannel1Baseline(SESSION, baseline(80_000, 180_000, sameTurnCount));
-		const sticky = maybeChannel1ReminderForToolResult({
+		const sameTurn = maybeChannel1ReminderForToolResult({
 			db,
 			sessionId: SESSION,
 			toolName: "bash",
 			content: [{ type: "text", text: "second output" }],
 		});
-		expect(sticky?.text).toContain(
-			"Reminder: spent tool outputs (~80k tokens) are still reclaimable",
-		);
-		expect(sticky?.text).not.toContain("of this session");
+		expect(sameTurn).toBeNull();
 
 		const threeRealTurnsLater = [
 			{ role: "user", content: "m0 head" },
@@ -502,18 +540,27 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			SESSION,
 			baseline(110_000, 240_000, realUserTurns(threeRealTurnsLater, 2)),
 		);
-		const expired = maybeChannel1ReminderForToolResult({
+		const beforeFiveTurns = maybeChannel1ReminderForToolResult({
 			db,
 			sessionId: SESSION,
 			toolName: "bash",
 			content: [{ type: "text", text: "third output" }],
 		});
-		expect(expired?.text).toContain(
-			"Housekeeping: spent tool outputs (~110k tokens)",
-		);
-		expect(expired?.text).not.toContain("Reminder: spent tool outputs");
+		expect(beforeFiveTurns).toBeNull();
 
-		setPiChannel1Baseline(SESSION, baseline(120_000, 180_000, 4));
+		setPiChannel1Baseline(SESSION, baseline(110_000, 240_000, 6));
+		const sticky = maybeChannel1ReminderForToolResult({
+			db,
+			sessionId: SESSION,
+			toolName: "bash",
+			content: [{ type: "text", text: "five turns later" }],
+		});
+		expect(sticky?.text).toContain(
+			"Still unstamped: spent tool outputs (~110k tokens). Stamp the ones you've used",
+		);
+		expect(sticky?.text).not.toContain("before your next tool call");
+
+		setPiChannel1Baseline(SESSION, baseline(120_000, 180_000, 6));
 		const escalation = maybeChannel1ReminderForToolResult({
 			db,
 			sessionId: SESSION,
@@ -521,9 +568,11 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "fourth output" }],
 		});
 		expect(escalation?.text).toContain(
-			"Housekeeping backlog: spent tool outputs (~120k tokens)",
+			"spent tool outputs (~120k tokens) are still unstamped. Call ctx_reduce now, before your next tool call",
 		);
-		expect(escalation?.text).not.toContain("Reminder: spent tool outputs");
+		expect(escalation?.text).not.toContain(
+			"Still unstamped: spent tool outputs",
+		);
 		clearPiChannel1State(SESSION);
 	});
 
@@ -558,9 +607,8 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "legacy output" }],
 		});
 		expect(block?.text).toContain(
-			"Housekeeping: spent tool outputs (~80k tokens)",
+			"Still unstamped: spent tool outputs (~80k tokens). Stamp the ones you've used",
 		);
-		expect(block?.text).not.toContain("Reminder: spent tool outputs");
 		expect(
 			db
 				.prepare(
@@ -595,17 +643,128 @@ describe("maybeDeliverChannel2Pi", () => {
 	function armStrongBaseline(sessionId: string): void {
 		setPiChannel1Baseline(sessionId, {
 			...channel2BaselineFields(75_000, 100_000),
+			channel1PostReduceGrace: {
+				pending: false,
+				baselineU: 74_000,
+				preReduceLevel: "urgent",
+			},
 			reducedSinceRefresh: false,
 			oldestReclaimableToolTags: [{ tagNumber: 9, toolName: "bash" }],
 		});
 	}
 
-	it("regression: queues the model-visible ceiling nudge for the next real turn", () => {
+	type TimelineMessage = {
+		customType: string;
+		content: string;
+		display: boolean;
+	};
+
+	type TimelineOptions = {
+		deliverAs?: "steer" | "followUp" | "nextTurn";
+		triggerTurn?: boolean;
+	};
+
+	function createPiDeliveryTimeline(streaming: boolean) {
+		const transcript: string[] = [];
+		const steerQueue: TimelineMessage[] = [];
+		const followUpQueue: TimelineMessage[] = [];
+		const nextTurnQueue: TimelineMessage[] = [];
+		let deliveredOptions: TimelineOptions | undefined;
+		const appendNudge = () => transcript.push("channel2-nudge");
+
+		return {
+			transcript,
+			steerQueue,
+			followUpQueue,
+			nextTurnQueue,
+			get deliveredOptions() {
+				return deliveredOptions;
+			},
+			api: {
+				sendMessage(message: TimelineMessage, options?: TimelineOptions) {
+					deliveredOptions = options;
+					if (options?.deliverAs === "nextTurn") {
+						nextTurnQueue.push(message);
+						return;
+					}
+					if (streaming) {
+						(options?.deliverAs === "followUp"
+							? followUpQueue
+							: steerQueue
+						).push(message);
+						return;
+					}
+					appendNudge();
+					if (options?.triggerTurn) transcript.push("model-call:idle");
+				},
+			},
+			startNextModelCall() {
+				for (const _message of steerQueue.splice(0)) appendNudge();
+				transcript.push("model-call:2");
+			},
+		};
+	}
+
+	it("steers a busy turn after every current-step tool result and before the next model call", () => {
 		const db = createTestDb();
+		const sessionId = "ses-ch2-pi-busy-steer";
+		const host = createPiDeliveryTimeline(true);
+		const pendingToolCalls = new Set(["read", "bash"]);
+		host.transcript.push("model-call:1", "tool-call:read", "tool-call:bash");
+		const finishTool = (toolName: string) => {
+			pendingToolCalls.delete(toolName);
+			host.transcript.push(`tool-result:${toolName}`);
+		};
+
+		setChannel2NudgeState(db, sessionId, "pending");
+		armStrongBaseline(sessionId);
+		finishTool("read");
+		expect([...pendingToolCalls]).toEqual(["bash"]);
+		expect(maybeDeliverChannel2Pi(host.api as never, db, sessionId)).toBe(true);
+		finishTool("bash");
+		host.startNextModelCall();
+
+		expect([...pendingToolCalls]).toEqual([]);
+		expect(
+			host.transcript.filter((entry) => entry.startsWith("tool-result:")),
+		).toEqual(["tool-result:read", "tool-result:bash"]);
+		const lastToolResultPosition = host.transcript.indexOf("tool-result:bash");
+		const nudgePosition = host.transcript.indexOf("channel2-nudge");
+		const nextModelCallPosition = host.transcript.indexOf("model-call:2");
+		expect(nudgePosition).toBe(5);
+		expect(lastToolResultPosition).toBeLessThan(nudgePosition);
+		expect(nudgePosition).toBeLessThan(nextModelCallPosition);
+		expect(host.nextTurnQueue).toHaveLength(0);
+		expect(host.deliveredOptions).toEqual({
+			deliverAs: "steer",
+			triggerTurn: true,
+		});
+	});
+
+	it("starts an idle turn with the nudge, matching OpenCode promptAsync", () => {
+		const db = createTestDb();
+		const sessionId = "ses-ch2-pi-idle-steer";
+		const host = createPiDeliveryTimeline(false);
+		setChannel2NudgeState(db, sessionId, "pending");
+		armStrongBaseline(sessionId);
+
+		expect(maybeDeliverChannel2Pi(host.api as never, db, sessionId)).toBe(true);
+		expect(host.transcript).toEqual(["channel2-nudge", "model-call:idle"]);
+		expect(host.nextTurnQueue).toHaveLength(0);
+		expect(host.deliveredOptions).toEqual({
+			deliverAs: "steer",
+			triggerTurn: true,
+		});
+	});
+
+	it("delivers the model-visible ceiling nudge as a hidden steer", () => {
+		const db = createTestDb();
+		insertTag(db, SESSION, "hint-9", "tool", 9000, 9, 0, "bash");
 		setChannel2NudgeState(db, SESSION, "pending");
 		armStrongBaseline(SESSION);
 		let capturedContent = "";
 		let capturedDeliverAs = "";
+		let capturedTriggerTurn: boolean | undefined;
 		let capturedDisplay: boolean | undefined;
 		let capturedCustomType = "";
 		const delivered = maybeDeliverChannel2Pi(
@@ -615,22 +774,52 @@ describe("maybeDeliverChannel2Pi", () => {
 					capturedDisplay = message.display;
 					capturedCustomType = message.customType;
 					capturedDeliverAs = options?.deliverAs ?? "";
+					capturedTriggerTurn = options?.triggerTurn;
 				},
 			},
 			db,
 			SESSION,
 		);
 		expect(delivered).toBe(true);
-		expect(capturedDeliverAs).toBe("nextTurn");
+		expect(capturedDeliverAs).toBe("steer");
+		expect(capturedTriggerTurn).toBe(true);
 		// Hidden from the Pi TUI as synthetic context but still model-visible.
 		expect(capturedDisplay).toBe(false);
 		expect(capturedCustomType).toBe("magic-context:ceiling-nudge");
 		expect(capturedContent).toContain("<system-reminder>");
 		expect(capturedContent).toContain(
-			"Routine housekeeping: spent tool outputs (~75k tokens) are reclaimable — make a ctx_reduce pass at a natural stopping point.",
+			"Your next step: call ctx_reduce on the outputs you've already used (spent tool outputs (~75k tokens)). Then continue your task.",
 		);
 		expect(capturedContent).toContain("oldest reclaimable");
 		expect(getChannel2NudgeState(db, SESSION)).toBe("delivered");
+	});
+
+	it("keeps Pi and OMP steer nudge rows byte-identical across repeated intents", () => {
+		const db = createTestDb();
+		const payloadsByHarness = new Map<string, string[]>();
+
+		for (const harness of ["pi", "omp"] as const) {
+			const sessionId = `ses-ch2-${harness}-byte-freeze`;
+			const payloads: string[] = [];
+			payloadsByHarness.set(harness, payloads);
+			const api = {
+				sendMessage: (message: unknown, options: unknown) => {
+					payloads.push(JSON.stringify({ message, options }));
+				},
+			};
+
+			setChannel2NudgeState(db, sessionId, "pending");
+			armStrongBaseline(sessionId);
+			expect(maybeDeliverChannel2Pi(api as never, db, sessionId)).toBe(true);
+			setChannel2NudgeState(db, sessionId, "pending");
+			expect(maybeDeliverChannel2Pi(api as never, db, sessionId)).toBe(true);
+
+			expect(payloads).toHaveLength(2);
+			expect(payloads[1]).toBe(payloads[0]);
+		}
+		expect(payloadsByHarness.get("omp")?.[0]).toBe(
+			payloadsByHarness.get("pi")?.[0],
+		);
 	});
 
 	it("does NOT deliver and leaves pending when no baseline measurement exists", () => {
@@ -892,3 +1081,54 @@ describe("Channel 2 delivery wiring (regression)", () => {
 		);
 	});
 });
+
+for (const channel of [1, 2]) {
+	it(`Channel ${channel} excludes tags dropped or queued after its baseline`, async () => {
+		const { queuePendingOp, updateTagStatus } = await import(
+			"@magic-context/core/features/magic-context/storage"
+		);
+		const db = createTestDb();
+		const sessionId = `stale-hints-${channel}`;
+		try {
+			for (const n of [1, 2, 3])
+				insertTag(db, sessionId, `call-${n}`, "tool", 9000, n, 0, "read");
+			setPiChannel1Baseline(sessionId, {
+				...channel2BaselineFields(90000, 100000),
+				reducedSinceRefresh: false,
+				oldestReclaimableToolTags: [1, 2, 3].map((tagNumber) => ({
+					tagNumber,
+					toolName: "read",
+				})),
+			});
+			updateTagStatus(db, sessionId, 1, "dropped");
+			queuePendingOp(db, sessionId, 2, "drop", Date.now());
+			let text = "";
+			if (channel === 1)
+				text =
+					maybeChannel1ReminderForToolResult({
+						db,
+						sessionId,
+						toolName: "bash",
+						content: [{ type: "text", text: "result" }],
+					})?.text ?? "";
+			else {
+				setChannel2NudgeState(db, sessionId, "pending");
+				maybeDeliverChannel2Pi(
+					{
+						sendMessage: (message) => {
+							text = message.content;
+						},
+					},
+					db,
+					sessionId,
+				);
+			}
+			expect(text).toContain("§3§ read");
+			expect(text).not.toContain("§1§");
+			expect(text).not.toContain("§2§");
+		} finally {
+			clearPiChannel1State(sessionId);
+			db.close();
+		}
+	});
+}

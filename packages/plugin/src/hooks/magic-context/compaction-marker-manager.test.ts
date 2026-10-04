@@ -24,6 +24,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { findBoundaryUserMessage } from "../../features/magic-context/compaction-marker";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import {
@@ -42,6 +43,10 @@ import {
     MARKER_SUMMARY_TEXT,
     updateCompactionMarkerAfterPublication,
 } from "./compaction-marker-manager";
+import {
+    prepareCompartmentInjection,
+    selectHiddenMessagesAtCompactionSeam,
+} from "./inject-compartments";
 import type { MessageLike } from "./tag-messages";
 import { reconcileMarkerRepresentation } from "./transform-postprocess-phase";
 
@@ -187,7 +192,8 @@ function insertMarkerRows(
 afterEach(() => {
     closeCompactionMarkerConnection();
     closeDatabase();
-    process.env.XDG_DATA_HOME = originalXdgDataHome;
+    if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = originalXdgDataHome;
     for (const dir of tempDirs) {
         try {
             rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -506,6 +512,96 @@ describe("applyDeferredCompactionMarker — outcomes", () => {
         );
     });
 
+    it("keeps the old marker when BEGIN IMMEDIATE cannot acquire the host-store lock", () => {
+        const dataHome = useTempDataHome("apply-deferred-atomic-lock-");
+        const opencodeDb = createOpenCodeDb(dataHome);
+        insertUserMessage(opencodeDb, "msg-old-boundary", "ses-lock", 500);
+        insertUserMessage(opencodeDb, "msg-boundary", "ses-lock", 1_000);
+        const oldState: PersistedCompactionMarkerState = {
+            boundaryMessageId: "msg-old-boundary",
+            summaryMessageId: "msg-old-summary",
+            compactionPartId: "prt-old-compaction",
+            summaryPartId: "prt-old-summary",
+            boundaryOrdinal: 5,
+            targetEndMessageId: "msg-old-boundary",
+        };
+        insertMarkerRows(opencodeDb, "ses-lock", oldState);
+        closeQuietly(opencodeDb);
+
+        const db = openDatabase();
+        insertCompartment(db, "ses-lock", 10, "msg-boundary");
+        db.prepare("INSERT INTO session_meta (session_id) VALUES (?)").run("ses-lock");
+        setPersistedCompactionMarkerState(db, "ses-lock", oldState);
+
+        const locker = new Database(join(dataHome, "opencode", "opencode.db"));
+        locker.exec("BEGIN IMMEDIATE");
+        try {
+            const startedAt = Date.now();
+            const outcome = applyDeferredCompactionMarker(db, "ses-lock", makePending(), dataHome);
+            expect(outcome.kind).toBe("retryable-failure");
+            // This OpenCode-owned handle is not routed by the shared SQLite wrapper.
+            // Its native timeout expires before the deferred marker is retried.
+            expect(Date.now() - startedAt).toBeGreaterThanOrEqual(4500);
+        } finally {
+            locker.exec("ROLLBACK");
+            closeQuietly(locker);
+        }
+
+        const inspect = new Database(join(dataHome, "opencode", "opencode.db"));
+        expect(
+            inspect
+                .prepare("SELECT COUNT(*) AS n FROM message WHERE id = ?")
+                .get(oldState.summaryMessageId),
+        ).toEqual({ n: 1 });
+        expect(
+            inspect
+                .prepare("SELECT COUNT(*) AS n FROM part WHERE id IN (?, ?)")
+                .get(oldState.compactionPartId, oldState.summaryPartId),
+        ).toEqual({ n: 2 });
+        closeQuietly(inspect);
+        expect(getPersistedCompactionMarkerState(db, "ses-lock")).toEqual(oldState);
+    }, 10_000);
+
+    it("rolls direct publication replacement back when insertion fails", () => {
+        const dataHome = useTempDataHome("direct-marker-atomic-rollback-");
+        const opencodeDb = createOpenCodeDb(dataHome);
+        insertUserMessage(opencodeDb, "msg-old-boundary", "ses-direct", 500);
+        insertUserMessage(opencodeDb, "msg-boundary", "ses-direct", 1_000);
+        const oldState: PersistedCompactionMarkerState = {
+            boundaryMessageId: "msg-old-boundary",
+            summaryMessageId: "msg-old-summary",
+            compactionPartId: "prt-old-compaction",
+            summaryPartId: "prt-old-summary",
+            boundaryOrdinal: 5,
+            targetEndMessageId: "msg-old-boundary",
+        };
+        insertMarkerRows(opencodeDb, "ses-direct", oldState);
+        opencodeDb.exec(`CREATE TRIGGER reject_new_marker BEFORE INSERT ON message
+            WHEN NEW.id <> 'msg-old-summary'
+            BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END`);
+        closeQuietly(opencodeDb);
+
+        const db = openDatabase();
+        insertCompartment(db, "ses-direct", 10, "msg-boundary");
+        db.prepare("INSERT INTO session_meta (session_id) VALUES (?)").run("ses-direct");
+        setPersistedCompactionMarkerState(db, "ses-direct", oldState);
+
+        expect(updateCompactionMarkerAfterPublication(db, "ses-direct", 10, dataHome)).toBe(false);
+        const inspect = new Database(join(dataHome, "opencode", "opencode.db"));
+        expect(
+            inspect
+                .prepare("SELECT COUNT(*) AS n FROM message WHERE id = ?")
+                .get(oldState.summaryMessageId),
+        ).toEqual({ n: 1 });
+        expect(
+            inspect
+                .prepare("SELECT COUNT(*) AS n FROM part WHERE id IN (?, ?)")
+                .get(oldState.compactionPartId, oldState.summaryPartId),
+        ).toEqual({ n: 2 });
+        closeQuietly(inspect);
+        expect(getPersistedCompactionMarkerState(db, "ses-direct")).toEqual(oldState);
+    });
+
     it("repairs an equal-ordinal marker whose boundary is after the target endMessageId", () => {
         const dataHome = useTempDataHome("apply-deferred-repair-overextended-");
         const opencodeDb = createOpenCodeDb(dataHome);
@@ -608,5 +704,61 @@ describe("applyDeferredCompactionMarker — outcomes", () => {
             /OpenCode database not found/,
         );
         expect(existsSync(join(dataHome, "opencode", "opencode.db"))).toBe(false);
+    });
+});
+
+describe("assistant-ended marker seam geometry", () => {
+    it("selects exactly the rows between the required user marker and trim boundary", () => {
+        const dataHome = useTempDataHome("assistant-ended-marker-seam-");
+        const sessionId = "ses-assistant-ended-marker-seam";
+        const opencodeDb = createOpenCodeDb(dataHome);
+        insertMessage(opencodeDb, "older-assistant", sessionId, 1_000, "assistant");
+        insertMessage(opencodeDb, "marker-user", sessionId, 2_000, "user");
+        insertMessage(opencodeDb, "seam-assistant-a", sessionId, 3_000, "assistant");
+        insertMessage(opencodeDb, "seam-assistant-b", sessionId, 4_000, "assistant");
+        insertMessage(opencodeDb, "assistant-end", sessionId, 5_000, "assistant");
+        insertMessage(opencodeDb, "retained-user", sessionId, 6_000, "user");
+        closeQuietly(opencodeDb);
+
+        const db = openDatabase();
+        insertCompartment(db, sessionId, 5, "assistant-end");
+        const messages = [
+            { info: { id: "older-assistant", role: "assistant", sessionID: sessionId }, parts: [] },
+            { info: { id: "marker-user", role: "user", sessionID: sessionId }, parts: [] },
+            {
+                info: { id: "seam-assistant-a", role: "assistant", sessionID: sessionId },
+                parts: [],
+            },
+            {
+                info: { id: "seam-assistant-b", role: "assistant", sessionID: sessionId },
+                parts: [],
+            },
+            { info: { id: "assistant-end", role: "assistant", sessionID: sessionId }, parts: [] },
+            { info: { id: "retained-user", role: "user", sessionID: sessionId }, parts: [] },
+        ] as MessageLike[];
+        const beforeTrim = [...messages];
+        const prepared = prepareCompartmentInjection(db, sessionId, messages, true);
+        const markerBoundary = findBoundaryUserMessage(sessionId, "assistant-end");
+
+        // OpenCode filterCompacted requires the marker part on a user row, so the
+        // nearest user at-or-before an assistant compartment end is the boundary.
+        expect(markerBoundary?.id).toBe("marker-user");
+        const markerOrdinal = beforeTrim.findIndex(
+            (message) => message.info.id === markerBoundary?.id,
+        );
+        const trimOrdinal = beforeTrim.findIndex(
+            (message) => message.info.id === prepared?.compartmentEndMessageId,
+        );
+        expect(markerOrdinal).toBeLessThan(trimOrdinal);
+        const rowsBetween = beforeTrim
+            .slice(markerOrdinal + 1, trimOrdinal + 1)
+            .map((message) => message.info.id);
+        expect(rowsBetween).toEqual(["seam-assistant-a", "seam-assistant-b", "assistant-end"]);
+        expect(
+            selectHiddenMessagesAtCompactionSeam(
+                beforeTrim,
+                prepared?.skippedVisibleMessages ?? 0,
+            ).map((message) => message.info.id),
+        ).toEqual(rowsBetween);
     });
 });

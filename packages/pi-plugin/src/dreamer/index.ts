@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { parse, resolve } from "node:path";
 import type {
 	DreamerConfig,
 	EmbeddingConfig,
@@ -9,14 +11,23 @@ import {
 } from "@magic-context/core/features/magic-context/dreamer/task-config";
 import { createDreamTaskExecutor } from "@magic-context/core/features/magic-context/dreamer/task-executor";
 import type { DreamTaskName } from "@magic-context/core/features/magic-context/dreamer/task-registry";
+import type { DreamTaskRuntimeConfig } from "@magic-context/core/features/magic-context/dreamer/task-scheduler";
 import {
 	type ManualRunResult,
 	runManualDream,
 } from "@magic-context/core/features/magic-context/dreamer/task-scheduler";
-import { log } from "@magic-context/core/shared/logger";
-import { withPiMaintenanceWork } from "@magic-context/core/features/magic-context/pi-maintenance";
+import { DreamTokenBudgetExceeded } from "@magic-context/core/features/magic-context/dreamer/token-budget";
+import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
+import {
+	isPiMaintenancePaused,
+	withPiMaintenanceWork,
+} from "@magic-context/core/features/magic-context/pi-maintenance";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { startDreamScheduleTimer as defaultStartDreamScheduleTimer } from "@magic-context/core/plugin/dream-timer";
+import { log } from "@magic-context/core/shared/logger";
+import type { ModelHarness } from "@magic-context/core/shared/model-resolution";
+import type { CompletedSubagentToolCall } from "@magic-context/core/shared/subagent-runner";
+import { HiddenAgentStepLimit } from "@magic-context/core/v2/hooks/hidden-child";
 import { ensureProjectRegisteredFromPiDirectory } from "../embedding-bootstrap";
 import { PiSubagentRunner } from "../subagent-runner";
 import { createPiPrimerRawProviderFactory } from "./primer-raw-provider-pi";
@@ -30,8 +41,16 @@ export interface PiDreamerOptions {
 	registrationOwner: object;
 	/** Resolved runnable DreamerConfig from loadPiConfig(). When disable=true, the caller does not register. */
 	config: DreamerConfig;
+	modelRegistry?: { find(provider: string, modelId: string): unknown };
+	sampleDreamRun?: () => {
+		dreamerConfig?: DreamerConfig;
+		mural?: { enabled: boolean; model?: string };
+		gitCommitIndexing?: PiDreamerOptions["gitCommitIndexing"];
+	};
+	/** Active Pi-compatible host used to select per-harness model configuration. */
+	harness: Extract<ModelHarness, "pi" | "omp">;
 	/**
-	 * Council finding #7: dreamer needs the real embedding config so it can
+	 * Dreamer needs the real embedding config so it can
 	 * (a) maintain near-duplicate/stale memories using deterministic file gates and
 	 * (b) re-embed memory content when it gets rewritten by `improve`.
 	 * Hardcoded `{provider:"off"}` previously meant dreamer skipped both
@@ -39,7 +58,7 @@ export interface PiDreamerOptions {
 	 */
 	embeddingConfig: EmbeddingConfig;
 	/**
-	 * Council finding #7: dreamer needs the real memory.enabled gate so the
+	 * Dreamer needs the real memory.enabled gate so the
 	 * memory-promotion pipeline (consolidation + improve + archive) can
 	 * actually write to the project memory store. Hardcoded `false`
 	 * previously made dreamer's memory tasks a no-op.
@@ -106,9 +125,61 @@ interface ProjectRegistration {
 	 *  switch and rebuild against the new checkout + its config instead of
 	 *  silently reusing the first one. */
 	projectDir: string;
+	modelRegistry?: PiDreamerOptions["modelRegistry"];
 }
 
 type PiSubagentRunnerFactory = () => PiSubagentRunner;
+
+const warnedUnknownModels = new Set<string>();
+const modelAvailability = new WeakMap<object, Map<string, boolean>>();
+
+export function validatePiDreamerModels(
+	tasks: DreamTaskRuntimeConfig[],
+	registry: NonNullable<PiDreamerOptions["modelRegistry"]>,
+	harness: PiDreamerOptions["harness"] = "pi",
+): DreamTaskRuntimeConfig[] {
+	let resolved = modelAvailability.get(registry);
+	if (!resolved) {
+		resolved = new Map();
+		modelAvailability.set(registry, resolved);
+	}
+	return tasks.map((task) => {
+		const entries = [task.model, ...(task.fallbackModels ?? [])].filter(
+			(entry): entry is NonNullable<typeof entry> => entry !== undefined,
+		);
+		const valid = entries.filter((entry) => {
+			const model = typeof entry === "string" ? entry : entry.model;
+			// OMP expands role selectors in the child CLI, not in the model registry.
+			// Keep this outside the cache so Pi never inherits OMP's alias exemption.
+			if (harness === "omp" && model.startsWith("@")) return true;
+			let available = resolved.get(model);
+			if (available === undefined) {
+				const separator = model.indexOf("/");
+				available =
+					separator > 0 &&
+					Boolean(
+						registry.find(
+							model.slice(0, separator),
+							model.slice(separator + 1),
+						),
+					);
+				resolved.set(model, available);
+			}
+			if (available) return true;
+			if (!warnedUnknownModels.has(model)) {
+				log(`[dreamer] WARNING: dropping Pi model not found: ${model}`);
+				warnedUnknownModels.add(model);
+			}
+			return false;
+		});
+		return {
+			...task,
+			model: valid[0],
+			fallbackModels: valid.slice(1),
+			modelChainUnavailable: entries.length > 0 && valid.length === 0,
+		};
+	});
+}
 
 interface PiDreamerSession {
 	id: string;
@@ -145,6 +216,14 @@ const inFlightDreams = (() => {
 	globals[PI_DREAMER_IN_FLIGHT] = dreams;
 	return dreams;
 })();
+const dreamAbortControllers = new Map<object, Set<AbortController>>();
+
+export function abortInFlightDreamers(registrationOwner: object): void {
+	for (const controller of dreamAbortControllers.get(registrationOwner) ?? []) {
+		controller.abort();
+	}
+}
+
 let sessionCounter = 0;
 let piSubagentRunnerFactory: PiSubagentRunnerFactory = () =>
 	new PiSubagentRunner();
@@ -154,7 +233,17 @@ let startDreamScheduleTimerFn: typeof defaultStartDreamScheduleTimer =
 /** Initialize the Pi-side dreamer integration: register this project with
  *  the singleton timer, ensure PiSubagentRunner is the active runner. */
 export function registerPiDreamerProject(opts: PiDreamerOptions): void {
-	if (opts.config.disable === true) {
+	if (isPiMaintenancePaused()) return;
+	const directory = resolve(opts.projectDir);
+	if (
+		opts.config.disable === true ||
+		// A directory the identity resolver refuses (home, or a folder inside a
+		// dotfiles repository rooted at home) arrives with an empty identity.
+		// It is not a project, so nothing may be scheduled under that key.
+		!isUsableProjectIdentity(opts.projectIdentity) ||
+		directory === parse(directory).root ||
+		directory === homedir()
+	) {
 		return;
 	}
 
@@ -173,7 +262,11 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 	if (existing) {
 		// Same identity and directory genuinely reuses the timer. Registrations
 		// retained by an older module have no generation and must rebuild once.
-		if (existing.generation && existing.projectDir === opts.projectDir) {
+		if (
+			existing.generation &&
+			existing.projectDir === opts.projectDir &&
+			(!opts.modelRegistry || existing.modelRegistry)
+		) {
 			return;
 		}
 		// A different checkout or legacy registration has a timer + client closure
@@ -197,45 +290,61 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 					opts.projectDir
 			);
 		},
+		() =>
+			opts.sampleDreamRun
+				? opts.sampleDreamRun().dreamerConfig?.maxTokens
+				: opts.config.maxTokens,
+		() => opts.sampleDreamRun?.().dreamerConfig ?? opts.config,
 	);
 
 	let cleanup: (() => void) | undefined;
 	let cancelled = false;
-	void withPiMaintenanceWork("dreamer_startup", () => startDreamScheduleTimerFn({
-		directory: opts.projectDir,
-		projectIdentity: opts.projectIdentity,
-		harness: "pi",
-		client,
-		dreamerConfig: opts.config,
-		language: opts.language,
-		gitCommitIndexing: opts.gitCommitIndexing,
-		retinaHandoff: opts.retinaHandoff,
-		mural: opts.mural,
-		ensureRegistered: ensureProjectRegisteredFromPiDirectory,
-		// SCHEDULED Pi retrospective must read Pi JSONL sessions, not opencode.db.
-		// Supply the Pi provider factory (db arg ignored — Pi reads JSONL by cwd),
-		// converging the scheduled path onto the same provider the manual
-		// /ctx-dream path already uses.
-		retrospectiveRawProvider: () =>
-			new PiRetrospectiveRawProvider({ projectCwd: opts.projectDir }),
-		// SCHEDULED refresh-primers likewise needs the Pi JSONL factory so its
-		// open-book seed renders raw U:/TC: lines; without it the scheduled task
-		// silently ran closed-book (the manual /ctx-dream path already wires this).
-		primerRawProviderFactory: createPiPrimerRawProviderFactory(),
-	}).then((timerCleanup) => {
-		if (cancelled) {
-			// A stale registration must release its timer resource even when a newer
-			// A→B→A registration uses the same directory. The shared timer cleanup
-			// is registration-identity-aware, so this cannot remove the replacement.
-			if (
-				registeredProjects.get(opts.projectIdentity)?.generation !== generation
-			) {
-				timerCleanup?.();
+	const modelRegistry = opts.modelRegistry;
+	void withPiMaintenanceWork("dreamer_startup", () =>
+		startDreamScheduleTimerFn({
+			directory: opts.projectDir,
+			projectIdentity: opts.projectIdentity,
+			harness: opts.harness,
+			client,
+			dreamerConfig: opts.config,
+			validateTaskModels: modelRegistry
+				? (tasks) => validatePiDreamerModels(tasks, modelRegistry, opts.harness)
+				: undefined,
+			sampleDreamRun: opts.sampleDreamRun,
+			language: opts.language,
+			gitCommitIndexing: opts.gitCommitIndexing,
+			memoryEnabled: opts.memoryEnabled,
+			embeddingConfig: opts.embeddingConfig,
+			retinaHandoff: opts.retinaHandoff,
+			mural: opts.mural,
+			ensureRegistered: ensureProjectRegisteredFromPiDirectory,
+			// Pi retrospectives read JSONL messages and context.db activity, not
+			// OpenCode's message store. Scheduled and manual runs use this provider.
+			retrospectiveRawProvider: () =>
+				new PiRetrospectiveRawProvider({
+					projectCwd: opts.projectDir,
+					contextDb: opts.db,
+				}),
+			// SCHEDULED refresh-primers likewise needs the Pi JSONL factory so its
+			// open-book seed renders raw U:/TC: lines; without it the scheduled task
+			// silently ran closed-book (the manual /ctx-dream path already wires this).
+			primerRawProviderFactory: createPiPrimerRawProviderFactory(),
+		}).then((timerCleanup) => {
+			if (cancelled) {
+				// A stale registration must release its timer resource even when a newer
+				// A→B→A registration uses the same directory. The shared timer cleanup
+				// is registration-identity-aware, so this cannot remove the replacement.
+				if (
+					registeredProjects.get(opts.projectIdentity)?.generation !==
+					generation
+				) {
+					timerCleanup?.();
+				}
+				return;
 			}
-			return;
-		}
-		cleanup = timerCleanup;
-	})).catch((error) => log("Pi dreamer timer registration failed:", error));
+			cleanup = timerCleanup;
+		}),
+	).catch((error) => log(`[dreamer] timer startup failed: ${error}`));
 
 	// Manual /ctx-dream (Dreamer v2): run dream tasks NOW via the per-task
 	// scheduler, using an owner-bound DreamTimerClient facade (cast at the
@@ -254,37 +363,52 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				`Pi dreamer registration owner is no longer active for project ${opts.projectIdentity}`,
 			);
 		}
+		const sampled = manualOpts.sampleDreamRun?.();
+		const dreamerConfig = sampled?.dreamerConfig ?? manualOpts.config;
+		const mural = sampled?.mural ?? manualOpts.mural;
 		const manualClient = createPiDreamerClient(
 			manualOpts,
 			notifyOwnersOfAdjunctRefresh,
 			() =>
 				owners.get(manualOpts.registrationOwner)?.projectDir ===
 				manualOpts.projectDir,
+			() => dreamerConfig.maxTokens,
+			() => dreamerConfig,
 		);
 		const manualRun = runManualDream({
 			db: manualOpts.db,
 			projectIdentity: manualOpts.projectIdentity,
-			tasks: buildDreamTaskRuntimeConfigs(
-				manualOpts.config,
-				"pi",
-				manualOpts.language,
-				manualOpts.mural?.model,
-			),
+			tasks: manualOpts.modelRegistry
+				? validatePiDreamerModels(
+						buildDreamTaskRuntimeConfigs(
+							dreamerConfig,
+							manualOpts.harness,
+							manualOpts.language,
+							mural?.model,
+						),
+						manualOpts.modelRegistry,
+						manualOpts.harness,
+					)
+				: buildDreamTaskRuntimeConfigs(
+						dreamerConfig,
+						manualOpts.harness,
+						manualOpts.language,
+						mural?.model,
+					),
 			executor: createDreamTaskExecutor({
 				client: manualClient as never,
 				sessionDirectory: manualOpts.projectDir,
 				openOpenCodeDb,
 				retrospectiveRawProvider: new PiRetrospectiveRawProvider({
 					projectCwd: manualOpts.projectDir,
+					contextDb: manualOpts.db,
 				}),
 				primerRawProviderFactory: createPiPrimerRawProviderFactory(),
-				userMemoryCollectionEnabled: userMemoryCollectionEnabled(
-					manualOpts.config,
-				),
+				userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreamerConfig),
 				ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
 				language: manualOpts.language,
 				retinaHandoff: manualOpts.retinaHandoff,
-				mural: manualOpts.mural,
+				mural,
 			}),
 			task,
 		});
@@ -308,6 +432,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		},
 		runManual,
 		projectDir: opts.projectDir,
+		modelRegistry: opts.modelRegistry,
 	});
 }
 
@@ -406,8 +531,18 @@ function createPiDreamerClient(
 	opts: PiDreamerOptions,
 	onAdjunctsRefreshNeeded = opts.onAdjunctsRefreshNeeded,
 	isRegistrationOwnerActive: () => boolean = () => true,
-): DreamTimerClient {
+	getMaxOutputTokens: () => number | undefined = () => opts.config.maxTokens,
+	getDreamerConfig: () => PiDreamerOptions["config"] = () => opts.config,
+): DreamTimerClient & {
+	readTokenBudget: (
+		task: string,
+	) => { spent: number; finalizeFired: boolean } | undefined;
+} {
 	const runner = piSubagentRunnerFactory();
+	const budgetStates = new Map<
+		string,
+		{ spent: number; finalizeFired: boolean }
+	>();
 	const assertRegistrationOwnerActive = (): void => {
 		if (!isRegistrationOwnerActive()) {
 			throw new Error(
@@ -428,78 +563,140 @@ function createPiDreamerClient(
 			});
 			return { id: sessionId };
 		},
+		// PiSubagentRunner owns accounting because it sees every message_end usage
+		// payload. Keeping this list empty prevents the shared executor from writing
+		// a second, synthetic invocation row for the same task.
 		list: async () => ({ data: [] as Array<{ id: string }> }),
-		prompt: async (args: SessionPromptArgs) => {
-			const sessionId = args.path.id;
-			const dreamSession = sessionsById.get(sessionId);
-			if (!dreamSession) {
-				throw new Error(`Pi dreamer session not found: ${sessionId}`);
-			}
-
-			assertRegistrationOwnerActive();
-
-			const userMessage = extractUserMessage(args);
-			const systemPrompt = extractSystemPrompt(args);
-			// Per-task model override (Dreamer v2): the SHARED executor
-			// (promptSyncWithValidatedOutputRetry) owns fallback iteration — it
-			// rewrites body.model to each candidate (per-task model, then the
-			// per-task fallback chain) and calls this facade once per attempt. So
-			// we use body.model as the current attempt's model and pass
-			// fallbackModels: undefined; passing the dreamer-level chain here would
-			// double-iterate and override a task's own (possibly empty) chain.
-			const perTaskModel = extractBodyModel(args);
-			const requestedAgent = extractBodyAgent(args) ?? "magic-context-dreamer";
-			const runPromise = runner.run({
-				agent: requestedAgent,
-				systemPrompt,
-				userMessage,
-				model: perTaskModel,
-				fallbackModels: undefined,
-				// The executor enforces the per-task timeout via its abort signal;
-				// give the subprocess a generous ceiling so the signal is the
-				// authority (not a second, conflicting wall-clock here).
-				timeoutMs: 30 * 60 * 1000,
-				cwd: dreamSession.directory,
-				signal: args.signal ?? undefined,
-				// modelBodyField writes the active entry qualifier as OpenCode's
-				// `variant`; the Pi facade translates that same wire field into
-				// `--thinking` without letting a primary level leak to fallbacks.
-				thinkingLevel: extractBodyVariant(args),
-			});
-			inFlightDreams.set(runPromise, opts.registrationOwner);
-			try {
-				const result = await runPromise;
-				assertRegistrationOwnerActive();
-				if (!result.ok) {
-					const error = new Error(
-						`Pi dreamer subagent failed (${result.reason}): ${result.error}`,
-					);
-					if (result.transient) {
-						(error as Error & { transient?: boolean }).transient = true;
-					}
-					throw error;
+		prompt: (args: SessionPromptArgs) =>
+			withPiMaintenanceWork("dreamer", async () => {
+				const sessionId = args.path.id;
+				const dreamSession = sessionsById.get(sessionId);
+				if (!dreamSession) {
+					throw new Error(`Pi dreamer session not found: ${sessionId}`);
 				}
-				dreamSession.messages = [
-					makeMessage("user", [{ type: "text", text: userMessage }]),
-					makeMessage("assistant", [
-						// Synthetic tool parts first so investigationToolCallCount
-						// (refresh-primers grounding gate) sees the agent's tool use,
-						// then the final answer text.
-						...syntheticToolParts(result.toolCallCount ?? 0),
-						{ type: "text", text: result.assistantText },
-					]),
-				];
-				// G5: fire conservatively after every successful dreamer task. Many
-				// dreamer tasks (verify, curate, docs) don't touch the system-
-				// prompt adjuncts, but improve / maintain-docs / user-memory-review
-				// can update <project-docs>, <user-profile>, or <key-files>. The cost
-				// of one extra disk read per session next turn is tiny compared to
-				// stale adjuncts surviving until restart.
-				onAdjunctsRefreshNeeded?.(opts.projectIdentity);
-			} finally {
-				inFlightDreams.delete(runPromise);
-			}
-		},
+
+				assertRegistrationOwnerActive();
+
+				const userMessage = extractUserMessage(args);
+				const systemPrompt = extractSystemPrompt(args);
+				// Per-task model override (Dreamer v2): the SHARED executor
+				// (promptSyncWithValidatedOutputRetry) owns fallback iteration — it
+				// rewrites body.model to each candidate (per-task model, then the
+				// per-task fallback chain) and calls this facade once per attempt. So
+				// we use body.model as the current attempt's model and pass
+				// fallbackModels: undefined; passing the dreamer-level chain here would
+				// double-iterate and override a task's own (possibly empty) chain.
+				const perTaskModel = extractBodyModel(args);
+				const requestedAgent =
+					extractBodyAgent(args) ?? "magic-context-dreamer";
+				const controller = new AbortController();
+				let controllers = dreamAbortControllers.get(opts.registrationOwner);
+				if (!controllers) {
+					controllers = new Set();
+					dreamAbortControllers.set(opts.registrationOwner, controllers);
+				}
+				controllers.add(controller);
+				const runPromise = runner.run({
+					agent: requestedAgent,
+					systemPrompt,
+					userMessage,
+					model: perTaskModel,
+					fallbackModels: undefined,
+					// The executor enforces the per-task timeout via its abort signal;
+					// give the subprocess a generous ceiling so the signal is the
+					// authority (not a second, conflicting wall-clock here).
+					timeoutMs: 30 * 60 * 1000,
+					cwd: dreamSession.directory,
+					signal: args.signal
+						? AbortSignal.any([args.signal, controller.signal])
+						: controller.signal,
+					// modelBodyField writes the active entry qualifier as OpenCode's
+					// `variant`; the Pi facade translates that same wire field into
+					// `--thinking` without letting a primary level leak to fallbacks.
+					thinkingLevel: extractBodyVariant(args),
+					maxOutputTokens: getMaxOutputTokens(),
+					accountingSessionId: opts.projectIdentity,
+					accountingSubagent: "dreamer",
+					accountingTask: accountingTaskFromTitle(dreamSession.title),
+					tokenBudget: (() => {
+						const task = accountingTaskFromTitle(dreamSession.title);
+						if (!task) return undefined;
+						return buildDreamTaskRuntimeConfigs(
+							getDreamerConfig(),
+							opts.harness,
+						).find((entry) => entry.task === task)?.tokenBudget;
+					})(),
+				});
+				inFlightDreams.set(runPromise, opts.registrationOwner);
+				try {
+					const result = await runPromise;
+					const budget = result.meta?.tokenBudget as
+						| { spent?: number; finalizeFired?: boolean }
+						| undefined;
+					const budgetTask = accountingTaskFromTitle(dreamSession.title);
+					if (budgetTask && budget && typeof budget.spent === "number") {
+						const prior = budgetStates.get(budgetTask);
+						budgetStates.set(budgetTask, {
+							spent: (prior?.spent ?? 0) + budget.spent,
+							finalizeFired:
+								(prior?.finalizeFired ?? false) ||
+								budget.finalizeFired === true,
+						});
+					}
+					assertRegistrationOwnerActive();
+					if (!result.ok) {
+						if (result.reason === "token_budget") {
+							throw new DreamTokenBudgetExceeded(
+								dreamSession.id,
+								Number(
+									(result.meta?.tokenBudget as { spent?: number } | undefined)
+										?.spent ?? 0,
+								),
+							);
+						}
+						if (result.reason === "step_limit") {
+							throw new HiddenAgentStepLimit(
+								"pi-dreamer",
+								Number(result.meta?.cap),
+							);
+						}
+						const error = new Error(
+							`Pi dreamer subagent failed (${result.reason}): ${result.error}`,
+						);
+						if (result.transient) {
+							(error as Error & { transient?: boolean }).transient = true;
+						}
+						throw error;
+					}
+					dreamSession.messages = [
+						makeMessage("user", [{ type: "text", text: userMessage }]),
+						makeMessage("assistant", [
+							// Synthetic tool parts first so investigationToolCallCount
+							// (refresh-primers grounding gate) sees the agent's tool use,
+							// then the final answer text when the runner produced one.
+							...syntheticToolParts(
+								result.toolCallCount ?? 0,
+								result.completedToolCalls,
+							),
+							...(result.assistantText
+								? [{ type: "text" as const, text: result.assistantText }]
+								: []),
+						]),
+					];
+					// G5: fire conservatively after every successful dreamer task. Many
+					// dreamer tasks (verify, curate, docs) don't touch the system-
+					// prompt adjuncts, but improve / maintain-docs / user-memory-review
+					// can update <project-docs>, <user-profile>, or <key-files>. The cost
+					// of one extra disk read per session next turn is tiny compared to
+					// stale adjuncts surviving until restart.
+					onAdjunctsRefreshNeeded?.(opts.projectIdentity);
+				} finally {
+					inFlightDreams.delete(runPromise);
+					controllers.delete(controller);
+					if (controllers.size === 0)
+						dreamAbortControllers.delete(opts.registrationOwner);
+				}
+			}),
 		messages: async (args: SessionMessagesArgs) => {
 			assertRegistrationOwnerActive();
 			const dreamSession = sessionsById.get(args.path.id);
@@ -511,7 +708,16 @@ function createPiDreamerClient(
 		},
 	};
 
-	return { session } as unknown as DreamTimerClient;
+	return {
+		session,
+		readTokenBudget: (task: string) => budgetStates.get(task),
+		resetDreamTokenBudget: (task: string) => budgetStates.delete(task),
+	} as unknown as DreamTimerClient & {
+		readTokenBudget: (
+			task: string,
+		) => { spent: number; finalizeFired: boolean } | undefined;
+		resetDreamTokenBudget: (task: string) => void;
+	};
 }
 
 function readDirectory(args: { query?: unknown }): string | undefined {
@@ -524,6 +730,17 @@ function readDirectory(args: { query?: unknown }): string | undefined {
 	return typeof directory === "string" && directory.length > 0
 		? directory
 		: undefined;
+}
+
+function accountingTaskFromTitle(title: string | undefined): string | null {
+	if (!title) return null;
+	if (title.startsWith("magic-context-smart-note-confirm-")) {
+		return "evaluate-smart-notes";
+	}
+	const task = title.slice("magic-context-dream-".length);
+	if (!title.startsWith("magic-context-dream-") || task.length === 0)
+		return null;
+	return task === "classify" ? "classify-memories" : task;
 }
 
 function readSessionTitle(args: { body?: unknown }): string | undefined {
@@ -602,22 +819,43 @@ function extractBodyAgent(args: { body?: unknown }): string | undefined {
 
 type SyntheticPart =
 	| { type: "text"; text: string }
-	| { type: "tool"; tool: string; state: { input: { description: string } } };
+	| {
+			type: "tool";
+			callID?: string;
+			tool: string;
+			state: {
+				status?: "completed";
+				input: Record<string, unknown>;
+				output?: string;
+			};
+	  };
 
 /**
- * Build `toolCallCount` synthetic tool parts so the shared
- * `investigationToolCallCount` / `extractToolCallSummaries` (which require
- * `{ type: "tool", tool, state }`) sees the agent's investigation on Pi. Pi's
- * facade only carries the final assistant text, so without these the
- * refresh-primers grounding gate (count > 0) would reject every Pi answer.
+ * Rebuild tool parts for the shared executor. Completed calls retain their
+ * tool identity and result status; the remaining count becomes generic parts
+ * for read-only grounding gates that only need to know whether tools were used.
  */
-function syntheticToolParts(count: number): SyntheticPart[] {
-	const safe = Math.max(0, Math.floor(count));
-	return Array.from({ length: safe }, () => ({
+function syntheticToolParts(
+	count: number,
+	completedCalls: readonly CompletedSubagentToolCall[] = [],
+): SyntheticPart[] {
+	const safe = Math.max(completedCalls.length, Math.max(0, Math.floor(count)));
+	const completed = completedCalls.map((call, index) => ({
+		type: "tool" as const,
+		callID: `pi-completed-tool-${index}`,
+		tool: call.name,
+		state: {
+			status: "completed" as const,
+			input: call.arguments,
+			output: "completed",
+		},
+	}));
+	const remaining = Array.from({ length: safe - completed.length }, () => ({
 		type: "tool" as const,
 		tool: "investigation",
 		state: { input: { description: "investigation step" } },
 	}));
+	return [...completed, ...remaining];
 }
 
 function makeMessage(
@@ -654,6 +892,7 @@ export const __test = {
 		registeredProjects.clear();
 		sessionsById.clear();
 		inFlightDreams.clear();
+		dreamAbortControllers.clear();
 		sessionCounter = 0;
 		piSubagentRunnerFactory = () => new PiSubagentRunner();
 		startDreamScheduleTimerFn = defaultStartDreamScheduleTimer;

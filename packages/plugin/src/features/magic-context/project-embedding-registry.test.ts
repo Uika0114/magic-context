@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { EmbeddingConfig } from "../../config/schema/magic-context";
+import { formatEmbedStatusText } from "../../hooks/magic-context/format-embed-status";
 import {
     chunkCanonicalText,
     loadCompartmentChunkEmbeddingsForSearch,
@@ -18,14 +20,21 @@ import {
 import { upsertCommits } from "./git-commits/storage-git-commits";
 import { acquireGitSweepLease, releaseGitSweepLease } from "./git-commits/sweep-coordinator";
 import type { EmbeddingProvider, EmbeddingPurpose } from "./memory/embedding-provider";
+import {
+    getSynapseLaneIdentity,
+    SynapseEmbeddingProvider,
+    type SynapseLaneMetadata,
+} from "./memory/embedding-synapse";
 import { insertMemory } from "./memory/storage-memory";
 import {
     getStoredModelId,
     loadAllEmbeddings,
     saveEmbedding,
 } from "./memory/storage-memory-embeddings";
+import { recordMessageFtsRowid } from "./message-fts-rowid-map";
 import {
     _resetProjectEmbeddingRegistryForTests,
+    _setShadowBackfillNowForTests,
     _setTestProviderFactoryForProject,
     drainCommitBacklogForProject,
     embedSessionCompartmentChunks,
@@ -33,16 +42,26 @@ import {
     embedUnembeddedCompartmentChunksForProject,
     embedUnembeddedMemoriesForProject,
     flushShadowEmbeddingBacklog,
+    getEmbeddingCoverageStatus,
     getProjectEmbeddingSnapshot,
+    getShadowBackfillRemaining,
     getShadowBackfillStopReason,
+    getShadowEmbeddingMeasurementCohort,
     markProjectLoadUntrusted,
     registerProjectEmbedding,
     registerProjectInObservationMode,
     registerProjectShadowEmbedding,
     sweepAllRegisteredProjects,
     sweepStaleEmbeddingIdentitiesForProject,
+    TestProviderFactoryRequiredError,
+    unregisterProjectShadowEmbedding,
 } from "./project-embedding-registry";
-import { recordSessionProjectIdentity } from "./session-project-storage";
+import {
+    hasMisScopedCompartmentChunkEmbeddingsForProject,
+    MIS_SCOPED_PROJECT_CHUNK_IDS_SQL,
+    recordSessionProjectIdentity,
+    repairMisScopedCompartmentChunkEmbeddingsForProject,
+} from "./session-project-storage";
 import { closeDatabase, openDatabase } from "./storage";
 import { beginSynapseBatchLedger } from "./storage-embedding-measurements";
 
@@ -118,6 +137,24 @@ function countRows(
     return (db.prepare(sql).get(...params) as { count: number }).count;
 }
 
+function insertMappedFtsRow(
+    db: NonNullable<ReturnType<typeof openDatabase>>,
+    sessionId: string,
+    ordinal: number,
+    messageId: string,
+    role: "user" | "assistant",
+    content: string,
+): void {
+    const result = db
+        .prepare(
+            "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(sessionId, ordinal, messageId, role, content) as {
+        lastInsertRowid: number | bigint;
+    };
+    recordMessageFtsRowid(db, sessionId, ordinal, result.lastInsertRowid);
+}
+
 function seedCompartmentWithFts(
     db: NonNullable<ReturnType<typeof openDatabase>>,
     sessionId: string,
@@ -134,12 +171,22 @@ function seedCompartmentWithFts(
             p1: "P1 content",
         },
     ]);
-    db.prepare(
-        "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
-    ).run(sessionId, 1, `${sessionId}-u1`, "user", "How do we avoid saturating the queue?");
-    db.prepare(
-        "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
-    ).run(sessionId, 2, `${sessionId}-a2`, "assistant", "Use backpressure and bounded drains.");
+    insertMappedFtsRow(
+        db,
+        sessionId,
+        1,
+        `${sessionId}-u1`,
+        "user",
+        "How do we avoid saturating the queue?",
+    );
+    insertMappedFtsRow(
+        db,
+        sessionId,
+        2,
+        `${sessionId}-a2`,
+        "assistant",
+        "Use backpressure and bounded drains.",
+    );
     return getCompartments(db, sessionId)[0].id;
 }
 
@@ -163,12 +210,15 @@ function seedManyCompartmentsWithFts(
                 p1: `P1 content ${i}`,
             },
         ]);
-        db.prepare(
-            "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
-        ).run(sessionId, start, `${sessionId}-u${start}`, "user", `Question ${i}?`);
-        db.prepare(
-            "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
-        ).run(sessionId, end, `${sessionId}-a${end}`, "assistant", `Answer ${i}.`);
+        insertMappedFtsRow(
+            db,
+            sessionId,
+            start,
+            `${sessionId}-u${start}`,
+            "user",
+            `Question ${i}?`,
+        );
+        insertMappedFtsRow(db, sessionId, end, `${sessionId}-a${end}`, "assistant", `Answer ${i}.`);
     }
 }
 
@@ -196,15 +246,14 @@ function seedOversizedCompartmentWithFts(
     // ~6000 words ≈ thousands of tokens » the default chunk budget, all in one
     // assistant message → one oversized canonical line.
     const huge = Array.from({ length: 6000 }, (_, i) => `word${i}`).join(" ");
-    db.prepare(
-        "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
-    ).run(sessionId, 1, `${sessionId}-a1`, "assistant", huge);
+    insertMappedFtsRow(db, sessionId, 1, `${sessionId}-a1`, "assistant", huge);
     return getCompartments(db, sessionId)[0].id;
 }
 
 describe("project embedding registry", () => {
     const tempDirs: string[] = [];
     const originalXdgDataHome = process.env.XDG_DATA_HOME;
+    const originalHfEndpoint = process.env.HF_ENDPOINT;
 
     function useTempDb() {
         const dir = mkdtempSync(join(tmpdir(), "project-embedding-registry-"));
@@ -216,7 +265,10 @@ describe("project embedding registry", () => {
     afterEach(() => {
         _resetProjectEmbeddingRegistryForTests();
         closeDatabase();
-        process.env.XDG_DATA_HOME = originalXdgDataHome;
+        if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = originalXdgDataHome;
+        if (originalHfEndpoint === undefined) delete process.env.HF_ENDPOINT;
+        else process.env.HF_ENDPOINT = originalHfEndpoint;
         for (const dir of tempDirs) {
             try {
                 rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -227,7 +279,210 @@ describe("project embedding registry", () => {
         tempDirs.length = 0;
     });
 
-    it("preserves existing provider and runtime identity goldens", () => {
+    it("keeps a disclosed truncated chunk incomplete while persisting sibling rows", async () => {
+        const db = useTempDb();
+        const projectIdentity = "git:synapse-truncated-row";
+        const sessionId = "session-synapse-truncated-row";
+        const fingerprint = "fp-synapse-wire";
+        const metadata: SynapseLaneMetadata = {
+            model: "gte-modernbert-base-f16",
+            fingerprint,
+            table_epoch: 4,
+            max_tokens: 512,
+            max_tokens_source: "worker_bucket",
+            bucket_ladder: [128, 256, 512],
+            dims: 2,
+            dtype: "f16",
+            device_class: "ane",
+            certified: true,
+            warm_load_cost_hint_ms: 9,
+            laneIdentity: getSynapseLaneIdentity("gte-modernbert-base-f16", fingerprint),
+        };
+        _setTestProviderFactoryForProject(
+            () =>
+                new SynapseEmbeddingProvider({
+                    connectionFile: "fixture",
+                    projectRoot: "/repo",
+                    session: "test:truncated-row",
+                    metadata,
+                    clientFactory: async () => ({
+                        async call(_module: string, method: string, params?: unknown) {
+                            if (method !== "embed.batch") {
+                                throw new Error(`unexpected method ${method}`);
+                            }
+                            const items = (params as { items: Array<{ id: string; text: string }> })
+                                .items;
+                            return {
+                                result: {
+                                    fingerprint,
+                                    table_epoch: 4,
+                                    dims: 2,
+                                    payload: {
+                                        vectors: items.map((item, index) => ({
+                                            id: item.id,
+                                            vector: [item.text.length, 1],
+                                            submitted_sha256: createHash("sha256")
+                                                .update(item.text)
+                                                .digest("hex"),
+                                            content_sha256: createHash("sha256")
+                                                .update(
+                                                    index === 0 ? item.text.slice(0, 8) : item.text,
+                                                )
+                                                .digest("hex"),
+                                        })),
+                                        truncation_disclosures: items.map((_item, index) => ({
+                                            submitted_tokens: 16,
+                                            effective_tokens: index === 0 ? 8 : 16,
+                                            truncated: index === 0,
+                                        })),
+                                    },
+                                },
+                            };
+                        },
+                        close() {},
+                    }),
+                }),
+        );
+        const descriptor = {
+            lane: metadata.model,
+            device_class: "ane",
+            max_tokens: 512,
+            max_tokens_source: "worker_bucket" as const,
+            bucket_ladder: [128, 256, 512],
+            dims: 2,
+            dtype: "f16",
+            certified: true,
+            warm_load_cost_hint_ms: 9,
+            warm: true,
+        };
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            {
+                provider: "synapse",
+                model: metadata.model,
+                max_input_tokens: 512,
+                synapse_connection_file: "fixture",
+                synapse_fingerprint: fingerprint,
+                synapse_table_epoch: 4,
+                synapse_dims: 2,
+                synapse_descriptor: descriptor,
+            } as unknown as EmbeddingConfig,
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/repo",
+        );
+        seedManyCompartmentsWithFts(db, sessionId, 2);
+        const compartments = getCompartments(db, sessionId);
+
+        const outcome = await embedSessionCompartmentChunks(db, projectIdentity, sessionId, {
+            batchSize: 2,
+        });
+
+        expect(outcome).toMatchObject({ status: "stalled", embedded: 1, failed: 1 });
+        const rows = loadCompartmentChunkEmbeddingsForSearch(
+            db,
+            sessionId,
+            projectIdentity,
+            currentChunkModelId(projectIdentity),
+        );
+        expect(rows.map((row) => row.compartmentId)).toEqual([compartments[1].id]);
+        const coverage = getEmbeddingCoverageStatus(db, projectIdentity, sessionId);
+        expect(coverage).toMatchObject({
+            session: { embedded: 1, total: 2 },
+            synapseDescriptor: descriptor,
+        });
+        expect(formatEmbedStatusText(coverage, { status: "idle" })).toContain(
+            "Synapse — lane=gte-modernbert-base-f16; device_class=ane; max_tokens=512 (worker_bucket); certified=true; warm=yes; warm_load_cost_hint_ms=9",
+        );
+        const persisted = db
+            .prepare(
+                "SELECT provenance_json AS provenanceJson FROM embedding_registrations WHERE project_path = ?",
+            )
+            .get(projectIdentity) as { provenanceJson: string };
+        expect(JSON.parse(persisted.provenanceJson)).toMatchObject({
+            capability_descriptor: descriptor,
+        });
+    });
+
+    it("keeps query instructions out of stored-vector identities and folds document prefixes in", () => {
+        const db = useTempDb();
+        const projectIdentity = "git:prefix-identity";
+        const features = { memoryEnabled: true, gitCommitEnabled: true };
+        const baseConfig: EmbeddingConfig = {
+            provider: "openai-compatible",
+            model: "qwen/qwen3-embedding-8b:free",
+            endpoint: "https://openrouter.ai/api/v1",
+        };
+
+        const withFamilyDefault = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            baseConfig,
+            features,
+            "/repo",
+        );
+        const withQueryDisabled = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            { ...baseConfig, query_instruction: false },
+            features,
+            "/repo",
+        );
+        const withCustomQuery = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            { ...baseConfig, query_instruction: "Instruct: custom\nQuery: " },
+            features,
+            "/repo",
+        );
+        const withDocumentPrefix = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            { ...baseConfig, document_prefix: "search_document: " },
+            features,
+            "/repo",
+        );
+
+        expect(withQueryDisabled.modelId).toBe(withFamilyDefault.modelId);
+        expect(withQueryDisabled.chunkModelId).toBe(withFamilyDefault.chunkModelId);
+        expect(withCustomQuery.modelId).toBe(withFamilyDefault.modelId);
+        expect(withCustomQuery.chunkModelId).toBe(withFamilyDefault.chunkModelId);
+        expect(withDocumentPrefix.modelId).not.toBe(withFamilyDefault.modelId);
+        expect(withDocumentPrefix.chunkModelId).not.toBe(withFamilyDefault.chunkModelId);
+    });
+
+    it("keeps memory and chunk identities byte-identical across HF_ENDPOINT mirrors", () => {
+        const db = useTempDb();
+        const config = localConfig("Xenova/all-MiniLM-L6-v2");
+        const features = { memoryEnabled: true, gitCommitEnabled: true };
+
+        delete process.env.HF_ENDPOINT;
+        const defaultEndpoint = registerProjectEmbedding(
+            db,
+            "identity-default-endpoint",
+            config,
+            features,
+            "/repo",
+        );
+        process.env.HF_ENDPOINT = "https://mirror.example/";
+        const mirrorEndpoint = registerProjectEmbedding(
+            db,
+            "identity-mirror-endpoint",
+            config,
+            features,
+            "/repo",
+        );
+
+        expect({
+            memory: mirrorEndpoint.modelId,
+            chunk: mirrorEndpoint.chunkModelId,
+        }).toEqual({
+            memory: defaultEndpoint.modelId,
+            chunk: defaultEndpoint.chunkModelId,
+        });
+    });
+
+    it("pins provider and runtime identity goldens", () => {
         const db = useTempDb();
         const features = { memoryEnabled: true, gitCommitEnabled: true };
         const local = registerProjectEmbedding(
@@ -262,9 +517,9 @@ describe("project embedding registry", () => {
             providerIdentity: local.providerIdentity,
             runtimeFingerprint: local.runtimeFingerprint,
         }).toEqual({
-            providerIdentity: "embedding-provider:c447205ebd551e83d18c4fd5fd8fc357",
+            providerIdentity: "embedding-provider:ac1a4f8f0674f430a6c85a0e1a43a86a",
             runtimeFingerprint:
-                "embedding-provider:c447205ebd551e83d18c4fd5fd8fc357:f0bab7fe74e0f0a0",
+                "embedding-provider:ac1a4f8f0674f430a6c85a0e1a43a86a:4bc2bab437bc88bc",
         });
         expect({
             providerIdentity: openai.providerIdentity,
@@ -283,7 +538,51 @@ describe("project embedding registry", () => {
         });
     });
 
-    it("default local config (no local_dtype) keeps the golden identity — no re-embed on upgrade (#259)", () => {
+    it("fails closed before a test constructs a provider without a factory (#388)", () => {
+        expect(process.env.MAGIC_CONTEXT_TEST_DATA_DIR).toBeTruthy();
+
+        let thrown: unknown;
+        try {
+            registerProjectShadowEmbedding(
+                useTempDb(),
+                "git:no-test-provider-factory",
+                {
+                    provider: "synapse",
+                    model: "test-synapse-model",
+                    synapse_fingerprint: "test-fingerprint",
+                    synapse_table_epoch: 1,
+                    synapse_dims: 8,
+                } as unknown as EmbeddingConfig,
+                "/tmp/no-test-provider-factory",
+            );
+        } catch (error) {
+            thrown = error;
+        }
+
+        expect(thrown).toBeInstanceOf(TestProviderFactoryRequiredError);
+        expect(thrown).toMatchObject({
+            name: "TestProviderFactoryRequiredError",
+            message:
+                "test constructed a network-capable embedding provider without a test factory — install _setTestProviderFactoryForProject or set embedding.provider off in the fixture",
+        });
+    });
+
+    it("keeps provider off as a clean null without a test factory", async () => {
+        const db = useTempDb();
+        registerProjectEmbedding(
+            db,
+            "git:test-provider-off",
+            { provider: "off" },
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/test-provider-off",
+        );
+
+        await expect(
+            embedTextForProject("git:test-provider-off", "not embedded"),
+        ).resolves.toBeNull();
+    });
+
+    it("default local config keeps the current runtime golden without a dtype-only re-embed (#259)", () => {
         const db = useTempDb();
         const features = { memoryEnabled: true, gitCommitEnabled: true };
         const noDtype = registerProjectEmbedding(
@@ -293,10 +592,10 @@ describe("project embedding registry", () => {
             features,
             "/repo",
         );
-        // Must match the golden local identity from the test above — adding
-        // the local_dtype field must NOT change the default identity string.
+        // Must match the runtime-versioned golden above. Omitting local_dtype
+        // does not add another identity term because fp32 remains the default.
         expect(noDtype.providerIdentity).toBe(
-            "embedding-provider:c447205ebd551e83d18c4fd5fd8fc357",
+            "embedding-provider:ac1a4f8f0674f430a6c85a0e1a43a86a",
         );
     });
 
@@ -1069,6 +1368,38 @@ describe("project embedding registry", () => {
         expect(batchCalls).toBe(1);
     });
 
+    it("caps each automatic chunk-drain tick and yields before provider work", async () => {
+        let timerRan = false;
+        let providerCalls = 0;
+        _setTestProviderFactoryForProject(
+            (config) =>
+                new (class extends FakeEmbeddingProvider {
+                    override async embedBatch(texts: string[]): Promise<Float32Array[]> {
+                        providerCalls += 1;
+                        expect(timerRan).toBe(true);
+                        return super.embedBatch(texts);
+                    }
+                })(config.provider === "local" ? config.model : "off"),
+        );
+        const db = useTempDb();
+        seedManyCompartmentsWithFts(db, "ses-tick-cap", 9);
+        recordSessionProjectIdentity(db, "ses-tick-cap", "git:tick-cap");
+        registerProjectEmbedding(
+            db,
+            "git:tick-cap",
+            localConfig("model-a"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/tick-cap",
+        );
+        setTimeout(() => {
+            timerRan = true;
+        }, 0);
+
+        expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(8);
+        expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(1);
+        expect(providerCalls).toBeGreaterThan(1);
+    });
+
     it("bounds provider call size even when one compartment has many windows (#207)", async () => {
         const callSizes: number[] = [];
         _setTestProviderFactoryForProject(
@@ -1161,6 +1492,56 @@ describe("project embedding registry", () => {
         ).toHaveLength(0);
     });
 
+    it("registers a current identity by reading and probes repairs through project indexes", () => {
+        const db = useTempDb();
+        const identity = "git:repair-read";
+        const config = localConfig("test-model");
+        const features = { memoryEnabled: true, gitCommitEnabled: true };
+        const prepare = spyOn(db, "prepare");
+        registerProjectEmbedding(db, identity, config, features, "/tmp/repair-read");
+        expect(
+            prepare.mock.calls.filter(([sql]) =>
+                String(sql).startsWith("UPDATE compartment_chunk_embeddings"),
+            ),
+        ).toHaveLength(0);
+        prepare.mockRestore();
+        const before = (db.prepare("SELECT total_changes() AS count").get() as { count: number })
+            .count;
+        const exec = spyOn(db, "exec");
+        for (let i = 0; i < 4; i++)
+            registerProjectEmbedding(db, identity, config, features, "/tmp/repair-read");
+        expect(
+            (db.prepare("SELECT total_changes() AS count").get() as { count: number }).count,
+        ).toBe(before);
+        expect(
+            exec.mock.calls.filter(([sql]) => String(sql).includes("BEGIN IMMEDIATE")),
+        ).toHaveLength(0);
+        exec.mockRestore();
+        expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, identity)).toBe(false);
+        expect(repairMisScopedCompartmentChunkEmbeddingsForProject(db, identity)).toBe(0);
+        const plan = db
+            .prepare(
+                `EXPLAIN QUERY PLAN SELECT 1 FROM (${MIS_SCOPED_PROJECT_CHUNK_IDS_SQL}) LIMIT 1`,
+            )
+            .all(identity, identity) as Array<{ detail: string }>;
+        expect(plan.some((row) => row.detail.includes("idx_cce_project_model"))).toBe(true);
+        expect(plan.some((row) => row.detail.includes("idx_session_projects_project"))).toBe(true);
+        expect(plan.some((row) => row.detail.includes("SCAN compartment_chunk_embeddings"))).toBe(
+            false,
+        );
+        const oldPlan = db
+            .prepare(`EXPLAIN QUERY PLAN SELECT id FROM compartment_chunk_embeddings
+            WHERE EXISTS (SELECT 1 FROM session_projects sp
+                WHERE sp.session_id = compartment_chunk_embeddings.session_id
+                AND sp.harness = compartment_chunk_embeddings.harness
+                AND sp.project_path <> compartment_chunk_embeddings.project_path
+                AND (sp.project_path = ? OR compartment_chunk_embeddings.project_path = ?))`)
+            .all(identity, identity) as Array<{ detail: string }>;
+        expect(
+            oldPlan.some((row) => row.detail.includes("SCAN compartment_chunk_embeddings")),
+        ).toBe(true);
+    });
+
     it("repairs chunk rows stamped with a different project than their session owner", async () => {
         const db = useTempDb();
         const compartmentId = seedCompartmentWithFts(db, "ses-repair");
@@ -1239,7 +1620,10 @@ describe("project embedding registry", () => {
         ).toEqual({ count: 150 });
     });
 
-    it("does not backfill compartment chunks when memory is disabled", async () => {
+    // Issue 543: history embedding is not a memory feature. With memory off and
+    // a provider configured, the passive backfill still embeds compartments,
+    // but memory rows are never embedded.
+    it("backfills compartment chunks when memory is disabled but embeds no memories", async () => {
         _setTestProviderFactoryForProject(
             (config) =>
                 new FakeEmbeddingProvider(config.provider === "local" ? config.model : "off"),
@@ -1247,19 +1631,83 @@ describe("project embedding registry", () => {
         const db = useTempDb();
         seedCompartmentWithFts(db, "ses-memory-off");
         recordSessionProjectIdentity(db, "ses-memory-off", "git:off");
-        registerProjectEmbedding(
+        const snapshot = registerProjectEmbedding(
             db,
             "git:off",
             localConfig("model-a"),
             { memoryEnabled: false, gitCommitEnabled: false },
             "/tmp/off",
         );
+        insertMemory(db, {
+            projectPath: "git:off",
+            category: "CONSTRAINTS",
+            content: "A memory left over from before memory was turned off.",
+        });
+        expect(snapshot.enabled).toBe(false);
+        expect(snapshot.historyEnabled).toBe(true);
 
         const result = await sweepAllRegisteredProjects(db, 5);
-        expect(result.chunksEmbedded).toBe(0);
+        expect(result.chunksEmbedded).toBe(1);
+        expect(result.memoriesEmbedded).toBe(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(db, "ses-memory-off", "git:off", "chunk:model"),
-        ).toHaveLength(0);
+            loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-memory-off",
+                "git:off",
+                currentChunkModelId("git:off"),
+            ),
+        ).toHaveLength(1);
+        expect(db.prepare("SELECT COUNT(*) AS count FROM memory_embeddings").get()).toEqual({
+            count: 0,
+        });
+        const coverage = getEmbeddingCoverageStatus(db, "git:off", "ses-memory-off");
+        expect(coverage.enabled).toBe(true);
+        expect(coverage.session).toEqual({ embedded: 1, total: 1 });
+        expect(coverage.memories).toEqual({ embedded: 0, total: 0, memoryEnabled: false });
+    });
+
+    it("embeds nothing when the embedding provider is off", async () => {
+        let providerCalls = 0;
+        _setTestProviderFactoryForProject((config) => {
+            providerCalls += 1;
+            return new FakeEmbeddingProvider(config.provider === "local" ? config.model : "off");
+        });
+        const db = useTempDb();
+        seedCompartmentWithFts(db, "ses-provider-off");
+        recordSessionProjectIdentity(db, "ses-provider-off", "git:provider-off");
+        const snapshot = registerProjectEmbedding(
+            db,
+            "git:provider-off",
+            { provider: "off" },
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/provider-off",
+        );
+        insertMemory(db, {
+            projectPath: "git:provider-off",
+            category: "CONSTRAINTS",
+            content: "A memory that must stay unembedded while the provider is off.",
+        });
+        expect(snapshot.enabled).toBe(false);
+        expect(snapshot.historyEnabled).toBe(false);
+
+        const result = await sweepAllRegisteredProjects(db, 5);
+        expect(result).toMatchObject({ chunksEmbedded: 0, memoriesEmbedded: 0 });
+        const outcome = await embedSessionCompartmentChunks(
+            db,
+            "git:provider-off",
+            "ses-provider-off",
+        );
+        expect(outcome.status).toBe("disabled");
+        expect(
+            db.prepare("SELECT COUNT(*) AS count FROM compartment_chunk_embeddings").get(),
+        ).toEqual({ count: 0 });
+        expect(db.prepare("SELECT COUNT(*) AS count FROM memory_embeddings").get()).toEqual({
+            count: 0,
+        });
+        expect(providerCalls).toBe(0);
+        expect(getEmbeddingCoverageStatus(db, "git:provider-off", "ses-provider-off").enabled).toBe(
+            false,
+        );
     });
 
     it("re-embeds chunks but preserves memory vectors when max_input_tokens changes", async () => {
@@ -1331,6 +1779,57 @@ describe("project embedding registry", () => {
                 currentChunkModelId("git:window"),
             ),
         ).toHaveLength(1);
+    });
+
+    it("auto chunk drain defers compartments whose legacy FTS span is not mapped", async () => {
+        let providerCalls = 0;
+        _setTestProviderFactoryForProject(
+            (config) =>
+                new (class extends FakeEmbeddingProvider {
+                    override async embedBatch(texts: string[]): Promise<Float32Array[]> {
+                        providerCalls += 1;
+                        return super.embedBatch(texts);
+                    }
+                })(config.provider === "local" ? config.model : "off"),
+        );
+        const db = useTempDb();
+        db.prepare(
+            "UPDATE message_fts_rowid_map_backfill_state SET completed = 0, watermark_rowid = 0 WHERE id = 1",
+        ).run();
+        appendCompartments(db, "ses-unmapped", [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "u1",
+                endMessageId: "u1",
+                title: "Deferred legacy span",
+                content: "summary must not hide an unmapped transcript",
+                p1: "summary must not hide an unmapped transcript",
+            },
+        ]);
+        db.prepare(
+            "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES ('ses-unmapped', 1, 'u1', 'user', 'legacy transcript')",
+        ).run();
+        registerProjectEmbedding(
+            db,
+            "git:unmapped",
+            localConfig("model-a"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/unmapped",
+        );
+        recordSessionProjectIdentity(db, "ses-unmapped", "git:unmapped");
+
+        expect(await embedUnembeddedCompartmentChunksForProject(db, "git:unmapped")).toBe(0);
+        expect(providerCalls).toBe(0);
+        expect(
+            loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-unmapped",
+                "git:unmapped",
+                currentChunkModelId("git:unmapped"),
+            ),
+        ).toHaveLength(0);
     });
 
     it("embedSessionCompartmentChunks drains a whole session and reports progress", async () => {
@@ -1451,7 +1950,9 @@ describe("project embedding registry", () => {
         expect(Math.max(...callWindowCounts)).toBeLessThanOrEqual(16);
     });
 
-    it("embedSessionCompartmentChunks returns disabled when memory is off", async () => {
+    // Issue 543: the session drain (manual /ctx-embed and the automatic
+    // per-session trigger) embeds history with memory off.
+    it("embedSessionCompartmentChunks embeds history when memory is off", async () => {
         _setTestProviderFactoryForProject(
             (config) =>
                 new FakeEmbeddingProvider(config.provider === "local" ? config.model : "off"),
@@ -1467,8 +1968,8 @@ describe("project embedding registry", () => {
         );
 
         const outcome = await embedSessionCompartmentChunks(db, "git:embed-off", "ses-off");
-        expect(outcome.status).toBe("disabled");
-        expect(outcome.embedded).toBe(0);
+        expect(outcome.status).toBe("done");
+        expect(outcome.embedded).toBe(1);
     });
 
     it("embedSessionCompartmentChunks aborts cleanly on signal", async () => {
@@ -1583,7 +2084,9 @@ describe("project embedding registry", () => {
         expect(getShadowBackfillStopReason(projectIdentity, "memory")).toBe("stalled_no_progress");
     });
 
-    it("re-arms a stalled shadow backfill when the same identity registers after recovery", async () => {
+    it("re-arms a stalled shadow backfill only for an explicit manual run after recovery", async () => {
+        let now = Date.now();
+        _setShadowBackfillNowForTests(() => now);
         let providerRecovered = false;
         _setTestProviderFactoryForProject((config) => {
             if (config.provider === "local") return new FakeEmbeddingProvider(config.model);
@@ -1635,8 +2138,261 @@ describe("project embedding registry", () => {
         );
         expect(repeated?.generation).toBe(first?.generation);
         await flushShadowEmbeddingBacklog(projectIdentity);
+        expect(getShadowBackfillStopReason(projectIdentity, "memory")).toBe("stalled_no_progress");
+        expect(loadAllEmbeddings(db, projectIdentity, repeated!.modelId).size).toBe(0);
 
+        now += 60 * 60 * 1000 + 1;
+        registerProjectShadowEmbedding(db, projectIdentity, shadowConfig, "/tmp/shadow-rearm", {
+            manualBackfill: true,
+        });
+        await flushShadowEmbeddingBacklog(projectIdentity);
         expect(getShadowBackfillStopReason(projectIdentity, "memory")).toBe("drained");
         expect(loadAllEmbeddings(db, projectIdentity, repeated!.modelId).size).toBe(3);
+    });
+
+    it("discards shadow vectors when the registration is retired while the provider call is in flight", async () => {
+        const db = useTempDb();
+        const projectIdentity = "git:shadow-retired-in-flight";
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-retired-in-flight",
+        );
+        for (let i = 0; i < 3; i++) {
+            const memory = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "CONSTRAINTS",
+                content: `retired shadow memory ${i}`,
+            });
+            saveEmbedding(db, memory.id, new Float32Array([i, 1]), currentModelId(projectIdentity));
+        }
+        const shadowConfig = {
+            provider: "synapse",
+            model: "synapse-model",
+            synapse_fingerprint: "fp-retired-in-flight",
+        } as unknown as EmbeddingConfig;
+        let returnedShadowVectors = 0;
+        // Retire the shadow from inside the provider call. processShadowQueueItem
+        // captures the registration before awaiting, so this reproduces the
+        // unregister-during-embed window: without a post-await re-check the
+        // returned vectors are written under a registration that no longer exists.
+        _setTestProviderFactoryForProject(
+            () =>
+                new (class extends FakeEmbeddingProvider {
+                    override async embedBatch(texts: string[]): Promise<Float32Array[]> {
+                        unregisterProjectShadowEmbedding(projectIdentity);
+                        const vectors = texts.map(
+                            (text) => new Float32Array([text.length, this.modelId.length]),
+                        );
+                        returnedShadowVectors += vectors.length;
+                        return vectors;
+                    }
+                })("shadow"),
+        );
+        const registration = registerProjectShadowEmbedding(
+            db,
+            projectIdentity,
+            shadowConfig,
+            "/tmp/shadow-retired-in-flight",
+        );
+        await flushShadowEmbeddingBacklog(projectIdentity);
+
+        expect(returnedShadowVectors).toBeGreaterThan(0);
+        expect(loadAllEmbeddings(db, projectIdentity, registration!.modelId).size).toBe(0);
+    });
+
+    it("discards commit shadow vectors when the registration is retired during the embed call", async () => {
+        const db = useTempDb();
+        const projectIdentity = "git:shadow-retired-commit-in-flight";
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig("model-primary"),
+            { memoryEnabled: false, gitCommitEnabled: true },
+            "/tmp/shadow-retired-commit-in-flight",
+        );
+        const commits = ["c-a", "c-b", "c-c"].map((seed) => makeGitCommit(seed, 1000));
+        upsertCommits(db, projectIdentity, commits);
+        const primaryModelId = currentModelId(projectIdentity);
+        for (const commit of commits) {
+            saveCommitEmbedding(db, commit.sha, new Float32Array([1, 1]), primaryModelId);
+        }
+        let returnedShadowVectors = 0;
+        _setTestProviderFactoryForProject(
+            () =>
+                new (class extends FakeEmbeddingProvider {
+                    override async embedBatch(texts: string[]): Promise<Float32Array[]> {
+                        unregisterProjectShadowEmbedding(projectIdentity);
+                        const vectors = texts.map(
+                            (text) => new Float32Array([text.length, this.modelId.length]),
+                        );
+                        returnedShadowVectors += vectors.length;
+                        return vectors;
+                    }
+                })("shadow"),
+        );
+        const registration = registerProjectShadowEmbedding(
+            db,
+            projectIdentity,
+            {
+                provider: "synapse",
+                model: "synapse-model",
+                synapse_fingerprint: "fp-retired-commit",
+            } as unknown as EmbeddingConfig,
+            "/tmp/shadow-retired-commit-in-flight",
+        );
+        await flushShadowEmbeddingBacklog(projectIdentity);
+
+        expect(returnedShadowVectors).toBeGreaterThan(0);
+        expect(countEmbeddedCommits(db, projectIdentity, registration!.modelId)).toBe(0);
+    });
+
+    it("discards chunk shadow vectors when the registration is retired during the embed call", async () => {
+        const db = useTempDb();
+        const projectIdentity = "git:shadow-retired-chunk-in-flight";
+        const sessionId = "ses-shadow-retired-chunk-in-flight";
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig("model-primary", 512),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-retired-chunk-in-flight",
+        );
+        recordSessionProjectIdentity(db, sessionId, projectIdentity);
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "a1",
+                endMessageId: "a1",
+                title: "Retired chunk",
+                content: "large transcript",
+                p1: "large transcript",
+            },
+        ]);
+        const content = Array.from({ length: 2_000 }, (_, index) => `token-${index}`).join(" ");
+        const ftsRow = db
+            .prepare(
+                "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, 1, 'a1', 'assistant', ?)",
+            )
+            .run(sessionId, content) as { lastInsertRowid: number | bigint };
+        recordMessageFtsRowid(db, sessionId, 1, ftsRow.lastInsertRowid);
+        let returnedShadowVectors = 0;
+        _setTestProviderFactoryForProject((config) =>
+            config.provider === "synapse"
+                ? // Only the shadow lane retires itself mid-embed; the primary lane
+                  // must embed normally so the shadow has a row to mirror.
+                  new (class extends FakeEmbeddingProvider {
+                      override async embedBatch(texts: string[]): Promise<Float32Array[]> {
+                          unregisterProjectShadowEmbedding(projectIdentity);
+                          const vectors = texts.map(
+                              (text) => new Float32Array([text.length, this.modelId.length]),
+                          );
+                          returnedShadowVectors += vectors.length;
+                          return vectors;
+                      }
+                  })(config.model)
+                : new FakeEmbeddingProvider(config.model),
+        );
+        // Seed the primary chunk lane so the shadow lane has a row to mirror.
+        expect(await embedUnembeddedCompartmentChunksForProject(db, projectIdentity, 8)).toBe(1);
+
+        const registration = registerProjectShadowEmbedding(
+            db,
+            projectIdentity,
+            {
+                provider: "synapse",
+                model: "synapse-model",
+                synapse_fingerprint: "fp-retired-chunk",
+            } as unknown as EmbeddingConfig,
+            "/tmp/shadow-retired-chunk-in-flight",
+        );
+        // Positive control: the fixture must produce a chunk candidate, otherwise
+        // "no rows written" would hold for the wrong reason.
+        expect(getShadowBackfillRemaining(db, projectIdentity).chunk).toBe(1);
+
+        await flushShadowEmbeddingBacklog(projectIdentity);
+
+        expect(returnedShadowVectors).toBeGreaterThan(0);
+        expect(
+            countRows(
+                db,
+                "SELECT COUNT(*) AS count FROM compartment_chunk_embeddings WHERE model_id = ?",
+                registration!.chunkModelId,
+            ),
+        ).toBe(0);
+    });
+
+    it("assigns a fresh generation when the same shadow identity is retired and re-armed", () => {
+        const db = useTempDb();
+        const projectIdentity = "git:shadow-same-identity-rearm";
+        _setTestProviderFactoryForProject(() => new FakeEmbeddingProvider("test"));
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-same-identity-rearm",
+        );
+        const shadowConfig = {
+            provider: "synapse",
+            model: "synapse-model",
+            synapse_fingerprint: "fp-same-identity-rearm",
+        } as unknown as EmbeddingConfig;
+        const first = registerProjectShadowEmbedding(
+            db,
+            projectIdentity,
+            shadowConfig,
+            "/tmp/shadow-same-identity-rearm",
+        );
+
+        unregisterProjectShadowEmbedding(projectIdentity);
+        const rearmed = registerProjectShadowEmbedding(
+            db,
+            projectIdentity,
+            shadowConfig,
+            "/tmp/shadow-same-identity-rearm",
+        );
+
+        expect(first).not.toBeNull();
+        expect(rearmed).not.toBeNull();
+        expect(rearmed!.generation).toBeGreaterThan(first!.generation);
+    });
+
+    it("does not dispose a shadow provider that is the same instance as the primary", async () => {
+        const shared = new FakeEmbeddingProvider("shared");
+        _setTestProviderFactoryForProject(() => shared);
+        const db = useTempDb();
+        const projectIdentity = "git:shared-shadow-provider";
+        const shadowConfig = {
+            provider: "synapse",
+            model: "synapse-model",
+            synapse_fingerprint: "fp-shared",
+        } as unknown as EmbeddingConfig;
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            shadowConfig,
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shared-shadow-provider",
+        );
+        // Primary constructs lazily; embed once so both lanes hold `shared`.
+        await embedTextForProject(projectIdentity, "prime the shared instance");
+        registerProjectShadowEmbedding(
+            db,
+            projectIdentity,
+            shadowConfig,
+            "/tmp/shared-shadow-provider",
+        );
+        expect(getShadowEmbeddingMeasurementCohort(projectIdentity)?.fingerprint).toBe("fp-shared");
+
+        unregisterProjectShadowEmbedding(projectIdentity);
+
+        expect(shared.disposed).toBe(false);
+        expect(getShadowEmbeddingMeasurementCohort(projectIdentity)).toBeNull();
+        expect(getProjectEmbeddingSnapshot(projectIdentity)?.provider).toBe("synapse");
     });
 });

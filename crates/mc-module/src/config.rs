@@ -14,6 +14,9 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
+use crate::historian_runner::{resolve_runner, HistorianRunnerKind, ResolvedRunner};
+use crate::scheduler::{self, ExecuteThresholdConfig};
+
 /// Default execute threshold percentage (65.0). The Rust module reads config without the
 /// plugin, so this must stay identical to packages/plugin/src/config/schema/magic-context.ts.
 pub const DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE: f64 = 65.0;
@@ -23,9 +26,6 @@ pub const DEFAULT_MEMORY_BUDGET_TOKENS: f64 = 4_000.0;
 /// Default token budget for user-profile injection. It must remain 4,000 tokens so the Rust
 /// module and the TypeScript renderer use the same default.
 pub const DEFAULT_USER_PROFILE_BUDGET_TOKENS: f64 = 4_000.0;
-/// Maximum execute threshold percentage (90.0). Output capacity is already reserved
-/// from the usable window, leaving the final 10% for mid-turn input growth.
-const MAX_EXECUTE_THRESHOLD_PERCENTAGE: f64 = 90.0;
 /// Minimum historian producer chunk size. The derived budget is one quarter of the model
 /// context limit, but it is never allowed to fall below 8,000 tokens.
 pub const MIN_HISTORIAN_CHUNK_TOKENS: usize = 8_000;
@@ -81,11 +81,34 @@ impl Default for CavemanConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct McModuleConfig {
-    pub model_chain: Vec<String>,
+    // No model chain lives here. The host resolves the historian's and each dreamer
+    // task's model chain from its own config and sends it with every request; the
+    // module refuses a request that carries none rather than guessing from disk.
+    /// Optional trusted user-configured sampling temperature for historian requests.
+    pub historian_temperature: Option<f64>,
+    /// Which side runs the historian's completion, when the user tier names one.
+    /// USER-tier only, for the same reason the model is: it decides whose provider
+    /// account and whose process pays for the call, so a cloned repository must not
+    /// be able to redirect it. `None` means the harness that sent the request decides
+    /// (see [`McModuleConfig::historian_runner_for`]).
+    pub historian_runner: Option<HistorianRunnerKind>,
+    /// Which side runs the module-routed dreamer completions (classify), when the
+    /// user tier names one. USER-tier only, like `historian_runner`. `None` falls
+    /// back to `historian_runner`, so an install that already set only the
+    /// historian runner keeps its dreamer completions where they were.
+    pub dreamer_runner: Option<HistorianRunnerKind>,
     /// Trusted user-configured language for hidden-agent prose. Project config is deliberately
     /// excluded because the language directive becomes provider-visible prompt text.
     pub language: Option<String>,
     pub execute_threshold_percentage: f64,
+    /// Retain per-model threshold values until the request supplies its canonical model key.
+    pub execute_threshold_user_config: Option<ExecuteThresholdConfig>,
+    pub execute_threshold_user_configured: bool,
+    /// Project overrides are a per-model floor, never permission to lower the user threshold.
+    pub execute_threshold_project_config: Option<ExecuteThresholdConfig>,
+    /// User and project protected-token overrides remain separate until usable geometry is known.
+    pub protected_tokens_user: Option<u64>,
+    pub protected_tokens_project: Option<u64>,
     /// Whether compaction is enabled, as resolved during host startup. This determines which
     /// component controls context-window compaction for the request.
     pub compaction_enabled: bool,
@@ -101,6 +124,8 @@ pub struct McModuleConfig {
     pub user_memory_collection_enabled: bool,
     /// Historian model context limit; configurable until the module has a model catalog.
     pub historian_context_limit_tokens: usize,
+    /// True only when the user supplied a known historian model window.
+    pub historian_context_limit_known: bool,
     pub memory_budget_tokens: f64,
     pub user_profile_budget_tokens: f64,
     /// Controls whether the frozen m0 baseline includes the canonical project-docs block.
@@ -116,14 +141,27 @@ pub struct McModuleConfig {
     /// Per-model TTL overrides from the object config shape. Resolution uses the
     /// shared exact, bare, dash-stripped, provider-wildcard, then default walk.
     pub cache_ttl_by_model: std::collections::BTreeMap<String, String>,
+    /// Whether the module writes the host's context.db domain tables directly.
+    ///
+    /// User-tier only for the same reason the model chain is: it decides which database
+    /// file this process writes, and a cloned repository must not be able to redirect
+    /// that. `off` leaves the existing mirror as the only path.
+    pub single_store: crate::host_store::SingleStoreMode,
 }
 
 impl Default for McModuleConfig {
     fn default() -> Self {
         Self {
-            model_chain: Vec::new(),
+            historian_temperature: None,
+            historian_runner: None,
+            dreamer_runner: None,
             language: None,
             execute_threshold_percentage: DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE,
+            execute_threshold_user_config: None,
+            execute_threshold_user_configured: false,
+            execute_threshold_project_config: None,
+            protected_tokens_user: None,
+            protected_tokens_project: None,
             compaction_enabled: true,
             memory_enabled: true,
             auto_search: AutoSearchConfig::default(),
@@ -131,6 +169,7 @@ impl Default for McModuleConfig {
             auto_promote: true,
             user_memory_collection_enabled: false,
             historian_context_limit_tokens: DEFAULT_HISTORIAN_CONTEXT_LIMIT_TOKENS,
+            historian_context_limit_known: false,
             memory_budget_tokens: DEFAULT_MEMORY_BUDGET_TOKENS,
             user_profile_budget_tokens: DEFAULT_USER_PROFILE_BUDGET_TOKENS,
             inject_docs: true,
@@ -139,6 +178,7 @@ impl Default for McModuleConfig {
             smart_drops: false,
             cache_ttl: "5m".to_string(),
             cache_ttl_by_model: std::collections::BTreeMap::new(),
+            single_store: crate::host_store::SingleStoreMode::Off,
         }
     }
 }
@@ -155,7 +195,91 @@ pub struct ResolvedCacheTtl {
     pub provenance: CacheTtlProvenance,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedExecuteThreshold {
+    pub percentage: f64,
+    pub provenance: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProtectedTokens {
+    pub floor: u64,
+    pub provenance: &'static str,
+    pub warning: Option<String>,
+}
+
+fn resolve_threshold_config(
+    config: &ExecuteThresholdConfig,
+    model_key: Option<&str>,
+    configured: bool,
+    fallback: f64,
+) -> ResolvedExecuteThreshold {
+    let provenance = match config {
+        _ if !configured => "builtin",
+        ExecuteThresholdConfig::Percentage(_) => "scalar",
+        ExecuteThresholdConfig::ByModel(values) => {
+            if model_key.is_some_and(|key| {
+                scheduler::model_key_lookup_order(key)
+                    .iter()
+                    .any(|candidate| values.contains_key(candidate))
+            }) {
+                "object.model"
+            } else if values.contains_key("default") {
+                "object.default"
+            } else {
+                "builtin"
+            }
+        }
+    };
+    ResolvedExecuteThreshold {
+        percentage: scheduler::resolve_execute_threshold(config, model_key, fallback, None, None),
+        provenance,
+    }
+}
+
 impl McModuleConfig {
+    pub fn resolve_protected_tokens(&self, usable_soft: u64) -> ResolvedProtectedTokens {
+        let derived = crate::protection_window::derive_default_floor(usable_soft);
+        let (mut floor, mut provenance) = self
+            .protected_tokens_user
+            .map_or((derived, "derived"), |value| (value, "user"));
+        let mut warning = None;
+        if let Some(project) = self.protected_tokens_project {
+            if project >= floor {
+                floor = project;
+                provenance = "project";
+            } else {
+                warning = Some(format!(
+                    "ignoring project protected_tokens={project}; it cannot lower resolved user/default floor {floor}"
+                ));
+            }
+        }
+        ResolvedProtectedTokens {
+            floor,
+            provenance,
+            warning,
+        }
+    }
+
+    pub fn resolve_execute_threshold(&self, model_key: Option<&str>) -> ResolvedExecuteThreshold {
+        let scalar = ExecuteThresholdConfig::Percentage(self.execute_threshold_percentage);
+        let mut resolved = resolve_threshold_config(
+            self.execute_threshold_user_config
+                .as_ref()
+                .unwrap_or(&scalar),
+            model_key,
+            self.execute_threshold_user_configured,
+            DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE,
+        );
+        if let Some(project) = &self.execute_threshold_project_config {
+            let floor = resolve_threshold_config(project, model_key, true, resolved.percentage);
+            if floor.percentage > resolved.percentage {
+                resolved = floor;
+            }
+        }
+        resolved
+    }
+
     /// Resolve the effective cache TTL while preserving whether the model walk matched an entry.
     ///
     /// The configured default remains the effective value for host-side scheduling, but it is not
@@ -242,6 +366,57 @@ impl ConfigCache {
     }
 }
 
+impl McModuleConfig {
+    /// The runner the historian uses for a request from `harness`: the user-tier
+    /// `historian.runner` when set, otherwise the harness default.
+    pub fn historian_runner_for(&self, harness: &str) -> ResolvedRunner {
+        resolve_runner(self.historian_runner, harness)
+    }
+
+    /// The runner module-routed dreamer completions use for a request from
+    /// `harness`: `dreamer.runner`, then `historian.runner`, then the harness default.
+    pub fn dreamer_runner_for(&self, harness: &str) -> ResolvedRunner {
+        resolve_runner(self.dreamer_runner.or(self.historian_runner), harness)
+    }
+
+    /// The runners the user tier names, without any harness applied.
+    pub fn configured_runners(&self) -> ConfiguredRunners {
+        ConfiguredRunners {
+            historian: self.historian_runner,
+            dreamer: self.dreamer_runner.or(self.historian_runner),
+        }
+    }
+}
+
+/// The runners the user tier names for each role, with the dreamer's fallback to
+/// the historian's value already applied. `None` means "decided per request by the
+/// harness".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfiguredRunners {
+    pub historian: Option<HistorianRunnerKind>,
+    pub dreamer: Option<HistorianRunnerKind>,
+}
+
+/// The runners the user tier names.
+///
+/// Both runner settings are read from the user tier only, so the answer is the same
+/// for every project this process serves. That is what lets the boot manifest
+/// declare its routes from it. The harness default is per request, and a Claude
+/// Code request with nothing configured still goes to Broca, so the Broca route is
+/// declared unless BOTH roles are configured to the host runner.
+pub fn user_configured_runners() -> ConfiguredRunners {
+    user_configured_runners_at(&user_config_path())
+}
+
+/// [`user_configured_runners`] against an explicit user config file.
+pub fn user_configured_runners_at(user_path: &Path) -> ConfiguredRunners {
+    let mut tier = TierConfig::default();
+    let user = read_tier_cached(&mut tier, user_path.to_path_buf());
+    let (config, warnings) = merge_tiers_with_warnings(user.as_ref(), None);
+    emit_warnings(warnings);
+    config.configured_runners()
+}
+
 fn user_config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         return PathBuf::from(xdg)
@@ -278,7 +453,7 @@ fn merge_tiers(user: Option<&Value>, project: Option<&Value>) -> McModuleConfig 
 
 fn emit_warnings(warnings: Vec<String>) {
     for warning in warnings {
-        eprintln!("mc-module: config warning: {warning}");
+        tracing::warn!("mc-module: config warning: {warning}");
     }
 }
 
@@ -382,53 +557,39 @@ fn merge_tiers_with_warnings(
     let mut warnings = Vec::new();
 
     if let Some(user) = user {
-        // Module-leg model override. The shared config file serves two consumers whose
-        // model namespaces differ: the TS plugin resolves harness-namespace ids (e.g.
-        // OpenCode's auth plugins register "google/antigravity-gemini-3.5-flash"),
-        // while this module drives llm-runner, whose catalog uses canonical ids
-        // ("google/gemini-3.5-flash" + a vault auth method). When module_model is
-        // present it REPLACES the plugin-namespace chain entirely (no mixing — a
-        // half-translated chain would burn permanent-classified advances every fire);
-        // when absent, fall back to the plugin keys so single-namespace setups keep
-        // working with one set of keys.
-        let module_model = user
-            .pointer("/historian/module_model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(model) = module_model {
-            cfg.model_chain.push(model.to_string());
-            if let Some(fallbacks) = user
-                .pointer("/historian/module_fallback_models")
-                .and_then(Value::as_array)
-            {
-                cfg.model_chain.extend(
-                    fallbacks
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                );
-            }
-        } else {
-            if let Some(model) = user.pointer("/historian/model").and_then(Value::as_str) {
-                if !model.trim().is_empty() {
-                    cfg.model_chain.push(model.trim().to_string());
+        if let Some(temperature) = number_at(user, "/historian/temperature") {
+            cfg.historian_temperature = Some(temperature);
+        }
+        for (pointer, name, slot) in [
+            (
+                "/historian/runner",
+                "historian.runner",
+                &mut cfg.historian_runner,
+            ),
+            ("/dreamer/runner", "dreamer.runner", &mut cfg.dreamer_runner),
+        ] {
+            if let Some(runner) = user.pointer(pointer).and_then(Value::as_str) {
+                match HistorianRunnerKind::parse(runner) {
+                    Some(kind) => *slot = Some(kind),
+                    // An unreadable value keeps the harness default rather than refusing
+                    // to fire. A typo then leaves completions running exactly where an
+                    // unconfigured install runs them, instead of sending every completion
+                    // somewhere the user never asked for.
+                    None => warnings.push(format!(
+                        "ignoring {name} {runner:?}; expected one of {}",
+                        HistorianRunnerKind::ACCEPTED_VALUES.join(", ")
+                    )),
                 }
             }
-            if let Some(fallbacks) = user
-                .pointer("/historian/fallback_models")
-                .and_then(Value::as_array)
-            {
-                cfg.model_chain.extend(
-                    fallbacks
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                );
+        }
+        if let Some(raw) = user.pointer("/single_store").and_then(Value::as_str) {
+            match crate::host_store::SingleStoreMode::parse(raw) {
+                Some(mode) => cfg.single_store = mode,
+                // A typo must not read as "off": that is the value a user would get
+                // silently, and it looks exactly like the feature simply not working.
+                None => warnings.push(format!(
+                    "ignoring single_store value {raw:?}; expected \"off\", \"shadow\", or \"on\""
+                )),
             }
         }
         if let Some(language) = user
@@ -439,9 +600,10 @@ fn merge_tiers_with_warnings(
         {
             cfg.language = Some(language.to_ascii_lowercase());
         }
-        if let Some(threshold) = number_at(user, "/execute_threshold_percentage") {
-            cfg.execute_threshold_percentage = threshold;
-        }
+        cfg.execute_threshold_user_config = execute_threshold_at(user);
+        cfg.execute_threshold_user_configured = cfg.execute_threshold_user_config.is_some();
+        cfg.protected_tokens_user = protected_tokens_at(user, "user", &mut warnings);
+        warn_deprecated_protected_tags(user, "user", &mut warnings);
         if let Some(enabled) = user.pointer("/compaction/enabled").and_then(Value::as_bool) {
             cfg.compaction_enabled = enabled;
         }
@@ -475,6 +637,7 @@ fn merge_tiers_with_warnings(
         }
         if let Some(limit) = positive_usize_at(user, "/historian/context_limit_tokens") {
             cfg.historian_context_limit_tokens = limit;
+            cfg.historian_context_limit_known = true;
         }
         if let Some(enabled) = user.pointer("/smart_drops").and_then(Value::as_bool) {
             cfg.smart_drops = enabled;
@@ -524,11 +687,9 @@ fn merge_tiers_with_warnings(
     }
 
     if let Some(project) = project {
-        if let Some(project_threshold) = number_at(project, "/execute_threshold_percentage") {
-            if project_threshold > cfg.execute_threshold_percentage {
-                cfg.execute_threshold_percentage = project_threshold;
-            }
-        }
+        cfg.execute_threshold_project_config = execute_threshold_at(project);
+        cfg.protected_tokens_project = protected_tokens_at(project, "project", &mut warnings);
+        warn_deprecated_protected_tags(project, "project", &mut warnings);
         warn_ignored_project_key(project, "/language", &mut warnings);
         warn_ignored_project_key(project, "/compaction/enabled", &mut warnings);
         if let Some(enabled) = project.pointer("/memory/enabled").and_then(Value::as_bool) {
@@ -551,6 +712,7 @@ fn merge_tiers_with_warnings(
         warn_ignored_project_key(project, "/memory/budget_tokens", &mut warnings);
         warn_ignored_project_key(project, "/memory/user_profile_budget_tokens", &mut warnings);
         warn_ignored_project_key(project, "/historian/context_limit_tokens", &mut warnings);
+        warn_ignored_project_key(project, "/historian/runner", &mut warnings);
         if let Some(enabled) = project.pointer("/smart_drops").and_then(Value::as_bool) {
             cfg.smart_drops = enabled;
         }
@@ -566,6 +728,7 @@ fn merge_tiers_with_warnings(
         {
             cfg.temporal_awareness = enabled;
         }
+        warn_ignored_project_key(project, "/single_store", &mut warnings);
         warn_ignored_project_key(
             project,
             "/prompt_surface/guidance_override_text",
@@ -578,10 +741,11 @@ fn merge_tiers_with_warnings(
         );
     }
 
-    cfg.execute_threshold_percentage = cfg
-        .execute_threshold_percentage
-        .clamp(1.0, MAX_EXECUTE_THRESHOLD_PERCENTAGE);
-    cfg.model_chain.dedup();
+    cfg.execute_threshold_user_config
+        .get_or_insert(ExecuteThresholdConfig::Percentage(
+            DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE,
+        ));
+    cfg.execute_threshold_percentage = cfg.resolve_execute_threshold(None).percentage;
     (cfg, warnings)
 }
 
@@ -639,6 +803,42 @@ fn positive_usize_at(value: &Value, pointer: &str) -> Option<usize> {
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .filter(|v| *v > 0)
+}
+
+fn protected_tokens_at(value: &Value, tier: &str, warnings: &mut Vec<String>) -> Option<u64> {
+    let configured = value.get("protected_tokens")?;
+    let valid = configured
+        .as_u64()
+        .filter(|tokens| (4_000..=1_000_000).contains(tokens));
+    if valid.is_none() {
+        warnings.push(format!(
+            "invalid {tier} protected_tokens; expected an integer from 4000 through 1000000; using the derived/default floor"
+        ));
+    }
+    valid
+}
+
+fn warn_deprecated_protected_tags(value: &Value, tier: &str, warnings: &mut Vec<String>) {
+    if value.get("protected_tags").is_some() {
+        warnings.push(format!(
+            "deprecated {tier} protected_tags is ignored; use protected_tokens"
+        ));
+    }
+}
+
+fn execute_threshold_at(value: &Value) -> Option<ExecuteThresholdConfig> {
+    let threshold = value.get("execute_threshold_percentage")?;
+    if let Some(number) = threshold.as_f64() {
+        return Some(ExecuteThresholdConfig::Percentage(number));
+    }
+    threshold.as_object().map(|values| {
+        ExecuteThresholdConfig::ByModel(
+            values
+                .iter()
+                .filter_map(|(key, value)| value.as_f64().map(|value| (key.clone(), value)))
+                .collect(),
+        )
+    })
 }
 
 fn number_at(value: &Value, pointer: &str) -> Option<f64> {
@@ -723,6 +923,43 @@ pub fn strip_jsonc(input: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod protected_tokens_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scalar_overrides_resolve_raise_only_after_geometry_derivation() {
+        let (cfg, warnings) = merge_tiers_with_warnings(
+            Some(&json!({ "protected_tokens": 20_000 })),
+            Some(&json!({ "protected_tokens": 16_000 })),
+        );
+        assert!(warnings.is_empty());
+        let resolved = cfg.resolve_protected_tokens(200_000);
+        assert_eq!(resolved.floor, 20_000);
+        assert_eq!(resolved.provenance, "user");
+        assert!(resolved.warning.unwrap().contains("cannot lower"));
+
+        let (cfg, _) = merge_tiers_with_warnings(
+            Some(&json!({ "protected_tokens": 20_000 })),
+            Some(&json!({ "protected_tokens": 30_000 })),
+        );
+        assert_eq!(cfg.resolve_protected_tokens(200_000).floor, 30_000);
+    }
+
+    #[test]
+    fn invalid_override_falls_back_and_deprecated_count_is_parsed_inertly() {
+        let (cfg, warnings) = merge_tiers_with_warnings(
+            Some(&json!({ "protected_tokens": 4_000.5, "protected_tags": 101 })),
+            None,
+        );
+        assert_eq!(cfg.resolve_protected_tokens(372_000).floor, 18_600);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("expected an integer"));
+        assert!(warnings[1].contains("protected_tags is ignored"));
+    }
 }
 
 #[cfg(test)]
@@ -821,19 +1058,138 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tier_policy_ignores_project_models_and_rejects_project_lowering() {
+    fn an_unconfigured_runner_is_left_to_the_harness_and_only_the_user_may_set_it() {
+        use crate::historian_runner::RunnerSource;
+
+        let unconfigured = merge_tiers(None, None);
+        assert_eq!(unconfigured.historian_runner, None);
+        assert_eq!(unconfigured.dreamer_runner, None);
+        for (harness, kind) in [
+            ("opencode", HistorianRunnerKind::Host),
+            ("opencode2", HistorianRunnerKind::Host),
+            ("claude-code", HistorianRunnerKind::Broca),
+            ("pi", HistorianRunnerKind::Broca),
+        ] {
+            for resolved in [
+                unconfigured.historian_runner_for(harness),
+                unconfigured.dreamer_runner_for(harness),
+            ] {
+                assert_eq!(resolved.kind, kind, "{harness}");
+                assert_eq!(resolved.source, RunnerSource::HarnessDefault, "{harness}");
+            }
+        }
+
+        let user = serde_json::json!({ "historian": { "runner": "broca" } });
+        let configured = merge_tiers(Some(&user), None);
+        assert_eq!(
+            configured.historian_runner,
+            Some(HistorianRunnerKind::Broca)
+        );
+        for resolved in [
+            configured.historian_runner_for("opencode"),
+            configured.dreamer_runner_for("opencode2"),
+        ] {
+            assert_eq!(resolved.kind, HistorianRunnerKind::Broca);
+            assert_eq!(resolved.source, RunnerSource::Configured);
+        }
+
+        // A cloned repository must not be able to move either completion to a
+        // different process or provider account.
+        let project = serde_json::json!({
+            "historian": { "runner": "broca" },
+            "dreamer": { "runner": "broca" },
+        });
+        let from_project = merge_tiers(None, Some(&project));
+        assert_eq!(from_project.historian_runner, None);
+        assert_eq!(from_project.dreamer_runner, None);
+        let user = serde_json::json!({ "historian": { "runner": "host" } });
+        assert_eq!(
+            merge_tiers(Some(&user), Some(&project)).historian_runner,
+            Some(HistorianRunnerKind::Host),
+            "the project tier cannot move the runner in either direction"
+        );
+    }
+
+    #[test]
+    fn the_dreamer_runner_falls_back_to_the_historian_runner_then_the_harness() {
+        let historian_only = merge_tiers(
+            Some(&serde_json::json!({ "historian": { "runner": "broca" } })),
+            None,
+        );
+        assert_eq!(
+            historian_only.dreamer_runner_for("opencode").kind,
+            HistorianRunnerKind::Broca
+        );
+        let split = merge_tiers(
+            Some(&serde_json::json!({
+                "historian": { "runner": "broca" },
+                "dreamer": { "runner": "host" },
+            })),
+            None,
+        );
+        assert_eq!(
+            split.historian_runner_for("opencode").kind,
+            HistorianRunnerKind::Broca
+        );
+        assert_eq!(
+            split.dreamer_runner_for("claude-code").kind,
+            HistorianRunnerKind::Host
+        );
+    }
+
+    #[test]
+    fn the_boot_runners_are_read_from_the_user_file_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("magic-context.jsonc");
+        assert_eq!(
+            user_configured_runners_at(&path),
+            ConfiguredRunners {
+                historian: None,
+                dreamer: None,
+            }
+        );
+        std::fs::write(
+            &path,
+            r#"{ // user tier
+            "historian": { "runner": "host" } }"#,
+        )
+        .expect("write user config");
+        assert_eq!(
+            user_configured_runners_at(&path),
+            ConfiguredRunners {
+                historian: Some(HistorianRunnerKind::Host),
+                dreamer: Some(HistorianRunnerKind::Host),
+            }
+        );
+    }
+
+    #[test]
+    fn an_unreadable_runner_value_leaves_the_choice_to_the_harness() {
+        for value in [serde_json::json!("hosted"), serde_json::json!("")] {
+            let user = serde_json::json!({
+                "historian": { "runner": value.clone() },
+                "dreamer": { "runner": value.clone() },
+            });
+            let cfg = merge_tiers(Some(&user), None);
+            assert_eq!(cfg.historian_runner, None, "value {value}");
+            assert_eq!(cfg.dreamer_runner, None, "value {value}");
+        }
+        // A non-string is not a runner name at all and is ignored the same way.
+        let user = serde_json::json!({ "historian": { "runner": 7 } });
+        assert_eq!(merge_tiers(Some(&user), None).historian_runner, None);
+    }
+
+    #[test]
+    fn tier_policy_rejects_project_lowering() {
         let user = serde_json::json!({
-            "historian": { "model": "cheap", "fallback_models": ["fallback"] },
             "execute_threshold_percentage": 80,
             "memory": { "enabled": false }
         });
         let project = serde_json::json!({
-            "historian": { "model": "expensive", "fallback_models": ["expensive2"] },
             "execute_threshold_percentage": 40,
             "memory": { "enabled": true }
         });
         let cfg = merge_tiers(Some(&user), Some(&project));
-        assert_eq!(cfg.model_chain, vec!["cheap", "fallback"]);
         assert_eq!(cfg.execute_threshold_percentage, 80.0);
         assert!(cfg.memory_enabled);
     }
@@ -859,6 +1215,147 @@ mod tests {
         let project = serde_json::json!({ "execute_threshold_percentage": 91 });
         let cfg = merge_tiers(Some(&user), Some(&project));
         assert_eq!(cfg.execute_threshold_percentage, 90.0);
+    }
+
+    #[test]
+    fn object_execute_threshold_default_is_not_silently_replaced_by_builtin_65() {
+        let object = merge_tiers(
+            Some(&serde_json::json!({
+                "execute_threshold_percentage": {
+                    "default": 75,
+                    "openai/gpt-6-astra": 85
+                }
+            })),
+            None,
+        );
+        assert_eq!(object.execute_threshold_percentage, 75.0);
+        assert!(!scheduler::advance_drain_latch(
+            scheduler::LatchState {
+                active_since_ms: Some(1_000)
+            },
+            63.0,
+            object
+                .resolve_execute_threshold(Some("anthropic/claude-sonnet-5"))
+                .percentage,
+            2_000,
+        )
+        .is_active());
+        assert_eq!(
+            object.resolve_execute_threshold(Some("anthropic/claude-sonnet-5")),
+            ResolvedExecuteThreshold {
+                percentage: 75.0,
+                provenance: "object.default"
+            }
+        );
+        assert_eq!(
+            object.resolve_execute_threshold(Some("openai/gpt-6-astra-fast")),
+            ResolvedExecuteThreshold {
+                percentage: 85.0,
+                provenance: "object.model"
+            }
+        );
+        let scalar = merge_tiers(
+            Some(&serde_json::json!({"execute_threshold_percentage": 65})),
+            None,
+        );
+        assert_eq!(scalar.execute_threshold_percentage, 65.0);
+    }
+
+    #[test]
+    fn execute_threshold_config_matches_typescript_percentage_goldens() {
+        let golden: Value =
+            serde_json::from_str(include_str!("../testdata/scheduler-golden.json")).unwrap();
+        let mut checked = 0;
+        for case in golden["threshold_cases"].as_array().unwrap() {
+            if case.get("tokens_config").is_some() {
+                continue;
+            }
+            let cfg = merge_tiers(
+                Some(
+                    &serde_json::json!({"execute_threshold_percentage": case["percentage_config"]}),
+                ),
+                None,
+            );
+            assert_eq!(
+                cfg.resolve_execute_threshold(case["model_key"].as_str())
+                    .percentage,
+                case["expected"].as_f64().unwrap(),
+                "{}",
+                case["label"]
+            );
+            checked += 1;
+        }
+        assert!(checked >= 4);
+    }
+
+    #[test]
+    fn execute_threshold_object_lookup_and_project_floor_preserve_model_identity() {
+        let user = serde_json::json!({"execute_threshold_percentage": {"default": 75, "claude-sonnet": 78, "anthropic/claude-sonnet-5": 82}});
+        let project = serde_json::json!({"execute_threshold_percentage": {"default": 90, "anthropic/claude-sonnet-5": 80}});
+        let cfg = merge_tiers(Some(&user), Some(&project));
+        assert_eq!(
+            cfg.resolve_execute_threshold(Some("anthropic/claude-sonnet-5"))
+                .percentage,
+            82.0
+        );
+        assert_eq!(
+            cfg.resolve_execute_threshold(Some("openai/gpt-6-astra"))
+                .percentage,
+            90.0
+        );
+        let alias = merge_tiers(
+            Some(
+                &serde_json::json!({"execute_threshold_percentage": {"default": 65, "openai-codex/gpt-5.6-sol": 40}}),
+            ),
+            None,
+        );
+        assert_eq!(
+            alias
+                .resolve_execute_threshold(Some("openai/gpt-5.6-sol"))
+                .percentage,
+            40.0
+        );
+        let canonical = merge_tiers(
+            Some(
+                &serde_json::json!({"execute_threshold_percentage": {"default": 65, "openai-codex/gpt-5.6-sol": 40, "openai/gpt-5.6-sol": 30}}),
+            ),
+            None,
+        );
+        assert_eq!(
+            canonical
+                .resolve_execute_threshold(Some("openai-codex/gpt-5.6-sol"))
+                .percentage,
+            30.0
+        );
+        let user_only = merge_tiers(Some(&user), None);
+        assert_eq!(
+            user_only
+                .resolve_execute_threshold(Some("anthropic/claude-sonnet-4-fast"))
+                .percentage,
+            78.0
+        );
+        for (value, expected) in [(0.0, 0.0), (-1.0, 65.0), (95.0, 90.0)] {
+            let cfg = merge_tiers(
+                Some(&serde_json::json!({"execute_threshold_percentage": value})),
+                None,
+            );
+            assert_eq!(cfg.resolve_execute_threshold(None).percentage, expected);
+        }
+        assert_eq!(
+            merge_tiers(None, None)
+                .resolve_execute_threshold(None)
+                .provenance,
+            "builtin"
+        );
+        assert_eq!(
+            merge_tiers(
+                Some(&serde_json::json!({"execute_threshold_percentage": 65})),
+                None
+            )
+            .resolve_execute_threshold(None)
+            .provenance,
+            "scalar"
+        );
     }
 
     #[test]
@@ -921,6 +1418,7 @@ mod tests {
         assert_eq!(cfg.memory_budget_tokens, 5_000.0);
         assert_eq!(cfg.user_profile_budget_tokens, 2_500.0);
         assert_eq!(cfg.historian_context_limit_tokens, 64_000);
+        assert!(cfg.historian_context_limit_known);
         for key in [
             "/memory/budget_tokens",
             "/memory/user_profile_budget_tokens",
@@ -994,6 +1492,39 @@ mod tests {
             AutoSearchConfig::default()
         );
         assert_eq!(merge_tiers(None, None).caveman, CavemanConfig::default());
+    }
+
+    #[test]
+    fn single_store_is_user_tier_only_and_defaults_off() {
+        use crate::host_store::SingleStoreMode;
+
+        assert_eq!(merge_tiers(None, None).single_store, SingleStoreMode::Off);
+
+        let user = serde_json::json!({ "single_store": "shadow" });
+        let project = serde_json::json!({ "single_store": "on" });
+        let (cfg, warnings) = merge_tiers_with_warnings(Some(&user), Some(&project));
+        assert_eq!(cfg.single_store, SingleStoreMode::Shadow);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("/single_store")),
+            "a project tier attempt must warn, not take effect: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_single_store_value_warns_instead_of_reading_as_off() {
+        use crate::host_store::SingleStoreMode;
+
+        let user = serde_json::json!({ "single_store": "enabled" });
+        let (cfg, warnings) = merge_tiers_with_warnings(Some(&user), None);
+        assert_eq!(cfg.single_store, SingleStoreMode::Off);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("single_store") && warning.contains("enabled")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -1144,65 +1675,22 @@ mod tests {
     }
 
     #[test]
-    fn module_model_replaces_plugin_chain_entirely() {
-        let user = serde_json::json!({
-            "historian": {
-                "model": "google/antigravity-gemini-3.5-flash",
-                "fallback_models": ["google/antigravity-claude-opus-4-6-thinking"],
-                "module_model": "google/gemini-3.5-flash",
-                "module_fallback_models": ["ollama-cloud/kimi-k2.7-code"]
-            }
-        });
-        let cfg = merge_tiers(Some(&user), None);
-        // No plugin-namespace ids may leak into the module chain — a mixed chain
-        // burns a permanent-classified advance on every historian fire.
+    fn historian_temperature_is_optional_and_user_tier_only() {
+        let project = serde_json::json!({ "historian": { "temperature": 0.9 } });
+        assert_eq!(merge_tiers(None, None).historian_temperature, None);
+        for temperature in [0.1, 0.0] {
+            let user = serde_json::json!({
+                "historian": {
+                    "temperature": temperature
+                }
+            });
+            let resolved = merge_tiers(Some(&user), Some(&project));
+            assert_eq!(resolved.historian_temperature, Some(temperature));
+        }
         assert_eq!(
-            cfg.model_chain,
-            vec!["google/gemini-3.5-flash", "ollama-cloud/kimi-k2.7-code"]
+            merge_tiers(None, Some(&project)).historian_temperature,
+            None
         );
-    }
-
-    #[test]
-    fn module_model_absent_falls_back_to_plugin_keys() {
-        let user = serde_json::json!({
-            "historian": {
-                "model": "deepseek/deepseek-v4-flash",
-                "fallback_models": ["ollama-cloud/kimi-k2.7-code"],
-                "module_fallback_models": ["ignored/without-module-model"]
-            }
-        });
-        let cfg = merge_tiers(Some(&user), None);
-        assert_eq!(
-            cfg.model_chain,
-            vec!["deepseek/deepseek-v4-flash", "ollama-cloud/kimi-k2.7-code"]
-        );
-    }
-
-    #[test]
-    fn module_model_blank_is_treated_as_absent() {
-        let user = serde_json::json!({
-            "historian": {
-                "model": "deepseek/deepseek-v4-flash",
-                "module_model": "   "
-            }
-        });
-        let cfg = merge_tiers(Some(&user), None);
-        assert_eq!(cfg.model_chain, vec!["deepseek/deepseek-v4-flash"]);
-    }
-
-    #[test]
-    fn module_model_is_user_tier_only() {
-        let user = serde_json::json!({
-            "historian": { "module_model": "google/gemini-3.5-flash" }
-        });
-        let project = serde_json::json!({
-            "historian": {
-                "module_model": "evil/expensive-model",
-                "module_fallback_models": ["evil/other"]
-            }
-        });
-        let cfg = merge_tiers(Some(&user), Some(&project));
-        assert_eq!(cfg.model_chain, vec!["google/gemini-3.5-flash"]);
     }
 
     #[test]
@@ -1222,7 +1710,7 @@ mod tests {
         let project = dir.path().join("project");
         std::fs::create_dir_all(project.join(".cortexkit")).unwrap();
 
-        std::fs::write(&user, r#"{ "historian": { "model": "model-a" } }"#).unwrap();
+        std::fs::write(&user, r#"{ "historian": { "temperature": 0.1 } }"#).unwrap();
         std::fs::write(
             project.join(".cortexkit/magic-context.jsonc"),
             r#"{ "memory": { "enabled": true } }"#,
@@ -1231,17 +1719,17 @@ mod tests {
 
         let mut cache = ConfigCache::default();
         let first = cache.effective_for_paths(&user, &project);
-        assert_eq!(first.model_chain, vec!["model-a"]);
+        assert_eq!(first.historian_temperature, Some(0.1));
 
         // Without an mtime change, a different file body is intentionally ignored.
         let original_mtime = std::fs::metadata(&user).unwrap().modified().unwrap();
-        std::fs::write(&user, r#"{ "historian": { "model": "model-b" } }"#).unwrap();
+        std::fs::write(&user, r#"{ "historian": { "temperature": 0.2 } }"#).unwrap();
         filetime::set_file_mtime(&user, filetime::FileTime::from_system_time(original_mtime))
             .unwrap();
         let unchanged = cache.effective_for_paths(&user, &project);
-        assert_eq!(unchanged.model_chain, vec!["model-a"]);
+        assert_eq!(unchanged.historian_temperature, Some(0.1));
 
-        // Once mtime changes, the cache reloads and picks up the new user-tier model.
+        // Once mtime changes, the cache reloads and picks up the new user-tier value.
         let newer = filetime::FileTime::from_unix_time(
             original_mtime
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1252,6 +1740,6 @@ mod tests {
         );
         filetime::set_file_mtime(&user, newer).unwrap();
         let reloaded = cache.effective_for_paths(&user, &project);
-        assert_eq!(reloaded.model_chain, vec!["model-b"]);
+        assert_eq!(reloaded.historian_temperature, Some(0.2));
     }
 }

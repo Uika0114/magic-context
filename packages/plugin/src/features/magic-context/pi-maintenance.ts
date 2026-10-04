@@ -24,7 +24,8 @@ export class PiMaintenance {
 
     /** Preserve synchronous hook contracts while counting returned promises. */
     runValue<T>(kind: string, work: () => T, shutdown = false): T {
-        if (!shutdown && this.isPaused()) throw new Error("Magic Context is paused for maintenance");
+        if (!shutdown && this.isPaused())
+            throw new Error("Magic Context is paused for maintenance");
         this.active.set(kind, (this.active.get(kind) ?? 0) + 1);
         const scope = { active: true };
         const finish = () => {
@@ -36,7 +37,10 @@ export class PiMaintenance {
         return this.scope.run(scope, () => {
             try {
                 const result = work();
-                if (result != null && typeof (result as unknown as PromiseLike<unknown>).then === "function") {
+                if (
+                    result != null &&
+                    typeof (result as unknown as PromiseLike<unknown>).then === "function"
+                ) {
                     return Promise.resolve(result).finally(finish) as T;
                 }
                 finish();

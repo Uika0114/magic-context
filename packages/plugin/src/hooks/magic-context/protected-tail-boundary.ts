@@ -1,7 +1,9 @@
 import { getLastCompartmentEndMessage } from "../../features/magic-context/compartment-storage";
+import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     loadProtectedTailMeta,
     markProtectedTailPolicyV3Seeded,
+    type ProtectedTailMeta,
     recordProtectedTailNoEligibleHead,
     resetProtectedTailNoEligibleHead,
 } from "../../features/magic-context/storage-meta-persisted";
@@ -10,9 +12,13 @@ import { escalationBands } from "../../shared/escalation-bands";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import { deriveTriggerBudget } from "./derive-budgets";
+import { retreatPastHostUnservedRows } from "./host-served-rows";
 import {
     getCachedAbsoluteMessageCount,
     getLegacyProtectedTailStartOrdinal,
+    getRawSessionMessageOrdinalCount,
+    readRawSessionMessageIdOrdinalsForRange,
+    readRawSessionMessageRange,
     readRawSessionMessages,
 } from "./read-session-chunk";
 import { hasMeaningfulUserText } from "./read-session-formatting";
@@ -50,6 +56,7 @@ export interface ResolvedBoundaryContext {
     usage: BoundaryUsage | null;
     usageSource: "live" | "persisted" | "provisional-zero" | "manual-none";
     lastCompartmentEndOrdinal: number;
+    lastCompartmentEndMessageId?: string | null;
     priorBoundaryOrdinal: number;
     protectedTailPolicyVersion: number;
     migrationFloorActive: boolean;
@@ -66,12 +73,15 @@ export interface ResolvedBoundaryContext {
      * from the tag store; omitted (→ all-live) when the caller has no tag store.
      */
     storedTokenTotals?: Map<string, number>;
+    calibration?: ReturnType<typeof sessionDecisionCalibration>;
 }
 
 export interface ProtectedTailBoundarySnapshot {
     sessionId: string;
     mode: BoundaryMode;
     offset: number;
+    /** Latest compartment anchor observed with offset; present on production resolutions. */
+    lastCompartmentEndMessageId?: string | null;
     offsetMessageId: string | null;
     protectedTailStart: number;
     protectedTailStartMessageId: string | null;
@@ -96,6 +106,53 @@ export interface ProtectedTailBoundarySnapshot {
     trueRawEligibleTokens: number;
     oversizeAtomicUnit: boolean;
     boundaryReason: string;
+    /** Captured before drain reservation; historian runners log these diagnostics without rereading newer history. */
+    diagnostics?: BoundaryDiagnostics;
+}
+
+export interface BoundaryDiagnostics {
+    tailTarget: ProtectedTailTokenTarget;
+    usable: number;
+    usagePercentage: number;
+    N: number;
+    triggerBudget: number;
+    capTokens: number;
+    capTier: "normal" | "80" | "95";
+    drainBudget: "not-reserved; does-not-size-cap";
+    sizeWalkStart: number;
+    protectedTailStart: number;
+    livePromptFloor: { ordinal: number | null; from: number; to: number };
+    head: HeadCapDiagnostics;
+}
+
+export interface HeadCapDiagnostics {
+    offset: number;
+    capEnd: number;
+    capTokenSum: number;
+    completedFence: {
+        from: number;
+        to: number;
+        arcs: Array<{ assistant: number; result: number }>;
+        tokenMass: number;
+    };
+    oversizeAdmission: { from: number; to: number };
+    openArcClamp: { from: number; to: number };
+    completedRefence: HeadCapDiagnostics["completedFence"];
+    eligibleEnd: number;
+}
+
+export function describeBoundaryDiagnostics(snapshot: ProtectedTailBoundarySnapshot): string {
+    return `boundaryDiagnostics=${JSON.stringify(snapshot.diagnostics ?? { unavailable: true, boundaryReason: snapshot.boundaryReason })}`;
+}
+
+function boundaryDiagnostics(
+    args: Omit<BoundaryDiagnostics, "capTier" | "drainBudget">,
+): BoundaryDiagnostics {
+    return {
+        ...args,
+        capTier: args.usagePercentage >= 95 ? "95" : args.usagePercentage >= 80 ? "80" : "normal",
+        drainBudget: "not-reserved; does-not-size-cap",
+    };
 }
 
 export interface ProtectedTailTokenTarget {
@@ -338,7 +395,7 @@ function fenceWrapupBoundaryForToolArcs(args: {
     return boundary;
 }
 
-function applyHeadCap(args: {
+export function applyHeadCap(args: {
     index: TrueRawTokenIndex;
     protectedTailStart: number;
     offset: number;
@@ -346,6 +403,7 @@ function applyHeadCap(args: {
     lastCompartmentEndOrdinal: number;
     capTokens: number;
     recentOpenArcCutoff: number;
+    observeDiagnostics?: (diagnostics: HeadCapDiagnostics) => void;
 }): { eligibleEndOrdinal: number; oversizeAtomicUnit: boolean } {
     const {
         index,
@@ -356,21 +414,58 @@ function applyHeadCap(args: {
         capTokens,
         recentOpenArcCutoff,
     } = args;
-    if (offset >= protectedTailStart)
+    const diagnostics: HeadCapDiagnostics = {
+        offset,
+        capEnd: offset,
+        capTokenSum: 0,
+        completedFence: { from: offset, to: offset, arcs: [], tokenMass: 0 },
+        oversizeAdmission: { from: offset, to: offset },
+        openArcClamp: { from: offset, to: offset },
+        completedRefence: { from: offset, to: offset, arcs: [], tokenMass: 0 },
+        eligibleEnd: offset,
+    };
+    if (offset >= protectedTailStart) {
+        args.observeDiagnostics?.(diagnostics);
         return { eligibleEndOrdinal: offset, oversizeAtomicUnit: false };
+    }
     let end = index.findHeadEndForCap(offset, protectedTailStart, capTokens);
+    diagnostics.capEnd = end;
+    diagnostics.capTokenSum = index.rangeTokens(offset, end);
     let oversizeAtomicUnit = end === offset + 1 && index.tokenForOrdinal(offset) > capTokens;
-    const completedFence = fenceBoundaryForCompletedToolArcs(
+    let completedFence = fenceBoundaryForCompletedToolArcs(
         end,
         arcs,
         lastCompartmentEndOrdinal + 1,
+        (component) => {
+            // Capture the actual fence component, not a reconstruction from a later session read.
+            diagnostics.completedFence.arcs = component.map((arc) => ({
+                assistant: arc.invocation,
+                result: arc.result,
+            }));
+            diagnostics.completedFence.tokenMass = index.rangeTokens(
+                Math.min(...component.map((arc) => arc.invocation)),
+                Math.max(...component.map((arc) => arc.result)) + 1,
+            );
+        },
     );
+    diagnostics.completedFence.from = end;
+    diagnostics.completedFence.to = completedFence;
+    diagnostics.oversizeAdmission.from = completedFence;
+    // If the cap cuts the leading completed tool-arc component, admit the entire
+    // overlapping component rather than returning an empty head. Never cross the
+    // protected tail; the open-arc clamp and final completed-arc fence below still apply.
+    if (completedFence <= offset && end > offset) {
+        const afterFirstArc = fenceBoundaryForCompletedToolArcs(end, arcs, offset + 1);
+        if (afterFirstArc <= protectedTailStart) completedFence = afterFirstArc;
+    }
+    diagnostics.oversizeAdmission.to = completedFence;
     if (completedFence > end) {
         end = Math.min(protectedTailStart, completedFence);
         if (index.rangeTokens(offset, end) > capTokens) oversizeAtomicUnit = true;
     } else {
         end = completedFence;
     }
+    diagnostics.openArcClamp.from = end;
     for (const arc of arcs) {
         const resOrdinal = arc.resOrdinal;
         if (resOrdinal === null) {
@@ -388,6 +483,28 @@ function applyHeadCap(args: {
             }
         }
     }
+    // An open invocation can sit inside an admitted overlapping component; the
+    // clamp above must not leave the final head boundary through a completed arc.
+    diagnostics.openArcClamp.to = end;
+    diagnostics.completedRefence.from = end;
+    end = fenceBoundaryForCompletedToolArcs(
+        end,
+        arcs,
+        lastCompartmentEndOrdinal + 1,
+        (component) => {
+            diagnostics.completedRefence.arcs = component.map((arc) => ({
+                assistant: arc.invocation,
+                result: arc.result,
+            }));
+            diagnostics.completedRefence.tokenMass = index.rangeTokens(
+                Math.min(...component.map((arc) => arc.invocation)),
+                Math.max(...component.map((arc) => arc.result)) + 1,
+            );
+        },
+    );
+    diagnostics.completedRefence.to = end;
+    diagnostics.eligibleEnd = end <= offset ? offset : Math.min(end, protectedTailStart);
+    args.observeDiagnostics?.(diagnostics);
     if (end <= offset && offset < protectedTailStart) {
         return { eligibleEndOrdinal: offset, oversizeAtomicUnit };
     }
@@ -398,16 +515,20 @@ export function resolveProtectedTailBoundary(
     ctx: ResolvedBoundaryContext,
 ): ProtectedTailBoundarySnapshot {
     const createdAt = ctx.createdAt ?? Date.now();
-    const messages = readRawSessionMessages(ctx.sessionId);
+    const offset = Math.max(1, ctx.lastCompartmentEndOrdinal + 1);
+    const absoluteMessageCount =
+        getCachedAbsoluteMessageCount(ctx.sessionId) ??
+        getRawSessionMessageOrdinalCount(ctx.sessionId);
+    const messages = readRawSessionMessageRange(
+        ctx.sessionId,
+        Math.max(1, offset - 1),
+        absoluteMessageCount,
+    );
     const storedTotals = ctx.storedTokenTotals;
-    // When a tail-only slice is primed, `messages` holds just the eligible tail
-    // with absolute ordinals; the index must be sized to the ABSOLUTE total so
-    // every offset-forward query matches a whole-session read. null → whole
-    // session (index uses messages.length, unchanged).
-    const absoluteMessageCount = getCachedAbsoluteMessageCount(ctx.sessionId) ?? undefined;
     const index = buildTrueRawTokenIndex(ctx.sessionId, messages, {
         providerShapeVersion: ctx.providerShapeVersion,
         cacheNamespace: ctx.cacheNamespace,
+        calibration: ctx.calibration,
         absoluteMessageCount,
         storedTotalForMessage: storedTotals
             ? (m) => {
@@ -417,7 +538,6 @@ export function resolveProtectedTailBoundary(
             : undefined,
     });
     const rawMessageCount = index.rawMessageCount;
-    const offset = Math.max(1, ctx.lastCompartmentEndOrdinal + 1);
     const usagePercentage = clampPercentage(ctx.usage?.percentage ?? 0);
     const usageInputTokens = Math.max(0, Math.round(ctx.usage?.inputTokens ?? 0));
 
@@ -426,6 +546,7 @@ export function resolveProtectedTailBoundary(
             sessionId: ctx.sessionId,
             mode: ctx.mode,
             offset,
+            lastCompartmentEndMessageId: ctx.lastCompartmentEndMessageId,
             offsetMessageId: null,
             protectedTailStart: 1,
             protectedTailStartMessageId: null,
@@ -483,6 +604,7 @@ export function resolveProtectedTailBoundary(
             sessionId: ctx.sessionId,
             mode: ctx.mode,
             offset,
+            lastCompartmentEndMessageId: ctx.lastCompartmentEndMessageId,
             offsetMessageId: boundaryMessageId(index, offset),
             protectedTailStart,
             protectedTailStartMessageId: null,
@@ -579,6 +701,11 @@ export function resolveProtectedTailBoundary(
     const forceMaterializationPercentage = escalationBands(
         ctx.executeThresholdPercentage,
     ).forceMaterializationPercentage;
+    const livePromptFloor: BoundaryDiagnostics["livePromptFloor"] = {
+        ordinal: null,
+        from: protectedTailStart,
+        to: protectedTailStart,
+    };
     if (!ctx.emergencyTailScale && usagePercentage < forceMaterializationPercentage) {
         let lastMeaningfulUserOrdinal = 0;
         for (let i = messages.length - 1; i >= 0; i--) {
@@ -588,10 +715,12 @@ export function resolveProtectedTailBoundary(
             lastMeaningfulUserOrdinal = message.ordinal;
             break;
         }
+        livePromptFloor.ordinal = lastMeaningfulUserOrdinal || null;
         if (lastMeaningfulUserOrdinal >= offset) {
             protectedTailStart = Math.min(protectedTailStart, lastMeaningfulUserOrdinal);
         }
     }
+    livePromptFloor.to = protectedTailStart;
     // Keep defer-pass cache keys stable when a tiny token fluctuation would move the ideal by one message.
     if (
         protectedTailStart > offset &&
@@ -600,13 +729,21 @@ export function resolveProtectedTailBoundary(
         protectedTailStart = offset;
     }
     protectedTailStart = clampOrdinal(protectedTailStart, rawMessageCount);
+    // A user-turn snap lands the eligible end on whatever row precedes the user
+    // message. On OpenCode 2 that is often an instruction-update row, which the
+    // host never serves by id; keep such rows in the protected tail.
+    protectedTailStart = retreatPastHostUnservedRows(messages, protectedTailStart, offset);
     const perRunCap = selectPerRunCap({
         usagePercentage,
         N: scaledN,
         contextLimit: ctx.contextLimit,
         executeThresholdPercentage: ctx.executeThresholdPercentage,
     });
+    let headDiagnostics!: HeadCapDiagnostics;
     const head = applyHeadCap({
+        observeDiagnostics: (value) => {
+            headDiagnostics = value;
+        },
         index,
         protectedTailStart,
         offset,
@@ -615,20 +752,22 @@ export function resolveProtectedTailBoundary(
         capTokens: perRunCap,
         recentOpenArcCutoff,
     });
-    const rawRangeFingerprint = computeRawRangeFingerprint(
+    const eligibleEndOrdinal = retreatPastHostUnservedRows(
         messages,
-        offset,
         head.eligibleEndOrdinal,
+        offset,
     );
+    const rawRangeFingerprint = computeRawRangeFingerprint(messages, offset, eligibleEndOrdinal);
     return {
         sessionId: ctx.sessionId,
         mode: ctx.mode,
         offset,
+        lastCompartmentEndMessageId: ctx.lastCompartmentEndMessageId,
         offsetMessageId: boundaryMessageId(index, offset),
         protectedTailStart,
         protectedTailStartMessageId: boundaryMessageId(index, protectedTailStart),
-        eligibleEndOrdinal: head.eligibleEndOrdinal,
-        eligibleEndMessageId: boundaryMessageId(index, head.eligibleEndOrdinal - 1),
+        eligibleEndOrdinal,
+        eligibleEndMessageId: boundaryMessageId(index, eligibleEndOrdinal - 1),
         rawMessageCountAtTrigger: rawMessageCount,
         rawLastMessageIdAtTrigger: boundaryMessageId(index, rawMessageCount),
         N: scaledN,
@@ -648,6 +787,40 @@ export function resolveProtectedTailBoundary(
         trueRawEligibleTokens: index.rangeTokens(offset, protectedTailStart),
         oversizeAtomicUnit: head.oversizeAtomicUnit,
         boundaryReason,
+        diagnostics: boundaryDiagnostics({
+            tailTarget: target,
+            usable: target.usable,
+            usagePercentage,
+            N: scaledN,
+            triggerBudget: ctx.triggerBudget,
+            capTokens: perRunCap,
+            sizeWalkStart: recentOpenArcCutoff,
+            protectedTailStart,
+            livePromptFloor,
+            head: headDiagnostics,
+        }),
+    };
+}
+
+function readLastCompartmentBoundary(
+    db: Database,
+    sessionId: string,
+): { endOrdinal: number; endMessageId: string | null } {
+    const row = db
+        .prepare(
+            `SELECT COALESCE(MAX(end_message), -1) AS max_end,
+                    (SELECT end_message_id FROM compartments
+                      WHERE session_id = ? ORDER BY sequence DESC LIMIT 1) AS end_message_id
+               FROM compartments WHERE session_id = ?`,
+        )
+        .get(sessionId, sessionId) as
+        | { max_end?: number | null; end_message_id?: string | null }
+        | undefined;
+    const endMessageId = row?.end_message_id;
+    return {
+        endOrdinal: typeof row?.max_end === "number" ? row.max_end : -1,
+        endMessageId:
+            typeof endMessageId === "string" && endMessageId.length > 0 ? endMessageId : null,
     };
 }
 
@@ -672,10 +845,16 @@ export function resolveBoundaryContext(args: {
      * tests) — unchanged.
      */
     taggerFloor?: number;
+    /** Pass-owned session_meta values; refreshed by the caller on the next pass. */
+    protectedTailMeta?: Pick<
+        ProtectedTailMeta,
+        "priorBoundaryOrdinal" | "protectedTailPolicyVersion"
+    >;
 }): ResolvedBoundaryContext {
-    const lastCompartmentEndOrdinal = getLastCompartmentEndMessage(args.db, args.sessionId);
+    const lastCompartmentBoundary = readLastCompartmentBoundary(args.db, args.sessionId);
+    const lastCompartmentEndOrdinal = lastCompartmentBoundary.endOrdinal;
     const triggerBudget = deriveTriggerBudget(args.contextLimit, args.executeThresholdPercentage);
-    let meta = loadProtectedTailMeta(args.db, args.sessionId);
+    let meta = args.protectedTailMeta ?? loadProtectedTailMeta(args.db, args.sessionId);
     let migrationFloorActive = false;
     if (meta.protectedTailPolicyVersion < 3) {
         let legacyBoundary = 1;
@@ -700,12 +879,14 @@ export function resolveBoundaryContext(args: {
     // the boundary indexes raw messages without re-tokenizing 60k+ messages on
     // a cold pass (the 16s→ms win). Best-effort: a store failure just falls back
     // to all-live tokenization.
+    const calibration = sessionDecisionCalibration(args.db, args.sessionId);
     let storedTokenTotals: Map<string, number> | undefined;
     try {
         storedTokenTotals = getAllStatusTagTokenTotalsFlat(
             args.db,
             args.sessionId,
             args.taggerFloor ?? 0,
+            calibration,
         ).totals;
     } catch (error) {
         sessionLog(
@@ -723,6 +904,7 @@ export function resolveBoundaryContext(args: {
         usage: args.usage ?? null,
         usageSource: args.usageSource ?? (args.usage ? "live" : "provisional-zero"),
         lastCompartmentEndOrdinal,
+        lastCompartmentEndMessageId: lastCompartmentBoundary.endMessageId,
         priorBoundaryOrdinal: meta.priorBoundaryOrdinal,
         protectedTailPolicyVersion: meta.protectedTailPolicyVersion,
         migrationFloorActive,
@@ -730,6 +912,7 @@ export function resolveBoundaryContext(args: {
         providerShapeVersion: args.providerShapeVersion ?? "opencode-v1",
         cacheNamespace: args.cacheNamespace ?? `opencode:${args.sessionId}`,
         storedTokenTotals,
+        calibration,
     };
 }
 
@@ -747,11 +930,19 @@ export function resolveWrapupProtectedTailBoundary(
 ): WrapupBoundaryPlan {
     const ctx = resolveBoundaryContext({ ...args, mode: "manual-wrapup" });
     const createdAt = ctx.createdAt ?? Date.now();
-    const messages = readRawSessionMessages(ctx.sessionId);
-    const absoluteMessageCount = getCachedAbsoluteMessageCount(ctx.sessionId) ?? undefined;
+    const offset = Math.max(1, ctx.lastCompartmentEndOrdinal + 1);
+    const absoluteMessageCount =
+        getCachedAbsoluteMessageCount(ctx.sessionId) ??
+        getRawSessionMessageOrdinalCount(ctx.sessionId);
+    const messages = readRawSessionMessageRange(
+        ctx.sessionId,
+        Math.max(1, offset - 1),
+        absoluteMessageCount,
+    );
     const index = buildTrueRawTokenIndex(ctx.sessionId, messages, {
         providerShapeVersion: ctx.providerShapeVersion,
         cacheNamespace: ctx.cacheNamespace,
+        calibration: ctx.calibration,
         absoluteMessageCount,
         storedTotalForMessage: ctx.storedTokenTotals
             ? (m) => {
@@ -761,7 +952,6 @@ export function resolveWrapupProtectedTailBoundary(
             : undefined,
     });
     const rawMessageCount = index.rawMessageCount;
-    const offset = Math.max(1, ctx.lastCompartmentEndOrdinal + 1);
     const anchorRawMessageCount = Math.max(
         0,
         Math.min(rawMessageCount, Math.floor(args.anchorRawMessageCount ?? rawMessageCount)),
@@ -818,6 +1008,14 @@ export function resolveWrapupProtectedTailBoundary(
     }
 
     targetProtectedTailStart = clampOrdinal(targetProtectedTailStart, rawMessageCount);
+    // The user snap above makes the wrapup end on the row before a user turn,
+    // which on OpenCode 2 is often an instruction-update row the host never
+    // serves by id. Keep such rows in the kept tail so the boundary is servable.
+    targetProtectedTailStart = retreatPastHostUnservedRows(
+        messages,
+        targetProtectedTailStart,
+        offset,
+    );
     const target = deriveProtectedTailTokenTarget({
         contextLimit: ctx.contextLimit,
         executeThresholdPercentage: ctx.executeThresholdPercentage,
@@ -830,7 +1028,11 @@ export function resolveWrapupProtectedTailBoundary(
         contextLimit: ctx.contextLimit,
         executeThresholdPercentage: ctx.executeThresholdPercentage,
     });
+    let headDiagnostics!: HeadCapDiagnostics;
     const head = applyHeadCap({
+        observeDiagnostics: (value) => {
+            headDiagnostics = value;
+        },
         index,
         protectedTailStart: targetProtectedTailStart,
         offset,
@@ -839,12 +1041,17 @@ export function resolveWrapupProtectedTailBoundary(
         capTokens: perRunCap,
         recentOpenArcCutoff: targetProtectedTailStart,
     });
-    const eligibleEndOrdinal = Math.min(head.eligibleEndOrdinal, targetProtectedTailStart);
+    const eligibleEndOrdinal = retreatPastHostUnservedRows(
+        messages,
+        Math.min(head.eligibleEndOrdinal, targetProtectedTailStart),
+        offset,
+    );
     const rawRangeFingerprint = computeRawRangeFingerprint(messages, offset, eligibleEndOrdinal);
     const snapshot: ProtectedTailBoundarySnapshot = {
         sessionId: ctx.sessionId,
         mode: "manual-wrapup",
         offset,
+        lastCompartmentEndMessageId: ctx.lastCompartmentEndMessageId,
         offsetMessageId: boundaryMessageId(index, offset),
         protectedTailStart: targetProtectedTailStart,
         protectedTailStartMessageId: boundaryMessageId(index, targetProtectedTailStart),
@@ -869,6 +1076,22 @@ export function resolveWrapupProtectedTailBoundary(
         trueRawEligibleTokens: index.rangeTokens(offset, targetProtectedTailStart),
         oversizeAtomicUnit: head.oversizeAtomicUnit,
         boundaryReason,
+        diagnostics: boundaryDiagnostics({
+            tailTarget: target,
+            usable: target.usable,
+            usagePercentage,
+            N: target.N,
+            triggerBudget: ctx.triggerBudget,
+            capTokens: perRunCap,
+            sizeWalkStart: Math.max(offset, anchorRawMessageCount - keep + 1),
+            protectedTailStart: targetProtectedTailStart,
+            livePromptFloor: {
+                ordinal: null,
+                from: targetProtectedTailStart,
+                to: targetProtectedTailStart,
+            },
+            head: headDiagnostics,
+        }),
     };
     return {
         snapshot,
@@ -887,7 +1110,7 @@ export function getRawHistoryEligibility(db: Database, sessionId: string): RawHi
     // tail slice (whole-session array or Pi provider) this is null and we use the
     // array length exactly as before.
     const absoluteCount = getCachedAbsoluteMessageCount(sessionId);
-    const rawMessageCount = absoluteCount ?? readRawSessionMessages(sessionId).length;
+    const rawMessageCount = absoluteCount ?? getRawSessionMessageOrdinalCount(sessionId);
     return {
         lastCompartmentEnd,
         offset,
@@ -927,19 +1150,13 @@ export function validateBoundarySnapshot(args: {
             detail: `context limit changed from ${snapshot.contextLimit} to ${args.currentContextLimit}`,
         };
     }
-    const messages = readRawSessionMessages(snapshot.sessionId);
-    // Readers preserve ordinal slots for malformed rows by skipping the element
-    // but keeping later message ordinals absolute. Compare against the same
-    // gap-preserving measure the resolver used, not the compacted array length.
-    const currentRawMessageCount = messages.reduce(
-        (max, message) => Math.max(max, message.ordinal),
-        messages.length,
-    );
+    const currentRawMessageCount = getRawSessionMessageOrdinalCount(snapshot.sessionId);
     if (snapshot.rawMessageCountAtTrigger > currentRawMessageCount) {
         return { ok: false, reason: "stale_snapshot", detail: "raw message count shrank" };
     }
-    const idsByOrdinal = new Map(messages.map((message) => [message.ordinal, message.id]));
-    const idAt = (ordinal: number): string | null => idsByOrdinal.get(ordinal) ?? null;
+    const idAt = (ordinal: number): string | null =>
+        readRawSessionMessageIdOrdinalsForRange(snapshot.sessionId, ordinal, ordinal).keys().next()
+            .value ?? null;
     const checks: Array<[number, string | null, string]> = [
         [snapshot.offset, snapshot.offsetMessageId, "offset"],
         [snapshot.rawMessageCountAtTrigger, snapshot.rawLastMessageIdAtTrigger, "last"],
@@ -983,8 +1200,13 @@ export function validateBoundarySnapshot(args: {
             detail: `last compartment moved: offset ${snapshot.offset} -> ${expectedOffset}`,
         };
     }
+    const fingerprintMessages = readRawSessionMessageRange(
+        snapshot.sessionId,
+        snapshot.offset,
+        snapshot.eligibleEndOrdinal - 1,
+    );
     const fingerprint = computeRawRangeFingerprint(
-        messages,
+        fingerprintMessages,
         snapshot.offset,
         snapshot.eligibleEndOrdinal,
     );

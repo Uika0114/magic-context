@@ -1,21 +1,12 @@
-# Magic Context — Pi / OMP extension
+# Magic Context — private Pi candidate
 
-> **Pi runtime mechanism (0.44.3 release line):** [中文机制说明](../../docs/pi-runtime-mechanism.md) covers request assembly, Prompt layers, cache/materialization, persistence, and configuration scopes. It is a version-scoped reference, not an installation record or an update to the package baseline below.
+`@uika0114/pi-magic-context@0.44.3-uika.2` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. The old `.1` candidate remains a frozen `0.99.1` reference, not a substitute for this target's validation.
 
-> **Private fork:** current source package identity is `@uika0114/pi-magic-context@0.40.1-uika.6`, based on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus the private Pi `0.84.4` compatibility line. It includes PR #350's Pi Web multi-session fix, resolves hidden subagents through the host's declared package bin, makes `/ctx-wrapup` honor `historian.two_pass`, preserves terminal Provider errors even when the assistant text is empty, and adds Historian admission cooldown plus bounded tokenizer/redaction freeze hardening. The package is not published; deploy it only as a commit-bound local tarball. Unreleased source changes below do not change an already installed artifact. Installation commands below describe the upstream `@cortexkit/pi-magic-context` package.
+This fork preserves embedded-host CLI resolution, terminal failure diagnostics, manual two-pass propagation, pending-op recovery signals, failure cooldown and recovery admission, bounded tokenization, redaction performance, and opt-in process-local maintenance cooperation. It retains one shared core source for the Pi adapter and future cross-harness work. It does not introduce a Hermes adapter or restore upstream's retired `/ctx-session-upgrade` flow.
 
-Cross-session memory and context management for [Pi coding agent](https://github.com/earendil-works/pi-mono) and [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). The same extension package runs on both hosts and shares its SQLite database with the [OpenCode plugin](https://www.npmjs.com/package/@cortexkit/opencode-magic-context).
-
-Requires Pi `>= 0.74.0` or OMP `>= 17.1.7`.
+Local source reviews and fixture checks are not installed-runtime, real-provider, migration, OMP, or Hermes compatibility evidence. OMP code paths and bundled TypeBox behavior remain present, but this candidate does not claim OMP `>=17.1.7` compatibility.
 
 ---
-
-## Unreleased stability hardening
-
-- Automatic Historian admission uses persisted failure metadata for a **1, 2, 4, 8, then 15 minute** cooldown. Success clears the failure state. Ordinary pressure, emergency pressure, and restart recovery share the same scheduling/execution checks.
-- Restart recovery intent survives missing eligible history, lease contention, wrapup, and fresh execution-time cooldown until a later context event can invoke the existing runner. Only that invocation consumes the one-shot recovery, including failed results or synchronous throws; no background retry timer or permanent low-pressure retry loop is added. Explicit `/ctx-wrapup` can still retry immediately. A reported `model_cooldown` moves to the existing fallback chain instead of short-retrying the same model.
-- Secret-key detection and text redaction avoid repeated suffix scans while retaining nested-assignment redaction. Token estimation processes all text in chunks of at most 4,096 UTF-16 code units without splitting surrogate pairs; large-input counts are deterministic estimates and can differ from whole-text tokenization at chunk boundaries. Message content is not truncated.
-- No settings, dependency, or database-schema change is required. Installation, reload, and live runtime verification remain separate gates.
 
 ## What it does
 
@@ -28,7 +19,6 @@ Magic Context is a context engine that keeps long Pi sessions productive by:
 | **`<session-history>` injection** | Prepends compressed history into the system prompt every turn so the agent never loses context |
 | **Project memories** | Persistent cross-session knowledge store with embedding-based semantic search |
 | **Dreamer** | Scheduled background subagent that consolidates, verifies, archives, and improves stored memories |
-| **`/ctx-aug`** | On-demand sidekick that augments the next turn with relevant memories |
 | **Auto-search hint** | When user prompts mention previously-discussed topics, appends a compact memory hint |
 | **Note nudges** | Surface deferred intentions at natural work boundaries (commit, todo completion, historian publication) |
 | **Cross-harness sharing** | Memories written from OpenCode appear in Pi (and vice versa) for the same project |
@@ -37,55 +27,11 @@ Magic Context is a context engine that keeps long Pi sessions productive by:
 
 ## Installation
 
-The fastest path is the unified Magic Context CLI — `--harness pi` selects the Pi-specific setup pipeline (registers the extension with Pi, writes a sensible `magic-context.jsonc`, and verifies your model picks):
+This private fork is not published to npm. Do not use the upstream setup wizard or an unpinned `@latest` command to install it: those select the public package and can change configuration.
 
-```bash
-npx @cortexkit/magic-context@latest setup --harness pi
-```
+Candidate delivery uses an actual tarball built from a clean source commit, its recorded SHA-256/SRI, and a normal dependency installation paired with the fixed C1 SDK. Source, dependencies, build, candidate preparation, isolated runtime acceptance, and live enablement remain separate gates. Do not install or link this source directory into a live Pi profile.
 
-This handles everything for you:
-1. Adds `npm:@cortexkit/pi-magic-context` to Pi's `packages` array in `~/.pi/agent/settings.json` (the same place `pi install` writes to)
-2. Creates `~/.config/cortexkit/magic-context.jsonc` with defaults
-3. Prompts you for historian, dreamer, sidekick, and embedding model choices
-4. Warns about provider-specific gotchas (e.g. GitHub Copilot reasoning models need an explicit `thinking_level`)
-
-If you'd rather register the Pi extension package directly with Pi (skipping the wizard), use Pi's own installer:
-
-```bash
-pi install npm:@cortexkit/pi-magic-context
-```
-
-This adds the extension to `~/.pi/agent/settings.json` but won't write `magic-context.jsonc` for you — create the shared config manually at `~/.config/cortexkit/magic-context.jsonc` (see Configuration below).
-
-To check installation health later:
-
-```bash
-npx @cortexkit/magic-context@latest doctor --harness pi
-```
-
-### Oh My Pi (OMP)
-
-Use the OMP-specific setup path. It installs the package through OMP's plugin manager, disables OMP native compaction and automatic memory to prevent duplicate context managers, and verifies the effective project plugin state:
-
-```bash
-npx @cortexkit/magic-context@latest setup --harness omp
-```
-
-Manual installation is also supported:
-
-```bash
-omp plugin install @cortexkit/pi-magic-context
-omp config set compaction.enabled false
-omp config set memory.backend off
-```
-
-Verify with:
-
-```bash
-npx @cortexkit/magic-context@latest doctor --harness omp
-```
-
-OMP's legacy Pi loader maps `@earendil-works/*` imports to its bundled `@oh-my-pi/*` runtime. Magic Context also re-invokes the current host executable for historian, dreamer, and sidekick children, so OMP children remain OMP processes.
+The package retains Pi and OMP extension entry metadata. OMP's legacy Pi loader mapping, child-process behavior, and the shared database remain upstream code paths, not additional compatibility claims.
 
 ---
 
@@ -107,6 +53,9 @@ Session discovery follows the active host. Relative `pi.subagent_extensions` are
   "historian": {
     "pi": {
       "model": "anthropic/claude-haiku-4-5"
+    },
+    "omp": {
+      "model": { "model": "opencode/claude-haiku-4-5", "thinking_level": "auto" }
     }
   },
   "embedding": {
@@ -115,7 +64,9 @@ Session discovery follows the active host. Relative `pi.subagent_extensions` are
 }
 ```
 
-For the full configuration reference (including dreamer, sidekick, auto-search, and experimental features), see [CONFIGURATION.md](https://github.com/cortexkit/magic-context/blob/master/CONFIGURATION.md) in the main repository — OpenCode, Pi, and OMP share the same schema.
+OMP uses `historian.omp ?? historian.pi` and `dreamer.omp ?? dreamer.pi`; leaving the OMP blocks absent preserves existing Pi-compatible configuration. OMP supports `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `inherit`, and `auto` thinking levels.
+
+For the full configuration reference (including dreamer, auto-search, and experimental features), see [CONFIGURATION.md](https://github.com/cortexkit/magic-context/blob/master/CONFIGURATION.md) in the main repository — OpenCode, Pi, and OMP share the same schema.
 
 ---
 
@@ -130,7 +81,6 @@ All commands trigger `triggerTurn: false` (never sent to the LLM):
 | `/ctx-recomp` | Rebuild compartments from raw history (heavy operation) |
 | `/ctx-wrapup [messages_to_keep]` | Compact older live history while keeping the newest N messages raw |
 | `/ctx-dream` | Trigger a dream run on demand |
-| `/ctx-aug` | Augment your next prompt with sidekick-retrieved memories |
 
 ---
 
@@ -206,6 +156,20 @@ This package is part of the [magic-context monorepo](https://github.com/cortexki
 The unified [`@cortexkit/magic-context`](https://www.npmjs.com/package/@cortexkit/magic-context) CLI exposes separate `pi` and `omp` setup/doctor pipelines while both use this runtime adapter.
 
 For deeper architectural detail, see the main repo's [ARCHITECTURE.md](https://github.com/cortexkit/magic-context/blob/master/ARCHITECTURE.md).
+
+---
+
+## Development and candidate builds
+
+Use the repository-pinned Bun `1.4.2` and `bun install --frozen-lockfile --ignore-scripts`; changing a manifest requires an explicit same-version lock refresh followed by a fresh frozen install. The old `0.86`/`0.87` SDK aliases are retained upstream test fixtures, not the runtime or validation target.
+
+From this package, `bun run typecheck`, `bun run lint`, and `bun run build` are the source checks. Ensure nested bare `bun` calls resolve to the same pinned version; choosing an absolute outer executable alone does not establish that. Run tests directly with the existing test preload in an isolated home/storage environment; do not use wrappers that run an unguarded install. Tests and builds must not read live sessions/credentials, download embedding models, or call providers.
+
+Both full Pi/shared lint scripts run directly on this candidate's source. The prior blanket claim that upstream Git objects inherently contain CRLF is corrected by a raw Git-object/literal-archive comparison; older Windows raw-red/canonical-LF records remain historical evidence, not this candidate's results. Preserve failures and fix only task-owned errors, without disabling rules or blanket-formatting unrelated source. The repository-root `PATCH.md` documents this source-check boundary and the remaining artifact checks; it is not an additional file shipped in the Pi package.
+
+Build cleanup uses `node scripts/clean-dist.mjs` and removes only generated entry/chunk JS. It preserves other files and assets; only `bun run clean` passes explicit `--all`. `bun run test:clean` verifies the boundary using test-owned directories without deleting real build outputs. These scripts are source-tree development tools, not runtime entrypoints.
+
+Package from an independent archive of a clean source commit with `npm pack --ignore-scripts`. Inspect actual package files, the external/native dependency graph, SDK identity, and production audit separately. An audit of a development tree does not prove the packed production graph safe. Independent review is waived by the owner only for this Pi 1.0.0 G1; it is not recorded as PASS and does not waive the automatic checks or separate runtime authorization.
 
 ---
 

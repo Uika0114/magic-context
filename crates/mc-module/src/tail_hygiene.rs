@@ -6,24 +6,42 @@ use std::fmt::Write as _;
 use mc_core::CoreState;
 use mc_store::{
     CkOutputKind, McTagRow, MediaBlock, MediaKind, ResultBlockKind, TailHygieneBaseline,
-    TailHygienePartKind, TailHygienePartMeasurement,
+    TailHygienePartKind, TailHygienePartMeasurement, TailHygieneTokenBuckets,
 };
 use sha2::{Digest, Sha256};
 
 use crate::ck_wire::{FlatBlock, FlatProjection};
+#[cfg(test)]
+use crate::protection_window::CoordinateSpace;
+use crate::protection_window::{TagNumber, TagNumberProjection};
 
 pub(crate) const CHANNEL1_MIN_TOKENS: i64 = 60_000;
 pub(crate) const CHANNEL1_FLOOR_TOKENS: i64 = 25_000;
+pub(crate) const CHANNEL1_REFIRE_FLOOR_TOKENS: i64 = 25_000;
 pub(crate) const CHANNEL2_FLOOR_TOKENS: i64 = 50_000;
 pub(crate) const CHANNEL2_SEVERITY_THRESHOLD: f64 = 0.75;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HygieneCalibration {
+    pub(crate) units_version: u8,
+    pub(crate) tools_ratio: f64,
+    pub(crate) prose_ratio: f64,
+}
+
+impl Default for HygieneCalibration {
+    fn default() -> Self {
+        Self {
+            units_version: 1,
+            tools_ratio: 1.0,
+            prose_ratio: 1.0,
+        }
+    }
+}
 
 const RED_KEY_PREFIX: &str = "red:";
 const CAV_KEY_PREFIX: &str = "cav:";
 const CHANNEL1_REMINDER_OPEN: &str = "\n\n<system-reminder>\n";
 const CHANNEL1_REMINDER_CLOSE: &str = "\n</system-reminder>";
-const IMAGE_TOKEN_DIVISOR: u64 = 750;
-const IMAGE_FALLBACK_TOKENS: i64 = 1_200;
-const IMAGE_TOKEN_CAP: i64 = 4_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HygieneBand {
@@ -45,6 +63,25 @@ impl HygieneBand {
             Self::Channel2 => "channel2",
         }
     }
+
+    pub(crate) const fn rank(self) -> u8 {
+        match self {
+            Self::Quiet => 0,
+            Self::Gentle => 1,
+            Self::Firm => 2,
+            Self::Urgent => 3,
+            Self::Channel2 => 4,
+        }
+    }
+
+    pub(crate) fn from_channel1_level(value: &str) -> Self {
+        match value {
+            "gentle" => Self::Gentle,
+            "firm" => Self::Firm,
+            "urgent" => Self::Urgent,
+            _ => Self::Quiet,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +90,45 @@ pub(crate) struct TailHygieneMeasurement {
     pub(crate) t: i64,
     pub(crate) content_signature: String,
     pub(crate) parts: Vec<TailHygienePartMeasurement>,
+    /// First index in `parts` that belongs to the newest message; the frozen prefix stops here.
+    pub(crate) newest_message_part_start: usize,
+}
+
+/// First point where a defer pass stopped matching the frozen prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TailHygienePrefixMismatch {
+    /// Index into the frozen prefix; when the measured tail is shorter, the first index it lacks.
+    pub(crate) part_index: usize,
+    /// Message the mismatching block belongs to, so a cause can be attributed to a message shape.
+    pub(crate) message_id: String,
+    pub(crate) field: &'static str,
+    pub(crate) frozen_parts: usize,
+    pub(crate) measured_parts: usize,
+}
+
+impl TailHygienePrefixMismatch {
+    /// One line per invalidation event: where it happened, which field moved, and the response.
+    pub(crate) fn diagnostic_line(&self, baseline_generation: u64) -> String {
+        format!(
+            "tail hygiene prefix invalidated: part_index={} message={} field={} frozen_parts={} measured_parts={} action=re-measured generation={}",
+            self.part_index,
+            if self.message_id.is_empty() {
+                "unknown"
+            } else {
+                self.message_id.as_str()
+            },
+            self.field,
+            self.frozen_parts,
+            self.measured_parts,
+            baseline_generation,
+        )
+    }
+}
+
+/// A refreshed baseline plus the mismatch that forced a re-measure, when there was one.
+pub(crate) struct TailHygieneRefresh {
+    pub(crate) baseline: TailHygieneBaseline,
+    pub(crate) prefix_mismatch: Option<TailHygienePrefixMismatch>,
 }
 
 /// Count distinct user messages that reached the tail as authored turns.
@@ -107,129 +183,9 @@ fn media_content(media: &MediaBlock) -> String {
         .unwrap_or_else(|| serde_json::to_string(&media.source).unwrap_or_default())
 }
 
-fn decode_base64_preview(payload: &str) -> Option<Vec<u8>> {
-    let mut output = Vec::with_capacity(payload.len() * 3 / 4);
-    let mut quartet = [0u8; 4];
-    let mut filled = 0usize;
-    for byte in payload.bytes().take(512) {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        quartet[filled] = value;
-        filled += 1;
-        if filled == 4 {
-            output.push((quartet[0] << 2) | (quartet[1] >> 4));
-            output.push((quartet[1] << 4) | (quartet[2] >> 2));
-            output.push((quartet[2] << 6) | quartet[3]);
-            filled = 0;
-        }
-    }
-    if filled >= 2 {
-        output.push((quartet[0] << 2) | (quartet[1] >> 4));
-    }
-    if filled >= 3 {
-        output.push((quartet[1] << 4) | (quartet[2] >> 2));
-    }
-    Some(output)
-}
-
-fn image_dimensions(header: &str, bytes: &[u8]) -> Option<(u64, u64)> {
-    if header.contains("image/png")
-        && bytes.len() >= 24
-        && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
-    {
-        let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?) as u64;
-        let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?) as u64;
-        return (width > 0 && height > 0).then_some((width, height));
-    }
-    if header.contains("image/gif") && bytes.len() >= 10 && bytes.starts_with(b"GIF") {
-        let width = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u64;
-        let height = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u64;
-        return (width > 0 && height > 0).then_some((width, height));
-    }
-    if (header.contains("image/jpeg") || header.contains("image/jpg"))
-        && bytes.starts_with(&[0xff, 0xd8])
-    {
-        let mut index = 2usize;
-        while index + 8 < bytes.len() {
-            if bytes[index] != 0xff {
-                index += 1;
-                continue;
-            }
-            let marker = bytes[index + 1];
-            let is_sof = matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf);
-            if is_sof {
-                let height = u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]) as u64;
-                let width = u16::from_be_bytes([bytes[index + 7], bytes[index + 8]]) as u64;
-                return (width > 0 && height > 0).then_some((width, height));
-            }
-            if matches!(marker, 0xd8 | 0xd9 | 0x01) {
-                index += 2;
-                continue;
-            }
-            let segment_len = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
-            if segment_len < 2 {
-                return None;
-            }
-            index = index.saturating_add(2 + segment_len);
-        }
-    }
-    if header.contains("image/webp")
-        && bytes.len() >= 30
-        && bytes.starts_with(b"RIFF")
-        && &bytes[8..12] == b"WEBP"
-    {
-        let variant = &bytes[12..16];
-        let (width, height) = if variant == b"VP8 " {
-            (
-                u16::from_le_bytes([bytes[26], bytes[27]]) as u64 & 0x3fff,
-                u16::from_le_bytes([bytes[28], bytes[29]]) as u64 & 0x3fff,
-            )
-        } else if variant == b"VP8L" {
-            let width = 1 + (u16::from_le_bytes([bytes[21], bytes[22]]) as u64 & 0x3fff);
-            let height = 1
-                + (((bytes[22] as u64 >> 6)
-                    | ((bytes[23] as u64) << 2)
-                    | ((bytes[24] as u64) << 10))
-                    & 0x3fff);
-            (width, height)
-        } else if variant == b"VP8X" {
-            (
-                1 + bytes[24] as u64 + ((bytes[25] as u64) << 8) + ((bytes[26] as u64) << 16),
-                1 + bytes[27] as u64 + ((bytes[28] as u64) << 8) + ((bytes[29] as u64) << 16),
-            )
-        } else {
-            return None;
-        };
-        return (width > 0 && height > 0).then_some((width, height));
-    }
-    None
-}
-
-fn estimate_image_tokens(data_url: &str) -> i64 {
-    let Some((header, payload)) = data_url.split_once(',') else {
-        return IMAGE_FALLBACK_TOKENS;
-    };
-    let Some(bytes) = decode_base64_preview(payload) else {
-        return IMAGE_FALLBACK_TOKENS;
-    };
-    let Some((width, height)) = image_dimensions(header, &bytes) else {
-        return IMAGE_FALLBACK_TOKENS;
-    };
-    let pixels = width.saturating_mul(height);
-    let tokens = pixels.saturating_add(IMAGE_TOKEN_DIVISOR - 1) / IMAGE_TOKEN_DIVISOR;
-    (tokens as i64).clamp(1, IMAGE_TOKEN_CAP)
-}
-
 fn media_tokens(media: &MediaBlock, content: &str) -> i64 {
     match media.kind {
-        MediaKind::Image => estimate_image_tokens(content),
+        MediaKind::Image => crate::image_tokens::estimate_image_tokens(content),
         MediaKind::Audio | MediaKind::Video | MediaKind::File | MediaKind::Document => {
             estimated_tokens(content)
         }
@@ -327,6 +283,19 @@ fn neighborhood_consistent(
     matches!((previous_max, next_min), (Some(previous), Some(next)) if orphan_tag_number >= previous && orphan_tag_number <= next)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Block-id and caveman-key lookups made by this thread, read by the scaling test.
+    static ID_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one id lookup for the scaling test; compiles to nothing outside tests.
+#[inline(always)]
+fn count_id_probe() {
+    #[cfg(test)]
+    ID_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
+
 /// Build part attribution from exact block identities. Pre-composite legacy rows whose block id is
 /// only a raw call id use the fallback only when one owner arc and its tag-number neighborhood are
 /// unambiguous; recurring call ids otherwise remain T-only.
@@ -334,28 +303,23 @@ fn tag_numbers_by_block_and_arc(
     projection: &FlatProjection,
     tag_rows: &[McTagRow],
 ) -> (HashMap<String, i64>, HashMap<String, i64>) {
-    let block_ids = projection
-        .blocks
-        .iter()
-        .map(|block| block.id.as_str())
-        .collect::<HashSet<_>>();
+    // One borrowed index serves both membership and lookup. The first block with an id wins,
+    // matching a front-to-back search when a projection repeats an id.
+    let mut block_by_id = HashMap::<&str, &FlatBlock>::with_capacity(projection.blocks.len());
+    for block in &projection.blocks {
+        block_by_id.entry(block.id.as_str()).or_insert(block);
+    }
     let message_indexes = projection_message_indexes(projection);
     let mut by_block = HashMap::new();
     let mut by_arc = HashMap::new();
     let mut bounds_by_message = HashMap::<usize, (i64, i64)>::new();
 
-    for row in tag_rows
-        .iter()
-        .filter(|row| block_ids.contains(row.block_id.as_str()))
-    {
-        by_block.insert(row.block_id.clone(), row.tag_number);
-        let Some(block) = projection
-            .blocks
-            .iter()
-            .find(|block| block.id == row.block_id)
-        else {
+    for row in tag_rows {
+        count_id_probe();
+        let Some(block) = block_by_id.get(row.block_id.as_str()).copied() else {
             continue;
         };
+        by_block.insert(row.block_id.clone(), row.tag_number);
         if let Some(arc_id) = &block.arc_id {
             by_arc.entry(arc_id.clone()).or_insert(row.tag_number);
         }
@@ -377,7 +341,8 @@ fn tag_numbers_by_block_and_arc(
         .collect::<HashSet<_>>();
     let mut orphan_rows = HashMap::<&str, Vec<&McTagRow>>::new();
     for row in tag_rows.iter().filter(|row| {
-        !block_ids.contains(row.block_id.as_str()) && call_ids.contains(row.block_id.as_str())
+        count_id_probe();
+        !block_by_id.contains_key(row.block_id.as_str()) && call_ids.contains(row.block_id.as_str())
     }) {
         orphan_rows
             .entry(row.block_id.as_str())
@@ -422,20 +387,6 @@ fn tag_numbers_by_block_and_arc(
     (by_block, by_arc)
 }
 
-fn protected_tag_numbers(tag_rows: &[McTagRow], protected_tags: usize) -> HashSet<i64> {
-    if protected_tags == 0 {
-        return HashSet::new();
-    }
-    tag_rows
-        .iter()
-        .map(|row| row.tag_number)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .rev()
-        .take(protected_tags)
-        .collect()
-}
-
 fn red_targets(core: &CoreState) -> HashSet<&str> {
     core.frozen_units
         .iter()
@@ -443,12 +394,23 @@ fn red_targets(core: &CoreState) -> HashSet<&str> {
         .collect()
 }
 
-fn caveman_content<'a>(core: &'a CoreState, block: &FlatBlock) -> Option<&'a str> {
-    let key = format!("{CAV_KEY_PREFIX}{}", block.id);
-    core.frozen_units
-        .iter()
-        .find(|unit| unit.key == key)
-        .map(|unit| unit.frozen_payload.as_str())
+/// Frozen caveman payloads keyed by the block id they rewrite. The first unit with a key wins,
+/// matching a front-to-back search of the frozen units.
+fn caveman_payloads(core: &CoreState) -> HashMap<&str, &str> {
+    let mut payloads = HashMap::new();
+    for unit in &core.frozen_units {
+        if let Some(block_id) = unit.key.strip_prefix(CAV_KEY_PREFIX) {
+            payloads
+                .entry(block_id)
+                .or_insert(unit.frozen_payload.as_str());
+        }
+    }
+    payloads
+}
+
+fn caveman_content<'a>(payloads: &HashMap<&str, &'a str>, block: &FlatBlock) -> Option<&'a str> {
+    count_id_probe();
+    payloads.get(block.id.as_str()).copied()
 }
 
 fn block_tag_number(
@@ -467,11 +429,11 @@ fn block_tag_number(
 fn block_is_protected(
     block: &FlatBlock,
     tag_number: Option<i64>,
-    protected_numbers: &HashSet<i64>,
+    protected_numbers: &TagNumberProjection,
     protected_block_ids: &HashSet<String>,
     protected_arc_ids: &HashSet<&str>,
 ) -> bool {
-    tag_number.is_some_and(|number| protected_numbers.contains(&number))
+    tag_number.is_some_and(|number| protected_numbers.tag_numbers.contains(&TagNumber(number)))
         || protected_block_ids.contains(&block.id)
         || block
             .arc_id
@@ -483,20 +445,41 @@ fn block_is_protected(
 // agent drops leave U); this unqueued form remains as the tests' baseline
 // reference for delta/parity assertions.
 #[cfg(test)]
+fn legacy_tag_number_projection(
+    tag_rows: &[McTagRow],
+    legacy_protected_count: usize,
+) -> TagNumberProjection {
+    let tag_numbers = tag_rows
+        .iter()
+        .map(|row| row.tag_number)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .rev()
+        .take(legacy_protected_count)
+        .map(TagNumber)
+        .collect();
+    TagNumberProjection {
+        coordinate_space: CoordinateSpace::TagNumber,
+        tag_numbers,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn measure_tail_hygiene(
     projection: &FlatProjection,
     core: &CoreState,
     coverage_ordinal: Option<u64>,
     tag_rows: &[McTagRow],
-    protected_tags: usize,
+    legacy_protected_count: usize,
     protected_block_ids: &HashSet<String>,
 ) -> TailHygieneMeasurement {
+    let projection_tag_numbers = legacy_tag_number_projection(tag_rows, legacy_protected_count);
     measure_tail_hygiene_with_pending_drops(
         projection,
         core,
         coverage_ordinal,
         tag_rows,
-        protected_tags,
+        &projection_tag_numbers,
         protected_block_ids,
         &HashSet::new(),
     )
@@ -518,12 +501,11 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
     core: &CoreState,
     coverage_ordinal: Option<u64>,
     tag_rows: &[McTagRow],
-    protected_tags: usize,
+    protected_tag_numbers: &TagNumberProjection,
     protected_block_ids: &HashSet<String>,
     pending_drop_target_ids: &HashSet<String>,
 ) -> TailHygieneMeasurement {
     let (tags_by_block, tags_by_arc) = tag_numbers_by_block_and_arc(projection, tag_rows);
-    let protected_numbers = protected_tag_numbers(tag_rows, protected_tags);
     let queued_numbers = queued_tag_numbers(tag_rows, pending_drop_target_ids);
     let protected_arc_ids = projection
         .blocks
@@ -532,6 +514,7 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
         .filter_map(|block| block.arc_id.as_deref())
         .collect::<HashSet<_>>();
     let red_targets = red_targets(core);
+    let caveman_payloads = caveman_payloads(core);
     let reduced_arcs = projection
         .blocks
         .iter()
@@ -575,7 +558,7 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
         let protected = block_is_protected(
             block,
             tag_number,
-            &protected_numbers,
+            protected_tag_numbers,
             protected_block_ids,
             &protected_arc_ids,
         );
@@ -584,7 +567,7 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
             mc_store::CkKind::Text { text }
                 if block.role == "user" || block.role == "assistant" =>
             {
-                let content = caveman_content(core, block).unwrap_or(text);
+                let content = caveman_content(&caveman_payloads, block).unwrap_or(text);
                 let content = strip_channel1_reminder_spans(content);
                 if content.is_empty() || is_drop_sentinel(content) {
                     excluded_part(key, content)
@@ -659,115 +642,317 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
         let _ = write!(signature_input, "{}:{}\0", part.key, part.content_hash);
     }
     let t = t.max(0);
+    // Blocks are measured one-to-one and in projection order, so the newest
+    // message's blocks are the trailing run that shares the last block's mid.
+    let mut newest_message_part_start = parts.len();
+    if let Some(newest_mid) = projection.blocks.last().map(|block| block.mid.as_str()) {
+        while newest_message_part_start > 0
+            && projection.blocks[newest_message_part_start - 1].mid == newest_mid
+        {
+            newest_message_part_start -= 1;
+        }
+    }
     TailHygieneMeasurement {
         u: u.clamp(0, t),
         t,
         content_signature: hex_digest(signature_input),
         parts,
+        newest_message_part_start,
     }
+}
+
+enum PrefixComparison {
+    Valid {
+        boundary_advance_u: i64,
+        queued_drop_delta_u: i64,
+    },
+    Mismatch(TailHygienePrefixMismatch),
+}
+
+/// Message id of a measured block, recovered from its `{mid}#{index}\0{kind}` key.
+fn message_id_from_part_key(key: &str) -> &str {
+    let block_id = key.split('\0').next().unwrap_or(key);
+    crate::ck_wire::split_block_id(block_id).map_or(block_id, |(mid, _)| mid)
+}
+
+/// Name the first field of a frozen part that a defer pass cannot explain, or None
+/// when the part still matches. Protection release and queue membership are
+/// explainable state moves; they are only a mismatch when the tag is no longer
+/// active, because then the U they carry cannot be attributed.
+fn compared_field(
+    before: &TailHygienePartMeasurement,
+    after: &TailHygienePartMeasurement,
+) -> Option<&'static str> {
+    if before.key != after.key {
+        return Some("key");
+    }
+    if before.content_hash != after.content_hash {
+        return Some("contentHash");
+    }
+    if before.kind != after.kind {
+        return Some("kind");
+    }
+    if before.tokens != after.tokens {
+        return Some("tokens");
+    }
+    if before.tag_number != after.tag_number {
+        return Some("tagNumber");
+    }
+    if before.tag_status != after.tag_status {
+        return Some("tagStatus");
+    }
+    if !before.protected && after.protected {
+        return Some("protection-entered");
+    }
+    if before.protected && !after.protected {
+        return (after.tag_status.as_deref() != Some("active"))
+            .then_some("protection-exit-inactive");
+    }
+    if before.queued_for_drop != after.queued_for_drop {
+        return (before.tag_status.as_deref() != Some("active")
+            || after.tag_status.as_deref() != Some("active"))
+        .then_some("queued-drop-inactive");
+    }
+    (before.u_tokens != after.u_tokens).then_some("uTokens")
 }
 
 fn same_measured_prefix(
     baseline: &[TailHygienePartMeasurement],
     current: &[TailHygienePartMeasurement],
-) -> Option<(i64, i64)> {
+) -> PrefixComparison {
+    let mismatch = |part_index: usize, field: &'static str| {
+        PrefixComparison::Mismatch(TailHygienePrefixMismatch {
+            part_index,
+            message_id: baseline
+                .get(part_index)
+                .map(|part| message_id_from_part_key(&part.key).to_string())
+                .unwrap_or_default(),
+            field,
+            frozen_parts: baseline.len(),
+            measured_parts: current.len(),
+        })
+    };
     if current.len() < baseline.len() {
-        return None;
+        return mismatch(current.len(), "shorter");
     }
     let mut boundary_advance_u = 0i64;
     let mut queued_drop_delta_u = 0i64;
-    for (before, after) in baseline.iter().zip(current) {
-        if before.key != after.key
-            || before.content_hash != after.content_hash
-            || before.kind != after.kind
-            || before.tokens != after.tokens
-            || before.tag_number != after.tag_number
-            || before.tag_status != after.tag_status
-            || (!before.protected && after.protected)
-        {
-            return None;
+    for (index, (before, after)) in baseline.iter().zip(current).enumerate() {
+        if let Some(field) = compared_field(before, after) {
+            return mismatch(index, field);
         }
         if before.protected && !after.protected {
-            if after.tag_status.as_deref() != Some("active") {
-                return None;
-            }
             boundary_advance_u = boundary_advance_u.saturating_add(after.u_tokens);
         } else if before.queued_for_drop != after.queued_for_drop {
-            if before.tag_status.as_deref() != Some("active")
-                || after.tag_status.as_deref() != Some("active")
-            {
-                return None;
-            }
             queued_drop_delta_u =
                 queued_drop_delta_u.saturating_add(after.u_tokens.saturating_sub(before.u_tokens));
-        } else if before.u_tokens != after.u_tokens {
-            return None;
         }
     }
-    Some((boundary_advance_u, queued_drop_delta_u))
+    PrefixComparison::Valid {
+        boundary_advance_u,
+        queued_drop_delta_u,
+    }
 }
 
+/// Frozen prefix plus the delta the freezing pass itself carries.
+struct FrozenMeasurement {
+    baseline_u: i64,
+    baseline_t: i64,
+    turn_delta_u: i64,
+    turn_delta_t: i64,
+    baseline_parts: Vec<TailHygienePartMeasurement>,
+}
+
+/// Freeze a measurement into a baseline prefix plus this pass's delta.
+///
+/// The newest message is deliberately left out of the frozen prefix: while it is
+/// newest its blocks are still in flight (text is still being appended, reasoning
+/// is demoted once it stops being newest, new blocks keep arriving), so freezing
+/// them guarantees a mismatch on the very next pass. Everything after the cut is
+/// re-measured on every pass, so the reported totals are unchanged.
+fn freeze_tail_hygiene_measurement(
+    mut parts: Vec<TailHygienePartMeasurement>,
+    newest_message_part_start: usize,
+) -> FrozenMeasurement {
+    let cut = newest_message_part_start.min(parts.len());
+    let newest = parts.split_off(cut);
+    let mut baseline_t = 0i64;
+    let mut baseline_u = 0i64;
+    for part in &parts {
+        baseline_t = baseline_t.saturating_add(part.tokens.max(0));
+        baseline_u = baseline_u.saturating_add(part.u_tokens.max(0));
+    }
+    let mut turn_delta_t = 0i64;
+    let mut turn_delta_u = 0i64;
+    for part in &newest {
+        turn_delta_t = turn_delta_t.saturating_add(part.tokens);
+        if part.kind != TailHygienePartKind::ToolOutput || !part.protected {
+            turn_delta_u = turn_delta_u.saturating_add(part.u_tokens);
+        }
+    }
+    let baseline_t = baseline_t.max(0);
+    FrozenMeasurement {
+        baseline_u: baseline_u.clamp(0, baseline_t),
+        baseline_t,
+        turn_delta_u,
+        turn_delta_t,
+        baseline_parts: parts,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn refresh_tail_hygiene_baseline(
     measured: TailHygieneMeasurement,
     cache_busting: bool,
     previous: Option<&TailHygieneBaseline>,
     now_ms: i64,
-) -> TailHygieneBaseline {
-    if !cache_busting && previous.is_some_and(|baseline| baseline.generation_invalidated) {
-        let mut baseline = previous.expect("checked previous baseline").clone();
-        baseline.content_signature = measured.content_signature;
-        return baseline;
+) -> TailHygieneRefresh {
+    refresh_tail_hygiene_baseline_calibrated(
+        measured,
+        cache_busting,
+        previous,
+        now_ms,
+        HygieneCalibration::default(),
+    )
+}
+
+fn token_buckets(parts: &[TailHygienePartMeasurement]) -> TailHygieneTokenBuckets {
+    let mut buckets = TailHygieneTokenBuckets::default();
+    for part in parts {
+        let (tail, reclaimable) = (part.tokens.max(0), part.u_tokens.max(0));
+        match part.kind {
+            TailHygienePartKind::ToolInput | TailHygienePartKind::ToolOutput => {
+                buckets.tools_t = buckets.tools_t.saturating_add(tail);
+                buckets.tools_u = buckets.tools_u.saturating_add(reclaimable);
+            }
+            TailHygienePartKind::Text | TailHygienePartKind::File => {
+                buckets.prose_t = buckets.prose_t.saturating_add(tail);
+                buckets.prose_u = buckets.prose_u.saturating_add(reclaimable);
+            }
+            TailHygienePartKind::Excluded => {}
+        }
     }
-    if cache_busting || previous.is_none() {
-        return TailHygieneBaseline {
-            baseline_u: measured.u,
-            baseline_t: measured.t,
-            turn_delta_u: 0,
-            turn_delta_t: 0,
+    buckets
+}
+
+pub(crate) fn refresh_tail_hygiene_baseline_calibrated(
+    measured: TailHygieneMeasurement,
+    cache_busting: bool,
+    previous: Option<&TailHygieneBaseline>,
+    now_ms: i64,
+    calibration: HygieneCalibration,
+) -> TailHygieneRefresh {
+    let TailHygieneMeasurement {
+        content_signature,
+        parts,
+        newest_message_part_start,
+        ..
+    } = measured;
+    let calibration = if !cache_busting {
+        previous.map_or(calibration, |baseline| HygieneCalibration {
+            units_version: baseline.hygiene_units_version.max(1),
+            tools_ratio: baseline.hygiene_tools_ratio,
+            prose_ratio: baseline.hygiene_prose_ratio,
+        })
+    } else {
+        calibration
+    };
+    let effective_token_buckets = token_buckets(&parts);
+    // A defer pass cannot attribute an unexplainable change to an append, and this
+    // walk measures the rendered tail rather than producing wire bytes, so it
+    // re-measures instead of holding the stale baseline until the next cache-busting
+    // pass. Holding left the reclaim reminders unevaluable for as long as the session
+    // went without a bust.
+    let comparison = match previous {
+        Some(previous) if !cache_busting => {
+            Some(same_measured_prefix(&previous.baseline_parts, &parts))
+        }
+        _ => None,
+    };
+    let (valid_delta, mismatch) = match comparison {
+        Some(PrefixComparison::Valid {
+            boundary_advance_u,
+            queued_drop_delta_u,
+        }) => (Some((boundary_advance_u, queued_drop_delta_u)), None),
+        Some(PrefixComparison::Mismatch(mismatch)) => (None, Some(mismatch)),
+        None => (None, None),
+    };
+    if let (Some(previous), Some((boundary_advance_u, queued_drop_delta_u))) =
+        (previous, valid_delta)
+    {
+        let mut turn_delta_t = 0i64;
+        // Queue membership is an action-state delta: it reduces the actionable token
+        // backlog while the frozen baseline and still-rendered token total remain unchanged.
+        let mut turn_delta_u = boundary_advance_u.saturating_add(queued_drop_delta_u);
+        for part in &parts[previous.baseline_parts.len()..] {
+            turn_delta_t = turn_delta_t.saturating_add(part.tokens);
+            // Tool-output tokens are not reclaimable while their parts are protected. As new
+            // outputs extend the measured tail, include outputs that have aged out of protection.
+            if part.kind != TailHygienePartKind::ToolOutput || !part.protected {
+                turn_delta_u = turn_delta_u.saturating_add(part.u_tokens);
+            }
+        }
+        return TailHygieneRefresh {
+            baseline: TailHygieneBaseline {
+                turn_delta_u,
+                turn_delta_t,
+                hygiene_units_version: calibration.units_version,
+                hygiene_tools_ratio: calibration.tools_ratio,
+                hygiene_prose_ratio: calibration.prose_ratio,
+                effective_token_buckets,
+                evaluable: true,
+                generation_invalidated: false,
+                content_signature,
+                ..previous.clone()
+            },
+            prefix_mismatch: None,
+        };
+    }
+    let frozen = freeze_tail_hygiene_measurement(parts, newest_message_part_start);
+    TailHygieneRefresh {
+        baseline: TailHygieneBaseline {
+            baseline_u: frozen.baseline_u,
+            baseline_t: frozen.baseline_t,
+            turn_delta_u: frozen.turn_delta_u,
+            turn_delta_t: frozen.turn_delta_t,
+            hygiene_units_version: calibration.units_version,
+            hygiene_tools_ratio: calibration.tools_ratio,
+            hygiene_prose_ratio: calibration.prose_ratio,
+            effective_token_buckets,
             baseline_generation: previous
                 .map_or(0, |baseline| baseline.baseline_generation)
                 .saturating_add(1),
             computed_at_ms: now_ms,
             evaluable: true,
             generation_invalidated: false,
-            baseline_parts: measured.parts,
-            content_signature: measured.content_signature,
-        };
-    }
-
-    let previous = previous.expect("non-busting refresh has a previous baseline");
-    let Some((boundary_advance_u, queued_drop_delta_u)) =
-        same_measured_prefix(&previous.baseline_parts, &measured.parts)
-    else {
-        let mut invalidated = previous.clone();
-        invalidated.evaluable = false;
-        invalidated.generation_invalidated = true;
-        invalidated.content_signature = measured.content_signature;
-        return invalidated;
-    };
-    let mut turn_delta_t = 0i64;
-    // Queue membership is an action-state delta: it reduces the actionable token
-    // backlog while the frozen baseline and still-rendered token total remain unchanged.
-    let mut turn_delta_u = boundary_advance_u.saturating_add(queued_drop_delta_u);
-    for part in &measured.parts[previous.baseline_parts.len()..] {
-        turn_delta_t = turn_delta_t.saturating_add(part.tokens);
-        // A just-completed output is always in the newest recency reserve. Keeping it T-only
-        // prevents a defer pass from inflating U before the next full bust walk.
-        if part.kind != TailHygienePartKind::ToolOutput {
-            turn_delta_u = turn_delta_u.saturating_add(part.u_tokens);
-        }
-    }
-    TailHygieneBaseline {
-        turn_delta_u,
-        turn_delta_t,
-        evaluable: true,
-        generation_invalidated: false,
-        content_signature: measured.content_signature,
-        ..previous.clone()
+            baseline_parts: frozen.baseline_parts,
+            content_signature,
+            channel1_post_reduce_grace_baseline_u: previous
+                .and_then(|baseline| baseline.channel1_post_reduce_grace_baseline_u),
+            channel1_post_reduce_grace_pre_level: previous
+                .map(|baseline| baseline.channel1_post_reduce_grace_pre_level.clone())
+                .unwrap_or_default(),
+        },
+        prefix_mismatch: mismatch,
     }
 }
 
 pub(crate) fn effective_tail_hygiene(baseline: &TailHygieneBaseline) -> (i64, i64) {
+    if baseline.hygiene_units_version >= 2 {
+        let buckets = &baseline.effective_token_buckets;
+        let calibrated = |tools: i64, prose: i64| -> i64 {
+            let value = tools.max(0) as f64 * baseline.hygiene_tools_ratio
+                + prose.max(0) as f64 * baseline.hygiene_prose_ratio;
+            if value.is_finite() && value >= 0.0 {
+                value.ceil().min(i64::MAX as f64) as i64
+            } else {
+                i64::MAX
+            }
+        };
+        let t = calibrated(buckets.tools_t, buckets.prose_t);
+        let u = calibrated(buckets.tools_u, buckets.prose_u).clamp(0, t);
+        return (u, t);
+    }
     let t = baseline
         .baseline_t
         .saturating_add(baseline.turn_delta_t)
@@ -777,6 +962,28 @@ pub(crate) fn effective_tail_hygiene(baseline: &TailHygieneBaseline) -> (i64, i6
         .saturating_add(baseline.turn_delta_u)
         .clamp(0, t);
     (u, t)
+}
+
+pub(crate) fn channel1_refire_tokens(tail_tokens: i64) -> i64 {
+    let scaled = (0.08 * tail_tokens.max(0) as f64).round() as i64;
+    CHANNEL1_REFIRE_FLOOR_TOKENS.max(scaled)
+}
+
+/// Grace holds until U regrows by one full cadence or the band worsens beyond
+/// the band observed before ctx_reduce. Channel 2 remains a higher safety band.
+pub(crate) fn post_reduce_grace_holds(
+    baseline: &TailHygieneBaseline,
+    reclaimable_tokens: i64,
+    tail_tokens: i64,
+    current_band: HygieneBand,
+) -> bool {
+    let Some(grace_u) = baseline.channel1_post_reduce_grace_baseline_u else {
+        return false;
+    };
+    let pre_reduce_band =
+        HygieneBand::from_channel1_level(&baseline.channel1_post_reduce_grace_pre_level);
+    let regrowth = reclaimable_tokens.saturating_sub(grace_u.max(0));
+    regrowth < channel1_refire_tokens(tail_tokens) && current_band.rank() <= pre_reduce_band.rank()
 }
 
 pub(crate) fn hygiene_band(u: i64, t: i64) -> HygieneBand {
@@ -842,8 +1049,362 @@ mod tests {
             kind: "message".to_string(),
             token_count: 0,
             created_at_ms: 0,
-            source_bytes: Vec::new(),
+            source_bytes: Default::default(),
         }
+    }
+
+    /// Tag attribution as it was before the borrowed block index: membership came from an id
+    /// set and every matching row searched the projection front to back. `comparisons` counts
+    /// the id comparisons that search made. Kept only as the differential reference.
+    fn scanning_tag_numbers_by_block_and_arc(
+        projection: &FlatProjection,
+        tag_rows: &[McTagRow],
+        comparisons: &std::cell::Cell<u64>,
+    ) -> (HashMap<String, i64>, HashMap<String, i64>) {
+        let block_ids = projection
+            .blocks
+            .iter()
+            .map(|block| block.id.as_str())
+            .collect::<HashSet<_>>();
+        let message_indexes = projection_message_indexes(projection);
+        let mut by_block = HashMap::new();
+        let mut by_arc = HashMap::new();
+        let mut bounds_by_message = HashMap::<usize, (i64, i64)>::new();
+        for row in tag_rows
+            .iter()
+            .filter(|row| block_ids.contains(row.block_id.as_str()))
+        {
+            by_block.insert(row.block_id.clone(), row.tag_number);
+            let Some(block) = projection.blocks.iter().find(|block| {
+                comparisons.set(comparisons.get() + 1);
+                block.id == row.block_id
+            }) else {
+                continue;
+            };
+            if let Some(arc_id) = &block.arc_id {
+                by_arc.entry(arc_id.clone()).or_insert(row.tag_number);
+            }
+            if let Some(index) = message_indexes.get(block.mid.as_str()) {
+                bounds_by_message
+                    .entry(*index)
+                    .and_modify(|(min, max)| {
+                        *min = (*min).min(row.tag_number);
+                        *max = (*max).max(row.tag_number);
+                    })
+                    .or_insert((row.tag_number, row.tag_number));
+            }
+        }
+        let call_ids = projection
+            .blocks
+            .iter()
+            .filter_map(|block| block.tool_call_id.as_deref())
+            .collect::<HashSet<_>>();
+        let mut orphan_rows = HashMap::<&str, Vec<&McTagRow>>::new();
+        for row in tag_rows.iter().filter(|row| {
+            !block_ids.contains(row.block_id.as_str()) && call_ids.contains(row.block_id.as_str())
+        }) {
+            orphan_rows
+                .entry(row.block_id.as_str())
+                .or_default()
+                .push(row);
+        }
+        for (call_id, rows) in orphan_rows {
+            if rows.len() != 1 {
+                continue;
+            }
+            let candidate_arcs = projection
+                .blocks
+                .iter()
+                .filter(|block| block.tool_call_id.as_deref() == Some(call_id))
+                .filter_map(|block| block.arc_id.as_deref())
+                .filter(|arc_id| !by_arc.contains_key(*arc_id))
+                .collect::<BTreeSet<_>>();
+            if candidate_arcs.len() != 1 {
+                continue;
+            }
+            let arc_id = *candidate_arcs.first().expect("one candidate arc");
+            let Some(owner_index) = projection
+                .blocks
+                .iter()
+                .filter(|block| block.arc_id.as_deref() == Some(arc_id))
+                .filter_map(|block| message_indexes.get(block.mid.as_str()).copied())
+                .min()
+            else {
+                continue;
+            };
+            if neighborhood_consistent(
+                rows[0].tag_number,
+                owner_index,
+                message_indexes.len(),
+                &bounds_by_message,
+            ) {
+                by_arc.insert(arc_id.to_string(), rows[0].tag_number);
+            }
+        }
+        (by_block, by_arc)
+    }
+
+    /// The caveman lookup before frozen units were indexed: a front-to-back search per block.
+    fn scanning_caveman_content<'a>(core: &'a CoreState, block: &FlatBlock) -> Option<&'a str> {
+        let key = format!("{CAV_KEY_PREFIX}{}", block.id);
+        core.frozen_units
+            .iter()
+            .find(|unit| unit.key == key)
+            .map(|unit| unit.frozen_payload.as_str())
+    }
+
+    fn frozen(key: String, payload: &str) -> mc_core::FrozenUnit {
+        mc_core::FrozenUnit {
+            key,
+            kind: "caveman".to_string(),
+            frozen_payload: payload.to_string(),
+            durability_class: mc_core::DurabilityClass::Lineage,
+            reset_rule: String::new(),
+        }
+    }
+
+    /// A tool-heavy tail of `arcs` call/result pairs plus a user text per arc, every block
+    /// tagged. Also carries rows for blocks outside the projection, legacy rows keyed by a raw
+    /// call id (unique and recurring), a call id shared by two arcs, and caveman units with a
+    /// duplicate key, so the orphan and first-match rules are exercised.
+    fn hygiene_scale_fixture(arcs: usize) -> (FlatProjection, Vec<McTagRow>, CoreState) {
+        let mut messages = Vec::new();
+        let mut tags = Vec::new();
+        let mut core = CoreState::default();
+        let mut number = 0i64;
+        for n in 0..arcs {
+            let ordinal = n as u64 * 3 + 1;
+            // Every 97th arc reuses the previous arc's call id, as recurring provider ids do.
+            let call_id = if n % 97 == 96 {
+                format!("c{}", n - 1)
+            } else {
+                format!("c{n}")
+            };
+            messages.push(message(
+                &format!("call{n}"),
+                ordinal,
+                "assistant",
+                vec![CkKind::ToolCall {
+                    id: call_id.clone(),
+                    name: "read".to_string(),
+                    input: json!({ "path": format!("f{n}") }),
+                    provider_executed: false,
+                }],
+            ));
+            messages.push(message(
+                &format!("result{n}"),
+                ordinal + 1,
+                "user",
+                vec![CkKind::ToolResult {
+                    id: call_id.clone(),
+                    tool_name: "read".to_string(),
+                    output: CkToolOutput::bare(CkOutputKind::Text {
+                        text: format!("out {n}"),
+                    }),
+                    provider_executed: false,
+                }],
+            ));
+            messages.push(text(&format!("user{n}"), ordinal + 2, &format!("ask {n}")));
+            if n % 13 == 5 {
+                // Legacy rows name the raw call id instead of a block id.
+                number += 1;
+                tags.push(tag(number, &call_id));
+            } else {
+                for block in [format!("call{n}#0"), format!("result{n}#0")] {
+                    number += 1;
+                    tags.push(tag(number, &block));
+                }
+            }
+            number += 1;
+            tags.push(tag(number, &format!("user{n}#0")));
+            if n % 7 == 0 {
+                number += 1;
+                tags.push(tag(number, &format!("gone{n}#0")));
+            }
+            if n % 5 == 0 {
+                core.frozen_units
+                    .push(frozen(format!("{CAV_KEY_PREFIX}user{n}#0"), "short"));
+                if n % 10 == 0 {
+                    core.frozen_units
+                        .push(frozen(format!("{CAV_KEY_PREFIX}user{n}#0"), "second"));
+                }
+            }
+        }
+        (project_messages(&messages).unwrap(), tags, core)
+    }
+
+    /// The indexed attribution and caveman lookup must agree exactly with the front-to-back
+    /// searches they replace, including legacy raw-call-id rows, recurring call ids, rows for
+    /// absent blocks and duplicate caveman keys.
+    #[test]
+    fn indexed_hygiene_attribution_matches_scanning_reference() {
+        for arcs in [1, 40, 300] {
+            let (projection, tags, core) = hygiene_scale_fixture(arcs);
+            let comparisons = std::cell::Cell::new(0);
+            assert_eq!(
+                tag_numbers_by_block_and_arc(&projection, &tags),
+                scanning_tag_numbers_by_block_and_arc(&projection, &tags, &comparisons),
+                "arcs={arcs}"
+            );
+            let payloads = caveman_payloads(&core);
+            let mut caveman_hits = 0;
+            for block in &projection.blocks {
+                let indexed = caveman_content(&payloads, block);
+                assert_eq!(indexed, scanning_caveman_content(&core, block));
+                caveman_hits += usize::from(indexed.is_some());
+            }
+            assert_eq!(caveman_hits, arcs.div_ceil(5), "arcs={arcs}");
+        }
+        // The fixture must reach the legacy fallback for the comparison to cover it.
+        let (projection, tags, _) = hygiene_scale_fixture(300);
+        let (by_block, by_arc) = tag_numbers_by_block_and_arc(&projection, &tags);
+        let legacy_numbers = tags
+            .iter()
+            .filter(|row| !row.block_id.contains('#'))
+            .map(|row| row.tag_number)
+            .collect::<HashSet<_>>();
+        assert!(by_arc
+            .values()
+            .any(|number| legacy_numbers.contains(number)));
+        assert!(!by_block.keys().any(|id| id.starts_with("gone")));
+    }
+
+    /// Scaling counter for the hygiene measurement: id lookups made by the full production
+    /// measurement must grow linearly with tagged blocks, while the replaced front-to-back
+    /// search grows quadratically. Counts, not wall clock, so the result is load-independent.
+    #[test]
+    #[ignore = "scaling benchmark; run with --ignored --nocapture"]
+    fn hygiene_lookup_scaling_counts() {
+        let mut per_block = Vec::new();
+        for arcs in [334, 1_334, 5_334] {
+            let (projection, tags, core) = hygiene_scale_fixture(arcs);
+            let blocks = projection.blocks.len();
+            let window = crate::protection_window::ProtectionWindow::from_persisted_rows(&tags, 0);
+            ID_PROBES.with(|probes| probes.set(0));
+            let measured = measure_tail_hygiene_with_pending_drops(
+                &projection,
+                &core,
+                None,
+                &tags,
+                &window.tag_numbers,
+                &HashSet::new(),
+                &HashSet::new(),
+            );
+            let probes = ID_PROBES.with(std::cell::Cell::get);
+            let comparisons = std::cell::Cell::new(0);
+            scanning_tag_numbers_by_block_and_arc(&projection, &tags, &comparisons);
+            eprintln!(
+                "hygiene-scaling tagged_blocks={blocks} tag_rows={} indexed_probes={probes} scanning_comparisons={} t={}",
+                tags.len(),
+                comparisons.get(),
+                measured.t
+            );
+            per_block.push((blocks, probes as f64 / blocks as f64));
+        }
+        // Linear: lookups per block stay flat (within 10%) from ~1k to ~16k blocks.
+        let (_, first) = per_block[0];
+        for (blocks, ratio) in &per_block {
+            assert!(
+                (*ratio - first).abs() <= first * 0.1,
+                "{blocks} blocks: {ratio} probes per block vs {first}"
+            );
+        }
+    }
+
+    /// Refresh for assertions that only read the baseline, not the named mismatch.
+    fn refreshed_baseline(
+        measured: TailHygieneMeasurement,
+        cache_busting: bool,
+        previous: Option<&TailHygieneBaseline>,
+        now_ms: i64,
+    ) -> TailHygieneBaseline {
+        refresh_tail_hygiene_baseline(measured, cache_busting, previous, now_ms).baseline
+    }
+
+    #[test]
+    fn fable_tool_only_hygiene_calibrates_absolute_floors_before_band() {
+        let baseline = TailHygieneBaseline {
+            hygiene_units_version: 2,
+            hygiene_tools_ratio: 1.551639,
+            hygiene_prose_ratio: 1.571778,
+            effective_token_buckets: TailHygieneTokenBuckets {
+                tools_t: 40_000,
+                tools_u: 20_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (u, t) = effective_tail_hygiene(&baseline);
+        assert_eq!((u, t), (31_033, 62_066));
+        assert_eq!(hygiene_band(u, t), HygieneBand::Firm);
+    }
+
+    #[test]
+    fn token_window_excludes_call_and_result_mass_from_channel1_u() {
+        let mut messages = Vec::new();
+        let mut tags = Vec::new();
+        for n in 1..=5 {
+            messages.push(message(
+                &format!("call{n}"),
+                n * 20,
+                "assistant",
+                vec![CkKind::ToolCall {
+                    id: format!("c{n}"),
+                    name: "read".to_string(),
+                    input: json!({"path": format!("file{n}")}),
+                    provider_executed: false,
+                }],
+            ));
+            messages.push(message(
+                &format!("result{n}"),
+                n * 20 + 1,
+                "user",
+                vec![CkKind::ToolResult {
+                    id: format!("c{n}"),
+                    tool_name: "read".to_string(),
+                    output: CkToolOutput::bare(CkOutputKind::Text {
+                        text: "mass ".repeat(1_000),
+                    }),
+                    provider_executed: false,
+                }],
+            ));
+            tags.push(McTagRow {
+                kind: "tool_result".to_string(),
+                token_count: 4_000,
+                ..tag(n as i64, &format!("result{n}#0"))
+            });
+        }
+        let window = crate::protection_window::ProtectionWindow::from_persisted_rows(&tags, 16_000);
+        let projection = project_messages(&messages).unwrap();
+        let measured = measure_tail_hygiene_with_pending_drops(
+            &projection,
+            &CoreState::default(),
+            None,
+            &tags,
+            &window.tag_numbers,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let all = measure_tail_hygiene(
+            &projection,
+            &CoreState::default(),
+            None,
+            &tags,
+            0,
+            &HashSet::new(),
+        );
+        let first = measure_tail_hygiene(
+            &project_messages(&messages[..2]).unwrap(),
+            &CoreState::default(),
+            None,
+            &tags[..1],
+            0,
+            &HashSet::new(),
+        );
+        assert!(first.u > 0);
+        assert_eq!(measured.u, first.u);
+        assert_eq!(measured.t, all.t);
+        assert!(measured.u < all.u);
     }
 
     #[test]
@@ -878,7 +1439,7 @@ mod tests {
             2,
             &HashSet::new(),
         );
-        let baseline = refresh_tail_hygiene_baseline(measured, true, None, 10);
+        let baseline = refreshed_baseline(measured, true, None, 10);
         assert_eq!(baseline.baseline_u, 0);
 
         let mut appended = base;
@@ -893,7 +1454,7 @@ mod tests {
             2,
             &HashSet::new(),
         );
-        let defer = refresh_tail_hygiene_baseline(measured, false, Some(&baseline), 20);
+        let defer = refreshed_baseline(measured, false, Some(&baseline), 20);
         assert!(defer.evaluable);
         assert!(defer.turn_delta_t > 0);
         assert!(
@@ -901,6 +1462,103 @@ mod tests {
             "old protected mass should advance into U"
         );
         assert_eq!(defer.baseline_generation, baseline.baseline_generation);
+    }
+
+    #[test]
+    fn appended_tool_output_enters_defer_delta_after_protection_ages_out() {
+        let base = vec![text("base", 1, "base text")];
+        let base_tags = vec![tag(1, "base#0")];
+        let protection = |numbers: &[i64]| TagNumberProjection {
+            coordinate_space: CoordinateSpace::TagNumber,
+            tag_numbers: numbers.iter().copied().map(TagNumber).collect(),
+        };
+        let empty = HashSet::new();
+        let baseline_measurement = measure_tail_hygiene_with_pending_drops(
+            &project_messages(&base).unwrap(),
+            &CoreState::default(),
+            None,
+            &base_tags,
+            &protection(&[1]),
+            &empty,
+            &empty,
+        );
+        let baseline = refreshed_baseline(baseline_measurement, true, None, 10);
+
+        let reminder =
+            "\n\n<system-reminder>\nHousekeeping backlog: spent tool outputs are reclaimable.\n</system-reminder>";
+        let mut messages = base.clone();
+        messages.push(message(
+            "tool-delta",
+            2,
+            "assistant",
+            vec![CkKind::ToolCall {
+                id: "call-delta".to_string(),
+                name: "read".to_string(),
+                input: json!({"path": "new"}),
+                provider_executed: false,
+            }],
+        ));
+        messages.push(message(
+            "tool-delta-result",
+            3,
+            "user",
+            vec![CkKind::ToolResult {
+                id: "call-delta".to_string(),
+                tool_name: "read".to_string(),
+                output: CkToolOutput::bare(CkOutputKind::Text {
+                    text: format!("{}{}", "reclaimable tool output ".repeat(1_000), reminder),
+                }),
+                provider_executed: false,
+            }],
+        ));
+        let tags = vec![
+            base_tags[0].clone(),
+            McTagRow {
+                kind: "tool_result".to_string(),
+                ..tag(2, "tool-delta-result#0")
+            },
+        ];
+        let prefix_sha = hex_digest(serde_json::to_vec(&base).unwrap());
+        let served_array_sha = hex_digest(serde_json::to_vec(&messages).unwrap());
+        let projection = project_messages(&messages).unwrap();
+        let protected_measurement = measure_tail_hygiene_with_pending_drops(
+            &projection,
+            &CoreState::default(),
+            None,
+            &tags,
+            &protection(&[1, 2]),
+            &empty,
+            &empty,
+        );
+        let protected_defer = refreshed_baseline(protected_measurement, false, Some(&baseline), 20);
+        let aged_measurement = measure_tail_hygiene_with_pending_drops(
+            &projection,
+            &CoreState::default(),
+            None,
+            &tags,
+            &protection(&[1]),
+            &empty,
+            &empty,
+        );
+        let aged_defer =
+            refreshed_baseline(aged_measurement.clone(), false, Some(&protected_defer), 30);
+
+        assert_eq!(effective_tail_hygiene(&protected_defer).0, 0);
+        assert_eq!(
+            effective_tail_hygiene(&aged_defer),
+            (aged_measurement.u, aged_measurement.t)
+        );
+        assert_eq!(hex_digest(serde_json::to_vec(&base).unwrap()), prefix_sha);
+        assert_eq!(
+            hex_digest(serde_json::to_vec(&messages).unwrap()),
+            served_array_sha
+        );
+        assert!(!serde_json::to_string(&messages[0])
+            .unwrap()
+            .contains("Housekeeping backlog"));
+        assert!(serde_json::to_string(messages.last().unwrap())
+            .unwrap()
+            .contains("Housekeeping backlog"));
     }
 
     #[test]
@@ -920,14 +1578,14 @@ mod tests {
             0,
             &HashSet::new(),
         );
-        let baseline = refresh_tail_hygiene_baseline(initial.clone(), true, None, 10);
+        let baseline = refreshed_baseline(initial.clone(), true, None, 10);
         let queued_targets = HashSet::from(["queued#0".to_string()]);
         let queued = measure_tail_hygiene_with_pending_drops(
             &projection,
             &CoreState::default(),
             None,
             &tags,
-            0,
+            &legacy_tag_number_projection(&tags, 0),
             &HashSet::new(),
             &queued_targets,
         );
@@ -941,7 +1599,7 @@ mod tests {
             &HashSet::new(),
         )
         .u;
-        let defer = refresh_tail_hygiene_baseline(queued.clone(), false, Some(&baseline), 20);
+        let defer = refreshed_baseline(queued.clone(), false, Some(&baseline), 20);
 
         assert_eq!(queued.t, initial.t);
         assert_eq!(queued.u, initial.u - queued_mass);
@@ -998,7 +1656,7 @@ mod tests {
             &CoreState::default(),
             None,
             &tags,
-            0,
+            &legacy_tag_number_projection(&tags, 0),
             &HashSet::new(),
             &HashSet::from(["result#0".to_string()]),
         );
@@ -1010,11 +1668,13 @@ mod tests {
     }
 
     #[test]
-    fn non_append_mutation_invalidates_until_a_bust() {
-        let messages = vec![text("m", 1, "original")];
+    fn non_append_mutation_is_named_and_re_measured_on_the_defer_pass() {
+        // The newest message is never frozen, so the mutated message needs one after
+        // it to land inside the frozen prefix that a defer pass compares.
+        let messages = vec![text("m", 1, "original"), text("newest", 2, "newest turn")];
         let tags = vec![tag(1, "m#0")];
         let projection = project_messages(&messages).unwrap();
-        let baseline = refresh_tail_hygiene_baseline(
+        let baseline = refreshed_baseline(
             measure_tail_hygiene(
                 &projection,
                 &CoreState::default(),
@@ -1027,8 +1687,65 @@ mod tests {
             None,
             10,
         );
-        let projection = project_messages(&[text("m", 1, "changed")]).unwrap();
-        let invalid = refresh_tail_hygiene_baseline(
+        let changed = vec![
+            text("m", 1, "changed and then some"),
+            text("newest", 2, "newest turn"),
+        ];
+        let projection = project_messages(&changed).unwrap();
+        let measured = measure_tail_hygiene(
+            &projection,
+            &CoreState::default(),
+            None,
+            &tags,
+            0,
+            &HashSet::new(),
+        );
+        let re_measured =
+            refresh_tail_hygiene_baseline(measured.clone(), false, Some(&baseline), 20);
+        let mismatch = re_measured
+            .prefix_mismatch
+            .as_ref()
+            .expect("an unattributable prefix change must be named");
+
+        assert_eq!(mismatch.part_index, 0);
+        assert_eq!(mismatch.message_id, "m");
+        assert_eq!(mismatch.field, "contentHash");
+        assert!(mismatch
+            .diagnostic_line(re_measured.baseline.baseline_generation)
+            .contains("message=m field=contentHash"));
+        // The mismatch is reported and measured on this same pass instead of being
+        // held until the next cache-busting pass.
+        assert!(re_measured.baseline.evaluable);
+        assert!(!re_measured.baseline.generation_invalidated);
+        assert_eq!(
+            re_measured.baseline.baseline_generation,
+            baseline.baseline_generation + 1
+        );
+        assert_eq!(
+            effective_tail_hygiene(&re_measured.baseline),
+            (measured.u, measured.t)
+        );
+
+        // One invalidation event, one diagnostic: the next unchanged pass names none.
+        let steady =
+            refresh_tail_hygiene_baseline(measured, false, Some(&re_measured.baseline), 30);
+        assert!(steady.prefix_mismatch.is_none());
+        assert_eq!(
+            steady.baseline.baseline_generation,
+            re_measured.baseline.baseline_generation
+        );
+    }
+
+    #[test]
+    fn compaction_shrink_and_tag_loss_report_their_own_causes() {
+        let messages = vec![
+            text("first", 1, &"first mass ".repeat(200)),
+            text("second", 2, &"second mass ".repeat(200)),
+            text("newest", 3, "newest turn"),
+        ];
+        let tags = vec![tag(1, "first#0"), tag(2, "second#0")];
+        let projection = project_messages(&messages).unwrap();
+        let frozen = refreshed_baseline(
             measure_tail_hygiene(
                 &projection,
                 &CoreState::default(),
@@ -1037,12 +1754,64 @@ mod tests {
                 0,
                 &HashSet::new(),
             ),
+            true,
+            None,
+            10,
+        );
+
+        // A coverage advance folds historical messages away, so the measured tail no
+        // longer reaches the end of the frozen prefix.
+        let shrunk = project_messages(&[text("newest", 3, "newest turn")]).unwrap();
+        let shorter = refresh_tail_hygiene_baseline(
+            measure_tail_hygiene(
+                &shrunk,
+                &CoreState::default(),
+                None,
+                &tags,
+                0,
+                &HashSet::new(),
+            ),
             false,
-            Some(&baseline),
+            Some(&frozen),
             20,
         );
-        assert!(!invalid.evaluable);
-        assert!(invalid.generation_invalidated);
+        // A tag row disappearing changes what an already-frozen block contributes.
+        let untagged = refresh_tail_hygiene_baseline(
+            measure_tail_hygiene(
+                &projection,
+                &CoreState::default(),
+                None,
+                &tags[1..],
+                0,
+                &HashSet::new(),
+            ),
+            false,
+            Some(&frozen),
+            20,
+        );
+
+        assert_eq!(
+            shorter
+                .prefix_mismatch
+                .as_ref()
+                .map(|mismatch| mismatch.field),
+            Some("shorter")
+        );
+        assert_eq!(
+            untagged
+                .prefix_mismatch
+                .as_ref()
+                .map(|mismatch| (mismatch.field, mismatch.message_id.as_str())),
+            Some(("tagNumber", "first"))
+        );
+        for refreshed in [&shorter, &untagged] {
+            assert!(refreshed.baseline.evaluable);
+            assert!(!refreshed.baseline.generation_invalidated);
+            assert_eq!(
+                refreshed.baseline.baseline_generation,
+                frozen.baseline_generation + 1
+            );
+        }
     }
 
     #[derive(Debug, Deserialize)]
@@ -1061,7 +1830,9 @@ mod tests {
     #[derive(Debug, Deserialize)]
     struct HygieneGoldenCase {
         id: String,
+        /// Inert migration sentinel retained by the cross-language fixture contract.
         protected_tags: usize,
+        protected_tokens_effective: u64,
         messages: Vec<HygieneFixtureMessage>,
         tags: Vec<HygieneFixtureTag>,
         #[serde(default)]
@@ -1116,6 +1887,7 @@ mod tests {
         tag_number: i64,
         block_id: String,
         kind: String,
+        token_count: i64,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1129,6 +1901,7 @@ mod tests {
     struct HygieneFixtureInput<'a> {
         id: &'a str,
         protected_tags: usize,
+        protected_tokens_effective: u64,
         messages: &'a [HygieneFixtureMessage],
         tags: &'a [HygieneFixtureTag],
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1141,6 +1914,7 @@ mod tests {
             .map(|case| HygieneFixtureInput {
                 id: &case.id,
                 protected_tags: case.protected_tags,
+                protected_tokens_effective: case.protected_tokens_effective,
                 messages: &case.messages,
                 tags: &case.tags,
                 pending_drop_tag_numbers: (!case.pending_drop_tag_numbers.is_empty())
@@ -1225,9 +1999,9 @@ mod tests {
             tag_number: input.tag_number,
             block_id: input.block_id.clone(),
             kind: input.kind.clone(),
-            token_count: 0,
+            token_count: input.token_count,
             created_at_ms: 0,
-            source_bytes: Vec::new(),
+            source_bytes: Default::default(),
         }
     }
 
@@ -1236,14 +2010,14 @@ mod tests {
         let golden: HygieneGolden =
             serde_json::from_str(include_str!("../testdata/nudge-hygiene-golden.json"))
                 .expect("parse nudge hygiene golden");
-        assert_eq!(golden.schema, 1);
-        assert_eq!(golden.provenance.generator_version, "nudge-hygiene-ts-v2");
+        assert_eq!(golden.schema, 2);
+        assert_eq!(golden.provenance.generator_version, "nudge-hygiene-ts-v3");
         assert_eq!(
             hygiene_fixture_hash(&golden.cases),
             golden.provenance.input_sha256,
             "committed fixture inputs must match the TypeScript generator provenance"
         );
-        assert!(golden.cases.len() >= 12);
+        assert!(golden.cases.len() >= 14);
 
         for case in &golden.cases {
             let messages = case
@@ -1252,6 +2026,12 @@ mod tests {
                 .map(fixture_message)
                 .collect::<Vec<_>>();
             let tags = case.tags.iter().map(fixture_tag).collect::<Vec<_>>();
+            // Rust independently walks its persisted rows with the same fixture floor; only
+            // the resulting tag-number projection enters the hygiene instrument.
+            let protection = crate::protection_window::ProtectionWindow::from_persisted_rows(
+                &tags,
+                case.protected_tokens_effective,
+            );
             let projection = project_messages(&messages).expect("project parity fixture");
             let pending_numbers = case
                 .pending_drop_tag_numbers
@@ -1268,7 +2048,7 @@ mod tests {
                 &CoreState::default(),
                 None,
                 &tags,
-                case.protected_tags,
+                &protection.tag_numbers,
                 &HashSet::new(),
                 &pending_targets,
             );
@@ -1283,12 +2063,13 @@ mod tests {
                 );
             }
             if case.id == "queued-tool-arc-full-mass" {
-                let unqueued = measure_tail_hygiene(
+                let unqueued = measure_tail_hygiene_with_pending_drops(
                     &projection,
                     &CoreState::default(),
                     None,
                     &tags,
-                    case.protected_tags,
+                    &protection.tag_numbers,
+                    &HashSet::new(),
                     &HashSet::new(),
                 );
                 assert_eq!(
@@ -1300,6 +2081,21 @@ mod tests {
                     measured.u, case.expected.u,
                     "Rust and TS queued U must agree"
                 );
+            }
+            if case.id == "protected-recency-reserve" {
+                assert!(protection.tag_numbers.tag_numbers.contains(&TagNumber(2)));
+            }
+            if case.id == "protected-token-window-spans-more-than-one-tag" {
+                assert_eq!(
+                    protection.tag_numbers.tag_numbers,
+                    [TagNumber(1), TagNumber(2), TagNumber(3), TagNumber(4)]
+                        .into_iter()
+                        .collect()
+                );
+            }
+            if case.id == "empty-protected-token-window" {
+                assert_eq!(case.protected_tags, 99);
+                assert!(protection.tag_numbers.tag_numbers.is_empty());
             }
             if case.id == "reasoning-excluded-both-terms" {
                 let reasoning_tokens = case

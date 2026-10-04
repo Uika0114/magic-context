@@ -4,6 +4,7 @@ export type MagicContextEventType =
     | "session.created"
     | "session.error"
     | "message.updated"
+    | "message.part.updated"
     | "message.removed"
     | "session.compacted"
     | "session.deleted";
@@ -16,11 +17,12 @@ export type MagicContextEvent = {
 export interface SessionCreatedInfo {
     id: string;
     parentID: string;
+    directory?: string;
     providerID?: string;
     modelID?: string;
     /**
      * Session title set at create time. Magic Context's own hidden children
-     * (historian/dreamer/sidekick/memory-migration) all use `magic-context-*`
+     * (historian/dreamer) all use `magic-context-*`
      * titles, so this is the signal used to fully exempt them from the
      * transform + system-prompt injection pipeline.
      */
@@ -34,6 +36,7 @@ export interface MessageUpdatedAssistantInfo {
     /** OpenCode assistant message id. Undefined only when the event payload
      *  doesn't include one (older SDK versions or malformed events). */
     messageID?: string;
+    parentID?: string;
     completedAt?: number;
     providerID?: string;
     modelID?: string;
@@ -60,6 +63,8 @@ export interface MessageUpdatedInfo {
 export interface SessionErrorInfo {
     sessionID: string;
     error: unknown;
+    providerID?: string;
+    modelID?: string;
 }
 
 export interface MessageRemovedInfo {
@@ -95,6 +100,7 @@ export function getSessionCreatedInfo(properties: unknown): SessionCreatedInfo |
     return {
         id: info.id,
         parentID: info.parentID,
+        directory: typeof info.directory === "string" ? info.directory : undefined,
         providerID: typeof info.providerID === "string" ? info.providerID : undefined,
         modelID: typeof info.modelID === "string" ? info.modelID : undefined,
         title: typeof info.title === "string" ? info.title : undefined,
@@ -123,6 +129,7 @@ export function getMessageUpdatedAssistantInfo(
         finish: typeof info.finish === "string" ? info.finish : undefined,
         sessionID: info.sessionID,
         messageID: typeof info.id === "string" ? info.id : undefined,
+        ...(typeof info.parentID === "string" ? { parentID: info.parentID } : {}),
         completedAt: typeof time?.completed === "number" ? time.completed : undefined,
         providerID: typeof info.providerID === "string" ? info.providerID : undefined,
         modelID: typeof info.modelID === "string" ? info.modelID : undefined,
@@ -158,18 +165,48 @@ export function getMessageUpdatedInfo(properties: unknown): MessageUpdatedInfo |
     };
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 /**
- * Extract `session.error` event payload. The event carries `{ sessionID, error }`
- * at the top level (no `info` wrapper). We intentionally keep `error` as
- * `unknown` — the plugin does not depend on OpenCode's NamedError shape, the
- * overflow detector accepts strings, Errors, or objects with `message`.
+ * Extract `session.error` payloads without depending on a specific NamedError
+ * variant. OpenCode normally emits only `{ sessionID, error }`, while some
+ * provider errors also carry model identity at the top level or in `error.data`.
  */
 export function getSessionErrorInfo(properties: unknown): SessionErrorInfo | null {
     if (!isRecord(properties)) return null;
     const sessionID = properties.sessionID;
     if (typeof sessionID !== "string" || sessionID.length === 0) return null;
-    // Error may be absent on certain error shapes (SDK variant); treat as unknown.
-    return { sessionID, error: properties.error };
+
+    const error = isRecord(properties.error) ? properties.error : undefined;
+    const data = error && isRecord(error.data) ? error.data : undefined;
+    const model = isRecord(properties.model)
+        ? properties.model
+        : error && isRecord(error.model)
+          ? error.model
+          : data && isRecord(data.model)
+            ? data.model
+            : undefined;
+    const providerID =
+        nonEmptyString(properties.providerID) ??
+        nonEmptyString(model?.providerID) ??
+        nonEmptyString(model?.provider) ??
+        nonEmptyString(error?.providerID) ??
+        nonEmptyString(data?.providerID);
+    const modelID =
+        nonEmptyString(properties.modelID) ??
+        nonEmptyString(model?.modelID) ??
+        nonEmptyString(model?.id) ??
+        nonEmptyString(error?.modelID) ??
+        nonEmptyString(data?.modelID);
+
+    return {
+        sessionID,
+        error: properties.error,
+        ...(providerID ? { providerID } : {}),
+        ...(modelID ? { modelID } : {}),
+    };
 }
 
 export function getMessageRemovedInfo(properties: unknown): MessageRemovedInfo | null {

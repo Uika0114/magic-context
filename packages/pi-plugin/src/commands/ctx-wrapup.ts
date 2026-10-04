@@ -6,7 +6,7 @@ import type {
 import {
 	acquireCompartmentLease,
 	COMPARTMENT_LEASE_RENEWAL_MS,
-	releaseCompartmentLease,
+	releaseCompartmentLeaseBestEffort,
 	renewCompartmentLease,
 } from "@magic-context/core/features/magic-context/compartment-lease";
 import {
@@ -25,22 +25,27 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { resolveExecuteThreshold } from "@magic-context/core/hooks/magic-context/event-resolvers";
 import {
+	describeBoundaryDiagnostics,
 	hasRunnableCompartmentWindow,
 	resolveWrapupProtectedTailBoundary,
 } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
 import { setRawMessageProvider } from "@magic-context/core/hooks/magic-context/read-session-chunk";
+import { sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
 	signalPiDeferredHistoryRefresh,
-	signalPiPendingMaterialization,
+	signalPiDeferredMaterialization,
 } from "../context-handler";
 import { ensureProjectRegisteredFromPiDirectory } from "../embedding-bootstrap";
 import { resolvePiUsableContextLimit } from "../pi-context-limit";
 import { runPiHistorian } from "../pi-historian-runner";
 import { isPiRecompInFlight } from "../pi-recomp-runner";
-import { readPiSessionMessages } from "../read-session-pi";
+import {
+	readPiSessionMessagePage,
+	readPiSessionMessages,
+} from "../read-session-pi";
 import { updateStatusLine } from "../status-line";
 import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
@@ -52,7 +57,7 @@ export interface RegisterCtxWrapupDeps {
 	historianFallbacks?: readonly ModelInput[];
 	historianTimeoutMs?: number;
 	historianThinkingLevel?: string;
-	twoPass?: boolean;
+	historianTwoPass?: boolean;
 	language?: string;
 	memoryEnabled: boolean;
 	autoPromote: boolean;
@@ -68,6 +73,7 @@ export interface RegisterCtxWrapupDeps {
 	wrapupLeaseWaitTimeoutMs?: number;
 	resolveRuntimeDeps?: (ctx: { cwd: string }) => CtxWrapupRuntimeDeps;
 	compactionOff?: boolean;
+	shutdownSignal?: AbortSignal;
 }
 
 export type CtxWrapupRuntimeDeps = Omit<
@@ -131,7 +137,10 @@ export function registerCtxWrapupCommand(
 				});
 				return;
 			}
-			const currentDeps = deps.resolveRuntimeDeps?.(ctx) ?? deps;
+			const currentDeps = {
+				...(deps.resolveRuntimeDeps?.(ctx) ?? deps),
+				shutdownSignal: deps.shutdownSignal,
+			};
 			if (currentDeps.compactionOff) {
 				sendStatus({
 					title: "/ctx-wrapup",
@@ -154,7 +163,7 @@ export function registerCtxWrapupCommand(
 			if (!currentDeps.historianModel) {
 				sendStatus({
 					title: "/ctx-wrapup",
-					text: "## Magic Wrapup\n\n/ctx-wrapup is unavailable because `historian.model` is not configured.",
+					text: "## Magic Wrapup\n\n/ctx-wrapup is unavailable because the active harness's historian model is not configured.",
 					level: "error",
 				});
 				return;
@@ -204,7 +213,14 @@ export async function runPiWrapup(
 		return "## Magic Wrapup — Skipped\n\nA recomp or upgrade is already running for this session. Wait for it to finish, then try `/ctx-wrapup` again.";
 	}
 
-	const provider = { readMessages: () => readPiSessionMessages(ctx) };
+	const provider = {
+		readMessages: () => readPiSessionMessages(ctx),
+		readMessagePage: (
+			afterOrdinal: number,
+			limit: number,
+			finalWatermark: number,
+		) => readPiSessionMessagePage(ctx, afterOrdinal, limit, finalWatermark),
+	};
 	const unregister = setRawMessageProvider(sessionId, provider);
 	let holderId = "";
 	try {
@@ -294,6 +310,8 @@ export async function runPiWrapup(
 				);
 			}
 		}, 60_000);
+		const stopRenewal = () => clearInterval(renewal);
+		deps.shutdownSignal?.addEventListener("abort", stopRenewal, { once: true });
 		try {
 			sendStatus({
 				title: "/ctx-wrapup",
@@ -343,6 +361,10 @@ export async function runPiWrapup(
 				lastEnd = getLastCompartmentEndMessage(deps.db, sessionId);
 				if (lastEnd + 1 >= targetEligibleEndOrdinal) break;
 				if (!hasRunnableCompartmentWindow(plan.snapshot)) {
+					sessionLog(
+						sessionId,
+						`wrapup no-op: ${describeBoundaryDiagnostics(plan.snapshot)}`,
+					);
 					failure = `No runnable wrapup boundary is available yet; wrapped up through message ${lastEnd}. Run /ctx-wrapup again to continue.`;
 					break;
 				}
@@ -368,6 +390,11 @@ export async function runPiWrapup(
 					failure = `${ownershipLostReason}; wrapped up through message ${lastEnd}. Run /ctx-wrapup again to continue.`;
 					break;
 				}
+				// Boundary diagnostics belong in the log; the chat line stays a plain progress sentence.
+				sessionLog(
+					sessionId,
+					`wrapup chunk ${chunkIndex}: ${describeBoundaryDiagnostics(plan.snapshot)}`,
+				);
 				sendStatus({
 					title: "/ctx-wrapup",
 					text: `## Magic Wrapup\n\nChunk ${chunkIndex}: wrapping messages ${plan.snapshot.offset}-${plan.snapshot.eligibleEndOrdinal - 1} (~${plan.snapshot.trueRawEligibleTokens.toLocaleString()} eligible tokens remain).`,
@@ -379,6 +406,7 @@ export async function runPiWrapup(
 					sessionId,
 					renewWrapupMarker,
 					resolveWrapupLeaseWaitTimeout(deps),
+					deps.shutdownSignal,
 				);
 				if (!leaseResult.ok) {
 					failure = ownershipLost
@@ -399,6 +427,10 @@ export async function runPiWrapup(
 						);
 					}
 				}, COMPARTMENT_LEASE_RENEWAL_MS);
+				const stopLeaseRenewal = () => clearInterval(leaseRenewal);
+				deps.shutdownSignal?.addEventListener("abort", stopLeaseRenewal, {
+					once: true,
+				});
 				try {
 					const runHistorian = deps.runPiHistorianForWrapup ?? runPiHistorian;
 					await runHistorian({
@@ -407,6 +439,7 @@ export async function runPiWrapup(
 						directory: ctx.cwd,
 						provider,
 						runner: deps.runner,
+						signal: deps.shutdownSignal,
 						historianModel: deps.historianModel as string,
 						fallbackModels: deps.historianFallbacks,
 						fallbackModelId: modelKey,
@@ -429,7 +462,7 @@ export async function runPiWrapup(
 						currentContextLimit: contextLimit,
 						historianTimeoutMs: deps.historianTimeoutMs,
 						thinkingLevel: deps.historianThinkingLevel,
-						twoPass: deps.twoPass,
+						twoPass: deps.historianTwoPass,
 						memoryEnabled: deps.memoryEnabled,
 						autoPromote: deps.autoPromote,
 						userMemoriesEnabled: deps.userMemoriesEnabled,
@@ -444,26 +477,27 @@ export async function runPiWrapup(
 							}),
 						ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
 						forceDrainQuota: true,
-						// The runner applies this only to the actual final chunk; token-capped
-						// chunks are downgraded based on readSessionChunk().hasMore.
-						forceKeepLastCompartment: true,
+						// The boundary resolver caps each run's window, so chunk.hasMore cannot
+						// see the full drain target. Request weak-lookahead preservation only
+						// for the window that reaches that target; the runner still downgrades
+						// the hint if its own chunk reader stops early within the window.
+						forceKeepLastCompartment:
+							plan.snapshot.eligibleEndOrdinal >= plan.targetEligibleEndOrdinal,
 						onPublished: () => {
 							updateStatusLine(ctx, { db: deps.db, projectIdentity: ctx.cwd });
 							signalPiDeferredHistoryRefresh(sessionId);
-							// /ctx-wrapup is an explicit user command whose success copy
-							// promises "materializes on your next message": use the
-							// flush-grade signal so the next pass applies the queued
-							// drops regardless of pressure (same semantics as
-							// /ctx-flush). The deferred signal would wait for the
-							// force band, which a manual low-pressure wrapup may never
-							// reach. Cross-process loss (pi-web RPC rebuild / restart)
-							// is covered by the startup rehydration in index.ts.
-							signalPiPendingMaterialization(sessionId);
+							signalPiDeferredMaterialization(sessionId);
 						},
 					});
 				} finally {
 					clearInterval(leaseRenewal);
-					releaseCompartmentLease(deps.db, sessionId, leaseHolder);
+					deps.shutdownSignal?.removeEventListener("abort", stopLeaseRenewal);
+					releaseCompartmentLeaseBestEffort(
+						deps.db,
+						sessionId,
+						leaseHolder,
+						sessionLog,
+					);
 				}
 
 				const afterEnd = getLastCompartmentEndMessage(deps.db, sessionId);
@@ -495,6 +529,7 @@ export async function runPiWrapup(
 			return `## Magic Wrapup\n\nWrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments. The compacted history is queued and materializes on your next message.`;
 		} finally {
 			clearInterval(renewal);
+			deps.shutdownSignal?.removeEventListener("abort", stopRenewal);
 			releaseWrapupInProgress(deps.db, sessionId, holderId);
 		}
 	} finally {
@@ -518,6 +553,7 @@ function resolvePiContextLimit(
 	return (
 		resolvePiUsableContextLimit({
 			rawContextWindow: usage?.contextWindow ?? ctx.model?.contextWindow,
+			rawContextWindowSource: "catalog",
 			model: ctx.model,
 			detectedContextLimit,
 		}) ?? 128_000
@@ -531,19 +567,28 @@ async function acquireCompartmentLeaseEventually(
 		updates: Parameters<typeof updateWrapupInProgress>[3],
 	) => boolean,
 	maxWaitMs: number,
+	signal?: AbortSignal,
 ): Promise<LeaseAcquireResult> {
 	const waitStartedAt = Date.now();
 	const remainingMs = (): number =>
 		Math.max(0, waitStartedAt + maxWaitMs - Date.now());
 	for (;;) {
+		if (signal?.aborted) return { ok: false, reason: "ownership_lost" };
 		if (remainingMs() <= 0) return { ok: false, reason: "timeout" };
 		const holderId = crypto.randomUUID();
 		const lease = acquireCompartmentLease(db, sessionId, holderId);
 		if (lease) return { ok: true, holderId };
 		if (!renewWrapupMarker({})) return { ok: false, reason: "ownership_lost" };
-		await new Promise((resolve) =>
-			setTimeout(resolve, Math.min(LEASE_WAIT_MS, remainingMs())),
-		);
+		await new Promise<void>((resolve) => {
+			const finish = () => {
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", finish);
+				resolve();
+			};
+			const timer = setTimeout(finish, Math.min(LEASE_WAIT_MS, remainingMs()));
+			signal?.addEventListener("abort", finish, { once: true });
+			if (signal?.aborted) finish();
+		});
 	}
 }
 

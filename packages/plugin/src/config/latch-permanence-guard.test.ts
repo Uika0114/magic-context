@@ -19,6 +19,15 @@ type KnownSlot = {
  * a negative cache cannot quietly become permanent.
  */
 const KNOWN_SLOTS: Record<string, KnownSlot> = {
+    "packages/pi-plugin/src/index.ts:databaseExitHookRegistered": {
+        classification: "PUBLICATION",
+        reason: "Correct: records that the one process-exit handler closing the shared database is installed, so /reload doesn't register a second one; it holds no failure or absence verdict.",
+    },
+    "packages/plugin/src/features/magic-context/compartment-chunk-embedding.ts:cachedCoverageWindows":
+        {
+            classification: "VERDICT",
+            reason: "Bounded LRU keyed by compartment id, canonical transcript content hash, chunker version, embedding model and token budget; a content or identity change cannot reuse a prior classification.",
+        },
     "packages/plugin/src/features/magic-context/compaction-marker.ts:cachedSchemaCompatible": {
         classification: "VERDICT",
         reason: "DEFECT: a transient PRAGMA/read failure is cached as incompatible until the writable DB is closed.",
@@ -27,6 +36,11 @@ const KNOWN_SLOTS: Record<string, KnownSlot> = {
         classification: "VERDICT",
         reason: "Correct: a missing or unloadable native binding needs an install repair, which this process cannot observe.",
     },
+    "packages/plugin/src/features/magic-context/memory/embedding-local.ts:localEmbeddingProcessFailure":
+        {
+            classification: "DIAGNOSTIC",
+            reason: "Most-recent local runtime diagnostic: successful initialization and test reset both clear it; the separate runtime-mode slot owns the process verdict.",
+        },
     "packages/plugin/src/features/magic-context/memory/embedding-synapse.ts:sharedClientPromise": {
         classification: "VERDICT",
         reason: "DEFECT: a rejected connection promise remains shared after the daemon recovers.",
@@ -38,6 +52,10 @@ const KNOWN_SLOTS: Record<string, KnownSlot> = {
     "packages/plugin/src/features/magic-context/memory/embedding-openai.ts:failureTimes": {
         classification: "VERDICT",
         reason: "Correct: circuit state expires and a half-open probe re-evaluates the endpoint.",
+    },
+    "packages/plugin/src/features/magic-context/memory/project-identity.ts:homeProjectPermission": {
+        classification: "VERDICT",
+        reason: "Boot config publishes the home-project permission; the setter replaces it on another host initialization, while explicit resolution arguments override it.",
     },
     "packages/plugin/src/features/magic-context/memory/project-identity.ts:directoryFallbackCache":
         {
@@ -120,6 +138,10 @@ const KNOWN_SLOTS: Record<string, KnownSlot> = {
     "packages/plugin/src/plugin/embedding-routing.ts:synapseProbeCache": {
         classification: "VERDICT",
         reason: "Saved: the promise has a 60-second TTL, including rejections, and discovery is retried after expiry.",
+    },
+    "packages/plugin/src/shared/opencode-db-path.ts:lastReadFailure": {
+        classification: "DIAGNOSTIC",
+        reason: "Most-recent OpenCode DB read diagnostic: a successful open clears it, and path discovery re-probes after disappearance.",
     },
     "packages/plugin/src/shared/models-dev-cache.ts:authRewarmDone": {
         classification: "VERDICT",

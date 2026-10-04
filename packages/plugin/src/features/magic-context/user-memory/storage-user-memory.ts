@@ -1,4 +1,5 @@
 import type { Database } from "../../../shared/sqlite";
+import { logSlowWriteTransaction } from "../../../shared/write-transaction-timing";
 
 /**
  * Default candidate decay TTL (30 days). review-user-memories runs daily with a
@@ -51,6 +52,7 @@ export function insertUserMemoryCandidates(
     const stmt = db.prepare(
         "INSERT INTO user_memory_candidates (content, session_id, source_compartment_start, source_compartment_end, created_at) VALUES (?, ?, ?, ?, ?)",
     );
+    const transactionStartedAt = performance.now();
     db.transaction(() => {
         for (const c of candidates) {
             stmt.run(
@@ -61,7 +63,8 @@ export function insertUserMemoryCandidates(
                 now,
             );
         }
-    })();
+    }).immediate();
+    logSlowWriteTransaction("user_memory_candidate_insert", transactionStartedAt);
 }
 
 export function getUserMemoryCandidates(db: Database): UserMemoryCandidate[] {
@@ -165,25 +168,27 @@ export function insertUserMemory(
     content: string,
     sourceCandidateIds: number[],
 ): number {
-    return db.transaction(() => {
-        const now = Date.now();
-        const sourceProvenance = loadUserMemorySourceProvenance(db, sourceCandidateIds);
-        const result = db
-            .prepare(
-                `INSERT INTO user_memories
+    return db
+        .transaction(() => {
+            const now = Date.now();
+            const sourceProvenance = loadUserMemorySourceProvenance(db, sourceCandidateIds);
+            const result = db
+                .prepare(
+                    `INSERT INTO user_memories
                     (content, status, promoted_at, source_candidate_ids, source_candidate_provenance, created_at, updated_at)
                  VALUES (?, 'active', ?, ?, ?, ?, ?)`,
-            )
-            .run(
-                content,
-                now,
-                JSON.stringify(sourceCandidateIds),
-                serializeUserMemorySourceProvenance(sourceProvenance, sourceCandidateIds),
-                now,
-                now,
-            );
-        return Number(result.lastInsertRowid);
-    })();
+                )
+                .run(
+                    content,
+                    now,
+                    JSON.stringify(sourceCandidateIds),
+                    serializeUserMemorySourceProvenance(sourceProvenance, sourceCandidateIds),
+                    now,
+                    now,
+                );
+            return Number(result.lastInsertRowid);
+        })
+        .immediate();
 }
 
 export function getActiveUserMemories(db: Database): UserMemory[] {

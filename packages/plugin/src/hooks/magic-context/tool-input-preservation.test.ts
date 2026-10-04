@@ -13,7 +13,8 @@ const originalXdgDataHome = process.env.XDG_DATA_HOME;
 
 afterEach(() => {
     closeDatabase();
-    process.env.XDG_DATA_HOME = originalXdgDataHome;
+    if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = originalXdgDataHome;
     for (const dir of tempDirs) {
         try {
             rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -54,6 +55,12 @@ describe("tool input preservation", () => {
                     },
                 ],
             },
+            // A later prompt, so this call does not end the conversation (drop()
+            // keeps that one as a skeleton instead of removing it).
+            {
+                info: { id: "m-next", role: "user", sessionID: "ses-1" },
+                parts: [{ type: "text", text: "next prompt" }],
+            },
         ];
 
         const { targets, batch } = tagMessages("ses-1", messages, tagger, db);
@@ -63,6 +70,6 @@ describe("tool input preservation", () => {
         const dropResult = targets.get(toolTagId!)?.drop?.();
         expect(dropResult).toBe("removed");
         batch.finalize();
-        expect(messages).toHaveLength(0);
+        expect(messages.map((message) => message.info.id)).toEqual(["m-next"]);
     });
 });

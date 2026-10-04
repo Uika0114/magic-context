@@ -5,7 +5,7 @@ import {
     builtInLightMappingAssets,
     validateChecklist,
 } from "./check-prompt-surface";
-import { validateBudgetFixture } from "./prompt-surface-fixture";
+import { RATIFIED_FULL_MUTABLE_PROSE_CEILING, validateBudgetFixture } from "./prompt-surface-fixture";
 import { builtInLightSurface } from "./prompt-surface-measurement";
 import { renderChecklist } from "./render-prompt-surface-checklist";
 
@@ -67,7 +67,7 @@ describe("prompt-surface CI gates", () => {
                 result.errors.some(
                     (error) =>
                         error.includes("light guidance + full descriptions") &&
-                        error.includes("exceeds ceiling 3650"),
+                        error.includes(`exceeds ceiling ${RATIFIED_FULL_MUTABLE_PROSE_CEILING}`),
                 ),
             ).toBe(true);
             expect(
@@ -122,7 +122,7 @@ describe("prompt-surface CI gates", () => {
         const assets = builtInLightMappingAssets();
         const mappedLine = assets["guidance:primary"]
             .split("\n")
-            .find((line) => line.startsWith("In primary sessions with ctx_reduce"));
+            .find((line) => line.startsWith("Your context is a desk."));
         if (!mappedLine) throw new Error("mapped primary tag line is missing from the test fixture");
         assets["guidance:primary"] = assets["guidance:primary"]
             .split("\n")

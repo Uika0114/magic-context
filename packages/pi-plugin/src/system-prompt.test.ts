@@ -1,15 +1,21 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { insertUserMemory } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
+import { readA1GoldenDocument } from "@magic-context/core/shared/prompt-surface-a1-golden";
 import {
 	createPromptSurfaceGuidanceEpochCache,
 	createPromptSurfaceRuntime,
 } from "@magic-context/core/shared/prompt-surface-runtime";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import {
+	createTestTempDir,
+	type TestTempDirPrefix,
+} from "@magic-context/core/shared/test-temp-dir";
+
 import {
 	buildMagicContextBlock,
 	clearPiSystemPromptSession,
@@ -20,8 +26,8 @@ import {
 } from "./system-prompt";
 import { createTestDb } from "./test-utils.test";
 
-function tempDir(prefix: string): string {
-	return mkdtempSync(join(tmpdir(), prefix));
+function tempDir(prefix: TestTempDirPrefix): string {
+	return createTestTempDir(prefix).dir;
 }
 
 describe("Pi single system-prompt serialization parity", () => {
@@ -40,9 +46,7 @@ describe("Pi single system-prompt serialization parity", () => {
 				reasoning: false,
 				input: ["text"],
 			} as unknown as Parameters<typeof convertMessages>[0],
-			{ systemPrompt: composedPrompt, messages: [] } as Parameters<
-				typeof convertMessages
-			>[1],
+			normalizeContext({ systemPrompt: composedPrompt, messages: [] }),
 			{ supportsDeveloperRole: false } as unknown as Parameters<
 				typeof convertMessages
 			>[2],
@@ -72,6 +76,25 @@ describe("buildMagicContextBlock v2 system-prompt parity", () => {
 			expect(block).toContain("ctx_search");
 			expect(block).toContain("ctx_memory");
 			expect(block).toContain("ctx_note");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("removes ctx_memory guidance when memory is disabled", () => {
+		const db = createTestDb();
+		try {
+			const block = buildMagicContextBlock({
+				db,
+				cwd: tempDir("pi-memory-off-guidance-"),
+				sessionId: "ses-memory-off-guidance",
+				memoryEnabled: false,
+				includeGuidance: true,
+			});
+
+			expect(block).toContain("ctx_search");
+			expect(block).not.toContain("ctx_memory");
+			expect(block).not.toContain("Save to memory proactively");
 		} finally {
 			closeQuietly(db);
 		}
@@ -200,13 +223,7 @@ describe("buildMagicContextBlock v2 system-prompt parity", () => {
 });
 
 function readA1PrimaryGuidance(): { guidance: string; hash: string } {
-	const document = readFileSync(
-		join(
-			import.meta.dir,
-			"../../plugin/src/shared/prompt-surface-a1-golden.md",
-		),
-		"utf8",
-	);
+	const document = readA1GoldenDocument();
 	const guidance = document.match(
 		/### PRIMARY full \(reduce=on, memory=on, dreamer=on, temporal=on\)[\s\S]*?```markdown\n([\s\S]*?)\n```/,
 	)?.[1];

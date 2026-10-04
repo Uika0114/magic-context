@@ -6,6 +6,7 @@ import {
     isConsumerReconnectTransient,
     Priority,
     type RouteHandle,
+    type RouteOpenOptions,
     type RouteTarget,
     SocketClosedError,
     SocketTimeoutError,
@@ -16,10 +17,12 @@ import type {
     AuthorityDrainResponse,
     AuthorityStatus,
     ChangefeedPage,
+    ChangefeedRow,
 } from "../../features/magic-context/context-authority";
 import { getDataDir } from "../../shared/data-path";
 import { getHarness } from "../../shared/harness";
 import { isRecord } from "../../shared/record-type-guard";
+import { storeAheadOfBinaryFailure } from "./store-ahead-refusal";
 
 const DEFAULT_MODULE_ID = "magic-context";
 const CONNECT_BACKOFF_INITIAL_MS = 1_000;
@@ -39,12 +42,28 @@ const CONNECT_BACKOFF_WAIT_JITTER_MS = 100;
 const HANDSHAKE_TIMEOUT_MS = 2_000;
 const MODULE_SEND_TIMEOUT_MS = 15_000;
 export const TRANSFORM_PAGE_UPLOAD_TIMEOUT_MS = 5_000;
+export const TRANSFORM_COLD_START_EXECUTE_TIMEOUT_MS = 15_000;
+export const TRANSFORM_COLD_START_EXECUTE_TIMEOUT_PER_MESSAGE_MS = 2;
+export const TRANSFORM_COLD_START_EXECUTE_TIMEOUT_MAX_MS = 90_000;
+
 /**
- * A completed giant page series makes the module assemble, project, and encode the whole cold
- * snapshot. ASTRO-scale cold passes have exceeded five seconds while still making progress, so
- * leave enough headroom for that one execute attempt without weakening steady-state deadlines.
+ * Cold execution includes full projection and native encoding after the final page lands.
+ * The hermetic 9.6k-message/8k-tool cold gate completes module-side in 8.0s at load 9 and
+ * 10.2s at load 18 after the cold-path fixes, and this box routinely runs at load 40+ during
+ * release gates. A 15s floor plus two milliseconds per message keeps ~3x margin over the
+ * measured cold time (30s for ENGRAM's 7.4k messages, 34s for ASTRO's 9.6k); a miss is no
+ * longer fatal because a completed series the requester abandoned is adopted by the next
+ * identical pass, but each miss still costs the user one refused turn.
  */
-export const TRANSFORM_COLD_START_EXECUTE_TIMEOUT_MS = 30_000;
+export function transformColdStartExecuteTimeoutMs(seedMessageCount: number): number {
+    const messages = Number.isSafeInteger(seedMessageCount) ? Math.max(0, seedMessageCount) : 0;
+    return Math.min(
+        TRANSFORM_COLD_START_EXECUTE_TIMEOUT_MAX_MS,
+        TRANSFORM_COLD_START_EXECUTE_TIMEOUT_MS +
+            messages * TRANSFORM_COLD_START_EXECUTE_TIMEOUT_PER_MESSAGE_MS,
+    );
+}
+
 /** Consumer deadline for the module's exported historian::MAX_WRAPUP_REQUEST_BUDGET. */
 export const MAX_WRAPUP_REQUEST_BUDGET_MS = 3_800_000;
 const SERIAL_LANE_MAX_WAITERS = 16;
@@ -52,7 +71,8 @@ const SERIAL_LANE_MAX_WAITERS_PER_SESSION = 8;
 const SERIAL_LANE_MIN_REMAINING_MS = 25;
 const CANONICAL_ROOT_CACHE_MAX_ENTRIES = 256;
 
-function getDefaultConnectionFile(): string {
+/** Platform connection file used when resolved configuration has no subc block. */
+export function getDefaultSubcConnectionFile(): string {
     return join(getDataDir(), "cortexkit", "run", "subc-connection.json");
 }
 
@@ -132,6 +152,19 @@ function isConnectionFailure(error: unknown): boolean {
     });
 }
 
+function routeOpenWithoutAmbientConsumerIdentity(
+    client: SubcClient,
+    target: RouteTarget,
+    identity: BindIdentity,
+    options: Omit<RouteOpenOptions, "consumerIdentity"> = {},
+): Promise<RouteHandle> {
+    return client.routeOpen(target, identity, {
+        ...options,
+        // Inherited SUBC_* credentials identify a daemon-supervised module, not this independent host.
+        consumerIdentity: null,
+    });
+}
+
 interface CachedRoute {
     route: RouteHandle;
     generation: number;
@@ -182,6 +215,15 @@ interface OpeningRoute {
     promise: Promise<EnsuredRoute>;
 }
 
+export interface ModuleCallTimings {
+    lane: number;
+    route: number;
+    encode: number;
+    issue: number;
+    responseWait: number;
+    settle: number;
+}
+
 export class SubcModuleTransport {
     private readonly connectionFile: string;
     private readonly moduleId: string;
@@ -210,11 +252,13 @@ export class SubcModuleTransport {
     private connectionGeneration = 0;
     private stateSyncCapabilityCache: {
         generation: number;
-        capabilities: { state_sync_deltas?: boolean };
+        capabilities: { state_sync_deltas?: boolean; state_sync_resume?: boolean };
     } | null = null;
 
     /** Returns the capability snapshot for the currently live SUBC connection. */
-    getCachedStateSyncCapabilities(): { state_sync_deltas?: boolean } | undefined {
+    getCachedStateSyncCapabilities():
+        | { state_sync_deltas?: boolean; state_sync_resume?: boolean }
+        | undefined {
         const cached = this.stateSyncCapabilityCache;
         if (!cached || cached.generation !== this.connectionGeneration) return undefined;
         return cached.capabilities;
@@ -228,7 +272,7 @@ export class SubcModuleTransport {
     async stateSyncCapabilities(args: {
         sessionId: string;
         projectRoot: string;
-    }): Promise<{ state_sync_deltas?: boolean }> {
+    }): Promise<{ state_sync_deltas?: boolean; state_sync_resume?: boolean }> {
         const cached = this.getCachedStateSyncCapabilities();
         if (cached) return cached;
         const response = await this.call({
@@ -240,18 +284,21 @@ export class SubcModuleTransport {
         const raw = isRecord(response) ? response : {};
         const value = isRecord(raw.result) ? raw.result : raw;
         const epochs = isRecord(value.epochs) ? value.epochs : {};
-        const capabilities = { state_sync_deltas: epochs.state_sync_deltas === true };
+        const capabilities = {
+            state_sync_deltas: epochs.state_sync_deltas === true,
+            ...(epochs.state_sync_resume === true ? { state_sync_resume: true } : {}),
+        };
         this.stateSyncCapabilityCache = { generation: this.connectionGeneration, capabilities };
         return capabilities;
     }
 
     constructor(
-        connectionFile?: string,
+        connectionFile: string,
         moduleId = DEFAULT_MODULE_ID,
         requestTimeoutMs = MODULE_SEND_TIMEOUT_MS,
         routeSessionPrefix = "",
     ) {
-        this.connectionFile = connectionFile ?? getDefaultConnectionFile();
+        this.connectionFile = connectionFile;
         this.moduleId = moduleId;
         this.requestTimeoutMs = requestTimeoutMs;
         this.routeSessionPrefix = routeSessionPrefix;
@@ -436,14 +483,20 @@ export class SubcModuleTransport {
             | "authority.drain_flip"
             | "authority.drain_finish"
             | "mirror.pull"
+            | "mirror.memory"
+            | "memory.identity.ack"
             | "ctx_note"
             | "ctx_memory"
             | "note.evaluate"
-            | "transform.ack"
-            | "transform.nack"
             | "dreamer.run_task"
-            | "memory.set_classification";
+            | "memory.set_classification"
+            | "historian.pending"
+            | "historian.claim"
+            | "historian.heartbeat"
+            | "historian.complete";
         body: unknown;
+        /** Per-call durations; responseWait includes the client's opaque receive and decode. */
+        onTimings?: (timings: ModuleCallTimings) => void;
         signal?: AbortSignal;
         /** Do not retry after reconnecting; let the caller rebuild for the new connection. */
         generationSensitive?: boolean;
@@ -451,7 +504,22 @@ export class SubcModuleTransport {
         timeoutMs?: number;
         /** Distinguishes cheap page admission from the cold execute on the completed series. */
         attemptClass?: "transform_page_upload" | "transform_series_execute";
+        /**
+         * Bypass the per-session correctness lane only for a health probe or a
+         * content-addressed transform resend. The ordinary request keeps owning
+         * the lane while the probe determines whether the module is alive.
+         */
+        bypassSessionLane?: boolean;
     }): Promise<unknown> {
+        const callStartedAt = performance.now();
+        const timings: ModuleCallTimings = {
+            lane: 0,
+            route: 0,
+            encode: 0,
+            issue: 0,
+            responseWait: 0,
+            settle: 0,
+        };
         const wrapupInFlight = (this.wrapupSessions.get(args.sessionId) ?? 0) > 0;
         const attemptTimeoutMs =
             args.timeoutMs ??
@@ -477,28 +545,54 @@ export class SubcModuleTransport {
             else this.wrapupSessions.delete(args.sessionId);
         };
         const laneDeadlineMs = Date.now() + attemptTimeoutMs;
-        let releaseLane: (() => void) | undefined;
+        let releaseLane: () => void = () => {};
         try {
-            releaseLane = await this.acquireCorrectnessLane(
-                args.sessionId,
-                args.signal,
-                laneDeadlineMs,
-            );
+            // The historian claim ops are addressed by run id, not by a session's
+            // place in its message stream, so they have nothing to order against. They
+            // must also never queue behind a transform: a heartbeat that waited out a
+            // 15 s pass would let the lease lapse and hand a live run to a second
+            // claimant, which is the exact failure the lease exists to prevent.
+            const outsideSessionOrder = args.method.startsWith("historian.");
+            if (!args.bypassSessionLane && !outsideSessionOrder) {
+                releaseLane = await this.acquireCorrectnessLane(
+                    args.sessionId,
+                    args.signal,
+                    laneDeadlineMs,
+                );
+            }
         } catch (error) {
             finishWrapupTracking();
+            if (args.method === "state_sync" && isDeadlineFailure(error)) {
+                const body = isRecord(args.body) ? args.body : {};
+                throw Object.assign(
+                    new Error(
+                        `state_sync timeout stage=correctness_lane page=${body.seed_batch_index ?? 0}/${body.seed_batch_total ?? 1} series=${body.seed_id ?? "delta"} budget_ms=${attemptTimeoutMs}`,
+                    ),
+                    {
+                        code: "state_sync_timeout",
+                        stage: "correctness_lane",
+                        page: body.seed_batch_index ?? 0,
+                        pages: body.seed_batch_total ?? 1,
+                        series: body.seed_id ?? null,
+                        cause: error,
+                    },
+                );
+            }
             throw error;
         }
-        let activeAttemptClient: SubcClient | null = null;
-        const onAbort = () => {
-            // The completed-series deadline is a pass budget, not evidence that the socket died.
-            // Closing it would relabel a slow execute as reconnect and make the caller re-upload.
-            if (args.attemptClass === "transform_series_execute") return;
-            this.invalidateConnection(activeAttemptClient ?? this.client);
-        };
+        timings.lane = performance.now() - callStartedAt;
+        let rejectAbort!: (reason: unknown) => void;
+        const aborted = new Promise<never>((_resolve, reject) => {
+            rejectAbort = reject;
+        });
+        aborted.catch(() => {});
+        // Cancellation abandons only this request. The shared socket may still be serving
+        // other sessions, and the module may durably finish the abandoned operation.
+        const onAbort = () =>
+            rejectAbort(args.signal?.reason ?? new Error("module transport call aborted"));
         args.signal?.addEventListener("abort", onAbort, { once: true });
         try {
             for (let attempt = 0; attempt < 2; attempt += 1) {
-                activeAttemptClient = null;
                 let ensuredRoute: EnsuredRoute | null = null;
                 try {
                     if (args.signal?.aborted) {
@@ -507,25 +601,39 @@ export class SubcModuleTransport {
                     // Each attempt gets its own timeout, apart from the queue wait limit, so a dead
                     // socket can hit the deadline and still be replaced on one reconnect.
                     const attemptDeadlineMs = Date.now() + attemptTimeoutMs;
+                    const routeStartedAt = performance.now();
                     ensuredRoute = await this.ensureRoute(
                         args.sessionId,
                         args.projectRoot,
                         attemptDeadlineMs,
                         args.signal,
                     );
-                    activeAttemptClient = ensuredRoute.client;
                     if (args.signal?.aborted) {
                         throw args.signal.reason ?? new Error("module transport call aborted");
                     }
+                    timings.route += performance.now() - routeStartedAt;
+                    const encodeStartedAt = performance.now();
+                    // Pre-encoded JSON retains the JSON frame flag; binary denotes an opaque
+                    // request protocol, not a preference for how the reply is decoded.
+                    const body =
+                        args.body instanceof Uint8Array
+                            ? args.body
+                            : Buffer.from(JSON.stringify(args.body));
+                    timings.encode += performance.now() - encodeStartedAt;
+                    const issueStartedAt = performance.now();
+                    const request = ensuredRoute.client.request(ensuredRoute.route, body, {
+                        priority: Priority.Background,
+                        admissionClass: AdmissionClass.Normal,
+                        timeoutMs: Math.max(1, attemptDeadlineMs - Date.now()),
+                    });
+                    timings.issue += performance.now() - issueStartedAt;
+                    const waitStartedAt = performance.now();
                     const response = await this.beforeDeadline(
-                        ensuredRoute.client.request(ensuredRoute.route, args.body, {
-                            priority: Priority.Background,
-                            admissionClass: AdmissionClass.Normal,
-                            timeoutMs: Math.max(1, attemptDeadlineMs - Date.now()),
-                        }),
+                        Promise.race([request, aborted]),
                         attemptDeadlineMs,
                         "waiting for the module response",
                     );
+                    timings.responseWait += performance.now() - waitStartedAt;
                     if (
                         this.client !== ensuredRoute.client ||
                         this.connectionGeneration !== ensuredRoute.generation
@@ -536,6 +644,28 @@ export class SubcModuleTransport {
                     }
                     return response;
                 } catch (error) {
+                    if (args.signal?.aborted) throw args.signal.reason ?? error;
+                    // One typed error for every caller: the transform, the tools and the
+                    // historian lane all have to recognize this refusal, and none of them
+                    // should have to know how the subc client shapes an error frame.
+                    const storeAhead = storeAheadOfBinaryFailure(error);
+                    if (storeAhead) throw storeAhead;
+                    if (args.method === "state_sync" && isDeadlineFailure(error)) {
+                        const body = isRecord(args.body) ? args.body : {};
+                        throw Object.assign(
+                            new Error(
+                                `state_sync timeout stage=module_ack page=${body.seed_batch_index ?? 0}/${body.seed_batch_total ?? 1} series=${body.seed_id ?? "delta"} budget_ms=${attemptTimeoutMs}`,
+                            ),
+                            {
+                                code: "state_sync_timeout",
+                                stage: "module_ack",
+                                page: body.seed_batch_index ?? 0,
+                                pages: body.seed_batch_total ?? 1,
+                                series: body.seed_id ?? null,
+                                cause: error,
+                            },
+                        );
+                    }
                     if (
                         args.attemptClass === "transform_series_execute" &&
                         isDeadlineFailure(error)
@@ -573,6 +703,17 @@ export class SubcModuleTransport {
             args.signal?.removeEventListener("abort", onAbort);
             finishWrapupTracking();
             releaseLane();
+            timings.settle = Math.max(
+                0,
+                performance.now() -
+                    callStartedAt -
+                    timings.lane -
+                    timings.route -
+                    timings.encode -
+                    timings.issue -
+                    timings.responseWait,
+            );
+            args.onTimings?.(timings);
         }
     }
 
@@ -592,8 +733,11 @@ export class SubcModuleTransport {
             | "authority.drain_reconcile"
             | "authority.drain_verify"
             | "authority.drain_finish"
-            | "mirror.pull",
+            | "mirror.pull"
+            | "mirror.memory"
+            | "memory.identity.ack",
         body: Record<string, unknown>,
+        timeoutMs?: number,
     ): Promise<Record<string, unknown>> {
         // The transport serializes the body verbatim; the module dispatches on the
         // body's own method field, so it must always be present and canonical here.
@@ -602,6 +746,7 @@ export class SubcModuleTransport {
             projectRoot,
             method,
             body: { ...body, method, v: 1 },
+            timeoutMs,
         })) as unknown;
         if (isRecord(response) && isRecord(response.result)) return response.result;
         if (isRecord(response)) return response;
@@ -620,12 +765,15 @@ export class SubcModuleTransport {
         context_store_uuid: string;
         project: string;
         projectRoot?: string;
+        sessionId?: string;
         domain: "memories" | "notes";
     }): Promise<{ authority: AuthorityStatus | null }> {
         this.authorityProjectRoot = args.project;
-        const { projectRoot, ...body } = args;
+        const { projectRoot, sessionId, ...body } = args;
         const response = await this.authorityRequest(
-            args.project,
+            // A tool call already has a real session route. Reusing it avoids asking the
+            // daemon to resolve the project identity as though it were an OpenCode session.
+            sessionId ?? args.project,
             projectRoot ?? this.bindRootForAuthority(),
             "authority.status",
             body,
@@ -707,6 +855,40 @@ export class SubcModuleTransport {
         return { page: response.page as unknown as ChangefeedPage };
     }
 
+    async mirrorMemory(args: {
+        module_row_id: number;
+        projectRoot?: string;
+    }): Promise<{ row: ChangefeedRow | null }> {
+        const { projectRoot, ...body } = args;
+        const response = await this.authorityRequest(
+            `mirror-memory:${args.module_row_id}`,
+            projectRoot ?? this.bindRootForAuthority(),
+            "mirror.memory",
+            body,
+            1_900,
+        );
+        return {
+            row: isRecord(response.row) ? (response.row as unknown as ChangefeedRow) : null,
+        };
+    }
+
+    async memoryIdentityAck(args: {
+        project: string;
+        rows: Array<{ module_row_id: number; context_row_id: number }>;
+        projectRoot?: string;
+    }): Promise<{ acknowledged: number }> {
+        const { projectRoot, ...body } = args;
+        const response = await this.authorityRequest(
+            `memory-identity:${args.project}`,
+            projectRoot ?? this.bindRootForAuthority(),
+            "memory.identity.ack",
+            body,
+        );
+        return {
+            acknowledged: typeof response.acknowledged === "number" ? response.acknowledged : 0,
+        };
+    }
+
     async deleteSession(sessionId: string, projectRoot: string): Promise<void> {
         await this.call({
             sessionId,
@@ -773,7 +955,7 @@ export class SubcModuleTransport {
                 session: `${this.routeSessionPrefix}${sessionId}`,
             };
             const route = await this.beforeDeadline(
-                client.routeOpen(target, identity),
+                routeOpenWithoutAmbientConsumerIdentity(client, target, identity),
                 deadlineMs,
                 "opening the module route",
             );

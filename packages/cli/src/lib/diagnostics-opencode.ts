@@ -9,7 +9,6 @@
 // information.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadPluginConfig } from "@magic-context/core/config";
 import { isCompactionEnabled } from "@magic-context/core/config/agent-disable";
@@ -19,21 +18,32 @@ import {
     getMagicContextStorageResolution,
     getProjectMagicContextHistorianDir,
 } from "@magic-context/core/shared/data-path";
+import {
+    assertOpenCodeStoreGeneration,
+    formatOpenCodeDbDoctorLine,
+    type OpenCodeDbPathResolution,
+    type OpenCodeHostGeneration,
+    openCodeDbPathExists,
+    openCodeHostGenerationFromVersion,
+    resolveOpenCodeDbPath,
+} from "@magic-context/core/shared/opencode-db-path";
 import { parse as parseJsonc } from "comment-json";
+import { pluginEntryPackage } from "../adapters/opencode";
+import { inspectMagicContextLogs, type LogFileInspection } from "./log-lines";
 import { detectOpenCodeInstallations } from "./opencode-detect";
 import { describeOpenCodeInstallations, type OpenCodeInstallationReport } from "./opencode-helpers";
 import {
     getOpenCodePluginCacheRoots,
-    getOpenCodePluginPackageJsonPaths,
+    getOpenCodePluginPackageJsonPath,
+    getOpenCodeV2PluginCacheSlot,
+    listOpenCodeV2PluginCacheSlots,
     OPENCODE_PLUGIN_ENTRY_WITH_VERSION,
     OPENCODE_PLUGIN_NAME,
+    readConfiguredOpenCodePluginSpec,
+    readOpenCodeV2CachedPluginVersion,
 } from "./opencode-plugin-cache";
-import {
-    type ConfigPaths,
-    detectConfigPaths,
-    getMagicContextHistorianDir,
-    getMagicContextLogPath,
-} from "./paths";
+import { readPluginEntries } from "./opencode-plugin-registration";
+import { type ConfigPaths, detectConfigPaths, getMagicContextHistorianDir } from "./paths";
 import { sanitizeConfigValue, sanitizeDiagnosticText, sanitizePathString } from "./redaction";
 
 export interface DiagnosticReport {
@@ -59,6 +69,8 @@ export interface DiagnosticReport {
         path: string;
         cached?: string;
         latest?: string;
+        /** Every Magic Context install found across OpenCode 1 and OpenCode 2 cache layouts. */
+        installs?: PluginCacheInstall[];
     };
     storageDir: {
         path: string;
@@ -77,21 +89,23 @@ export interface DiagnosticReport {
             prune: boolean;
         };
     };
+    openCodeDatabase?: OpenCodeDbPathResolution & { exists: boolean };
+    /** Compatibility alias for the first existing candidate, or the legacy path. */
     logFile: {
         path: string;
         exists: boolean;
         sizeKb: number;
     };
+    logFiles?: LogFileInspection[];
     /**
      * Recent active OpenCode sessions (five parent groups, with up to three
      * newest children per group). Used to anchor historian-dump lookups to
      * real project directories and to power the session picker in the `--issue`
      * flow.
      *
-     * Populated only when bun:sqlite is available (under Bun) and OpenCode's
-     * own DB at ~/.local/share/opencode/opencode.db exists. Empty array on
-     * Node-only runs (and the diagnostics report falls back to the legacy
-     * tmp-dir historian listing).
+     * Populated only when bun:sqlite is available (under Bun) and the resolved
+     * OpenCode session DB exists. Empty array on Node-only runs (and the
+     * diagnostics report falls back to the legacy tmp-dir historian listing).
      */
     recentSessions: RecentSessionSummary[];
     /**
@@ -107,6 +121,15 @@ export interface DiagnosticReport {
      * fail/success/noop history that the self-clearing session_meta counter hides.
      */
     historianRuns: HistorianRunSummary[];
+}
+
+export interface PluginCacheInstall {
+    /** `opencode1`: `<cache>/opencode/packages/`; `opencode2`: `<cache>/opencode/npm/`. */
+    layout: "opencode1" | "opencode2";
+    /** What the install is keyed by: `latest`, a dist-tag such as `beta`, or a version. */
+    spec: string;
+    path: string;
+    cached?: string;
 }
 
 /**
@@ -234,23 +257,63 @@ function getSelfVersion(): string {
     return "unknown";
 }
 
-function getPluginCacheInfo(): { path: string; cached?: string; latest?: string } {
-    const [path = ""] = getOpenCodePluginCacheRoots();
-    let cached: string | undefined;
-    for (const installedPkgPath of getOpenCodePluginPackageJsonPaths()) {
-        try {
-            if (existsSync(installedPkgPath)) {
-                const pkg = JSON.parse(readFileSync(installedPkgPath, "utf-8")) as {
-                    version?: unknown;
-                };
-                cached = typeof pkg.version === "string" ? pkg.version : undefined;
-                if (cached) break;
-            }
-        } catch {
-            cached = undefined;
-        }
+function readLegacyCachedVersion(root: string): string | undefined {
+    try {
+        const pkg = JSON.parse(readFileSync(getOpenCodePluginPackageJsonPath(root), "utf-8")) as {
+            version?: unknown;
+        };
+        return typeof pkg.version === "string" ? pkg.version : undefined;
+    } catch {
+        return undefined;
     }
-    return { path, cached, latest: getSelfVersion() };
+}
+
+/**
+ * The plugin-cache section of the issue report. `path`/`cached` describe the
+ * install the running host loads: on OpenCode 2 the `npm/<name>@<spec>/` slot
+ * for the configured spec, on OpenCode 1 the `packages/` tree. `installs`
+ * lists every Magic Context install found in either layout, since both can
+ * exist on one machine.
+ */
+export function collectOpenCodePluginCacheReport(
+    hostGeneration: OpenCodeHostGeneration,
+    opencodeConfig: Record<string, unknown> | null,
+): DiagnosticReport["pluginCache"] {
+    const installs: PluginCacheInstall[] = [];
+    for (const root of getOpenCodePluginCacheRoots()) {
+        if (!existsSync(root)) continue;
+        const spec = root.endsWith("@latest") ? "latest" : "(bare)";
+        installs.push({
+            layout: "opencode1",
+            spec,
+            path: root,
+            cached: readLegacyCachedVersion(root),
+        });
+    }
+    for (const slot of listOpenCodeV2PluginCacheSlots()) {
+        installs.push({
+            layout: "opencode2",
+            spec: slot.spec,
+            path: slot.slot,
+            cached: slot.version,
+        });
+    }
+
+    let path: string;
+    let cached: string | undefined;
+    if (hostGeneration === "v2") {
+        path = getOpenCodeV2PluginCacheSlot(
+            undefined,
+            readConfiguredOpenCodePluginSpec(opencodeConfig),
+        );
+        cached = readOpenCodeV2CachedPluginVersion(path);
+    } else {
+        [path = ""] = getOpenCodePluginCacheRoots();
+        cached = installs.find(
+            (install) => install.layout === "opencode1" && install.cached,
+        )?.cached;
+    }
+    return { path, cached, latest: getSelfVersion(), installs };
 }
 
 function getStorageResolution(): ReturnType<typeof getMagicContextStorageResolution> {
@@ -288,10 +351,12 @@ function readConfig(path: string): { value: Record<string, unknown> | null; erro
     }
 }
 
-function configHasPluginEntry(config: Record<string, unknown> | null): boolean {
-    const plugins = Array.isArray(config?.plugin) ? config.plugin : [];
+export function configHasPluginEntry(config: Record<string, unknown> | null): boolean {
+    // Both keys: OpenCode 2 loads `plugin` and `plugins` together.
+    // Tuple and OpenCode 2 `{ package, options }` entries register the plugin too.
+    const plugins = readPluginEntries(config).map(({ entry }) => pluginEntryPackage(entry));
     return plugins.some((entry) => {
-        if (typeof entry !== "string") return false;
+        if (entry === null) return false;
         if (entry === OPENCODE_PLUGIN_NAME) return true;
         if (entry === OPENCODE_PLUGIN_ENTRY_WITH_VERSION) return true;
         if (entry.startsWith(`${OPENCODE_PLUGIN_NAME}@`)) return true;
@@ -527,13 +592,12 @@ export function collectRecentSessionsFromDatabase(
  * itself. The published CLI normally runs under Node, so it returns [] there
  * and the rest of doctor continues with its other diagnostics.
  */
-async function collectRecentSessions(): Promise<RecentSessionSummary[]> {
-    // env-first: honor XDG/HOME overrides (and sandboxed doctor test runs)
-    // instead of Bun's homedir(), which ignores a runtime HOME override.
-    const dataHome =
-        process.env.XDG_DATA_HOME || join(process.env.HOME || homedir(), ".local", "share");
-    const opencodeDbPath = join(dataHome, "opencode", "opencode.db");
-    if (!existsSync(opencodeDbPath)) return [];
+async function collectRecentSessions(
+    resolution: OpenCodeDbPathResolution,
+    hostGeneration: OpenCodeHostGeneration,
+): Promise<RecentSessionSummary[]> {
+    const opencodeDbPath = resolution.path;
+    if (!openCodeDbPathExists(resolution)) return [];
 
     if (typeof (globalThis as { Bun?: unknown }).Bun === "undefined") {
         return [];
@@ -560,6 +624,7 @@ async function collectRecentSessions(): Promise<RecentSessionSummary[]> {
     let db: (RecentSessionDatabase & { close: () => void }) | null = null;
     try {
         db = new DatabaseClass(opencodeDbPath, { readonly: true });
+        assertOpenCodeStoreGeneration(db, hostGeneration, opencodeDbPath);
         return collectRecentSessionsFromDatabase(db);
     } catch {
         return [];
@@ -776,6 +841,18 @@ async function collectHistorianRuns(storageDirPath: string): Promise<HistorianRu
     }
 }
 
+/**
+ * Plugin logs an issue report reads for this host. The OpenCode 2 plugin writes
+ * under the `opencode2` temp subtree, so on an OpenCode 2 host its log comes
+ * first; the OpenCode 1 log follows because a machine that just upgraded has
+ * its earlier history there.
+ */
+export function openCodeIssueLogHarnesses(
+    hostGeneration: "v1" | "v2",
+): Array<"opencode" | "opencode2"> {
+    return hostGeneration === "v2" ? ["opencode2", "opencode"] : ["opencode"];
+}
+
 // ── Main entry ─────────────────────────────────────────────────────
 
 export async function collectDiagnostics(): Promise<DiagnosticReport> {
@@ -787,9 +864,6 @@ export async function collectDiagnostics(): Promise<DiagnosticReport> {
     const storageResolution = getStorageResolution();
     const storageDirPath = storageResolution.path;
     const contextDbPath = join(storageDirPath, "context.db");
-
-    const logPath = getMagicContextLogPath("opencode");
-    const logFileSize = existsSync(logPath) ? statSync(logPath).size : 0;
 
     // Resolve the MC compaction mode via the same loader + accessor the
     // plugin uses, so diagnostics never re-derives the compaction decision.
@@ -805,10 +879,16 @@ export async function collectDiagnostics(): Promise<DiagnosticReport> {
                 `(${error instanceof Error ? error.message : String(error)})`,
         );
     }
-    const conflictResult = detectConflicts(process.cwd(), { compactionEnabled });
-    const recentSessions = await collectRecentSessions();
     const opencodeInstallations = describeOpenCodeInstallations(detectOpenCodeInstallations());
     const activeInstallation = opencodeInstallations[0];
+    const hostGeneration = openCodeHostGenerationFromVersion(activeInstallation?.version);
+    const logFiles = openCodeIssueLogHarnesses(hostGeneration)
+        .flatMap((harness) => inspectMagicContextLogs(harness))
+        .filter((file, index, all) => all.findIndex((other) => other.path === file.path) === index);
+    const primaryLog = logFiles.find((file) => file.exists) ?? logFiles[0];
+    const conflictResult = detectConflicts(process.cwd(), { compactionEnabled, hostGeneration });
+    const openCodeDatabaseResolution = resolveOpenCodeDbPath(hostGeneration);
+    const recentSessions = await collectRecentSessions(openCodeDatabaseResolution, hostGeneration);
     let openCodeInstallKind: "cli" | "desktop" | "none" = "none";
     if (activeInstallation) openCodeInstallKind = activeInstallation.kind;
 
@@ -833,12 +913,16 @@ export async function collectDiagnostics(): Promise<DiagnosticReport> {
             ...(magicContextConfig.error ? { parseError: magicContextConfig.error } : {}),
             flags: (sanitizeValue(magicContextConfig.value ?? {}) as Record<string, unknown>) ?? {},
         },
-        pluginCache: getPluginCacheInfo(),
+        pluginCache: collectOpenCodePluginCacheReport(hostGeneration, opencodeConfig.value),
         storageDir: {
             path: storageDirPath,
             source: storageResolution.source,
             exists: existsSync(storageDirPath),
             contextDbSizeBytes: fileSize(contextDbPath),
+        },
+        openCodeDatabase: {
+            ...openCodeDatabaseResolution,
+            exists: openCodeDbPathExists(openCodeDatabaseResolution),
         },
         conflicts: {
             hasConflict: conflictResult.hasConflict,
@@ -847,10 +931,11 @@ export async function collectDiagnostics(): Promise<DiagnosticReport> {
             nativeCompaction: conflictResult.nativeCompaction,
         },
         logFile: {
-            path: logPath,
-            exists: existsSync(logPath),
-            sizeKb: Math.round(logFileSize / 1024),
+            path: primaryLog.path,
+            exists: primaryLog.exists,
+            sizeKb: primaryLog.sizeKb,
         },
+        logFiles,
         recentSessions,
         historianDumps: collectHistorianDumps(recentSessions),
         historianFailures: await collectHistorianFailures(storageDirPath),
@@ -882,6 +967,11 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
         path: sanitizeString(report.pluginCache.path),
         cached: report.pluginCache.cached ?? null,
         latest: report.pluginCache.latest ?? null,
+        installs: (report.pluginCache.installs ?? []).map((install) => ({
+            ...install,
+            path: sanitizeString(install.path),
+            cached: install.cached ?? null,
+        })),
     };
 
     const storage = {
@@ -935,6 +1025,13 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
         `- OS: ${report.platform} ${report.arch}`,
         `- Node: ${report.nodeVersion}`,
         `- OpenCode installed: ${report.opencodeInstalled} [${report.opencodeInstallKind}]${report.opencodeVersion ? ` (${report.opencodeVersion})` : ""}`,
+        ...(report.openCodeDatabase
+            ? [
+                  report.openCodeDatabase.exists
+                      ? `- OpenCode session database: ${sanitizeString(report.openCodeDatabase.path)} (source=${report.openCodeDatabase.source}${report.openCodeDatabase.channel ? `, channel=${report.openCodeDatabase.channel}` : ""})`
+                      : `- ${formatOpenCodeDbDoctorLine(report.openCodeDatabase)}`,
+              ]
+            : []),
         `- Plugin registered in opencode config: ${report.opencodeConfigHasPlugin}`,
         `- Plugin registered in tui config: ${report.tuiConfigHasPlugin}`,
         `- magic-context.jsonc parse error: ${report.magicContextConfig.parseError ?? "none"}`,
@@ -995,9 +1092,10 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
                   "```",
               ].join("\n"),
         "",
-        "### Log file",
-        `- Path: ${sanitizeString(report.logFile.path)}`,
-        `- Exists: ${report.logFile.exists}`,
-        `- Size: ${report.logFile.sizeKb} KB`,
+        "### Log files",
+        ...(report.logFiles ?? [report.logFile]).map(
+            (file) =>
+                `- ${sanitizeString(file.path)}: exists=${file.exists}, grammar=${"grammar" in file ? file.grammar : "unknown"}, lines=${"lineCount" in file ? file.lineCount : 0}, size=${file.sizeKb} KB`,
+        ),
     ].join("\n");
 }

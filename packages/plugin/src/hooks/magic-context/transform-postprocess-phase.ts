@@ -1,26 +1,34 @@
+import { compareOpenCodeMessagesByCanonicalOrder } from "../../features/magic-context/compaction-marker";
+import { newestCtxReduceTagNumbers } from "../../features/magic-context/reclaim-protection";
+import {
+    HYGIENE_PROVIDER_UNITS_VERSION,
+    sessionDecisionCalibration,
+    transitionSessionHygieneUnits,
+} from "../../features/magic-context/session-decision-calibration";
 import {
     addProcessedImageStrippedIds,
     addStaleReduceStrippedIds,
     applyStrippedPlaceholderDelta,
     type ContextDatabase,
-    clearDeferredExecutePendingIfMatches,
+    captureChannel1PostReduceGraceBaseline,
     clearPendingCompactionMarkerStateIf,
     clearPersistedTodoSyntheticAnchor,
     getActiveTagsBySession,
     getAutoSearchHintDecisions,
+    getChannel1NudgeState,
     getMaxM0MutationId,
     getNoteNudgeAnchors,
     getPendingCompactionMarkerState,
     getPendingOps,
+    getPendingOpsCount,
     getPersistedTodoPermissionDenied,
     getPersistedTodoSyntheticAnchor,
-    getProcessedImageStrippedIds,
-    getStaleReduceStrippedIds,
-    getStrippedPlaceholderIds,
+    getTagsBySession,
     type PendingCompactionMarker,
-    peekDeferredExecutePending,
     pruneAutoSearchHintDecisions,
     pruneNoteNudgeAnchors,
+    replacePendingCompactionMarkerStateIf,
+    setPendingCompactionMarkerState,
     setPersistedTodoPermissionDenied,
     setPersistedTodoSyntheticAnchor,
     updateSessionMeta,
@@ -28,16 +36,25 @@ import {
 import {
     addMergedReasoningStrippedIds,
     addTrailingBlankDecisions,
+    clearEmergencyDropSample,
     demoteTrailingBlankKeepDecisions,
+    getDeferredClearedCompactionMarkerState,
+    getEmergencyInputSample,
     getMergedReasoningStrippedIds,
     getPersistedCompactionMarkerState,
+    getThinkingBindingRecoveryTarget,
     getTrailingBlankDecisions,
     type PersistedCompactionMarkerState,
+    type PostprocessReplaySnapshot,
+    retireDeferredClearedCompactionMarkerState,
+    setEmergencyDropSample,
+    setPersistedCompactionMarkerState,
+    THINKING_BINDING_RECOVERY_FROZEN_PREFIX,
+    thinkingBindingRecoveryFrozenId,
 } from "../../features/magic-context/storage-meta-persisted";
 import {
-    getOldestActiveUnprotectedToolTags,
     getTagNumberByMessageId,
-    getTailHygieneTags,
+    markTagsCompactedByMessageIds,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
 import type { Tagger } from "../../features/magic-context/tagger";
@@ -47,7 +64,15 @@ import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { getErrorMessage } from "../../shared/error-message";
 import { sessionLog } from "../../shared/logger";
 import { isRecord } from "../../shared/record-type-guard";
+import { stableStringify } from "../../shared/stable-json";
+import {
+    type ConvertedToolDropMode,
+    convertLegacyToolSkeletons,
+    foldBustsServedPrefix,
+    renderConvertedToolSkeletons,
+} from "./apply-operations";
 import { runAutoSearchHint } from "./auto-search-runner";
+import { hasReclaimRide, reclaimRideLabel } from "./cache-busting-signals";
 import {
     rearmChannel2AfterCoverageAdvancingHardFold,
     rearmChannel2AfterMeasuredCollapse,
@@ -67,44 +92,66 @@ import {
 } from "./ctx-reduce-availability";
 import type { Channel1State } from "./ctx-reduce-nudge";
 import { dropStaleReduceCalls } from "./drop-stale-reduce-calls";
+import {
+    type DroppedTokenReduction,
+    estimateDroppedTokensFromTagReductions,
+} from "./dropped-token-estimate";
 import { foldExecutesThisPass } from "./fold-execution-gate";
 import { applyHeuristicCleanup } from "./heuristic-cleanup";
 import {
     clearInjectionCache,
     getVisibleMemoryIds,
+    hasCompleteCachedM0M1,
+    hydrateCachedM0Mural,
+    type InjectM0M1Result,
     injectM0M1,
     type M0HardSignals,
     type M0M1State,
     type MaterializeDecision,
     mustMaterialize,
+    type PrefixTrimSourceOrder,
     type PreparedCompartmentInjection,
+    prepareCachedM0M1Replay,
     renderCompartmentInjection,
 } from "./inject-compartments";
 import { markNoteNudgeDelivered, peekNoteNudgeText } from "./note-nudger";
 import { hasVisibleNoteReadCall } from "./note-visibility";
 import type { PassOutcome } from "./pass-outcome";
+import {
+    postprocessOldestTags,
+    postprocessReplaySnapshot,
+    postprocessTailTags,
+} from "./postprocess-read-cache";
 import { estimateTokens } from "./read-session-formatting";
 import { modelAcceptsEmptyContent, replaySentinelByMessageIds } from "./sentinel";
 import {
     applyFrozenTrailingBlankDecisions,
     clearOldReasoning,
     findLatestAssistantReasoningMutationExemptMessage,
-    findMergedReasoningStripCandidateIds,
+    findMergedReasoningStripDecisions,
+    findReasoningBearingAssistantIds,
     findTrailingBlankDecisionCandidates,
     snapshotTrailingBlankSourceDecisions,
     stripClearedReasoning,
     stripDroppedPlaceholderMessages,
     stripInlineThinking,
+    stripReasoningFromAssistantIds,
     stripReasoningFromMergedAssistants,
     stripSystemInjectedMessages,
     type TrailingBlankDecision,
     type TrailingBlankSourceDecisions,
 } from "./strip-content";
-import { buildEditSupersessionReclaim, buildSupersessionReclaimOps } from "./supersession-reclaim";
+import {
+    buildEditSupersessionReclaim,
+    buildSupersessionReclaimOps,
+    recentSupersessionOwnerMessageIds,
+} from "./supersession-reclaim";
 import { byteSize, prependTag } from "./tag-content-primitives";
 import {
     assertTailHygieneContentUnchanged,
     countRealUserMessages,
+    effectiveTailHygiene,
+    formatTailHygienePrefixMismatch,
     refreshTailHygieneBaseline,
     sameTailHygieneStructuralSignature,
     type TailHygieneStructuralSignature,
@@ -130,12 +177,19 @@ import {
 import { logTransformTiming } from "./transform-stage-logger";
 
 const DEGRADE_CACHE_WARNING_THRESHOLD = 10;
+/**
+ * Keep the newest host-message tail intact when retiring system-only notifications.
+ * This is an actionable-message heuristic, not the persisted tag protection window.
+ */
+const SYSTEM_INJECTION_ACTIONABLE_TAIL_MESSAGES = 40;
 // Bounded (LRU, max 100) so a crashed/never-reset session can't leak an entry
 // forever in a long-running process — matches the other per-session caches.
 const degradedCacheCountBySession = new BoundedSessionMap<number>(100);
+const routinePressureAppliedBySession = new BoundedSessionMap<boolean>(100);
 
 export function resetDegradedCacheCount(sessionId: string): void {
     degradedCacheCountBySession.delete(sessionId);
+    routinePressureAppliedBySession.delete(sessionId);
 }
 
 export type DeferredCompactionMarkerClearOutcome =
@@ -143,7 +197,7 @@ export type DeferredCompactionMarkerClearOutcome =
     | "cas-lost-newer-pending"
     | "cas-lost-already-cleared";
 
-function isSyntheticHeadMessage(message: MessageLike): boolean {
+export function isSyntheticHeadMessage(message: MessageLike): boolean {
     // Structural shape only — an ID-less user message whose every part is
     // marked synthetic. Persisted OpenCode rows always carry an id, so no
     // persisted or foreign row can satisfy this regardless of its metadata;
@@ -245,13 +299,22 @@ export async function applyTodoSynthesis(args: {
     todowriteAvailability: ToolAvailabilityVerdict;
     client?: PluginContext["client"];
     activeAgent?: string;
+    replaySnapshot?: Pick<
+        PostprocessReplaySnapshot,
+        "todoPermissionDenied" | "todoSyntheticAnchor"
+    >;
 }): Promise<number> {
     if (!args.fullFeatureMode || args.compactionOff) return 0;
 
-    const persistedAnchor = getPersistedTodoSyntheticAnchor(args.db, args.sessionId);
+    const persistedAnchor = args.replaySnapshot
+        ? args.replaySnapshot.todoSyntheticAnchor
+        : getPersistedTodoSyntheticAnchor(args.db, args.sessionId);
+    const persistedPermissionDenied = args.replaySnapshot
+        ? args.replaySnapshot.todoPermissionDenied
+        : getPersistedTodoPermissionDenied(args.db, args.sessionId);
     let permissionDenied =
         cachedToolPermissionDenied(args.sessionId, "todowrite") ??
-        getPersistedTodoPermissionDenied(args.db, args.sessionId) ??
+        persistedPermissionDenied ??
         false;
     const toolsMapUnavailable =
         args.todowriteAvailability.frozen && !args.todowriteAvailability.callable;
@@ -355,22 +418,482 @@ export async function applyTodoSynthesis(args: {
     return 0;
 }
 
+/** An armed binding-recovery flag consumed by one live pass. */
+export interface ThinkingBindingRecoveryApplication {
+    /** The flag value read, so the caller clears only that value. */
+    flagTarget: string;
+    /** Every assistant whose reasoning this pass sends as an empty sentinel. */
+    messageIds: string[];
+}
+
+/**
+ * Consume an armed binding-recovery flag by freezing every reasoning-bearing
+ * assistant on the wire into the binding-mismatch strip set.
+ *
+ * Anthropic rejects every signed thinking block after the first changed
+ * prefix position, and removing all blocks is always valid. Stripping only one
+ * block per failed request would cost one user-visible failure per block.
+ *
+ * The newest assistant is included even when its tool round is still open
+ * (its tool_use waits for the model to read the tool_result). A live probe on
+ * Fable 5.1 and Opus 5.5 accepted that turn with its thinking removed, both with
+ * the prefix unchanged and after an m0 edit, and after an m0 edit Opus 5.5
+ * drops that block by itself (docs/reports/anthropic-open-tool-round-thinking.md).
+ *
+ * The ids are persisted before any bytes change, so every later pass (defer
+ * included) replays the same strips and a removed block never reappears.
+ * Blocks produced after recovery are not in the set and are kept.
+ *
+ * Returns null only when persistence fails; the caller then serves the blocks
+ * unchanged and leaves the flag armed.
+ */
+function freezeAllReasoningForBindingRecovery(args: {
+    db: ContextDatabase;
+    sessionId: string;
+    messages: MessageLike[];
+    flagTarget: string;
+    recoveredMessageIds: Set<string>;
+}): ThinkingBindingRecoveryApplication | null {
+    const messageIds = findReasoningBearingAssistantIds(args.messages);
+    const newIds = messageIds.filter((id) => !args.recoveredMessageIds.has(id));
+    if (
+        newIds.length > 0 &&
+        !addMergedReasoningStrippedIds(
+            args.db,
+            args.sessionId,
+            newIds.map(thinkingBindingRecoveryFrozenId),
+        )
+    ) {
+        return null;
+    }
+    for (const id of newIds) args.recoveredMessageIds.add(id);
+    return { flagTarget: args.flagTarget, messageIds };
+}
+
+/** Thinking a busting pass removed on a prefix-bound model (Fable 5.1, Opus 5.5). */
+export interface ProactiveThinkingStrip {
+    /** Assistants whose reasoning this pass froze into the binding-mismatch strip set. */
+    messageIds: string[];
+}
+
+/**
+ * Freeze the reasoning of every assistant still sending it, on a busting pass
+ * of a prefix-bound model (Fable 5.1, Opus 5.5).
+ *
+ * On those models a signed thinking block is valid only while every byte
+ * before it is unchanged, and a busting pass is the pass that changes those
+ * bytes: older accounts then drop the blocks silently, `drop_block` drops
+ * them, and newer accounts reject the request with a 400. The pass therefore
+ * removes all of them itself. The newest assistant of an open tool round is
+ * included, and its tool call stays: a live probe on Fable 5.1 and Opus 5.5
+ * accepted that turn with its thinking removed
+ * (docs/reports/anthropic-open-tool-round-thinking.md).
+ *
+ * The ids are persisted into the binding-mismatch set before the pass serves
+ * any stripped byte, the same contract as the reactive recovery, so every
+ * later pass (defer passes and last-known-good replays included) removes the
+ * same blocks and a removed block never comes back. When the write fails,
+ * nothing is stripped on this pass and nothing is remembered; the reactive
+ * recovery remains the fallback. Reasoning produced after this pass is kept
+ * until the next busting pass.
+ *
+ * Callers must invoke this only on a pass that already busts the cache: it
+ * never originates a byte change on a defer pass.
+ */
+export function freezeReasoningOnBustingPass(args: {
+    db: ContextDatabase;
+    sessionId: string;
+    messages: MessageLike[];
+    alreadyFrozen: ReadonlySet<string>;
+}): { strip: ProactiveThinkingStrip | null; persistenceFailed: boolean } {
+    const messageIds = findReasoningBearingAssistantIds(args.messages).filter(
+        (id) => !args.alreadyFrozen.has(id),
+    );
+    if (messageIds.length === 0) return { strip: null, persistenceFailed: false };
+    let persisted = false;
+    try {
+        persisted = addMergedReasoningStrippedIds(
+            args.db,
+            args.sessionId,
+            messageIds.map(thinkingBindingRecoveryFrozenId),
+        );
+    } catch (error) {
+        sessionLog(args.sessionId, "proactive thinking strip: persistence threw:", error);
+    }
+    if (!persisted) {
+        sessionLog(
+            args.sessionId,
+            "proactive thinking strip: persistence failed; serving the thinking unchanged",
+        );
+        return { strip: null, persistenceFailed: true };
+    }
+    sessionLog(
+        args.sessionId,
+        `proactive thinking strip: busting pass froze reasoning of ${messageIds.length} assistant(s) [${messageIds.join(",")}]`,
+    );
+    return { strip: { messageIds }, persistenceFailed: false };
+}
+
+/**
+ * What a frozen-replay release knows about the array the session last served:
+ * the last-known-good snapshot's array (null when there is none), and whether
+ * the previous pass captured exactly the array it served into that snapshot.
+ */
+export interface FrozenReleaseLastServed {
+    messages: readonly unknown[] | null;
+    proven: boolean;
+}
+
+/**
+ * Where the proactive thinking strip may start on this pass, or null when it
+ * may not run.
+ *
+ * A module bust permits the whole array. A pass that only releases a frozen
+ * replay permits the array from its first changed message. When the snapshot is
+ * provably what the previous pass served, no change means nothing is stripped.
+ *
+ * When it is not (the previous pass served a last-known-good replay after a
+ * module error or park, which appends a raw tail the snapshot does not hold,
+ * or the capture was lost), the snapshot vouches only for its own length: the
+ * strip starts at the first change inside it or at its end, and with no
+ * snapshot at all it starts at 0. Over-stripping costs a bust, while keeping a
+ * thinking block behind changed bytes costs a 400 on newer accounts and a
+ * silently dropped block on older ones, so the unknown side strips.
+ */
+function proactiveStripStartIndex(args: {
+    messages: MessageLike[];
+    resolvedProviderID?: string;
+    cacheBustingPass?: boolean;
+    frozenReleaseLastServed?: FrozenReleaseLastServed;
+}): number | null {
+    if (args.cacheBustingPass === true) return 0;
+    const lastServed = args.frozenReleaseLastServed;
+    if (!lastServed) return null;
+    if (!lastServed.messages) return 0;
+    const divergence = firstServedDivergenceIndex(args.messages, lastServed.messages, {
+        providerID: args.resolvedProviderID,
+    });
+    if (lastServed.proven) return divergence;
+    return divergence ?? lastServed.messages.length;
+}
+
+/**
+ * True for a part OpenCode's Anthropic adapter removes before the request is
+ * sent: an empty text or reasoning part (see `modelAcceptsEmptyContent`). The
+ * host's own empty sentinels rely on the same filter.
+ */
+function isPartDroppedBeforeWire(part: unknown, providerID: string | undefined): boolean {
+    if (!modelAcceptsEmptyContent(providerID) || !isRecord(part)) return false;
+    return (part.type === "text" || part.type === "reasoning") && part.text === "";
+}
+
+/**
+ * The fields of a message that decide its provider bytes, in a form that
+ * ignores object key order.
+ *
+ * Besides the parts, this keeps the id and role, and the assistant fields
+ * OpenCode reads when it builds the request: `error` (it skips an assistant
+ * that errored for any reason other than an abort) and `providerID`/`modelID`
+ * (it drops the reasoning metadata of an assistant produced by another model).
+ * Parts the adapter drops before the wire are left out, so adding or removing
+ * one is not a change.
+ */
+function servedMessageKey(message: unknown, providerID: string | undefined): string {
+    const record = isRecord(message) ? message : {};
+    const info = isRecord(record.info) ? record.info : {};
+    const parts = Array.isArray(record.parts)
+        ? record.parts.filter((part) => !isPartDroppedBeforeWire(part, providerID))
+        : (record.parts ?? null);
+    // The JSON round trip drops undefined fields and shared references, so a live
+    // object and its JSON snapshot compare equal when they would serialize equal.
+    const plain: unknown = JSON.parse(
+        JSON.stringify({
+            id: info.id ?? null,
+            role: info.role ?? null,
+            error: info.error ?? null,
+            providerID: info.providerID ?? null,
+            modelID: info.modelID ?? null,
+            parts,
+        }),
+    );
+    return stableStringify(plain);
+}
+
+/**
+ * Index of the first message whose provider-visible fields differ from the
+ * array the session last served, or null when every message both arrays hold is
+ * equal. Messages past the end of the served array are not compared; the caller
+ * decides what they mean. `providerID` selects the parts that never reach the
+ * wire.
+ */
+export function firstServedDivergenceIndex(
+    messages: readonly unknown[],
+    lastServed: readonly unknown[],
+    options: { providerID?: string } = {},
+): number | null {
+    const shared = Math.min(messages.length, lastServed.length);
+    for (let index = 0; index < shared; index += 1) {
+        if (
+            servedMessageKey(messages[index], options.providerID) !==
+            servedMessageKey(lastServed[index], options.providerID)
+        ) {
+            return index;
+        }
+    }
+    return null;
+}
+
+/** Reapply durable binding-mismatch strips when a Rust LKG snapshot is replayed. */
+export function replayRustModeBindingMismatchStrips(args: {
+    db: ContextDatabase;
+    sessionId: string;
+    messages: MessageLike[];
+    resolvedProviderID?: string;
+}): void {
+    if (!modelAcceptsEmptyContent(args.resolvedProviderID)) return;
+    const recoveryMessageIds = new Set<string>();
+    for (const id of getMergedReasoningStrippedIds(args.db, args.sessionId)) {
+        if (!id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX)) continue;
+        const messageId = id.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length);
+        if (messageId.length > 0) recoveryMessageIds.add(messageId);
+    }
+    stripReasoningFromAssistantIds(args.messages, args.resolvedProviderID, recoveryMessageIds);
+}
+
 /**
  * Rebuild host-owned canonical representation after native Rust serving.
  * The persisted compaction summary is restored with the same canonicalizer as the
  * TypeScript lane, then note and recall anchors are replayed onto the native result.
  */
+export interface RustMaterializedCompactionBoundary {
+    /** Durable module row returned by the same transform response as this boundary. */
+    rowVersion: number;
+    /** Last raw block ordinal included in the module's materialized baseline. */
+    ordinal: number;
+    /** OpenCode message id owning the last covered flat block. */
+    endMessageId: string;
+}
+
+/** Logged when another process holds the write lock past busy_timeout. */
+export const RUST_MARKER_LOCK_SKIP_LOG =
+    "rust compaction-marker: pending target write skipped on lock contention; next pass retries";
+
+/**
+ * SQLITE_BUSY, SQLITE_LOCKED and their extended codes such as SQLITE_BUSY_SNAPSHOT.
+ * bun:sqlite reports the name in `code`; node:sqlite reports `code:
+ * "ERR_SQLITE_ERROR"` with the numeric result in `errcode`, whose low byte is the
+ * primary code (5 busy, 6 locked).
+ */
+function isSqliteLockContentionError(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const { code, errcode } = error as { code?: unknown; errcode?: unknown };
+    if (typeof code === "string" && /^SQLITE_(BUSY|LOCKED)(_[A-Z_]+)?$/.test(code)) return true;
+    if (typeof errcode === "number") {
+        const primary = errcode & 0xff;
+        return primary === 5 || primary === 6;
+    }
+    return false;
+}
+
+/**
+ * Use the boundary carried in the module response as OpenCode's compaction target;
+ * do not replace it with a target read later from status. Store that target in the
+ * local pending blob, advance it only forward in session metadata, and clear it only
+ * when compare-and-swap confirms that the pending value has not changed.
+ */
+export function applyRustModeDeferredCompactionMarker(args: {
+    db: ContextDatabase;
+    sessionId: string;
+    boundary?: RustMaterializedCompactionBoundary;
+    sessionDirectory?: string;
+    /**
+     * How this host applies the boundary. The default writes a compaction row into
+     * OpenCode 1's own store; a host with no such row supplies a function that records
+     * the boundary instead.
+     */
+    applyDeferred?: CompactionMarkerStrategy["applyDeferred"];
+}): void {
+    const { boundary } = args;
+    if (boundary) {
+        if (
+            !Number.isSafeInteger(boundary.rowVersion) ||
+            boundary.rowVersion <= 0 ||
+            !Number.isSafeInteger(boundary.ordinal) ||
+            boundary.ordinal < 0 ||
+            boundary.endMessageId.length === 0
+        ) {
+            sessionLog(
+                args.sessionId,
+                "rust compaction-marker: invalid materialized boundary ignored",
+            );
+            return;
+        }
+
+        let target: PendingCompactionMarker = {
+            ordinal: boundary.ordinal,
+            endMessageId: boundary.endMessageId,
+            publishedAt: Date.now(),
+        };
+        // IMMEDIATE takes the write lock before the first read, so busy_timeout covers
+        // contention with other processes. A deferred transaction that reads first and
+        // then writes fails at once with SQLITE_BUSY (or SQLITE_BUSY_SNAPSHOT) because
+        // SQLite never runs the busy handler for a read-to-write upgrade.
+        try {
+            args.db
+                .transaction(() => {
+                    const persisted = getPersistedCompactionMarkerState(args.db, args.sessionId);
+                    const pending = getPendingCompactionMarkerState(args.db, args.sessionId);
+                    if (pending && pending.ordinal > target.ordinal) {
+                        target = pending;
+                        return;
+                    }
+                    if (
+                        pending &&
+                        pending.ordinal === target.ordinal &&
+                        pending.endMessageId === target.endMessageId
+                    ) {
+                        target = pending;
+                        return;
+                    }
+                    if (
+                        persisted &&
+                        persisted.boundaryOrdinal >= target.ordinal &&
+                        pending === null
+                    )
+                        return;
+                    setPendingCompactionMarkerState(args.db, args.sessionId, target);
+                })
+                .immediate();
+        } catch (error) {
+            // This marker bookkeeping runs after the module already produced a valid
+            // transform, and every Rust-mode pass records the boundary again. A lock
+            // held past busy_timeout therefore skips this pass's recording and drain
+            // instead of failing the pass into LKG or raw fallback.
+            if (!isSqliteLockContentionError(error)) throw error;
+            sessionLog(
+                args.sessionId,
+                `${RUST_MARKER_LOCK_SKIP_LOG}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return;
+        }
+    }
+
+    const pending = getPendingCompactionMarkerState(args.db, args.sessionId);
+    if (!pending) return;
+    const trustedBoundary =
+        boundary &&
+        pending.ordinal === boundary.ordinal &&
+        pending.endMessageId === boundary.endMessageId
+            ? {
+                  rowVersion: boundary.rowVersion,
+                  ordinal: boundary.ordinal,
+                  endMessageId: boundary.endMessageId,
+              }
+            : undefined;
+    const outcome = (args.applyDeferred ?? applyDeferredCompactionMarker)(
+        args.db,
+        args.sessionId,
+        pending,
+        args.sessionDirectory,
+        trustedBoundary,
+    );
+    switch (outcome.kind) {
+        case "applied":
+        case "already-current":
+        case "stale-skip":
+            if (!clearPendingCompactionMarkerStateIf(args.db, args.sessionId, pending)) {
+                sessionLog(
+                    args.sessionId,
+                    `rust compaction-marker drain: CAS lost${boundary ? ` after module row ${boundary.rowVersion}` : ""}; newer pending target retained`,
+                );
+            }
+            break;
+        case "retryable-failure": {
+            const now = Date.now();
+            const failedPending: PendingCompactionMarker = {
+                ...pending,
+                injectAttempts: (pending.injectAttempts ?? 0) + 1,
+                lastInjectError: outcome.error.message,
+                firstInjectFailedAt: pending.firstInjectFailedAt ?? now,
+            };
+            replacePendingCompactionMarkerStateIf(args.db, args.sessionId, pending, failedPending);
+            sessionLog(
+                args.sessionId,
+                `rust compaction-marker drain: retryable failure${boundary ? ` after module row ${boundary.rowVersion}` : ""}; pending target retained`,
+                outcome.error,
+            );
+            break;
+        }
+    }
+}
+
+/**
+ * Forget a recorded module boundary whose coordinates no longer describe the host.
+ *
+ * A host that renumbers the conversation invalidates the boundary's ordinal along
+ * with every other saved position, and the module is about to be deleted and
+ * re-seeded, so the record has nothing left to point at. Clearing it lets the
+ * next serve send the full history and accept whatever boundary the re-seeded
+ * module publishes.
+ *
+ * Only a recorded boundary is cleared. A boundary backed by a real OpenCode 1
+ * compaction row is left alone: that row still exists in the host's own store,
+ * and dropping the local state would orphan it. Recorded boundaries are
+ * recognisable by their empty summary message id, which is what a host that
+ * writes no marker rows stores.
+ *
+ * Returns true when a record was cleared.
+ */
+export function clearRustModeBoundaryRecord(db: ContextDatabase, sessionId: string): boolean {
+    setPendingCompactionMarkerState(db, sessionId, null);
+    const state = getPersistedCompactionMarkerState(db, sessionId);
+    if (!state || state.summaryMessageId.length > 0) return false;
+    setPersistedCompactionMarkerState(db, sessionId, null);
+    return true;
+}
+
 export function runRustModePostprocess(args: {
     db: ContextDatabase;
     sessionId: string;
     messages: MessageLike[];
     projectPath?: string;
+    sessionDirectory?: string;
+    materializedBoundary?: RustMaterializedCompactionBoundary;
+    compactionMarkerStrategy?: CompactionMarkerStrategy;
     fullFeatureMode: boolean;
     compactionOff?: boolean;
+    resolvedProviderID?: string;
+    thinkingBindingRecoveryEnabledForModel?: boolean;
+    /**
+     * The module's decision busts the cache on this pass (HARD, MIGRATE_HARD,
+     * EXECUTE, or SOFT). Such a pass rewrites the prompt from its start, so it
+     * may freeze every thinking block its own edit invalidated.
+     */
+    cacheBustingPass?: boolean;
+    /**
+     * Set when the module deferred but this pass stops serving a frozen
+     * last-known-good replay. The frozen replay served the messages that arrived
+     * during the freeze as raw input, so the module's output changes bytes only
+     * from the first of those messages onward, not from the start. Only thinking
+     * at or after the first message that differs from the last-served array may
+     * be frozen: a block before that point sits behind unchanged bytes, so it
+     * stays valid and stripping it would rewrite cached content no other change
+     * touched. See `proactiveStripStartIndex` for a snapshot that is not provably
+     * the last-served array.
+     */
+    frozenReleaseLastServed?: FrozenReleaseLastServed;
+    trailingBlankSourceDecisions?: TrailingBlankSourceDecisions;
+    trailingBlankNewestAssistantId?: string;
     tagger: Tagger;
     ctxReduceAvailability: CtxReduceAvailabilityVerdict;
-}): void {
-    if (!args.fullFeatureMode || args.compactionOff) return;
+}): {
+    thinkingBindingRecovery: ThinkingBindingRecoveryApplication | null;
+    proactiveThinkingStrip: ProactiveThinkingStrip | null;
+    markerAt: string | null;
+} {
+    if (!args.fullFeatureMode || args.compactionOff) {
+        return { thinkingBindingRecovery: null, proactiveThinkingStrip: null, markerAt: null };
+    }
     // Test doubles and older integrations may return the legacy bare message shape.
     // The host-side sticky phase only applies to OpenCode MessageLike objects, so leave
     // those responses untouched instead of treating a missing `info` object as a failure.
@@ -382,9 +905,18 @@ export function runRustModePostprocess(args: {
                 !isRecord((message as { info?: unknown }).info),
         )
     ) {
-        return;
+        return { thinkingBindingRecovery: null, proactiveThinkingStrip: null, markerAt: null };
     }
-    reconcileMarkerRepresentation(
+    applyRustModeDeferredCompactionMarker({
+        ...(args.compactionMarkerStrategy
+            ? { applyDeferred: args.compactionMarkerStrategy.applyDeferred }
+            : {}),
+        db: args.db,
+        sessionId: args.sessionId,
+        boundary: args.materializedBoundary,
+        sessionDirectory: args.sessionDirectory,
+    });
+    (args.compactionMarkerStrategy?.reconcile ?? reconcileMarkerRepresentation)(
         args.messages,
         getPersistedCompactionMarkerState(args.db, args.sessionId),
         {
@@ -392,6 +924,7 @@ export function runRustModePostprocess(args: {
             sessionId: args.sessionId,
             tagger: args.tagger,
             ctxReduceAvailability: args.ctxReduceAvailability,
+            isCacheBustingPass: args.materializedBoundary != null,
         },
     );
     for (const anchor of getNoteNudgeAnchors(args.db, args.sessionId)) {
@@ -402,6 +935,59 @@ export function runRustModePostprocess(args: {
             appendReminderToUserMessageById(args.messages, decision.messageId, decision.text);
         }
     }
+    const trailingBlankDecisions = new Map<string, TrailingBlankDecision>();
+    // Only visible assistants can be stripped or become candidates. The persisted
+    // replay document also contains archived turns, often far larger than this tail.
+    const visibleAssistantIds = args.messages
+        .filter((message) => message.info.role === "assistant")
+        .map((message) => message.info.id)
+        .filter((id): id is string => typeof id === "string");
+    if (modelAcceptsEmptyContent(args.resolvedProviderID)) {
+        try {
+            for (const [id, decision] of getTrailingBlankDecisions(
+                args.db,
+                args.sessionId,
+                visibleAssistantIds,
+            )) {
+                trailingBlankDecisions.set(id, decision);
+            }
+            const candidates = findTrailingBlankDecisionCandidates(
+                args.messages,
+                trailingBlankDecisions,
+                { sourceDecisions: args.trailingBlankSourceDecisions },
+            ).filter(([id]) => id === args.trailingBlankNewestAssistantId);
+            if (candidates.length > 0) {
+                const persisted = addTrailingBlankDecisions(args.db, args.sessionId, candidates, {
+                    overwriteMessageId: args.trailingBlankNewestAssistantId,
+                });
+                if (persisted) {
+                    const committed = getTrailingBlankDecisions(
+                        args.db,
+                        args.sessionId,
+                        visibleAssistantIds,
+                    );
+                    for (const [id] of candidates) {
+                        const decision = committed.get(id);
+                        if (decision) trailingBlankDecisions.set(id, decision);
+                    }
+                } else {
+                    sessionLog(
+                        args.sessionId,
+                        "rust trailing blank decision: persistence failed; serving only frozen decisions",
+                    );
+                }
+            }
+        } catch (error) {
+            sessionLog(args.sessionId, "rust trailing blank decision failed:", error);
+        }
+    }
+    // The Rust module's core.frozen_units store owns keep shape and canonical blank counts.
+    // The host may only enforce the absorbing strip direction: replaying keep here could
+    // manufacture a suffix the module intentionally omitted or normalize bytes it already chose.
+    const absorbingStripDecisions = new Map(
+        [...trailingBlankDecisions].filter(([, decision]) => decision === "strip"),
+    );
+    applyFrozenTrailingBlankDecisions(args.messages, absorbingStripDecisions);
 
     const currentUserMessageId = findLastUserMessageId(args.messages);
     const noteReadStillVisible = hasVisibleNoteReadCall(args.messages);
@@ -412,15 +998,92 @@ export function runRustModePostprocess(args: {
         args.projectPath,
         noteReadStillVisible,
     );
-    if (!deferredNoteText) return;
-    const instruction = `\n\n<instruction name="deferred_notes">${deferredNoteText}</instruction>`;
-    const anchoredMessageId = findLastUserMessageId(args.messages);
-    const outcome = markNoteNudgeDelivered(args.db, args.sessionId, instruction, anchoredMessageId);
-    if (anchoredMessageId && outcome.ok) {
-        appendReminderToUserMessageById(args.messages, anchoredMessageId, instruction);
-    } else if (anchoredMessageId && !outcome.ok) {
-        sessionLog(args.sessionId, `rust note-nudge delivery skipped wire append: ${outcome.kind}`);
+    if (deferredNoteText) {
+        const instruction = `\n\n<instruction name="deferred_notes">${deferredNoteText}</instruction>`;
+        const anchoredMessageId = findLastUserMessageId(args.messages);
+        const outcome = markNoteNudgeDelivered(
+            args.db,
+            args.sessionId,
+            instruction,
+            anchoredMessageId,
+        );
+        if (anchoredMessageId && outcome.ok) {
+            appendReminderToUserMessageById(args.messages, anchoredMessageId, instruction);
+        } else if (anchoredMessageId && !outcome.ok) {
+            sessionLog(
+                args.sessionId,
+                `rust note-nudge delivery skipped wire append: ${outcome.kind}`,
+            );
+        }
     }
+
+    const recoveryMessageIds = new Set<string>();
+    let thinkingBindingRecovery: ThinkingBindingRecoveryApplication | null = null;
+    let proactiveThinkingStrip: ProactiveThinkingStrip | null = null;
+    if (modelAcceptsEmptyContent(args.resolvedProviderID)) {
+        try {
+            for (const id of getMergedReasoningStrippedIds(args.db, args.sessionId)) {
+                if (!id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX)) continue;
+                const messageId = id.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length);
+                if (messageId.length > 0) recoveryMessageIds.add(messageId);
+            }
+
+            const flagTarget = args.thinkingBindingRecoveryEnabledForModel
+                ? getThinkingBindingRecoveryTarget(args.db, args.sessionId)
+                : null;
+            if (flagTarget) {
+                thinkingBindingRecovery = freezeAllReasoningForBindingRecovery({
+                    db: args.db,
+                    sessionId: args.sessionId,
+                    messages: args.messages,
+                    flagTarget,
+                    recoveredMessageIds: recoveryMessageIds,
+                });
+                if (!thinkingBindingRecovery) {
+                    sessionLog(
+                        args.sessionId,
+                        "rust thinking binding recovery: persistence failed; leaving the bound blocks intact",
+                    );
+                }
+            }
+        } catch (error) {
+            sessionLog(args.sessionId, "rust thinking binding recovery failed:", error);
+        }
+        // Replay the persisted strips first, so the comparison below sees the
+        // blocks earlier passes already removed exactly as those passes served them.
+        stripReasoningFromAssistantIds(args.messages, args.resolvedProviderID, recoveryMessageIds);
+        // On a busting pass of a prefix-bound model, every remaining assistant
+        // with reasoning past the pass's first changed byte is persisted into the
+        // binding-mismatch set before any of it is removed; later passes replay
+        // the same set to produce the same output.
+        const stripFrom =
+            args.thinkingBindingRecoveryEnabledForModel === true
+                ? proactiveStripStartIndex(args)
+                : null;
+        if (stripFrom !== null) {
+            const outcome = freezeReasoningOnBustingPass({
+                db: args.db,
+                sessionId: args.sessionId,
+                messages: args.messages.slice(stripFrom),
+                alreadyFrozen: recoveryMessageIds,
+            });
+            if (outcome.strip) {
+                proactiveThinkingStrip = outcome.strip;
+                for (const id of outcome.strip.messageIds) recoveryMessageIds.add(id);
+                stripReasoningFromAssistantIds(
+                    args.messages,
+                    args.resolvedProviderID,
+                    new Set(outcome.strip.messageIds),
+                );
+            }
+        }
+    }
+    const marker = getPersistedCompactionMarkerState(args.db, args.sessionId);
+    return {
+        thinkingBindingRecovery,
+        proactiveThinkingStrip,
+        markerAt: marker?.targetEndMessageId ?? marker?.boundaryMessageId ?? null,
+    };
 }
 
 function dropMarkerSummaryTag(
@@ -449,8 +1112,19 @@ export function reconcileMarkerRepresentation(
         sessionId: string;
         tagger: Tagger;
         ctxReduceAvailability: CtxReduceAvailabilityVerdict;
+        isCacheBustingPass?: boolean;
     },
 ): boolean {
+    if (persistedMarkerState === null) {
+        if (options.isCacheBustingPass === true) {
+            retireDeferredClearedCompactionMarkerState(options.db, options.sessionId);
+        } else {
+            persistedMarkerState = getDeferredClearedCompactionMarkerState(
+                options.db,
+                options.sessionId,
+            );
+        }
+    }
     const retainedMessages: MessageLike[] = [];
     const staleSummaryIds = new Set<string>();
     for (const message of messages) {
@@ -464,11 +1138,13 @@ export function reconcileMarkerRepresentation(
         }
     }
     if (staleSummaryIds.size > 0) {
-        options.db.transaction(() => {
-            for (const messageId of staleSummaryIds) {
-                dropMarkerSummaryTag(options.db, options.sessionId, messageId);
-            }
-        })();
+        options.db
+            .transaction(() => {
+                for (const messageId of staleSummaryIds) {
+                    dropMarkerSummaryTag(options.db, options.sessionId, messageId);
+                }
+            })
+            .immediate();
     }
 
     const removedSummary = retainedMessages.length !== messages.length;
@@ -526,6 +1202,54 @@ function pendingMarkerCoveredByConsumedBoundary(
     return pending.ordinal <= injection.compartmentEndMessage;
 }
 
+function deliveredPrefixWasTrimmedThroughPendingBoundary(
+    deliveredPrefix: InjectM0M1Result | undefined,
+    sourceOrder: PrefixTrimSourceOrder | undefined,
+    pending: PendingCompactionMarker,
+): boolean {
+    if (
+        deliveredPrefix?.prefixTrimStatus !== "applied" ||
+        typeof deliveredPrefix.preparedTrimBoundaryId !== "string" ||
+        deliveredPrefix.preparedTrimBoundaryId.length === 0
+    ) {
+        return false;
+    }
+    if (deliveredPrefix.preparedTrimBoundaryId === pending.endMessageId) return true;
+    if (!sourceOrder || sourceOrder.invalidReason) return false;
+    const deliveredPosition = sourceOrder.messageIds.indexOf(
+        deliveredPrefix.preparedTrimBoundaryId,
+    );
+    const pendingPosition = sourceOrder.messageIds.indexOf(pending.endMessageId);
+    return deliveredPosition >= 0 && pendingPosition >= 0 && deliveredPosition >= pendingPosition;
+}
+
+function sourceAlreadyReflectsCoveringMarker(
+    sessionId: string,
+    sourceOrder: PrefixTrimSourceOrder | undefined,
+    marker: PersistedCompactionMarkerState | null,
+    pending: PendingCompactionMarker,
+): boolean {
+    if (!sourceOrder || sourceOrder.invalidReason || !marker) return false;
+    const higherMarkerTarget =
+        marker.boundaryOrdinal > pending.ordinal && marker.targetEndMessageId
+            ? compareOpenCodeMessagesByCanonicalOrder(
+                  sessionId,
+                  marker.targetEndMessageId,
+                  pending.endMessageId,
+              )
+            : null;
+    const markerCoversPending =
+        higherMarkerTarget !== null && higherMarkerTarget > 0
+            ? true
+            : marker.boundaryOrdinal === pending.ordinal &&
+              marker.targetEndMessageId === pending.endMessageId;
+    if (!markerCoversPending) return false;
+    return (
+        sourceOrder.messageIds.includes(marker.summaryMessageId) &&
+        !sourceOrder.messageIds.includes(pending.endMessageId)
+    );
+}
+
 export function clearPendingCompactionMarkerAfterSuccessfulDrain(args: {
     db: ContextDatabase;
     sessionId: string;
@@ -553,7 +1277,18 @@ export function clearPendingCompactionMarkerAfterSuccessfulDrain(args: {
     return "cas-lost-already-cleared";
 }
 
+export interface CompactionMarkerStrategy {
+    applyDeferred: typeof applyDeferredCompactionMarker;
+    reconcile: typeof reconcileMarkerRepresentation;
+}
+
+export const defaultCompactionMarkerStrategy: CompactionMarkerStrategy = {
+    applyDeferred: applyDeferredCompactionMarker,
+    reconcile: reconcileMarkerRepresentation,
+};
+
 interface RunPostTransformPhaseArgs {
+    compactionMarkerStrategy?: CompactionMarkerStrategy;
     sessionId: string;
     db: ContextDatabase;
     messages: MessageLike[];
@@ -578,6 +1313,8 @@ interface RunPostTransformPhaseArgs {
     /** Usable tokens available for soft scheduling thresholds and usage-ratio calculation. */
     usableWindow: number;
     schedulerDecision: "execute" | "defer";
+    /** Use the defer reason resolved with the scheduler decision at the boundary; do not recompute it from this phase's inputs, which may no longer reflect that decision. */
+    schedulerDeferReason?: "scheduler_defer" | null;
     fullFeatureMode: boolean;
     /**
      * Compaction-off mode (issue #266), boot-resolved. Every mutating gate in
@@ -611,7 +1348,14 @@ interface RunPostTransformPhaseArgs {
     deferredMaterializationSessions: Set<string>;
     lastHeuristicsTurnId: Map<string, string>;
     clearReasoningAge: number;
-    protectedTags: number;
+    /** Canonical token-window membership consumed by pending-operation application. */
+    protectedTagIds: ReadonlySet<number>;
+    /** Canonical token-window membership in tag-number space. */
+    protectedTagNumbers: ReadonlySet<number>;
+    /** Canonical token-window cutoff in tag-number space. */
+    protectedCutoff: number | null;
+    /** Number of persisted tool rows in the canonical token window. */
+    protectedCount: number;
     /**
      * Ceiling for the tiered emergency drop = contextLimit × executeThreshold%.
      * Undefined when the context limit isn't resolved (cold start) — the
@@ -619,6 +1363,17 @@ interface RunPostTransformPhaseArgs {
      */
     emergencyCeilingTokens?: number;
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
+    /** Save host-order IDs before tag replay or tool pruning can remove the message that marks the prefix-trimming boundary. */
+    prefixTrimSourceOrder?: PrefixTrimSourceOrder;
+    /**
+     * Messages trimmed while this transform rebuilds history. OpenCode rebuilds
+     * the next request from the boundary written later in this pass, so some rows
+     * can be absent now and return next time. Keep their objects long enough to
+     * persist empty sentinels for placeholder-only assistant messages before then.
+     */
+    hiddenMessagesAtCompactionSeam?: MessageLike[];
+    /** All source rows removed by the in-memory trim; their fresh tags are never served. */
+    trimmedMessagesAtCompactionBoundary?: MessageLike[];
     didMutateFromFlushedStatuses: boolean;
     watermark: number;
     forceMaterializationPercentage: number;
@@ -657,6 +1412,13 @@ interface RunPostTransformPhaseArgs {
      * cannot diverge from the main transform on cold DB-recovered passes.
      */
     resolvedProviderID?: string;
+    /**
+     * True only when the live request uses a model whose signed thinking is
+     * bound to its prefix (isPrefixBoundThinkingModel: Anthropic Fable 5.1 or
+     * Opus 5.5). Gates both the reactive binding recovery and the proactive
+     * strip of thinking that a busting pass invalidates.
+     */
+    thinkingBindingRecoveryEnabledForModel?: boolean;
     /** Raw harness observations captured before any Magic Context insertion or sentinelization. */
     trailingBlankSourceDecisions?: TrailingBlankSourceDecisions;
     passOutcome?: PassOutcome;
@@ -690,11 +1452,16 @@ export interface PostTransformPhaseResult {
     m0ModelKeyNew: string | null;
     m0ToolSetHashPrev: string | null;
     m0ToolSetHashNew: string | null;
+    /** Estimated nonnegative tokens removed by tag reductions first applied this pass. */
     droppedTokens: number;
     emergencyReclaimedTokens: number;
     droppedCount: number;
     emergency: boolean;
     bustedThisPass: boolean;
+    /** Pending flag applied to the live output; the caller clears it only after the live lane succeeds. */
+    thinkingBindingRecovery: ThinkingBindingRecoveryApplication | null;
+    /** Thinking this busting pass removed because its own edit invalidated it. */
+    proactiveThinkingStrip: ProactiveThinkingStrip | null;
 }
 
 export interface ConfirmedAbortClient {
@@ -707,10 +1474,10 @@ export interface ConfirmedAbortClient {
 }
 
 export async function abortSessionFailClosed(
-    client: ConfirmedAbortClient,
+    client: ConfirmedAbortClient | undefined,
     sessionId: string,
 ): Promise<void> {
-    if (typeof client.session?.abort !== "function") {
+    if (typeof client?.session?.abort !== "function") {
         throw new Error("OpenCode session.abort is unavailable");
     }
     const result = await client.session.abort({
@@ -749,6 +1516,8 @@ export function evaluateEmergencyFailClosed(input: {
     if (
         input.emergencyRecoveryArmed &&
         estimate?.trusted === true &&
+        Number.isFinite(estimate.tokens) &&
+        estimate.tokens > 0 &&
         typeof limit === "number" &&
         Number.isFinite(limit) &&
         limit > 0 &&
@@ -776,19 +1545,21 @@ export function evaluateEmergencyFailClosed(input: {
     };
 }
 
+export interface FinalizeMessageRepresentationOptions {
+    prependedMessageCount?: number;
+    reasoningMutatedMessages?: Iterable<MessageLike>;
+    reasoningMutationExemptMessage?: MessageLike;
+    mergedReasoningStrippedIds?: ReadonlySet<string>;
+    thinkingBindingRecoveryMessageIds?: ReadonlySet<string>;
+    trailingBlankDecisions?: ReadonlyMap<string, TrailingBlankDecision>;
+    skipMergedReasoningStrip?: boolean;
+    skipTrailingWhitespaceStrip?: boolean;
+}
+
 export function finalizeMessageRepresentation(
     messages: MessageLike[],
     resolvedProviderID?: string,
-    options?: {
-        prependedMessageCount?: number;
-        reasoningMutatedMessages?: Iterable<MessageLike>;
-        reasoningMutationExemptMessage?: MessageLike;
-        trailingBlankNewestAssistant?: MessageLike;
-        mergedReasoningStrippedIds?: ReadonlySet<string>;
-        trailingBlankDecisions?: ReadonlyMap<string, TrailingBlankDecision>;
-        skipMergedReasoningStrip?: boolean;
-        skipTrailingWhitespaceStrip?: boolean;
-    },
+    options?: FinalizeMessageRepresentationOptions,
 ): { clearedParts: number; mergedReasoningParts: number } {
     let clearedParts = 0;
     if (modelAcceptsEmptyContent(resolvedProviderID)) {
@@ -810,27 +1581,23 @@ export function finalizeMessageRepresentation(
             clearedParts = stripClearedReasoning(targetedMessages);
         }
     }
-    let newestAssistant = options?.trailingBlankNewestAssistant;
-    if (!newestAssistant) {
-        for (let index = messages.length - 1; index >= 0; index -= 1) {
-            const message = messages[index];
-            if (message.info.role !== "assistant") continue;
-            newestAssistant = message;
-            break;
-        }
-    }
-    const mergedReasoningParts = options?.skipMergedReasoningStrip
+    const bindingRecoveryParts = options?.skipMergedReasoningStrip
         ? 0
-        : stripReasoningFromMergedAssistants(messages, resolvedProviderID, {
-              mutationExemptMessage: options?.reasoningMutationExemptMessage,
-              frozenMessageIds: options?.mergedReasoningStrippedIds,
-          });
+        : stripReasoningFromAssistantIds(
+              messages,
+              resolvedProviderID,
+              options?.thinkingBindingRecoveryMessageIds ?? new Set(),
+          );
+    const mergedReasoningParts =
+        bindingRecoveryParts +
+        (options?.skipMergedReasoningStrip
+            ? 0
+            : stripReasoningFromMergedAssistants(messages, resolvedProviderID, {
+                  mutationExemptMessage: options?.reasoningMutationExemptMessage,
+                  frozenMessageIds: options?.mergedReasoningStrippedIds,
+              }));
     if (!options?.skipTrailingWhitespaceStrip && modelAcceptsEmptyContent(resolvedProviderID)) {
-        applyFrozenTrailingBlankDecisions(
-            messages,
-            typeof newestAssistant?.info.id === "string" ? newestAssistant.info.id : undefined,
-            options?.trailingBlankDecisions ?? new Map(),
-        );
+        applyFrozenTrailingBlankDecisions(messages, options?.trailingBlankDecisions ?? new Map());
     }
     return { clearedParts, mergedReasoningParts };
 }
@@ -838,6 +1605,7 @@ export function finalizeMessageRepresentation(
 export async function runPostTransformPhase(
     args: RunPostTransformPhaseArgs,
 ): Promise<PostTransformPhaseResult> {
+    const tPostprocessSetup = performance.now();
     const compactionOff = args.compactionOff === true;
     const trailingBlankSourceDecisions =
         args.trailingBlankSourceDecisions ?? snapshotTrailingBlankSourceDecisions(args.messages);
@@ -882,6 +1650,27 @@ export async function runPostTransformPhase(
     // ≥ the force-materialize threshold.
     const emergencyDropEligible =
         !compactionOff && args.contextUsage.percentage >= args.forceMaterializationPercentage;
+    const executePressureEligible = args.schedulerDecision === "execute" || emergencyDropEligible;
+    if (!executePressureEligible) {
+        routinePressureAppliedBySession.delete(args.sessionId);
+    } else if (args.fullFeatureMode && alreadyRanThisTurn) {
+        // The shared once-per-turn map proves an earlier pass in this pressure
+        // episode already ran even when this process-local episode map is cold.
+        routinePressureAppliedBySession.set(args.sessionId, true);
+    }
+    const routinePressureAlreadyApplied =
+        args.fullFeatureMode &&
+        executePressureEligible &&
+        routinePressureAppliedBySession.get(args.sessionId) === true;
+    // Require five points below the force band so a batch-induced dip cannot
+    // immediately rearm another cache rewrite as the tail regrows.
+    if (
+        args.contextUsage.percentage > 0 &&
+        args.contextUsage.percentage < args.forceMaterializationPercentage - 5 &&
+        getEmergencyInputSample(args.db, args.sessionId) > 0
+    ) {
+        clearEmergencyDropSample(args.db, args.sessionId);
+    }
     const activeCompartmentRun = args.canRunCompartments
         ? getActiveCompartmentRun(args.sessionId)
         : undefined;
@@ -891,12 +1680,9 @@ export async function runPostTransformPhase(
         activeCompartmentRun !== undefined;
     const deferredMaterialize = args.canConsumeDeferredLate && deferredMaterializationWasPending;
     const materializationRequested = isExplicitFlush || deferredMaterialize;
-    // A HARD decision alone is not a cache bust. Execute it off-wire first, then
-    // let pending drops and heuristics ride the bust only when persistence reports
-    // that m[0] actually materialized. A contention fallback or failed attempt
-    // leaves the mutation gates closed, preserving byte-identical defer replay.
-    // injectM0M1 still rechecks later, so a cross-process marker bump after this
-    // pre-execution can fold safely without retroactively authorizing mutations.
+    // Persist eligible prefix work off-wire before authorizing automatic cleanup.
+    // Execute may refresh m[1] without changing it: only changed bytes supply a ride.
+    // A failed or contended advisory alone must never open the reduction lanes.
     // Re-gated for compaction-off mode (issue #266): injection runs when the
     // memory/docs identity is present AND (fullFeatureMode || compactionOff),
     // so the mode cannot swallow m[0]/m[1] delivery — and a compaction-off
@@ -922,7 +1708,30 @@ export async function runPostTransformPhase(
                   hardSignals: args.m0M1.hardSignals,
               })
             : { value: false, reason: null };
+    let preparedPrefix: InjectM0M1Result | undefined;
+    const shouldCaptureCachedPrefix =
+        (foldDueDecision.value || args.schedulerDecision === "execute") &&
+        m0M1EnabledForFold &&
+        !emergencyDropEligible;
+    const cachedPrefixBeforePreflight = shouldCaptureCachedPrefix
+        ? prepareCachedM0M1Replay(args.db, args.sessionId)
+        : undefined;
+    const completeCachedPrefixAvailable =
+        (args.sessionMeta.cachedM0Bytes != null && args.sessionMeta.cachedM1Bytes != null) ||
+        cachedPrefixBeforePreflight !== undefined ||
+        (m0M1EnabledForFold &&
+            !shouldCaptureCachedPrefix &&
+            hasCompleteCachedM0M1(args.db, args.sessionId));
+    const firstRenderBust = m0M1EnabledForFold && !completeCachedPrefixAvailable;
     let foldExecutedThisPass = false;
+    // The one bust permission an executed fold grants: true only when the fold
+    // also loses the provider's cached prefix (see foldBustsServedPrefix). Every
+    // lane that rides a fold consults it: legacy skeleton conversion, pending-op
+    // drains, heuristics, synthetic todo and sentinel first-application.
+    let foldBustsServedPrefixThisPass = false;
+    let publishedM1RefreshedThisPass = false;
+    let prefixPreflightFailed = false;
+    const softRefreshOpportunity = args.schedulerDecision === "execute" || deferredMaterialize;
     let m0RematerializedThisPass = false;
     const m0CoverageBeforeFold =
         args.sessionMeta.cachedM0Bytes === null ? -1 : args.sessionMeta.cachedM0MaxCompartmentSeq;
@@ -931,11 +1740,29 @@ export async function runPostTransformPhase(
     // Keep its observational tool-set operands even when it correctly declines
     // to materialize, so a separate cache-busting pass can be attributed later.
     let m0ComparisonDecision: MaterializeDecision | null = foldDueDecision;
-    if (foldDueDecision.value && args.m0M1) {
+    // Legacy dropped-tool skeletons (argument marker) are converted to the
+    // real-or-absent rule only inside an executed HARD fold's transaction, and
+    // only when that fold busts the served prefix (foldBustsServedPrefix). The
+    // decision made there is the same one that later opens the other lanes.
+    // Retries recompute the same decisions from the same wire, so collecting
+    // across attempts is safe; the last attempt is the one that committed.
+    const convertedToolSkeletons = new Map<number, ConvertedToolDropMode>();
+    let convertedToolSkeletonsDidMutate = false;
+    // An unhydrated mural would read as "no image served" and make a fold that
+    // re-renders the same image look like a change, opening the lanes on a pass
+    // that keeps the provider cache.
+    hydrateCachedM0Mural(args.db, args.sessionId, args.sessionMeta as M0M1State);
+    const servedPrefixBeforeFold = {
+        m0Bytes: args.sessionMeta.cachedM0Bytes ?? null,
+        m1Bytes: args.sessionMeta.cachedM1Bytes ?? null,
+        muralDataUrl: (args.sessionMeta as M0M1State).cachedM0MuralDataUrl ?? null,
+    };
+    if ((foldDueDecision.value || softRefreshOpportunity) && m0M1EnabledForFold && args.m0M1) {
+        let committedFoldBustsServedPrefix: boolean | undefined;
         try {
-            // Persist the fold before opening mutation gates. Omitting messages
-            // keeps this pre-execution off the outgoing wire; the injection phase
-            // below replays the persisted pair into the real message array.
+            const previousM1 = args.sessionMeta.cachedM1Bytes?.toString("utf8");
+            // Omitting messages keeps prefix preparation off-wire. The final
+            // injection replays the persisted pair after reductions finish.
             const foldResult = injectM0M1({
                 db: args.db,
                 sessionId: args.sessionId,
@@ -948,16 +1775,55 @@ export async function runPostTransformPhase(
                 historyBudgetTokens: args.m0M1.historyBudgetTokens,
                 temporalAwareness: args.m0M1.temporalAwareness,
                 isCacheBustingPass: true,
+                contentionFallbackPrefix: cachedPrefixBeforePreflight,
+                allowFreshContentionFallback: forceMaterialization || emergencyDropEligible,
                 hardSignals: args.m0M1.hardSignals,
                 muralEnabled: args.m0M1.muralEnabled,
                 compactionOff,
+                onFoldCommit: (db, rendered) => {
+                    committedFoldBustsServedPrefix = foldBustsServedPrefix(
+                        foldDueDecision.reason,
+                        servedPrefixBeforeFold,
+                        rendered,
+                    );
+                    if (!committedFoldBustsServedPrefix) return;
+                    for (const [tagNumber, mode] of convertLegacyToolSkeletons(
+                        db,
+                        args.sessionId,
+                        args.targets,
+                    )) {
+                        convertedToolSkeletons.set(tagNumber, mode);
+                    }
+                },
             });
+            preparedPrefix = foldResult;
+            prefixPreflightFailed = foldResult.materializationContentionRetryExhausted === true;
             foldExecutedThisPass = foldExecutesThisPass(
-                foldDueDecision.value,
+                foldDueDecision.value || softRefreshOpportunity,
                 foldResult.m0RematerializedThisPass,
             );
+            // Every executed fold commits through the hook above. Should one ever
+            // execute without it, keep the permission executed folds always had.
+            foldBustsServedPrefixThisPass =
+                foldExecutedThisPass && (committedFoldBustsServedPrefix ?? true);
+            publishedM1RefreshedThisPass =
+                !foldResult.materializationContentionRetryExhausted &&
+                previousM1 !== args.sessionMeta.cachedM1Bytes?.toString("utf8");
             m0RematerializedThisPass = foldResult.m0RematerializedThisPass;
             m0MaterializeReason = foldResult.decision.reason;
+            // Only a committed fold persisted the conversions; render them now,
+            // before the batch finalizes, so this pass serves what later passes
+            // replay from the new drop modes.
+            if (foldResult.m0RematerializedThisPass && convertedToolSkeletons.size > 0) {
+                convertedToolSkeletonsDidMutate = renderConvertedToolSkeletons(
+                    args.targets,
+                    convertedToolSkeletons,
+                );
+                sessionLog(
+                    args.sessionId,
+                    `HARD fold converted ${convertedToolSkeletons.size} legacy dropped-tool skeleton(s) to real-or-absent`,
+                );
+            }
             if (foldResult.m0RematerializedThisPass) {
                 m0ComparisonDecision = foldResult.decision;
             }
@@ -974,6 +1840,8 @@ export async function runPostTransformPhase(
                 sessionLog(args.sessionId, "channel2 fold-cycle reset failed (ignored):", error);
             }
         } catch (error) {
+            preparedPrefix = cachedPrefixBeforePreflight;
+            prefixPreflightFailed = true;
             args.passOutcome?.record("m0-m1-fold-preexecution-degradation");
             sessionLog(
                 args.sessionId,
@@ -983,109 +1851,68 @@ export async function runPostTransformPhase(
         }
         sessionLog(
             args.sessionId,
-            `m[0] HARD fold decision: reason=${foldDueDecision.reason ?? "unknown"} executed=${foldExecutedThisPass}`,
+            `m[0] HARD fold decision: reason=${foldDueDecision.reason ?? "unknown"} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
         );
     }
-    // Bypass the compartment-running veto when this pass is busting the Anthropic
-    // prefix REGARDLESS — so the pending-op drain + heuristics ride that one bust
-    // instead of being deferred into a SECOND bust ~a turn later. Two cases:
-    //   - forceMaterialization (the derived force band): overflow prevention trumps cache stability.
-    //   - foldExecutedThisPass: a HARD m[0] fold (model/system-hash/epoch/etc.) is
-    //     re-caching m[0] this pass; the prefix is already gone, so draining into
-    //     it is free. Without this, a hard fold landing while the historian runs
-    //     leaves the drop vetoed -> it spills to a later soft bust (observed: a
-    //     system-prompt change folded m[0], then the 1807-op backlog drained ~30s
-    //     later as a second bust). Pi already gates this way (context-handler.ts).
-    // Safe in both cases because the historian and the drain touch DISJOINT DBs:
-    //   - Historian reads RAW OpenCode messages from opencode.db (read-only); its
-    //     in-flight snapshot is validated by computeRawRangeFingerprint, which
-    //     hashes raw content only (ids/part-types/lengths), NOT tag/drop state.
-    //   - Drops mutate context.db (tags + pending_ops) + the in-memory wire only.
-    //   - The historian's post-publish queueDropsForCompartmentalizedMessages is
-    //     idempotent against already-dropped tags (status !== "active"), so any
-    //     drain/publish ordering is benign.
-    const bypassCompartmentGate = forceMaterialization || foldExecutedThisPass;
+
     const shouldReadPendingOps =
         !compactionOff &&
         (materializationRequested ||
+            publishedM1RefreshedThisPass ||
             args.schedulerDecision === "execute" ||
             forceMaterialization ||
             foldExecutedThisPass ||
+            firstRenderBust ||
             compartmentRunning);
     const pendingOps = shouldReadPendingOps ? getPendingOps(args.db, args.sessionId) : [];
     const hasPendingUserOps = pendingOps.length > 0;
-    // Keep pending-op materialization coupled to the force signal itself. This
-    // prevents an escalation-band change from letting emergency cleanup mutate
-    // the wire while queued operations remain deferred.
-    const shouldApplyPendingOps =
-        !compactionOff &&
-        (args.schedulerDecision === "execute" ||
-            materializationRequested ||
-            forceMaterialization ||
-            foldExecutedThisPass) &&
-        (!compartmentRunning || bypassCompartmentGate);
-    // Heuristic cleanup runs for ALL sessions — primary and subagent. Subagents
-    // previously skipped heuristics entirely (via fullFeatureMode gate), which
-    // meant their context grew unchecked until overflow. With this change,
-    // subagents run tool drops and reasoning clearing at execute threshold just
-    // like primary sessions, giving them a cache-safe reduction path without
-    // needing historian/compartments.
-    //
-    // `forceMaterialization` remains gated by `fullFeatureMode` above (line ~125)
-    // so subagents do NOT get force-band drop-all-tools or the 95% block. Subagents
-    // rely on normal overflow detection + clean failure if they exhaust context.
-    //
-    // Subagent once-per-turn bypass: a subagent's entire lifecycle is one user
-    // turn from the parent's POV. Heavy subagents (Oracle, Athena council, etc.)
-    // perform 100s of tool calls within that single turn. With the once-per-turn
-    // guard enforced, only ONE cleanup pass fires (typically when context first
-    // crosses the execute threshold ~50%), and subsequent tool calls accumulate
-    // unchecked until overflow. The guard exists for primary-session cache
-    // stability (mid-turn rewrites would bust Anthropic prompt cache across the
-    // user's tool-call sequence). Subagents have no provider-cache reuse to
-    // protect — they're short-lived, one-shot, and their tool-call bursts
-    // already invalidate cache constantly. So we let subagents re-run heuristics
-    // on every execute pass. The `schedulerDecision === "execute"` gate still
-    // prevents per-defer-pass thrash; only passes the scheduler explicitly
-    // approves for execution can fire heuristics.
+    const formatPendingOpsDepth = (): string => {
+        const depth = getPendingOpsCount(args.db, args.sessionId);
+        return depth === null ? "not loaded (deferred pass)" : String(depth);
+    };
+    // All first applications share an independently priced cache-bust permission.
+    const rideSignals = {
+        hardFold: foldBustsServedPrefixThisPass || firstRenderBust,
+        force:
+            emergencyDropEligible &&
+            (args.contextUsage.percentage >= 95 ||
+                getEmergencyInputSample(args.db, args.sessionId) === 0),
+        explicitFlush: isExplicitFlush || (deferredMaterialize && !prefixPreflightFailed),
+        publishedHistory:
+            publishedM1RefreshedThisPass ||
+            (!m0M1EnabledForFold &&
+                (args.pendingCompartmentInjection?.compartmentCount ?? 0) > 0 &&
+                (args.historyRebuiltThisPass ||
+                    args.rebuiltHistoryFromInitialPrepare ||
+                    (args.canConsumeDeferredLate && args.deferredHistoryWasPendingAtPassStart))),
+    };
+    const publishedWorkDrainAllowed = !compactionOff && hasReclaimRide(rideSignals);
+    const shouldApplyPendingOps = publishedWorkDrainAllowed;
     const shouldRunHeuristics =
         !compactionOff &&
-        (!compartmentRunning || bypassCompartmentGate) &&
-        (materializationRequested ||
+        hasReclaimRide(rideSignals) &&
+        (rideSignals.publishedHistory ||
+            materializationRequested ||
             forceMaterialization ||
-            // The off-wire fold landed, so the prefix already busted. Heuristics
-            // may ride it and bypass the once-per-turn guard without creating an
-            // independent mid-turn rewrite.
-            foldExecutedThisPass ||
+            // The off-wire fold changed the served prefix, so the prefix already
+            // busted. Heuristics may ride it and bypass the once-per-turn guard
+            // without creating an independent prefix rewrite.
+            foldBustsServedPrefixThisPass ||
+            firstRenderBust ||
             // the derived force band emergency floor for BOTH primary and subagent. For a primary
             // this coincides with forceMaterialization (fullFeatureMode && the derived force band);
             // for a subagent (no forceMaterialization) it's the only path that
-            // fires the tiered drop, even if the scheduler deferred mid-turn.
+            // fires the tiered drop even when the ordinary scheduler defers.
             emergencyDropEligible ||
             (args.schedulerDecision === "execute" &&
                 (!alreadyRanThisTurn || !args.fullFeatureMode)));
-    // Central cache-busting gate used by all mutation paths below.
-    //
-    // Definition: TRUE only when this pass actually mutates message state —
-    // either by applying pending ops or by running heuristic cleanup. This
-    // is the Oracle 2026-04-26 fix: the previous `isExplicitFlush ||
-    // shouldApplyPendingOps` definition was unsafe because `isExplicitFlush`
-    // could be true even on a defer pass where compartmentRunning blocked
-    // both materialization and heuristics, causing cache-busting-only
-    // cleanup (placeholder detection, sticky reminder retirement, nudge
-    // anchor retirement) to fire on a pass that produced no real mutations.
-    //
-    // Both `shouldApplyPendingOps` and `shouldRunHeuristics` already gate on
-    // `(!compartmentRunning || bypassCompartmentGate)` so they're
-    // genuine "will-actually-mutate" booleans. ORing them is the precise
-    // "did we mutate this pass" signal.
-    //
-    // Symmetry note: `system-prompt-hash.ts` and `inject-compartments.ts`
-    // remain narrow (each reads its own dedicated set) so adjunct refresh
-    // and history rebuild are decoupled from materialization timing.
-    const isCacheBustingPass = shouldApplyPendingOps || shouldRunHeuristics;
-    // ctx_reduce stays frozen for prompt-hash stability, but observe the live
-    // permission signal on the same busts so an operator knows guidance may be
+    // Every first-application lane and m[1] refresh uses this same permission.
+    // It authorizes mutation; individual lanes may still find no eligible work.
+    const isCacheBustingPass = publishedWorkDrainAllowed;
+    // A permission deny known before the first freeze already made the verdict
+    // "unavailable" (see primeCtxReduceSpawnPermission). A deny added after the
+    // freeze cannot flip it without rewriting the cached prefix, so observe the
+    // live permission signal on the same busts and only log that guidance may be
     // stale until the session restarts. This log never changes the wire.
     if (
         isCacheBustingPass &&
@@ -1125,15 +1952,17 @@ export async function runPostTransformPhase(
               ? "deferred_materialization"
               : forceMaterialization
                 ? `force_materialization (${args.contextUsage.percentage.toFixed(1)}% >= ${args.forceMaterializationPercentage}%)`
-                : foldExecutedThisPass && args.schedulerDecision !== "execute"
+                : foldBustsServedPrefixThisPass && args.schedulerDecision !== "execute"
                   ? `m0_hard_fold (drain folded into executed m[0] bust, scheduler=${args.schedulerDecision})`
                   : subagentRerun
-                    ? `scheduler_execute_subagent_rerun (pendingOps=${pendingOps.length}, scheduler=${args.schedulerDecision})`
-                    : `scheduler_execute (pendingOps=${pendingOps.length}, scheduler=${args.schedulerDecision})`;
+                    ? `${reclaimRideLabel(rideSignals)} subagent_rerun (pendingOps=${pendingOps.length}, scheduler=${args.schedulerDecision})`
+                    : `${reclaimRideLabel(rideSignals)} (pendingOps=${pendingOps.length}, scheduler=${args.schedulerDecision})`;
         sessionLog(
             args.sessionId,
             `heuristics WILL RUN — reason=${reason}, context=${args.contextUsage.percentage.toFixed(1)}%, turn=${args.currentTurnId}`,
         );
+    } else if (args.schedulerDeferReason !== undefined && args.schedulerDeferReason !== null) {
+        sessionLog(args.sessionId, `heuristics WILL NOT RUN — reason=${args.schedulerDeferReason}`);
     }
     // Only show "skipping" log for primary sessions — subagents bypass the
     // once-per-turn guard and DO re-run, so logging "skipping" would be wrong.
@@ -1148,36 +1977,43 @@ export async function runPostTransformPhase(
             `transform: skipping heuristics (already ran for turn ${args.currentTurnId})`,
         );
     }
-    if (compartmentRunning && hasPendingUserOps) {
-        if (bypassCompartmentGate) {
-            const bypassReason = forceMaterialization
-                ? `emergency >=${args.forceMaterializationPercentage}%`
-                : "m0 hard fold";
-            sessionLog(
-                args.sessionId,
-                `transform: compartment-gate bypass (${bypassReason}) — applying ${pendingOps.length} pending ops while compartment agent runs (${args.contextUsage.percentage.toFixed(1)}%)`,
-            );
-        } else {
-            sessionLog(
-                args.sessionId,
-                "transform: deferring pending ops — compartment agent in progress",
-            );
-        }
+    if (
+        !shouldApplyPendingOps &&
+        args.schedulerDeferReason !== undefined &&
+        args.schedulerDeferReason !== null
+    ) {
+        sessionLog(
+            args.sessionId,
+            `pending ops WILL NOT APPLY — reason=${args.schedulerDeferReason} pendingOps=${formatPendingOpsDepth()} context=${args.contextUsage.percentage.toFixed(1)}%`,
+        );
+    }
+    if (hasPendingUserOps && !shouldApplyPendingOps) {
+        sessionLog(
+            args.sessionId,
+            `pending ops held — reason=no originating cache-bust opportunity; scheduler=${args.schedulerDecision}, historianRunning=${compartmentRunning}`,
+        );
     }
     let explicitMaterializedSuccessfully = false;
     let deferredMaterializedSuccessfully = false;
-    let heuristicsRanSuccessfully = false;
-    let pendingOpsRanSuccessfully = false;
     let pendingOpsDidMutate = false;
     let heuristicOrReasoningDidMutate = false;
     let droppedCount = 0;
-    const droppedTokens = 0;
+    let droppedTokens = 0;
+    const droppedTokenReductions: DroppedTokenReduction[] = [];
     let emergencyReclaimedTokens = 0;
     let emergency = false;
     let m0M1InjectedThisPass = false;
+    let deliveredPrefix: InjectM0M1Result | undefined;
     let prependedMessageCount = 0;
     const reasoningMutatedMessages = new Set<MessageLike>();
     let reasoningMutationTargetUnknown = false;
+    if (convertedToolSkeletonsDidMutate) {
+        for (const tagNumber of convertedToolSkeletons.keys()) {
+            const message = args.targets.get(tagNumber)?.message;
+            if (message) reasoningMutatedMessages.add(message);
+            else reasoningMutationTargetUnknown = true;
+        }
+    }
     if (args.didMutateFromFlushedStatuses) {
         for (const target of args.targets.values()) {
             if (target.message) reasoningMutatedMessages.add(target.message);
@@ -1191,12 +2027,12 @@ export async function runPostTransformPhase(
                 ? "explicit_flush"
                 : deferredMaterialize
                   ? "deferred_materialization"
-                  : foldExecutedThisPass && args.schedulerDecision !== "execute"
+                  : foldBustsServedPrefixThisPass && args.schedulerDecision !== "execute"
                     ? `m0_hard_fold (drain folded into executed m[0] bust, scheduler=${args.schedulerDecision})`
-                    : `scheduler_execute (scheduler=${args.schedulerDecision})`;
+                    : `${reclaimRideLabel(rideSignals)} (scheduler=${args.schedulerDecision})`;
             sessionLog(
                 args.sessionId,
-                `pending ops WILL APPLY — reason=${applyReason}, pendingOps=${pendingOps.length}, context=${args.contextUsage.percentage.toFixed(1)}%`,
+                `pending ops WILL APPLY — reason=${applyReason}, pendingOps=${formatPendingOpsDepth()}, context=${args.contextUsage.percentage.toFixed(1)}%`,
             );
             const tApply = performance.now();
             // P0 perf: don't pass `args.tags` here. applyPendingOperations
@@ -1214,9 +2050,14 @@ export async function runPostTransformPhase(
                 args.sessionId,
                 args.db,
                 args.targets,
-                args.protectedTags,
+                args.contextUsage.percentage >= 95
+                    ? newestCtxReduceTagNumbers(getTagsBySession(args.db, args.sessionId))
+                    : args.protectedTagIds,
                 undefined,
                 pendingOps,
+                [],
+                new Set(),
+                (reduction) => droppedTokenReductions.push(reduction),
             );
             if (pendingOpsDidMutate) {
                 droppedCount += pendingOps.length;
@@ -1243,16 +2084,44 @@ export async function runPostTransformPhase(
             const heuristicTags = shouldApplyPendingOps
                 ? getActiveTagsBySession(args.db, args.sessionId)
                 : args.tags;
+            const independentMutationBeforeHeuristics =
+                pendingOpsDidMutate ||
+                args.didMutateFromFlushedStatuses ||
+                foldBustsServedPrefixThisPass ||
+                args.historyRebuiltThisPass ||
+                args.compartmentInjectionRebuiltFromDb ||
+                args.rebuiltHistoryFromInitialPrepare;
+            // An independent mutation is already pricing this pass. Rearm the
+            // emergency batch so all candidates accumulated during sustained
+            // force pressure can ride it instead of waiting for another episode.
+            if (
+                emergencyDropEligible &&
+                independentMutationBeforeHeuristics &&
+                getEmergencyInputSample(args.db, args.sessionId) > 0
+            ) {
+                clearEmergencyDropSample(args.db, args.sessionId);
+            }
+            // Force-originated tool and text rewrites share the durable episode.
+            // A small pressure dip or a process restart cannot rearm just the text lane.
+            // Independent work and the absolute emergency arm still admit all lanes.
+            let routineCleanupApplied =
+                (emergencyDropEligible
+                    ? args.contextUsage.percentage >= 95 ||
+                      getEmergencyInputSample(args.db, args.sessionId) === 0
+                    : !args.fullFeatureMode || !routinePressureAlreadyApplied) ||
+                materializationRequested ||
+                independentMutationBeforeHeuristics;
             // Pending ops run just before heuristics and can drop active tags.
             // Emergency floor math must see that post-op active set; otherwise
             // already-reclaimed tags stay in floorTags and the planner over-evicts.
-            const cleanup = applyHeuristicCleanup(
+            let cleanup = applyHeuristicCleanup(
                 args.sessionId,
                 args.db,
                 args.targets,
                 args.messageTagNumbers,
                 {
-                    protectedTags: args.protectedTags,
+                    protectedTagNumbers: args.protectedTagNumbers,
+                    protectedCutoff: args.protectedCutoff,
                     // Tiered emergency drop fires only at the derived force band (both primary and
                     // subagent) AND only when the ceiling is known. Undefined
                     // ceiling (cold start) or below-threshold usage → no
@@ -1265,12 +2134,50 @@ export async function runPostTransformPhase(
                             ? {
                                   currentTotalInputTokens: args.contextUsage.inputTokens,
                                   ceilingTokens: args.emergencyCeilingTokens,
+                                  usagePercentage: args.contextUsage.percentage,
                               }
                             : undefined,
+                    routine: routineCleanupApplied,
                     caveman: cavemanConfig,
                 },
                 heuristicTags,
             );
+            if (!routineCleanupApplied && cleanup.emergencyDroppedTools > 0) {
+                // The emergency selector just created the episode's one pressure
+                // bust. Drain the routine lanes into that same pass, then keep them
+                // frozen on later force-band passes.
+                const ridingCleanup = applyHeuristicCleanup(
+                    args.sessionId,
+                    args.db,
+                    args.targets,
+                    args.messageTagNumbers,
+                    {
+                        protectedTagNumbers: args.protectedTagNumbers,
+                        protectedCutoff: args.protectedCutoff,
+                        routine: true,
+                        caveman: cavemanConfig,
+                    },
+                    getActiveTagsBySession(args.db, args.sessionId),
+                );
+                cleanup = {
+                    droppedTools: cleanup.droppedTools + ridingCleanup.droppedTools,
+                    deduplicatedTools: cleanup.deduplicatedTools + ridingCleanup.deduplicatedTools,
+                    droppedInjections: cleanup.droppedInjections + ridingCleanup.droppedInjections,
+                    emergencyDroppedTools: cleanup.emergencyDroppedTools,
+                    emergencyReclaimedTokens: cleanup.emergencyReclaimedTokens,
+                    compressedTextTags:
+                        cleanup.compressedTextTags + ridingCleanup.compressedTextTags,
+                    mutatedTextTags: cleanup.mutatedTextTags + ridingCleanup.mutatedTextTags,
+                    droppedTokenReductions: [
+                        ...cleanup.droppedTokenReductions,
+                        ...ridingCleanup.droppedTokenReductions,
+                    ],
+                };
+                routineCleanupApplied = true;
+            }
+            if (routineCleanupApplied && args.fullFeatureMode && executePressureEligible) {
+                routinePressureAppliedBySession.set(args.sessionId, true);
+            }
             logTransformTiming(
                 args.sessionId,
                 "applyHeuristicCleanup",
@@ -1289,6 +2196,7 @@ export async function runPostTransformPhase(
                 cleanup.mutatedTextTags;
             emergency ||= cleanup.emergencyDroppedTools > 0;
             emergencyReclaimedTokens += cleanup.emergencyReclaimedTokens;
+            droppedTokenReductions.push(...cleanup.droppedTokenReductions);
             const t7 = performance.now();
             // Typed reasoning clearing is canonical-Anthropic-only. clearOldReasoning
             // rewrites a reasoning part's `thinking`/`text` to "[cleared]"; only
@@ -1303,22 +2211,21 @@ export async function runPostTransformPhase(
             // providers keep their reasoning intact. Inline-thinking stripping
             // below stays provider-independent (it removes literal <thinking> tags
             // from text, never touches typed reasoning parts).
-            const clearedReasoning = canUseEmptySentinels
-                ? clearOldReasoning(
-                      args.messages,
-                      args.reasoningByMessage,
-                      args.messageTagNumbers,
-                      args.clearReasoningAge,
-                  )
-                : 0;
-            if (canUseEmptySentinels) {
+            const clearedReasoning =
+                routineCleanupApplied && canUseEmptySentinels
+                    ? clearOldReasoning(
+                          args.messages,
+                          args.reasoningByMessage,
+                          args.messageTagNumbers,
+                          args.clearReasoningAge,
+                      )
+                    : 0;
+            if (routineCleanupApplied && canUseEmptySentinels) {
                 stripClearedReasoning(args.messages);
             }
-            const strippedInline = stripInlineThinking(
-                args.messages,
-                args.messageTagNumbers,
-                args.clearReasoningAge,
-            );
+            const strippedInline = routineCleanupApplied
+                ? stripInlineThinking(args.messages, args.messageTagNumbers, args.clearReasoningAge)
+                : 0;
             if (clearedReasoning > 0 || strippedInline > 0) {
                 // Compute and persist the reasoning watermark so future defer passes
                 // can replay the same clearing without re-computing the cutoff.
@@ -1369,11 +2276,14 @@ export async function runPostTransformPhase(
             updateSessionMeta(args.db, args.sessionId, { lastResponseTime: Date.now() });
         }
 
-        const toolReclaimExecutePass = !compactionOff && args.schedulerDecision === "execute";
-        const alreadyMutatingThisPass = pendingOpsDidMutate || heuristicOrReasoningDidMutate;
+        // Consume only after the shared tool/text batch actually changed bytes.
+        if (emergencyDropEligible && (pendingOpsDidMutate || heuristicOrReasoningDidMutate)) {
+            setEmergencyDropSample(args.db, args.sessionId, args.contextUsage.inputTokens);
+        }
+        const toolReclaimApplicationOpportunity = isCacheBustingPass;
         let autoReclaimTargetCount = 0;
         let autoReclaimDidMutate = false;
-        if (toolReclaimExecutePass && alreadyMutatingThisPass && !emergencyDropEligible) {
+        if (toolReclaimApplicationOpportunity && !emergencyDropEligible) {
             const syntheticPendingOps = buildSyntheticToolReclaimOps({
                 db: args.db,
                 sessionId: args.sessionId,
@@ -1386,14 +2296,19 @@ export async function runPostTransformPhase(
             // superseded edits to an edit_marker (keep filePath + region hint).
             // Merged into the same gated apply as the age-based sweep. Dedupe
             // against those ops (a tag can qualify under more than one rule).
+            // The newest 20 owner messages remain untouched, matching the module
+            // lane's continuation floor independently of the token-mass protection window.
             const editMarkerTagIds = new Set<number>();
             if (args.smartDrops) {
+                const recentMessageIds = recentSupersessionOwnerMessageIds(args.db, args.sessionId);
                 const selectedIds = new Set(syntheticPendingOps.map((op) => op.tagId));
                 const supersessionOps = buildSupersessionReclaimOps({
                     db: args.db,
                     sessionId: args.sessionId,
                     targets: args.targets,
                     pendingOps,
+                    recentMessageIds,
+                    protectedTagNumbers: args.protectedTagNumbers,
                 });
                 for (const op of supersessionOps) {
                     if (!selectedIds.has(op.tagId)) {
@@ -1406,6 +2321,8 @@ export async function runPostTransformPhase(
                     sessionId: args.sessionId,
                     targets: args.targets,
                     pendingOps,
+                    recentMessageIds,
+                    protectedTagNumbers: args.protectedTagNumbers,
                 });
                 for (const op of editReclaim.ops) {
                     // A superseded edit only compresses if no earlier rule already
@@ -1424,11 +2341,12 @@ export async function runPostTransformPhase(
                     args.sessionId,
                     args.db,
                     args.targets,
-                    args.protectedTags,
+                    args.protectedTagIds,
                     undefined,
                     [],
                     syntheticPendingOps,
                     editMarkerTagIds,
+                    (reduction) => droppedTokenReductions.push(reduction),
                 );
                 if (autoReclaimDidMutate) {
                     droppedCount += syntheticPendingOps.length;
@@ -1442,7 +2360,11 @@ export async function runPostTransformPhase(
             }
         }
         args.batch?.finalize();
-        if (toolReclaimExecutePass) {
+        // Advance whenever reclaim could have applied, even if no tags were
+        // selected. Plain execute-band residency does not advance the watermark;
+        // otherwise each newly eligible tag could drop separately instead of
+        // waiting for the next independently priced batch.
+        if (toolReclaimApplicationOpportunity) {
             const maxTagNumber = advanceToolReclaimWatermarkToCurrentMax(args.db, args.sessionId);
             args.sessionMeta.toolReclaimWatermark = Math.max(
                 args.sessionMeta.toolReclaimWatermark ?? 0,
@@ -1462,16 +2384,30 @@ export async function runPostTransformPhase(
         if (shouldRunHeuristics) {
             if (isExplicitFlush) explicitMaterializedSuccessfully = true;
             if (deferredMaterialize) deferredMaterializedSuccessfully = true;
-            heuristicsRanSuccessfully = true;
-        }
-        if (shouldApplyPendingOps) {
-            pendingOpsRanSuccessfully = true;
         }
     } catch (error) {
         args.passOutcome?.record("pending-operation-failure");
         sessionLog(args.sessionId, "transform failed applying pending operations:", error);
         updateSessionMeta(args.db, args.sessionId, { lastTransformError: getErrorMessage(error) });
     }
+
+    if (isCacheBustingPass) {
+        droppedTokens = estimateDroppedTokensFromTagReductions(
+            args.db,
+            args.sessionId,
+            droppedTokenReductions,
+        );
+    }
+
+    // All replay-only fields below come from one coherent session_meta row.
+    // Writes that use compare-and-swap still perform their own winner re-read;
+    // this snapshot only coalesces independent reads between those mutations.
+    logTransformTiming(args.sessionId, "pp.setupAndOperations", tPostprocessSetup);
+    const tReplaySnapshot = performance.now();
+    const replaySnapshot = !compactionOff
+        ? postprocessReplaySnapshot(args.db, args.sessionId)
+        : undefined;
+    logTransformTiming(args.sessionId, "pp.replaySnapshot", tReplaySnapshot);
 
     // Stale ctx_reduce strip is a REPLAY-class transform driven by a FROZEN,
     // id-keyed watermark (`stale_reduce_stripped_ids`), mirroring reasoning /
@@ -1482,8 +2418,8 @@ export async function runPostTransformPhase(
     //   • DETECT (cache-busting passes only): additionally find aged ctx_reduce
     //     calls past the protected window, strip them, and CAS-persist their ids
     //     so future passes replay them.
-    // The earlier "run every pass with a live messages.length-protectedTags
-    // boundary" version busted the Anthropic cache: tail growth moved the
+    // The earlier version recomputed a live message-count boundary on every
+    // pass and busted the Anthropic cache: tail growth moved the
     // boundary, so a DEFER pass newly stripped an older ctx_reduce call
     // mid-prefix (empty sentinel filtered for Anthropic + dropped tool_result →
     // adjacent assistants merge → the message vanishes and the array shifts).
@@ -1491,13 +2427,13 @@ export async function runPostTransformPhase(
     // moving boundary entirely. Empty reduce sentinels are Anthropic-only: on
     // other providers even a previously frozen id must stay native so no empty
     // text block can reach the wire.
-    if (canUseEmptySentinels && !compactionOff) {
+    if (canUseEmptySentinels && !compactionOff && replaySnapshot) {
         try {
             const t8 = performance.now();
-            const frozenStaleReduceIds = getStaleReduceStrippedIds(args.db, args.sessionId);
+            const frozenStaleReduceIds = replaySnapshot.staleReduceStrippedIds;
             const staleReduceResult = dropStaleReduceCalls(args.messages, frozenStaleReduceIds, {
                 detect: isCacheBustingPass,
-                protectedCount: args.protectedTags,
+                protectedCount: args.protectedCount,
             });
             if (isCacheBustingPass && staleReduceResult.newlyStrippedIds.length > 0) {
                 addStaleReduceStrippedIds(
@@ -1519,10 +2455,10 @@ export async function runPostTransformPhase(
     // that first strip on the live watermark let a DEFER pass cross an older
     // image message and remove its images mid-prefix, busting the cache.
     // Freeze the id set on cache-busting passes; replay it every pass.
-    if (canUseEmptySentinels && !compactionOff) {
+    if (canUseEmptySentinels && !compactionOff && replaySnapshot) {
         try {
             const tImg = performance.now();
-            const frozenImageIds = getProcessedImageStrippedIds(args.db, args.sessionId);
+            const frozenImageIds = replaySnapshot.processedImageStrippedIds;
             const imageResult = stripProcessedImages(args.messages, frozenImageIds, {
                 detect: isCacheBustingPass && args.watermark > 0,
                 watermark: args.watermark,
@@ -1556,6 +2492,9 @@ export async function runPostTransformPhase(
                 historyBudgetTokens: args.m0M1.historyBudgetTokens,
                 temporalAwareness: args.m0M1.temporalAwareness,
                 isCacheBustingPass,
+                preparedPrefix,
+                prefixTrimSourceOrder: args.prefixTrimSourceOrder,
+                allowFreshContentionFallback: forceMaterialization || emergencyDropEligible,
                 hardSignals: args.m0M1.hardSignals,
                 muralEnabled: args.m0M1.muralEnabled,
                 // Compaction-off materializes through the zero-compartment
@@ -1563,6 +2502,7 @@ export async function runPostTransformPhase(
                 // compartment rows never reach <session-history>.
                 compactionOff,
             });
+            deliveredPrefix = result;
             if (result.injected) {
                 m0M1InjectedThisPass = true;
                 prependedMessageCount += result.prependedMessageCount;
@@ -1659,10 +2599,10 @@ export async function runPostTransformPhase(
 
     // Neutralize messages that are nothing but [dropped §N§] placeholders,
     // plus system-injected messages (notifications, reminders, internal markers).
-    // Both produce IDENTICAL empty-text-sentinel replacements that preserve array
-    // length between passes — cache-stable for both Anthropic-native (where
-    // OpenCode's upstream filter drops the empty parts at the wire) and proxy
-    // providers that hash the serialized message array.
+    // Canonical Anthropic uses empty sentinels that its adapter filters. A seam
+    // row hidden on the fold pass must instead be removed when replayed through a
+    // provider that rejects empty content; rendering `[dropped]` would introduce
+    // bytes that the fold never served.
     //
     // MUST run AFTER compartment injection: renderCompartmentInjection checks whether
     // messages[0] is a dropped placeholder to decide if it needs a synthetic carrier message.
@@ -1673,17 +2613,19 @@ export async function runPostTransformPhase(
     //
     // Compaction-off: placeholder/system-injected neutralization is strip
     // machinery — gated off; the wire keeps its original shape.
-    if (!compactionOff) {
+    if (!compactionOff && replaySnapshot) {
         const tPlaceholder = performance.now();
-        const persistedIds = getStrippedPlaceholderIds(args.db, args.sessionId);
+        const persistedIds = replaySnapshot.strippedPlaceholderIds;
+        const hiddenSeamIds = replaySnapshot.hiddenSeamPlaceholderIds;
 
-        // Step 1: Replay — re-apply sentinel to messages whose IDs were neutralized
-        // on a prior bust pass. Preserves array length — no splice.
+        // Step 1: Replay prior decisions. Ordinary rows keep provider-safe
+        // sentinels; non-Anthropic hidden-seam rows are removed to match the fold.
         if (persistedIds.size > 0) {
             const { replayed } = replaySentinelByMessageIds(
                 args.messages,
                 persistedIds,
                 args.resolvedProviderID,
+                hiddenSeamIds,
             );
             if (replayed > 0) {
                 sessionLog(
@@ -1706,30 +2648,61 @@ export async function runPostTransformPhase(
                 args.messages,
                 args.resolvedProviderID,
             );
-            const protectedTailStart = Math.max(0, args.messages.length - args.protectedTags * 2);
+            const protectedTailStart = Math.max(
+                0,
+                args.messages.length - SYSTEM_INJECTION_ACTIONABLE_TAIL_MESSAGES,
+            );
             const systemInjectedResult = stripSystemInjectedMessages(
                 args.messages,
                 protectedTailStart,
                 args.resolvedProviderID,
             );
+            const hiddenMessages = args.hiddenMessagesAtCompactionSeam ?? [];
+            const hiddenDroppedResult = stripDroppedPlaceholderMessages(
+                hiddenMessages,
+                args.resolvedProviderID,
+            );
+            const hiddenSystemInjectedResult = stripSystemInjectedMessages(
+                hiddenMessages,
+                hiddenMessages.length,
+                args.resolvedProviderID,
+            );
 
             const newlyNeutralized =
-                droppedResult.sentineledIds.length + systemInjectedResult.sentineledIds.length;
+                droppedResult.sentineledIds.length +
+                systemInjectedResult.sentineledIds.length +
+                hiddenDroppedResult.sentineledIds.length +
+                hiddenSystemInjectedResult.sentineledIds.length;
 
             if (newlyNeutralized > 0) {
                 const addedIds = [
                     ...droppedResult.sentineledIds,
                     ...systemInjectedResult.sentineledIds,
+                    ...hiddenDroppedResult.sentineledIds,
+                    ...hiddenSystemInjectedResult.sentineledIds,
                 ];
                 for (const id of addedIds) persistedIds.add(id);
                 // CAS delta (add) so a concurrent prune in a sibling process
                 // doesn't clobber these newly-discovered IDs.
-                applyStrippedPlaceholderDelta(args.db, args.sessionId, { add: addedIds });
+                applyStrippedPlaceholderDelta(args.db, args.sessionId, {
+                    add: addedIds,
+                    hiddenSeamAdd: [
+                        ...hiddenDroppedResult.sentineledIds,
+                        ...hiddenSystemInjectedResult.sentineledIds,
+                    ],
+                });
                 sessionLog(
                     args.sessionId,
-                    `neutralized ${droppedResult.stripped} dropped + ${systemInjectedResult.stripped} system-injected messages (${newlyNeutralized} new, ${persistedIds.size} total persisted)`,
+                    `neutralized ${droppedResult.stripped} dropped + ${systemInjectedResult.stripped} system-injected messages + ${hiddenDroppedResult.stripped + hiddenSystemInjectedResult.stripped} hidden-at-marker-seam (${newlyNeutralized} new, ${persistedIds.size} total persisted)`,
                 );
             }
+        }
+
+        const trimmedMessageIds = (args.trimmedMessagesAtCompactionBoundary ?? [])
+            .map((message) => message.info.id)
+            .filter((id): id is string => typeof id === "string");
+        if (trimmedMessageIds.length > 0) {
+            markTagsCompactedByMessageIds(args.db, args.sessionId, trimmedMessageIds);
         }
         logTransformTiming(args.sessionId, "pp.placeholderNeutralize", tPlaceholder);
     }
@@ -1746,11 +2719,11 @@ export async function runPostTransformPhase(
     // Sticky-injection replay (§2.4): every pass replays every persisted anchor
     // so cached user-message bytes remain identical until that message leaves
     // the visible window. Prune happens later, only on cache-busting passes.
-    if (args.fullFeatureMode && !compactionOff) {
-        for (const anchor of getNoteNudgeAnchors(args.db, args.sessionId)) {
+    if (args.fullFeatureMode && !compactionOff && replaySnapshot) {
+        for (const anchor of replaySnapshot.noteNudgeAnchors) {
             appendReminderToUserMessageById(args.messages, anchor.messageId, anchor.text);
         }
-        for (const decision of getAutoSearchHintDecisions(args.db, args.sessionId)) {
+        for (const decision of replaySnapshot.autoSearchHintDecisions) {
             if (decision.decision === "hint") {
                 appendReminderToUserMessageById(args.messages, decision.messageId, decision.text);
             }
@@ -1764,6 +2737,7 @@ export async function runPostTransformPhase(
     // fire (fullFeatureMode), so we skip the scan in subagent sessions.
     logTransformTiming(args.sessionId, "pp.nudgeAndSticky", tNudgeBlock);
 
+    const tMarker = performance.now();
     const explicitRebuildHappened =
         args.historyRefreshExplicitBeforePrepare && args.rebuiltHistoryFromInitialPrepare;
     const materializationSatisfied =
@@ -1771,6 +2745,9 @@ export async function runPostTransformPhase(
         explicitMaterializedSuccessfully ||
         deferredMaterializedSuccessfully;
     const historyWasConsumedThisPass =
+        (!m0M1Enabled ||
+            (deliveredPrefix?.injected === true &&
+                !deliveredPrefix.materializationContentionRetryExhausted)) &&
         args.historyRebuiltThisPass &&
         (args.canConsumeDeferredLate ||
             args.phaseJustAwaitedPublication ||
@@ -1780,28 +2757,69 @@ export async function runPostTransformPhase(
     // Drain the persisted marker before todo synthesis so the todo anchor sees
     // the same summary representation that this pass will emit.
     let suppressV12HistoryDrain = false;
+    let persistedCompactionMarkerState = replaySnapshot?.compactionMarker ?? null;
     if (historyWasConsumedThisPass && args.deferredHistoryWasPendingAtPassStart) {
-        const pending = getPendingCompactionMarkerState(args.db, args.sessionId);
+        const pending = replaySnapshot?.pendingCompactionMarker ?? null;
         if (pending) {
-            if (
-                !pendingMarkerCoveredByConsumedBoundary(pending, args.pendingCompartmentInjection)
-            ) {
+            const pendingCovered = pendingMarkerCoveredByConsumedBoundary(
+                pending,
+                args.pendingCompartmentInjection,
+            );
+            const trimWasProven =
+                !m0M1Enabled ||
+                deliveredPrefixWasTrimmedThroughPendingBoundary(
+                    deliveredPrefix,
+                    args.prefixTrimSourceOrder,
+                    pending,
+                ) ||
+                sourceAlreadyReflectsCoveringMarker(
+                    args.sessionId,
+                    args.prefixTrimSourceOrder,
+                    persistedCompactionMarkerState,
+                    pending,
+                );
+            if (!pendingCovered) {
                 suppressV12HistoryDrain = true;
                 sessionLog(
                     args.sessionId,
                     `compaction-marker drain: pending ordinal ${pending.ordinal} is newer than consumed boundary ${args.pendingCompartmentInjection?.compartmentEndMessage ?? "<none>"}; preserving deferred history refresh signal`,
                 );
-            } else {
-                const outcome = applyDeferredCompactionMarker(
-                    args.db,
+            } else if (!trimWasProven) {
+                // Refusing here keeps the marker and the served prefix one
+                // decision: the boundary only advances on a pass that actually
+                // trimmed through it.
+                //
+                // A session that was mid-drain when it upgraded from a build
+                // without this rule pays for that build's last drain exactly
+                // once. That build committed the boundary while still serving
+                // the rows below it; afterwards the host builds the request
+                // from the committed boundary, so those rows never reach this
+                // transform again. The first pass after the upgrade therefore
+                // serves a shorter prefix than the last pass before it. We do
+                // not re-add them: re-serving history the host no longer hands
+                // us is the failure mode this whole path exists to prevent.
+                // The loss is bounded — only rows below the committed boundary
+                // disappear, everything above it survives (shifted), and the
+                // next pass is byte-identical to that one.
+                suppressV12HistoryDrain = true;
+                sessionLog(
                     args.sessionId,
-                    pending,
-                    args.sessionDirectory,
+                    `compaction-marker drain: refusing ordinal ${pending.ordinal} because prefix trim through ${args.pendingCompartmentInjection?.compartmentEndMessageId ?? "<none>"} was not proven; preserving deferred history refresh signal`,
                 );
+            } else {
+                const outcome = (
+                    args.compactionMarkerStrategy ?? defaultCompactionMarkerStrategy
+                ).applyDeferred(args.db, args.sessionId, pending, args.sessionDirectory);
                 switch (outcome.kind) {
                     case "applied":
                     case "already-current":
                     case "stale-skip":
+                        // Marker application performs compare-and-swap/write work.
+                        // Re-read its committed winner before reconciling the wire.
+                        persistedCompactionMarkerState = getPersistedCompactionMarkerState(
+                            args.db,
+                            args.sessionId,
+                        );
                         if (
                             clearPendingCompactionMarkerAfterSuccessfulDrain({
                                 db: args.db,
@@ -1833,14 +2851,15 @@ export async function runPostTransformPhase(
     // here has state to replay; leaving it live would re-insert a synthetic
     // summary into the wire of a mode that must stay additive-only.
     if (!compactionOff) {
-        reconcileMarkerRepresentation(
+        (args.compactionMarkerStrategy ?? defaultCompactionMarkerStrategy).reconcile(
             args.messages,
-            getPersistedCompactionMarkerState(args.db, args.sessionId),
+            persistedCompactionMarkerState,
             {
                 db: args.db,
                 sessionId: args.sessionId,
                 tagger: args.tagger,
                 ctxReduceAvailability: args.ctxReduceAvailability,
+                isCacheBustingPass,
             },
         );
     }
@@ -1859,6 +2878,7 @@ export async function runPostTransformPhase(
         args.deferredMaterializationSessions.delete(args.sessionId);
     }
 
+    logTransformTiming(args.sessionId, "pp.markerReconcile", tMarker);
     const tNoteAndTodo = performance.now();
     const noteReadStillVisible = args.fullFeatureMode
         ? hasVisibleNoteReadCall(args.messages)
@@ -1903,6 +2923,7 @@ export async function runPostTransformPhase(
             todowriteAvailability: args.todowriteAvailability,
             client: args.client,
             activeAgent: args.activeAgent,
+            replaySnapshot,
         });
     }
 
@@ -1949,38 +2970,12 @@ export async function runPostTransformPhase(
         });
     }
 
-    const workExecutedSuccessfully =
-        explicitMaterializedSuccessfully ||
-        deferredMaterializedSuccessfully ||
-        heuristicsRanSuccessfully ||
-        pendingOpsRanSuccessfully;
-
     // Work-metrics (TUI sidebar Stats) are NOT computed here. They are a
     // display-only value read solely by the RPC sidebar handler, and the
     // computation is O(session age) — it was the dominant transform cost on
     // long sessions when run every pass. It now runs lazily and incrementally
     // in buildSidebarSnapshot (rpc-handlers.ts) when the TUI actually polls,
     // keeping the prompt path free of it.
-
-    if (workExecutedSuccessfully) {
-        try {
-            const currentFlag = peekDeferredExecutePending(args.db, args.sessionId);
-            if (currentFlag !== null) {
-                const cleared = clearDeferredExecutePendingIfMatches(
-                    args.db,
-                    args.sessionId,
-                    currentFlag,
-                );
-                sessionLog(
-                    args.sessionId,
-                    `[boundary-exec] deferred-execute drain: ${cleared ? "cleared" : "stale-noop"} reason=${currentFlag.reason}`,
-                );
-            }
-        } catch (err) {
-            args.passOutcome?.record("deferred-execute-drain-failure");
-            sessionLog(args.sessionId, `[boundary-exec] drain failed (continuing): ${err}`);
-        }
-    }
 
     if (args.fullFeatureMode && args.autoSearch?.enabled && args.projectPath) {
         // Resolve memory ids currently rendered in the <session-history>
@@ -2039,18 +3034,23 @@ export async function runPostTransformPhase(
         explicitMaterializedSuccessfully ||
         deferredMaterializedSuccessfully;
     let bustedThisPass =
-        args.didMutateFromFlushedStatuses ||
+        firstRenderBust ||
         pendingOpsDidMutate ||
         heuristicOrReasoningDidMutate ||
         autoReclaimDidMutateThisPass ||
+        convertedToolSkeletonsDidMutate ||
         m0RematerializedThisPass ||
         (m0M1InjectedThisPass && historyWasConsumedThisPass) ||
         historyWasConsumedThisPass;
+    // The proactive thinking strip rides the shared bust permission only, so a
+    // defer pass never originates a strip.
+    const proactiveThinkingStripPermitted = isCacheBustingPass;
 
     // Final representation strips run once, after all topology mutations; execute
     // and defer must serialize identical prefixes. Do not add message, tool-target,
     // or role-topology mutations below this phase.
     //
+    const tFrozenDecisions = performance.now();
     if (reasoningMutationTargetUnknown) {
         const reasoningCandidates =
             args.reasoningByMessage.size > 0 ? args.reasoningByMessage.keys() : args.messages;
@@ -2079,16 +3079,48 @@ export async function runPostTransformPhase(
     // Persist before first mutation so a fresh defer rebuild can always reproduce
     // any stripped bytes. The newest assistant is excluded from both detection
     // and replay because Anthropic requires its signed blocks byte-identically.
-    const mergedReasoningStrippedIds = new Set<string>();
+    const mergedReasoningStrippedIds = new Set(replaySnapshot?.mergedReasoningStrippedIds ?? []);
+    const thinkingBindingRecoveryMessageIds = new Set<string>();
+    let thinkingBindingRecovery: ThinkingBindingRecoveryApplication | null = null;
     if (canUseEmptySentinels && !compactionOff) {
         try {
-            for (const id of getMergedReasoningStrippedIds(args.db, args.sessionId)) {
-                mergedReasoningStrippedIds.add(id);
+            for (const id of mergedReasoningStrippedIds) {
+                if (id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX)) {
+                    const messageId = id.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length);
+                    if (messageId.length > 0) thinkingBindingRecoveryMessageIds.add(messageId);
+                }
             }
+
+            const flagTarget = args.thinkingBindingRecoveryEnabledForModel
+                ? (replaySnapshot?.thinkingBindingRecoveryTarget ?? null)
+                : null;
+            if (flagTarget) {
+                thinkingBindingRecovery = freezeAllReasoningForBindingRecovery({
+                    db: args.db,
+                    sessionId: args.sessionId,
+                    messages: args.messages,
+                    flagTarget,
+                    recoveredMessageIds: thinkingBindingRecoveryMessageIds,
+                });
+                if (thinkingBindingRecovery) {
+                    for (const messageId of thinkingBindingRecovery.messageIds) {
+                        mergedReasoningStrippedIds.add(thinkingBindingRecoveryFrozenId(messageId));
+                    }
+                    if (thinkingBindingRecovery.messageIds.length > 0) bustedThisPass = true;
+                } else {
+                    args.passOutcome?.record("thinking-binding-recovery-persistence-failure");
+                    sessionLog(
+                        args.sessionId,
+                        "thinking binding recovery: persistence failed; leaving the bound blocks intact",
+                    );
+                }
+            }
+
             if (isCacheBustingPass) {
-                const candidates = findMergedReasoningStripCandidateIds(
+                const candidates = findMergedReasoningStripDecisions(
                     args.messages,
                     args.resolvedProviderID,
+                    mergedReasoningStrippedIds,
                     { mutationExemptMessage: reasoningMutationExemptMessage },
                 );
                 const newlyDetectedIds = candidates.filter(
@@ -2101,7 +3133,12 @@ export async function runPostTransformPhase(
                         newlyDetectedIds,
                     );
                     if (persisted) {
-                        for (const id of newlyDetectedIds) mergedReasoningStrippedIds.add(id);
+                        // A concurrent writer may have frozen a different part selection.
+                        // Serve only the committed winner, never our speculative plan.
+                        mergedReasoningStrippedIds.clear();
+                        for (const id of getMergedReasoningStrippedIds(args.db, args.sessionId)) {
+                            mergedReasoningStrippedIds.add(id);
+                        }
                         bustedThisPass = true;
                     } else {
                         args.passOutcome?.record("merged-reasoning-strip-persistence-failure");
@@ -2118,17 +3155,9 @@ export async function runPostTransformPhase(
         }
     }
 
-    const trailingBlankDecisions = new Map<string, TrailingBlankDecision>();
-    if (canUseEmptySentinels && !compactionOff) {
-        try {
-            for (const [id, decision] of getTrailingBlankDecisions(args.db, args.sessionId)) {
-                trailingBlankDecisions.set(id, decision);
-            }
-        } catch (error) {
-            args.passOutcome?.record("trailing-blank-decision-load-exception");
-            sessionLog(args.sessionId, "transform failed loading trailing blank decisions:", error);
-        }
-    }
+    const trailingBlankDecisions = new Map<string, TrailingBlankDecision>(
+        replaySnapshot?.trailingBlankDecisions ?? [],
+    );
 
     const newestAssistantId =
         typeof trailingBlankNewestAssistant?.info.id === "string"
@@ -2190,27 +3219,12 @@ export async function runPostTransformPhase(
         }
     }
 
-    const tFinalRepresentation = performance.now();
-    const finalRepresentation = finalizeMessageRepresentation(
-        args.messages,
-        args.resolvedProviderID,
-        {
-            prependedMessageCount,
-            reasoningMutatedMessages,
-            reasoningMutationExemptMessage,
-            trailingBlankNewestAssistant,
-            mergedReasoningStrippedIds,
-            trailingBlankDecisions,
-            skipMergedReasoningStrip: compactionOff,
-            skipTrailingWhitespaceStrip: compactionOff,
-        },
-    );
-
     if (canUseEmptySentinels && !compactionOff) {
-        // Observe every served pass, including defers. A newly completed assistant is
-        // recorded while it is newest, before a provider can append a blank to the
-        // rebuilt historical message. If a late blank arrives while it is still newest,
-        // refresh its choice; the newest exemption leaves those live bytes untouched.
+        // Observe every pass, including defers. A new decision or an allowed newest keep
+        // refresh is persisted before finalization, so a served demotion cannot outlive a
+        // failed compare-and-swap. An established strip never refreshes to keep: a harness
+        // blank arriving after the first serve stays stripped, and streaming, completion,
+        // and historical projections can only lose suffix bytes, never reintroduce them.
         const detectedCandidates = findTrailingBlankDecisionCandidates(
             args.messages,
             trailingBlankDecisions,
@@ -2233,27 +3247,16 @@ export async function runPostTransformPhase(
                 });
                 if (persisted) {
                     const committed = getTrailingBlankDecisions(args.db, args.sessionId);
-                    const newlyFrozen = new Map<string, TrailingBlankDecision>();
                     for (const [id] of candidates) {
                         const decision = committed.get(id);
-                        if (!decision) continue;
-                        trailingBlankDecisions.set(id, decision);
-                        newlyFrozen.set(id, decision);
+                        if (decision) trailingBlankDecisions.set(id, decision);
                     }
-                    // Apply a new keep decision while the assistant is still newest
-                    // so whitespace becomes canonical without changing the recorded
-                    // suffix length. A strip decision remains exempt while it is live.
-                    applyFrozenTrailingBlankDecisions(
-                        args.messages,
-                        newestAssistantId,
-                        newlyFrozen,
-                    );
                     if (isCacheBustingPass) bustedThisPass = true;
                 } else {
                     args.passOutcome?.record("trailing-blank-decision-persistence-failure");
                     sessionLog(
                         args.sessionId,
-                        "trailing blank decision: persistence failed; leaving newly observed assistants intact",
+                        "trailing blank decision: persistence failed; serving the frozen decisions",
                     );
                 }
             } catch (error) {
@@ -2267,6 +3270,59 @@ export async function runPostTransformPhase(
         }
     }
 
+    logTransformTiming(args.sessionId, "pp.frozenDecisions", tFrozenDecisions);
+    const finalizeOptions: FinalizeMessageRepresentationOptions = {
+        prependedMessageCount,
+        reasoningMutatedMessages,
+        reasoningMutationExemptMessage,
+        mergedReasoningStrippedIds,
+        thinkingBindingRecoveryMessageIds,
+        trailingBlankDecisions,
+        skipMergedReasoningStrip: compactionOff,
+        skipTrailingWhitespaceStrip: compactionOff,
+    };
+
+    // On a prefix-bound model, a busting pass removes every signed thinking block
+    // still on the wire, because the pass's own edits invalidate them. The ids
+    // are persisted into the binding-mismatch set before finalization (the final
+    // representation step below), which strips that set first; later passes
+    // replay the same set through the same step and serve identical bytes.
+    //
+    // Subagents are left out, as in Rust mode, where host postprocess does not
+    // run for them.
+    let proactiveThinkingStrip: ProactiveThinkingStrip | null = null;
+    if (
+        canUseEmptySentinels &&
+        !compactionOff &&
+        args.fullFeatureMode &&
+        args.thinkingBindingRecoveryEnabledForModel === true &&
+        proactiveThinkingStripPermitted
+    ) {
+        const outcome = freezeReasoningOnBustingPass({
+            db: args.db,
+            sessionId: args.sessionId,
+            messages: args.messages,
+            alreadyFrozen: thinkingBindingRecoveryMessageIds,
+        });
+        if (outcome.strip) {
+            proactiveThinkingStrip = outcome.strip;
+            for (const messageId of outcome.strip.messageIds) {
+                thinkingBindingRecoveryMessageIds.add(messageId);
+                mergedReasoningStrippedIds.add(thinkingBindingRecoveryFrozenId(messageId));
+            }
+            bustedThisPass = true;
+        } else if (outcome.persistenceFailed) {
+            args.passOutcome?.record("proactive-thinking-strip-persistence-failure");
+        }
+    }
+
+    const tFinalRepresentation = performance.now();
+    const finalRepresentation = finalizeMessageRepresentation(
+        args.messages,
+        args.resolvedProviderID,
+        finalizeOptions,
+    );
+
     sessionLog(
         args.sessionId,
         `final representation: clearedParts=${finalRepresentation.clearedParts} mergedReasoningParts=${finalRepresentation.mergedReasoningParts}`,
@@ -2278,10 +3334,11 @@ export async function runPostTransformPhase(
         `clearedParts=${finalRepresentation.clearedParts} mergedReasoningParts=${finalRepresentation.mergedReasoningParts}`,
     );
 
+    const tTailBaseline = performance.now();
     let assertedBaseline:
         | {
               tags: TagEntry[];
-              protectedTags: number;
+              protectedTagNumbers: ReadonlySet<number>;
               contentSignature: string;
               structuralSignature: TailHygieneStructuralSignature;
           }
@@ -2289,7 +3346,8 @@ export async function runPostTransformPhase(
     if (args.channel1StateBySession) {
         if (args.ctxReduceAvailability.callable && !compactionOff) {
             try {
-                const tags = getTailHygieneTags(args.db, args.sessionId);
+                const tTailReads = performance.now();
+                const tags = postprocessTailTags(args.db, args.sessionId);
                 // A queued ctx_reduce drop is already actioned by the agent. Keep its
                 // still-rendered bytes in T, but exclude it from the actionable U backlog.
                 const pendingDropTagNumbers = new Set(
@@ -2298,15 +3356,61 @@ export async function runPostTransformPhase(
                         .map((operation) => operation.tagId),
                 );
                 const previous = args.channel1StateBySession.get(args.sessionId);
+                logTransformTiming(args.sessionId, "pp.tailReads", tTailReads);
+                const tTailMeasure = performance.now();
+                const hygieneCalibration = sessionDecisionCalibration(args.db, args.sessionId);
+                const hygieneUnitsVersion = transitionSessionHygieneUnits(
+                    args.db,
+                    args.sessionId,
+                    bustedThisPass,
+                    hygieneCalibration,
+                );
                 const baseline = refreshTailHygieneBaseline({
                     messages: args.messages,
                     tags,
-                    protectedTags: args.protectedTags,
+                    protectedTagNumbers: args.protectedTagNumbers,
                     pendingDropTagNumbers,
                     cacheBusting: bustedThisPass,
                     previous,
+                    calibration:
+                        hygieneUnitsVersion >= HYGIENE_PROVIDER_UNITS_VERSION
+                            ? hygieneCalibration
+                            : undefined,
+                    hygieneUnitsVersion,
                 });
+                logTransformTiming(args.sessionId, "pp.tailMeasure", tTailMeasure);
+                // One line per invalidation event, not one per pass: the baseline
+                // only carries a mismatch on the pass that re-measured because of it.
+                if (baseline.lastPrefixMismatch) {
+                    sessionLog(
+                        args.sessionId,
+                        formatTailHygienePrefixMismatch(
+                            baseline.lastPrefixMismatch,
+                            baseline.baselineGeneration,
+                        ),
+                    );
+                }
+                const tTailState = performance.now();
                 const structuralSignature = tailHygieneStructuralSignature(args.messages);
+                const effective = effectiveTailHygiene(baseline);
+                const durableGrace =
+                    baseline.evaluable && !baseline.generationInvalidated
+                        ? captureChannel1PostReduceGraceBaseline(
+                              args.db,
+                              args.sessionId,
+                              effective.u,
+                          )
+                        : getChannel1NudgeState(args.db, args.sessionId);
+                baseline.channel1PostReduceGrace =
+                    durableGrace.postReduceGracePending ||
+                    durableGrace.postReduceGraceBaselineU !== undefined
+                        ? {
+                              pending: durableGrace.postReduceGracePending === true,
+                              baselineU: durableGrace.postReduceGraceBaselineU,
+                              preReduceLevel:
+                                  durableGrace.postReduceGracePreLevel ?? durableGrace.level,
+                          }
+                        : undefined;
                 args.channel1StateBySession.set(args.sessionId, {
                     ...baseline,
                     usableWindow: args.usableWindow,
@@ -2316,10 +3420,10 @@ export async function runPostTransformPhase(
                             ? false
                             : (previous?.reducedSinceRefresh ?? false),
                     agentDropsAppliedThisPass: pendingOpsDidMutate,
-                    oldestReclaimableToolTags: getOldestActiveUnprotectedToolTags(
+                    oldestReclaimableToolTags: postprocessOldestTags(
                         args.db,
                         args.sessionId,
-                        args.protectedTags,
+                        args.protectedTagNumbers,
                     ),
                 });
                 try {
@@ -2335,9 +3439,10 @@ export async function runPostTransformPhase(
                         error,
                     );
                 }
+                logTransformTiming(args.sessionId, "pp.tailState", tTailState);
                 assertedBaseline = {
                     tags,
-                    protectedTags: args.protectedTags,
+                    protectedTagNumbers: args.protectedTagNumbers,
                     contentSignature: baseline.contentSignature,
                     structuralSignature,
                 };
@@ -2353,6 +3458,8 @@ export async function runPostTransformPhase(
             args.channel1StateBySession.delete(args.sessionId);
         }
     }
+    logTransformTiming(args.sessionId, "pp.tailBaseline", tTailBaseline);
+    const tTailGuard = performance.now();
     if (assertedBaseline) {
         try {
             const servedSignature = tailHygieneStructuralSignature(args.messages);
@@ -2380,12 +3487,13 @@ export async function runPostTransformPhase(
             assertTailHygieneContentUnchanged({
                 messages: args.messages,
                 tags: assertedBaseline.tags,
-                protectedTags: assertedBaseline.protectedTags,
+                protectedTagNumbers: assertedBaseline.protectedTagNumbers,
                 expectedSignature: assertedBaseline.contentSignature,
             });
         }
     }
 
+    logTransformTiming(args.sessionId, "pp.tailGuard", tTailGuard);
     return {
         explicitMaterializedSuccessfully,
         deferredMaterializedSuccessfully,
@@ -2411,6 +3519,8 @@ export async function runPostTransformPhase(
         droppedCount,
         emergency,
         bustedThisPass,
+        thinkingBindingRecovery,
+        proactiveThinkingStrip,
     };
 }
 

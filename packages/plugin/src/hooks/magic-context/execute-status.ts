@@ -1,21 +1,49 @@
-import { DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE } from "../../config/schema/magic-context";
+import {
+    DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE,
+    type MagicContextConfig,
+} from "../../config/schema/magic-context";
 import { getCompartments } from "../../features/magic-context/compartment-storage";
 import type {
     DreamTaskBacklogMap,
+    DreamTaskFailureState,
     DreamTaskProgress,
 } from "../../features/magic-context/dreamer/task-registry";
-import { formatDreamTaskBacklogs } from "../../features/magic-context/dreamer/task-registry";
+import {
+    formatDreamTaskBacklogs,
+    formatDreamTaskFailures,
+} from "../../features/magic-context/dreamer/task-registry";
+import { getProtectionWindowForSession } from "../../features/magic-context/protection-window";
 import { parseCacheTtl } from "../../features/magic-context/scheduler";
+import { readSessionCacheTtl } from "../../features/magic-context/session-cache-ttl";
 import { getPendingOps } from "../../features/magic-context/storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage-meta";
 import { getTagsBySession } from "../../features/magic-context/storage-tags";
-import { getErrorMessage } from "../../shared/error-message";
+import {
+    formatCoordinateRebaseNotice,
+    readCoordinateRebaseNotice,
+} from "../../features/magic-context/store-generation-rebase";
+import { formatCacheTtlDisplay, resolveCacheTtlDisplay } from "../../shared/cache-ttl-display";
+import {
+    type ConfigParseFailure,
+    formatConfigParseStatusLine,
+} from "../../shared/config-diagnostics";
 import { getMagicContextStorageResolution } from "../../shared/data-path";
+import { getErrorMessage } from "../../shared/error-message";
 import { formatThresholdClampNote } from "../../shared/format-threshold";
 import { sessionLog } from "../../shared/logger";
+import {
+    formatOpenCodeDbMissingStatusLine,
+    formatOpenCodeDbReadFailureStatusLine,
+    getOpenCodeDbReadFailure,
+    openCodeDbPathExists,
+    resolveOpenCodeDbPath,
+} from "../../shared/opencode-db-path";
 import type { TailHygieneStatus } from "../../shared/rpc-types";
+import { RUST_MODE_HOST_PATHS_LINE } from "../../shared/rust-mode-status";
 import type { Database } from "../../shared/sqlite";
+import { renderUserStatusSummary } from "../../shared/status-summary";
 import { formatTailHygiene } from "../../shared/tail-hygiene-status";
+import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
 import {
     formatWindowDerivationLine,
     type WindowGeometryResult,
@@ -58,7 +86,6 @@ function formatExecuteThreshold(detail: ExecuteThresholdDetail, contextLimit: nu
 export function executeStatus(
     db: Database,
     sessionId: string,
-    protectedTags: number,
     executeThresholdPercentageConfig:
         | number
         | { default: number; [modelKey: string]: number } = DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE,
@@ -67,9 +94,22 @@ export function executeStatus(
     commitClusterTrigger?: { enabled: boolean; min_clusters: number },
     executeThresholdTokens?: { default?: number; [modelKey: string]: number | undefined },
     contextLimit?: number,
-    dreamer?: { backlog?: DreamTaskBacklogMap; progress?: DreamTaskProgress | null },
+    dreamer?: {
+        backlog?: DreamTaskBacklogMap;
+        progress?: DreamTaskProgress | null;
+        failures?: DreamTaskFailureState[];
+    },
     windowGeometry?: WindowGeometryResult,
     tailHygiene?: TailHygieneStatus,
+    contextUsage?: { inputTokens: number; percentage: number },
+    rustMode = false,
+    display?: {
+        cacheTtlConfig: MagicContextConfig["cache_ttl"];
+        cacheTtlConfigured: boolean;
+        configParseFailures: ConfigParseFailure[];
+        diagnostics?: boolean;
+        compactionEnabled?: boolean;
+    },
 ): string {
     // Single source of truth — resolver tells us both the effective percentage AND
     // which config source won (tokens vs percentage). Previously /ctx-status
@@ -86,22 +126,38 @@ export function executeStatus(
         },
     );
     const executeThresholdPercentage = thresholdDetail.percentage;
+    const openCodeDbResolution = resolveOpenCodeDbPath();
+    const openCodeDbReadFailure = getOpenCodeDbReadFailure();
+    const openCodeDbStatusLine = !openCodeDbPathExists(openCodeDbResolution)
+        ? formatOpenCodeDbMissingStatusLine(openCodeDbResolution)
+        : openCodeDbReadFailure?.path === openCodeDbResolution.path
+          ? formatOpenCodeDbReadFailureStatusLine(openCodeDbReadFailure)
+          : null;
     try {
         const meta = getOrCreateSessionMeta(db, sessionId);
         const tags = getTagsBySession(db, sessionId);
         const pendingOps = getPendingOps(db, sessionId);
+        const protectionWindow = getProtectionWindowForSession(db, sessionId);
 
         const activeTags = tags.filter((t) => t.status === "active");
         const droppedTags = tags.filter((t) => t.status === "dropped");
         const totalBytes = activeTags.reduce((sum, t) => sum + t.byteSize, 0);
 
+        const ttlDisplay = resolveCacheTtlDisplay({
+            frozen: readSessionCacheTtl(db, sessionId),
+            configured: display?.cacheTtlConfig ?? "5m",
+            configuredExplicitly: display?.cacheTtlConfigured === true,
+            modelKey: liveModelKey,
+            sessionValue: meta.cacheTtl,
+            sessionModelKey: meta.lastObservedModelKey,
+        });
         let ttlMs: number;
         try {
-            ttlMs = parseCacheTtl(meta.cacheTtl);
+            ttlMs = parseCacheTtl(ttlDisplay.value);
         } catch (error) {
             sessionLog(
                 sessionId,
-                `invalid cache_ttl "${meta.cacheTtl}" in ctx-status; falling back to default 5m`,
+                `invalid cache_ttl "${ttlDisplay.value}" in ctx-status; falling back to default 5m`,
                 error,
             );
             ttlMs = parseCacheTtl("5m");
@@ -114,14 +170,22 @@ export function executeStatus(
             executeThresholdPercentage,
         );
 
+        const displayInputTokens = contextUsage?.inputTokens ?? meta.lastInputTokens;
+        const displayPercentage = contextUsage?.percentage ?? meta.lastContextPercentage;
         const displayContextLimit =
             contextLimit && contextLimit > 0
                 ? contextLimit
-                : meta.lastContextPercentage > 0
-                  ? Math.round(meta.lastInputTokens / (meta.lastContextPercentage / 100))
+                : displayPercentage > 0
+                  ? Math.round(displayInputTokens / (displayPercentage / 100))
                   : 0;
 
+        const parseFailureLines = (display?.configParseFailures ?? []).map(
+            formatConfigParseStatusLine,
+        );
         const lines: string[] = [
+            ...(openCodeDbStatusLine ? [openCodeDbStatusLine, ""] : []),
+            ...parseFailureLines,
+            ...(parseFailureLines.length > 0 ? [""] : []),
             "## Magic Status",
             "",
             `**Session:** ${sessionId}`,
@@ -137,27 +201,27 @@ export function executeStatus(
             `- Total queued: ${pendingOps.length}`,
             "",
             ...(meta.lastTransformError
-                ? ["### Last Transform Error", `- ${meta.lastTransformError}`, ""]
+                ? ["### Warning", `- ${renderUserFacingFailure("transform_update_failed")}`, ""]
                 : []),
             "### Cache TTL",
-            `- Configured: ${meta.cacheTtl}`,
+            `- ${formatCacheTtlDisplay(ttlDisplay)}`,
             `- Last response: ${meta.lastResponseTime > 0 ? `${Math.round(elapsed / 1000)}s ago` : "never"}`,
             `- Remaining: ${cacheExpired ? "expired" : ttlMs === Number.POSITIVE_INFINITY ? "never (MC never assumes expiry — external cache-keep)" : `${Math.round(remainingMs / 1000)}s`}`,
             `- Queue will auto-execute: ${cacheExpired ? "yes (cache expired)" : ttlMs === Number.POSITIVE_INFINITY ? `when context >= ${executeThresholdPercentage}%` : `when TTL expires or context >= ${executeThresholdPercentage}%`}`,
             "",
             "### Execute Threshold",
             `- Execute threshold: ${formatExecuteThreshold(thresholdDetail, displayContextLimit)}`,
-            `- Last input tokens: ${meta.lastInputTokens.toLocaleString()} tokens`,
+            `- Last input tokens: ${displayInputTokens.toLocaleString()} tokens`,
             "",
-            `**Protected tags:** ${protectedTags}`,
+            `**Protected tool tags:** ${protectionWindow.status.protectedCount} (${protectionWindow.status.protectedMass.toLocaleString()} tokens)`,
+            `**Protection floor:** ${protectionWindow.status.floor.toLocaleString()} tokens`,
             `**Subagent session:** ${meta.isSubagent}`,
         ];
 
         const storage = getMagicContextStorageResolution();
-        lines.push(
-            "",
-            `**Storage:** ${storage.path} (${storage.source})`,
-        );
+        lines.push("", `**Storage:** ${storage.path} (${storage.source})`);
+
+        if (rustMode) lines.push("", "### Rust Mode", `- ${RUST_MODE_HOST_PATHS_LINE}`);
 
         if (tailHygiene !== undefined) {
             lines.push(
@@ -168,28 +232,36 @@ export function executeStatus(
             );
         }
 
-        if (dreamer?.backlog && Object.keys(dreamer.backlog).length > 0) {
+        if (
+            (dreamer?.backlog && Object.keys(dreamer.backlog).length > 0) ||
+            (dreamer?.failures?.length ?? 0) > 0
+        ) {
             lines.push(
                 "",
                 "### Dreamer",
-                ...(dreamer.progress
+                ...(dreamer?.progress
                     ? [
                           `- Running: ${dreamer.progress.task} — ${dreamer.progress.processed}/${dreamer.progress.total} processed`,
                       ]
                     : []),
-                ...formatDreamTaskBacklogs(dreamer.backlog).split("\\n"),
+                // A failing scheduled task shows only as a backlog that never falls unless
+                // the scheduler's own failure text is rendered beside the counts.
+                ...((dreamer?.failures?.length ?? 0) > 0
+                    ? formatDreamTaskFailures(dreamer?.failures ?? []).split("\n")
+                    : []),
+                ...(dreamer?.backlog ? formatDreamTaskBacklogs(dreamer.backlog).split("\\n") : []),
             );
         }
 
-        if (meta.lastContextPercentage > 0 || meta.lastInputTokens > 0) {
+        if (displayPercentage > 0 || displayInputTokens > 0) {
             lines.push(
                 "",
                 "### Context Usage",
-                `- Last percentage: ${meta.lastContextPercentage.toFixed(1)}%`,
-                `- Last input tokens: ${meta.lastInputTokens.toLocaleString()}`,
+                `- Last percentage: ${displayPercentage.toFixed(1)}%`,
+                `- Last input tokens: ${displayInputTokens.toLocaleString()}`,
                 `- Resolved context limit: ${displayContextLimit > 0 ? displayContextLimit.toLocaleString() : "unknown"}`,
                 ...(windowGeometry
-                    ? [`- ${formatWindowDerivationLine(meta.lastInputTokens, windowGeometry)}`]
+                    ? [`- ${formatWindowDerivationLine(displayInputTokens, windowGeometry)}`]
                     : []),
                 `- Proactive compartment evaluation: ${proactiveCompartmentTrigger}%`,
                 `- Post-drop target for historian: ${(executeThresholdPercentage * POST_DROP_TARGET_RATIO).toFixed(0)}% (${executeThresholdPercentage}% * ${POST_DROP_TARGET_RATIO})`,
@@ -222,10 +294,64 @@ export function executeStatus(
             ? ((historyBlockTokens / budgetTokens) * 100).toFixed(0)
             : null;
 
+        if (display?.diagnostics === false) {
+            return renderUserStatusSummary(
+                {
+                    inputTokens: displayInputTokens,
+                    usableContextTokens: displayContextLimit,
+                    usagePercentage: displayPercentage,
+                    cacheLifetime: formatCacheTtlDisplay(ttlDisplay).replace(/^Cache TTL:\s*/, ""),
+                    automaticCompressionThreshold:
+                        display?.compactionEnabled === false ? null : thresholdDetail.percentage,
+                    compression: {
+                        state: meta.compartmentInProgress
+                            ? "compressing"
+                            : compartments.length > 0
+                              ? "ready"
+                              : "waiting",
+                        historyBlockCount: compartments.length,
+                    },
+                    reclaimable: {
+                        toolOutputCount: tailHygiene?.reclaimableToolOutputCount ?? 0,
+                        tokens: tailHygiene?.u ?? 0,
+                    },
+                    memoryCount: 0,
+                    noteCount: 0,
+                    embedding: { state: "waiting", indexed: 0, total: 0 },
+                    warnings: [
+                        ...(meta.lastTransformError ? (["transform_update_failed"] as const) : []),
+                        ...(parseFailureLines.length > 0
+                            ? (["configuration_warning"] as const)
+                            : []),
+                    ],
+                },
+                "markdown",
+            );
+        }
+
+        // What the last store-projection change cost this session. Shown once it
+        // has happened and left until the session ends, because a user whose
+        // queued reduction was discarded has no other way to find that out.
+        const rebaseNotice = readCoordinateRebaseNotice(db, sessionId);
+        const rebaseNoticeLine = rebaseNotice ? formatCoordinateRebaseNotice(rebaseNotice) : null;
+        if (rebaseNotice && rebaseNoticeLine) {
+            lines.push(
+                "",
+                "### Store Conversion",
+                `- The host changed how it stores this conversation (${rebaseNotice.previousGeneration ?? "unrecorded"} → ${rebaseNotice.generation}); saved positions were re-derived from message ids.`,
+                `- ${rebaseNoticeLine}.`,
+            );
+        }
+
         lines.push(
             "",
             "### History Compression",
             `- Compartments: ${compartments.length}`,
+            ...(rebaseNotice && rebaseNotice.unresolvedCompartments > 0
+                ? [
+                      `- Excluded from range recovery: ${rebaseNotice.unresolvedCompartments} (endpoint message no longer in this host's history)`,
+                  ]
+                : []),
             `- History block: ~${historyBlockTokens.toLocaleString()} tokens`,
             ...(budgetTokens
                 ? [
@@ -255,7 +381,10 @@ export function executeStatus(
 
         return lines.join("\n");
     } catch (error) {
-        sessionLog(sessionId, "ctx-status failed:", error);
-        return `Error: Failed to read context status. ${getErrorMessage(error)}`;
+        sessionLog(
+            sessionId,
+            `ctx-status failed code=${userFacingFailureCode("status_unavailable")}: ${getErrorMessage(error)}`,
+        );
+        return `Error: ${renderUserFacingFailure("status_unavailable")}`;
     }
 }

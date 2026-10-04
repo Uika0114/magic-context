@@ -17,7 +17,8 @@ import { StringDecoder } from "node:string_decoder";
 import {
   childEnv,
   createPiIsolatedEnv,
-  PI_CLI,
+  PI_RELOAD_EXTENSION,
+  resolvePiHostInvocation,
   type PiIsolatedEnv,
   type PiRunnerOptions,
   writeConfigs,
@@ -217,7 +218,7 @@ export class PiRpcClient {
   private stderr = "";
 
   constructor(options: PiRpcClientOptions) {
-    this.env = options.env ?? createPiIsolatedEnv();
+    this.env = options.env ?? createPiIsolatedEnv(undefined, options.host);
     this.options = { ...options, env: this.env };
     this.protocol.onEvent((event) => {
       if (event.type === "extension_error") this.extensionErrors.push(event);
@@ -228,24 +229,37 @@ export class PiRpcClient {
     return this.extensionErrors;
   }
 
+  get pid(): number | undefined {
+    return this.process?.pid;
+  }
+
   async start(): Promise<void> {
     if (this.process) throw new Error("Pi RPC client already started");
     writeConfigs(this.env, this.options);
 
+    const host = this.options.host ?? "pi";
+    const invocation = resolvePiHostInvocation(host);
+    const discoveryArgs = host === "omp"
+      ? ["--no-skills", "--no-rules"]
+      : ["--no-skills", "--no-prompt-templates", "--no-themes"];
     this.process = spawn(
-      "bun",
+      invocation.command,
       [
-        PI_CLI,
+        ...invocation.prefixArgs,
         "--mode",
         "rpc",
         "--no-extensions",
+        ...(this.options.extensionsBeforeMagicContext ?? []).flatMap((extension) => [
+          "--extension",
+          extension,
+        ]),
         "--extension",
         this.env.pluginDir,
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
+        "--extension",
+        PI_RELOAD_EXTENSION,
+        ...discoveryArgs,
         "--model",
-        "anthropic/claude-haiku-4-5",
+        host === "omp" ? "mock/mock-model" : "anthropic/claude-haiku-4-5",
         "--api-key",
         "test-key-not-real",
       ],
@@ -299,6 +313,13 @@ export class PiRpcClient {
 
   getStderr(): string {
     return this.stderr;
+  }
+
+  async restart(): Promise<void> {
+    await this.shutdown();
+    this.extensionErrors.length = 0;
+    this.stderr = "";
+    await this.start();
   }
 
   async shutdown(timeoutMs = 2_000): Promise<void> {

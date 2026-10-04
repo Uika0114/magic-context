@@ -4,13 +4,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { recordMessageFtsRowid } from "./message-fts-rowid-map";
 import {
     MESSAGE_HISTORY_ORPHAN_SAFETY_AGE_MS,
+    MESSAGE_HISTORY_ORPHAN_UNAVAILABLE_REPROBE_MS,
     sweepOrphanedOpenCodeMessageIndexes,
 } from "./message-index";
 import { runMigrations } from "./migrations";
+import { advanceSessionActivity, readSessionActivity } from "./session-activity";
 import { initializeDatabase } from "./storage-db";
 
 const tempDirectories: string[] = [];
@@ -40,11 +44,16 @@ function seedIndexedSession(db: Database, sessionId: string, updatedAt: number):
             (session_id, last_indexed_ordinal, dirty_floor_ordinal, updated_at, harness)
          VALUES (?, 1, 0, ?, 'opencode')`,
     ).run(sessionId, updatedAt);
-    db.prepare(
-        `INSERT INTO message_history_fts
-            (session_id, message_ordinal, message_id, role, content)
-         VALUES (?, 1, ?, 'user', ?)`,
-    ).run(sessionId, `${sessionId}-message`, `searchable ${sessionId}`);
+    const result = db
+        .prepare(
+            `INSERT INTO message_history_fts
+                (session_id, message_ordinal, message_id, role, content)
+             VALUES (?, 1, ?, 'user', ?)`,
+        )
+        .run(sessionId, `${sessionId}-message`, `searchable ${sessionId}`) as {
+        lastInsertRowid: number | bigint;
+    };
+    recordMessageFtsRowid(db, sessionId, 1, result.lastInsertRowid);
 }
 
 function seedSessionScopedRows(db: Database, sessionId: string, updatedAt: number): void {
@@ -80,6 +89,39 @@ afterEach(() => {
 });
 
 describe("message history orphan maintenance", () => {
+    test("removes activity for a missing host session but retains the live session and backfill marker", () => {
+        const db = createStoreDb();
+        const now = 2_000_000_000_000;
+        const old = now - MESSAGE_HISTORY_ORPHAN_SAFETY_AGE_MS - 1;
+        seedSessionScopedRows(db, "missing", old);
+        seedSessionScopedRows(db, "live", old);
+        advanceSessionActivity(db, "missing", old);
+        advanceSessionActivity(db, "live", old);
+        db.prepare(
+            "INSERT INTO schema_migrations_meta(key, value) VALUES ('retrospective_activity_backfill:opencode:v1', 'completed')",
+        ).run();
+        const hostPath = createOpenCodeDb(["live"]);
+        try {
+            expect(
+                sweepOrphanedOpenCodeMessageIndexes(
+                    db,
+                    () => new Database(hostPath, { readonly: true }),
+                    { now },
+                ),
+            ).toMatchObject({ status: "swept", deleted: 1 });
+            expect(readSessionActivity(db, "missing")).toBeUndefined();
+            expect(readSessionActivity(db, "live")).toBe(old);
+            expect(
+                db
+                    .prepare(
+                        "SELECT value FROM schema_migrations_meta WHERE key = 'retrospective_activity_backfill:opencode:v1'",
+                    )
+                    .get(),
+            ).toEqual({ value: "completed" });
+        } finally {
+            closeQuietly(db);
+        }
+    });
     test("sweeps every old orphan row while retaining live, young, and Pi rows", () => {
         const db = createStoreDb();
         const now = 2_000_000_000_000;
@@ -120,6 +162,77 @@ describe("message history orphan maintenance", () => {
             ).toEqual([{ harness: "pi" }]);
             expect(countRows(db, "tags", "ses-live")).toBe(1);
             expect(countRows(db, "tags", "ses-young")).toBe(1);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("preserves every host row and coordinate for an orphan with pending Rust cleanup", () => {
+        const db = createStoreDb();
+        const now = 2_000_000_000_000;
+        const old = now - MESSAGE_HISTORY_ORPHAN_SAFETY_AGE_MS - 1;
+        const sessionId = "ses-rust-cleanup-orphan";
+        seedSessionScopedRows(db, sessionId, old);
+        advanceSessionActivity(db, sessionId, old);
+        db.prepare(
+            "INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'opencode', 'git:rust-cleanup-orphan', ?)",
+        ).run(sessionId, old);
+        db.prepare(
+            "INSERT INTO pending_session_cleanup (session_id, harness, requested_at) VALUES (?, 'opencode:rust', ?)",
+        ).run(sessionId, old);
+        const openCodePath = createOpenCodeDb([]);
+
+        try {
+            const result = sweepOrphanedOpenCodeMessageIndexes(
+                db,
+                () => new Database(openCodePath, { readonly: true }),
+                { now },
+            );
+
+            expect(result).toMatchObject({ status: "swept", scanned: 1, deleted: 0 });
+            expect(readSessionActivity(db, sessionId)).toBe(old);
+            for (const table of [
+                "message_history_fts",
+                "message_history_index",
+                "session_meta",
+                "session_projects",
+                "pending_session_cleanup",
+                "tags",
+                "session_facts",
+                "tool_owner_backfill_state",
+            ]) {
+                expect(countRows(db, table, sessionId), `${table} lost Rust cleanup state`).toBe(1);
+            }
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("discovers an orphan whose index rows were already purged", () => {
+        const db = createStoreDb();
+        const now = 2_000_000_000_000;
+        const orphanSessionId = "ses-indexless-orphan";
+        const liveSessionId = "ses-indexless-live";
+        db.prepare(
+            "INSERT INTO tags (session_id, tag_number, harness) VALUES (?, 1, 'opencode')",
+        ).run(orphanSessionId);
+        db.prepare(
+            "INSERT INTO tags (session_id, tag_number, harness) VALUES (?, 1, 'opencode')",
+        ).run(liveSessionId);
+        const openCodePath = createOpenCodeDb([liveSessionId]);
+
+        try {
+            expect(countRows(db, "message_history_index", orphanSessionId)).toBe(0);
+
+            const result = sweepOrphanedOpenCodeMessageIndexes(
+                db,
+                () => new Database(openCodePath, { readonly: true }),
+                { now },
+            );
+
+            expect(result).toMatchObject({ status: "swept", scanned: 2, deleted: 1 });
+            expect(countRows(db, "tags", orphanSessionId)).toBe(0);
+            expect(countRows(db, "tags", liveSessionId)).toBe(1);
         } finally {
             closeQuietly(db);
         }
@@ -190,4 +303,59 @@ describe("message history orphan maintenance", () => {
             closeQuietly(db);
         }
     });
+});
+
+/**
+ * The sweep reads OpenCode's session table, which Pi and OMP do not have. That
+ * used to be asserted with a throw, and because the sweep runs early in the
+ * shared maintenance tick, the throw ended the tick before any scheduled task
+ * could be dispatched — on those two hosts the background maintenance stopped
+ * entirely (issue 496). An absent source parks exactly like an unreadable one.
+ */
+describe("message history orphan sweep on a host without an OpenCode store", () => {
+    afterEach(() => {
+        _resetHarnessForTesting();
+    });
+
+    for (const harness of ["pi", "omp"] as const) {
+        test(`parks and re-probes instead of throwing on ${harness}`, () => {
+            setHarness(harness);
+            const db = createStoreDb();
+            const now = 2_000_000_000_000;
+            seedIndexedSession(db, "host-row-kept", now - MESSAGE_HISTORY_ORPHAN_SAFETY_AGE_MS - 1);
+            let openAttempts = 0;
+            const openSource = () => {
+                openAttempts += 1;
+                return null;
+            };
+
+            try {
+                const first = sweepOrphanedOpenCodeMessageIndexes(db, openSource, { now });
+                expect(first).toEqual({
+                    status: "unavailable",
+                    scanned: 0,
+                    deleted: 0,
+                    cursor: "",
+                });
+                // The store this sweep reads is never opened on these hosts.
+                expect(openAttempts).toBe(0);
+
+                // Parked future-dated, so the ordinary cooldown arithmetic
+                // re-probes after a day rather than on the next tick.
+                const parked = sweepOrphanedOpenCodeMessageIndexes(db, openSource, {
+                    now: now + 15 * 60 * 1000,
+                });
+                expect(parked.status).toBe("cooldown");
+                const reprobed = sweepOrphanedOpenCodeMessageIndexes(db, openSource, {
+                    now: now + MESSAGE_HISTORY_ORPHAN_UNAVAILABLE_REPROBE_MS + 1,
+                });
+                expect(reprobed.status).toBe("unavailable");
+
+                // Parking must not touch this host's own indexed rows.
+                expect(countRows(db, "message_history_fts", "host-row-kept")).toBe(1);
+            } finally {
+                closeQuietly(db);
+            }
+        });
+    }
 });

@@ -32,7 +32,8 @@ packages/dashboard/dist/
 packages/dashboard/node_modules/
 packages/dashboard/src-tauri/target/
 
-# Plugin README is copied from root at release time
+# Plugin README is generated: scripts/release.sh copies the root README into the
+# package at publish time so npm shows it; the root README.md is the source.
 packages/plugin/README.md
 .bg-shell/
 
@@ -47,6 +48,7 @@ packages/plugin/docs/animation[0-9]*/
 # release body + Discord announcement. Must use `dir/*` rather than `dir/` so
 # git descends into the directory and can re-include nested paths.
 .cortexkit/*
+.cortexkit/magic-context/
 !.cortexkit/alfonso/
 .cortexkit/alfonso/*
 !.cortexkit/alfonso/release-notes/
@@ -71,9 +73,9 @@ packages/plugin/scripts/test-historian-prompt.ts
 # Local scratch directories — checkouts dropped here for one-off lookups
 .tmp-*/
 
-# Internal SUBC-migration design docs / specs (not public)
-docs/cache-policy/
-docs/specs/
+# Private design drafts and internal migration notes on a public repo; the
+# tracked specs and fixtures under docs/specs are public and read by scripts.
+docs/private/
 
 # Rust workspace build output
 /target
@@ -113,3 +115,18 @@ packages/plugin/scripts/mural-test-output/
 AgentLogs/
 .agent-logs/
 tests/docker/.generated/
+
+# Magic Context mints a per-project data dir stub when a session runs inside a package dir
+packages/*/.cortexkit/
+
+# Scratch trees written by the pure-replay differential harness (never source; keep the
+# watcher and the code index out of them). Every run goes under this one fixed parent so a
+# file watcher can exclude a single path.
+.pure-replay-differential/
+
+# Same shape: the issue 485 fixture generator checks the pre-fix package out here.
+# The script removes it on the way out, but an interrupted run leaves it behind.
+.issue-485-pure-*/
+
+# Build residue from a sibling toolchain (Xcode/SwiftPM), never a project artifact
+.build/

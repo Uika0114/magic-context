@@ -143,8 +143,11 @@ export interface SynapseBatchLedgerInput {
     requestKey: string;
 }
 
-export function beginSynapseBatchLedger(db: Database, input: SynapseBatchLedgerInput): void {
-    const now = Date.now();
+export function beginSynapseBatchLedger(
+    db: Database,
+    input: SynapseBatchLedgerInput,
+    now = Date.now(),
+): void {
     db.prepare(
         `INSERT INTO synapse_batch_ledger
             (session_id, project_path, scope, manifest_json, request_key, status, created_at, updated_at)
@@ -168,10 +171,11 @@ export function finishSynapseBatchLedger(
     sessionId: string,
     requestKey: string,
     status: "complete" | "partial" | "failed",
+    now = Date.now(),
 ): void {
     db.prepare(
         "UPDATE synapse_batch_ledger SET status = ?, updated_at = ? WHERE session_id = ? AND request_key = ?",
-    ).run(status, Date.now(), sessionId, requestKey);
+    ).run(status, now, sessionId, requestKey);
 }
 
 /** Retention for synapse_batch_ledger rows keyed by a project's synthetic
@@ -198,7 +202,16 @@ export function pruneSynapseBatchLedgerForProject(
         )
         .get();
     if (!ledgerTable) return 0;
+    const shadow = `shadow:${projectIdentity}`;
+    const cutoff = Date.now() - ttlMs;
+    const predicate = "session_id IN (?, ?) AND updated_at < ?";
+    if (
+        !db
+            .prepare(`SELECT 1 FROM synapse_batch_ledger WHERE ${predicate} LIMIT 1`)
+            .get(projectIdentity, shadow, cutoff)
+    )
+        return 0;
     return db
-        .prepare("DELETE FROM synapse_batch_ledger WHERE session_id IN (?, ?) AND updated_at < ?")
-        .run(projectIdentity, `shadow:${projectIdentity}`, Date.now() - ttlMs).changes;
+        .prepare(`DELETE FROM synapse_batch_ledger WHERE ${predicate}`)
+        .run(projectIdentity, shadow, cutoff).changes;
 }

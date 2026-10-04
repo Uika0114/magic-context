@@ -16,6 +16,7 @@ use mc_tokenizer::estimate_tokens;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::historian::HistorianNoFireCause;
 use crate::scheduler::escalation_bands;
 use crate::selection::SelKind;
 
@@ -136,6 +137,8 @@ pub struct BoundaryMsg {
 /// Inputs for resolving the protected-tail boundary.
 #[derive(Debug, Clone)]
 pub struct BoundaryContext {
+    /// Static class ratios for this decision; original block/cache counts stay raw.
+    pub calibration: Option<crate::decision_calibration::DecisionCalibration>,
     /// Main model context limit in tokens.
     pub context_limit: f64,
     /// Execute threshold percentage used to derive usable context.
@@ -162,6 +165,7 @@ pub struct BoundaryContext {
 impl Default for BoundaryContext {
     fn default() -> Self {
         Self {
+            calibration: None,
             context_limit: 128_000.0,
             execute_threshold_percentage: 65.0,
             usage_percentage: 0.0,
@@ -235,10 +239,10 @@ pub struct WrapupBoundaryResolution {
 /// Chunked tail measurement in the historian's `U:`/`A:`/`TC:` block format.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChunkEstimate {
-    /// Token count used by trigger decisions. When scanning stops early, this
-    /// saturates at `budget_stop` so `has_more` never under-reports the threshold.
+    /// Actual tokens in emitted formatted blocks, without budget saturation.
     pub tokens: f64,
-    /// True when the scan stopped before the eligible tail ended.
+    /// True only when a real formatted block could not fit the scan budget.
+    /// Trailing filtered rows do not count as remaining narratable content.
     pub has_more: bool,
     /// Formatted block strings produced by the chunk-formatting step and then tokenized.
     pub formatted_blocks: Vec<String>,
@@ -259,6 +263,9 @@ pub struct TriggerContext {
     pub compartment_in_progress: bool,
     /// Projected post-drop usage percentage supplied by the caller, if available.
     pub projected_post_drop_percentage: Option<f64>,
+    /// True if this pass already has a cache-busting event that can apply pending drops;
+    /// a history publication that has not yet occurred does not qualify.
+    pub reclaim_ride_available: bool,
     /// Whether commit clusters may trigger a run.
     pub commit_cluster_trigger_enabled: bool,
     /// Minimum assistant commit clusters required for the commit trigger.
@@ -271,6 +278,7 @@ impl Default for TriggerContext {
             boundary: BoundaryContext::default(),
             compartment_in_progress: false,
             projected_post_drop_percentage: None,
+            reclaim_ride_available: false,
             commit_cluster_trigger_enabled: true,
             min_commit_clusters: DEFAULT_MIN_COMMIT_CLUSTERS_FOR_TRIGGER,
         }
@@ -309,6 +317,8 @@ pub struct TriggerDecision {
     pub fire: bool,
     /// Fire reason, absent when `fire` is false.
     pub reason: Option<TriggerReason>,
+    /// Concrete refusal cause, absent when `fire` is true.
+    pub no_fire_cause: Option<HistorianNoFireCause>,
     /// Last raw-message ordinal the run may consume, always before the protected tail.
     pub consume_through_ordinal: Option<u64>,
     /// The exact boundary snapshot that produced a fire decision. The assembler consumes
@@ -324,6 +334,8 @@ pub struct TriggerDecision {
 /// (eligible content vs the bar, and how much tail the protected boundary is holding back).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriggerProgress {
+    /// First ordinal in the eligible head measured by this evaluation.
+    pub eligible_start_ordinal: u64,
     /// TC-chunked tokens in the eligible head (what tail_size compares against the bar).
     pub eligible_chunk_tokens: f64,
     /// The tail_size fire bar (trigger_budget x multiplier).
@@ -411,7 +423,7 @@ pub fn resolve_protected_tail_boundary(
     messages: &[BoundaryMsg],
     ctx: &BoundaryContext,
 ) -> BoundaryResolution {
-    let index = TokenIndex::new(messages);
+    let index = TokenIndex::calibrated(messages, ctx.calibration);
     resolve_protected_tail_boundary_with_index(messages, ctx, &index)
 }
 
@@ -684,12 +696,23 @@ fn chunked_message_estimate_with_estimator(
 ) -> ChunkEstimate {
     let mut ordered = messages.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|message| message.message_ordinal);
-    let total_message_count = ordered
-        .iter()
-        .map(|message| message.message_ordinal)
-        .max()
-        .unwrap_or(ordered.len() as u64);
-    let mut builder = ChunkBuilder::new(budget_stop, token_estimator);
+    let mut completed_components: Vec<CompletedComponent> = Vec::new();
+    for arc in build_tool_arcs(messages) {
+        let Some(end) = arc.res_ordinal else {
+            continue;
+        };
+        if let Some(component) = completed_components.last_mut() {
+            if arc.inv_ordinal <= component.end {
+                component.end = component.end.max(end);
+                continue;
+            }
+        }
+        completed_components.push(CompletedComponent {
+            start: arc.inv_ordinal,
+            end,
+        });
+    }
+    let mut builder = ChunkBuilder::new(budget_stop, token_estimator, completed_components);
 
     for message in &ordered {
         if eligible_end_ordinal.is_some_and(|end| message.message_ordinal >= end) {
@@ -698,11 +721,16 @@ fn chunked_message_estimate_with_estimator(
         if message.message_ordinal < start_ordinal {
             continue;
         }
+        if !builder.accepts_ordinal(message.message_ordinal) {
+            builder.stopped_early = true;
+            break;
+        }
         if !builder.push_message(message) {
             break;
         }
+        builder.pin_component_when_formatted_budget_crosses(message.message_ordinal);
     }
-    builder.finish(total_message_count, eligible_end_ordinal)
+    builder.finish()
 }
 
 /// Check whether a compartment/historian run should fire from the in-memory tail.
@@ -715,9 +743,9 @@ pub fn check_compartment_trigger(
     ctx: &TriggerContext,
 ) -> TriggerDecision {
     if ctx.compartment_in_progress {
-        return no_fire();
+        return no_fire(HistorianNoFireCause::HistorianAlreadyInProgress);
     }
-    let index = TokenIndex::new(messages);
+    let index = TokenIndex::calibrated(messages, ctx.boundary.calibration);
     let mut token_estimator = estimate_tokens;
     check_compartment_trigger_with_index(messages, ctx, &index, &mut token_estimator)
 }
@@ -728,9 +756,9 @@ pub(crate) fn check_compartment_trigger_with_token_estimator(
     token_estimator: &mut dyn FnMut(&str) -> usize,
 ) -> TriggerDecision {
     if ctx.compartment_in_progress {
-        return no_fire();
+        return no_fire(HistorianNoFireCause::HistorianAlreadyInProgress);
     }
-    let index = TokenIndex::new(messages);
+    let index = TokenIndex::calibrated(messages, ctx.boundary.calibration);
     check_compartment_trigger_with_index(messages, ctx, &index, token_estimator)
 }
 
@@ -740,7 +768,7 @@ pub(crate) fn check_compartment_trigger_retokenized_reference(
     ctx: &TriggerContext,
 ) -> TriggerDecision {
     if ctx.compartment_in_progress {
-        return no_fire();
+        return no_fire(HistorianNoFireCause::HistorianAlreadyInProgress);
     }
     let index = TokenIndex::new_retokenized(messages);
     let mut token_estimator = estimate_tokens;
@@ -767,7 +795,7 @@ fn check_compartment_trigger_with_index(
         .max()
         .is_some_and(|max_ordinal| max_ordinal >= offset);
     if !has_live_at_or_after_offset {
-        return no_fire();
+        return no_fire(HistorianNoFireCause::NoLiveMessageAtOrAfterOffset);
     }
 
     let mut primary_ctx = ctx.boundary.clone();
@@ -777,9 +805,15 @@ fn check_compartment_trigger_with_index(
     let has_protected_eligible_head =
         boundary.eligible_head.start < boundary.protected_start_ordinal;
 
-    let scan_budget =
-        MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE.max(trigger_budget * TAIL_SIZE_TRIGGER_MULTIPLIER);
-    let chunk = if has_protected_eligible_head {
+    let source_ratio = ctx
+        .boundary
+        .calibration
+        .map_or(1.0, |s| s.prose_ratio.max(s.tools_ratio));
+    let scan_budget = (MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE
+        .max(trigger_budget * TAIL_SIZE_TRIGGER_MULTIPLIER)
+        / source_ratio)
+        .floor();
+    let mut chunk = if has_protected_eligible_head {
         chunked_message_estimate_with_estimator(
             messages,
             boundary.eligible_head.start,
@@ -797,7 +831,9 @@ fn check_compartment_trigger_with_index(
             commit_cluster_count: 0,
         }
     };
+    chunk.tokens = (chunk.tokens * source_ratio).ceil();
     let progress = TriggerProgress {
+        eligible_start_ordinal: boundary.eligible_head.start,
         eligible_chunk_tokens: chunk.tokens,
         tail_size_bar: trigger_budget * TAIL_SIZE_TRIGGER_MULTIPLIER,
         n_tokens: boundary.n_tokens,
@@ -813,11 +849,15 @@ fn check_compartment_trigger_with_index(
     let force_materialization_percentage =
         escalation_bands(ctx.boundary.execute_threshold_percentage).force_materialize_percentage;
     if ctx.boundary.usage_percentage >= force_materialization_percentage {
-        if ctx
-            .projected_post_drop_percentage
-            .is_some_and(|pct| pct <= relative_post_drop_target)
+        if ctx.reclaim_ride_available
+            && ctx
+                .projected_post_drop_percentage
+                .is_some_and(|pct| pct <= relative_post_drop_target)
         {
-            return no_fire_with_progress(progress);
+            return no_fire_with_progress(
+                HistorianNoFireCause::ProjectedPostDropSatisfied,
+                progress,
+            );
         }
         if has_runnable_compartment_window(
             &boundary,
@@ -844,7 +884,7 @@ fn check_compartment_trigger_with_index(
         ) {
             return fire_with_progress(TriggerReason::ForceBand, &scaled_boundary, progress);
         }
-        return no_fire_with_progress(progress);
+        return no_fire_with_progress(HistorianNoFireCause::ProtectedTailWindowEmpty, progress);
     }
 
     if ctx.commit_cluster_trigger_enabled
@@ -863,37 +903,45 @@ fn check_compartment_trigger_with_index(
     let proactive_trigger_percentage =
         get_proactive_compartment_trigger_percentage(ctx.boundary.execute_threshold_percentage);
     if ctx.boundary.usage_percentage < proactive_trigger_percentage {
-        return no_fire_with_progress(progress);
+        return no_fire_with_progress(HistorianNoFireCause::BelowProactiveFloor, progress);
     }
 
-    if ctx
-        .projected_post_drop_percentage
-        .is_some_and(|pct| pct <= relative_post_drop_target)
+    if ctx.reclaim_ride_available
+        && ctx
+            .projected_post_drop_percentage
+            .is_some_and(|pct| pct <= relative_post_drop_target)
     {
-        return no_fire_with_progress(progress);
+        return no_fire_with_progress(HistorianNoFireCause::ProjectedPostDropSatisfied, progress);
     }
 
-    if !has_protected_eligible_head || !is_meaningful {
-        return no_fire_with_progress(progress);
+    if !has_protected_eligible_head {
+        return no_fire_with_progress(HistorianNoFireCause::ProtectedTailWindowEmpty, progress);
+    }
+    if !is_meaningful {
+        return no_fire_with_progress(HistorianNoFireCause::BelowMinimumEligibleContent, progress);
     }
 
     fire_with_progress(TriggerReason::ProjectedHeadroom, &boundary, progress)
 }
 
-fn no_fire() -> TriggerDecision {
+fn no_fire(cause: HistorianNoFireCause) -> TriggerDecision {
     TriggerDecision {
         fire: false,
         reason: None,
+        no_fire_cause: Some(cause),
         consume_through_ordinal: None,
         boundary: None,
         progress: None,
     }
 }
 
-fn no_fire_with_progress(progress: TriggerProgress) -> TriggerDecision {
+fn no_fire_with_progress(
+    cause: HistorianNoFireCause,
+    progress: TriggerProgress,
+) -> TriggerDecision {
     TriggerDecision {
         progress: Some(progress),
-        ..no_fire()
+        ..no_fire(cause)
     }
 }
 
@@ -906,6 +954,7 @@ fn fire(reason: TriggerReason, boundary: &BoundaryResolution) -> TriggerDecision
     TriggerDecision {
         fire: true,
         reason: Some(reason),
+        no_fire_cause: None,
         consume_through_ordinal,
         boundary: Some(boundary.clone()),
         progress: None,
@@ -1003,26 +1052,38 @@ struct TokenIndex {
 
 impl TokenIndex {
     fn new(messages: &[BoundaryMsg]) -> Self {
-        Self::from_block_tokens(messages, |block| block.original_token_count)
+        Self::from_block_tokens(messages, |block| block.original_token_count as f64)
+    }
+
+    fn calibrated(
+        messages: &[BoundaryMsg],
+        seed: Option<crate::decision_calibration::DecisionCalibration>,
+    ) -> Self {
+        let Some(seed) = seed else {
+            return Self::new(messages);
+        };
+        Self::from_block_tokens(messages, |block| {
+            let ratio = match block.kind {
+                SelKind::ToolCall { .. } | SelKind::ToolResult { .. } => seed.tools_ratio,
+                SelKind::Media => 1.0,
+                _ => seed.prose_ratio,
+            };
+            block.original_token_count as f64 * ratio
+        })
     }
 
     #[cfg(test)]
     fn new_retokenized(messages: &[BoundaryMsg]) -> Self {
-        Self::from_block_tokens(messages, |block| estimate_tokens(&block.original))
+        Self::from_block_tokens(messages, |block| estimate_tokens(&block.original) as f64)
     }
 
     fn from_block_tokens(
         messages: &[BoundaryMsg],
-        mut block_tokens: impl FnMut(&BoundaryBlock) -> usize,
+        mut block_tokens: impl FnMut(&BoundaryBlock) -> f64,
     ) -> Self {
         let mut totals_by_ordinal = BTreeMap::new();
         for message in messages {
-            let total = message
-                .blocks
-                .iter()
-                .map(&mut block_tokens)
-                .map(|tokens| tokens as f64)
-                .sum::<f64>();
+            let total = message.blocks.iter().map(&mut block_tokens).sum::<f64>();
             *totals_by_ordinal
                 .entry(message.message_ordinal)
                 .or_insert(0.0) += total;
@@ -1492,9 +1553,26 @@ fn apply_head_cap(args: HeadCapArgs<'_>) -> HeadCapResult {
     let mut end =
         args.index
             .find_head_end_for_cap(args.offset, args.protected_tail_start, args.cap_tokens);
-    let oversize_atomic_unit =
+    let mut oversize_atomic_unit =
         end == args.offset + 1 && args.index.token_for_ordinal(args.offset) > args.cap_tokens;
-    end = fence_boundary_for_completed_tool_arcs(end, args.arcs, args.offset);
+    let mut completed_fence = fence_boundary_for_completed_tool_arcs(end, args.arcs, args.offset);
+    // Keep a leading completed component whole when the cap cuts through it.
+    // The protected-tail bound, open-arc clamp, and final re-fence still apply.
+    if completed_fence <= args.offset && end > args.offset {
+        let after_first =
+            fence_boundary_for_completed_tool_arcs(end, args.arcs, args.offset.saturating_add(1));
+        if after_first <= args.protected_tail_start {
+            completed_fence = after_first;
+        }
+    }
+    if completed_fence > end {
+        end = completed_fence.min(args.protected_tail_start);
+        if args.index.range_tokens(args.offset, end) > args.cap_tokens {
+            oversize_atomic_unit = true;
+        }
+    } else {
+        end = completed_fence;
+    }
     let mut fenced_by_open_arc = false;
     for arc in args.arcs {
         if arc.res_ordinal.is_some() {
@@ -1534,13 +1612,17 @@ struct ChunkBlock {
     is_tool_only: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CompletedComponent {
+    start: u64,
+    end: u64,
+}
+
 struct ChunkBuilder<'a> {
     budget_stop: f64,
     token_estimator: &'a mut dyn FnMut(&str) -> usize,
     total_tokens: f64,
-    measured_tokens: f64,
     messages_processed: usize,
-    last_ordinal: u64,
     current_block: Option<ChunkBlock>,
     pending_noise_meta: Vec<(u64, String)>,
     formatted_blocks: Vec<String>,
@@ -1548,17 +1630,24 @@ struct ChunkBuilder<'a> {
     commit_cluster_count: usize,
     last_flushed_role: String,
     stopped_early: bool,
+    completed_components: Vec<CompletedComponent>,
+    admitted_oversize_component_end: Option<u64>,
+    current_block_approx_tokens: f64,
+    last_appended_part_tokens: f64,
+    formatted_budget_crossed: bool,
 }
 
 impl<'a> ChunkBuilder<'a> {
-    fn new(budget_stop: f64, token_estimator: &'a mut dyn FnMut(&str) -> usize) -> Self {
+    fn new(
+        budget_stop: f64,
+        token_estimator: &'a mut dyn FnMut(&str) -> usize,
+        completed_components: Vec<CompletedComponent>,
+    ) -> Self {
         Self {
             budget_stop,
             token_estimator,
             total_tokens: 0.0,
-            measured_tokens: 0.0,
             messages_processed: 0,
-            last_ordinal: 0,
             current_block: None,
             pending_noise_meta: Vec::new(),
             formatted_blocks: Vec::new(),
@@ -1566,10 +1655,45 @@ impl<'a> ChunkBuilder<'a> {
             commit_cluster_count: 0,
             last_flushed_role: String::new(),
             stopped_early: false,
+            completed_components,
+            admitted_oversize_component_end: None,
+            current_block_approx_tokens: 0.0,
+            last_appended_part_tokens: 0.0,
+            formatted_budget_crossed: false,
         }
     }
 
+    fn accepts_ordinal(&self, ordinal: u64) -> bool {
+        self.admitted_oversize_component_end
+            .is_none_or(|end| ordinal <= end)
+    }
+
+    fn pin_component_when_formatted_budget_crosses(&mut self, ordinal: u64) {
+        if self.admitted_oversize_component_end.is_some() || self.formatted_budget_crossed {
+            return;
+        }
+        let Some(block) = self.current_block.as_ref() else {
+            return;
+        };
+        self.current_block_approx_tokens += self.last_appended_part_tokens;
+        if self.total_tokens + self.current_block_approx_tokens + 64.0 <= self.budget_stop {
+            return;
+        }
+        let preview_tokens =
+            self.total_tokens + (self.token_estimator)(&format_block(block)) as f64;
+        if preview_tokens <= self.budget_stop {
+            return;
+        }
+        self.formatted_budget_crossed = true;
+        self.admitted_oversize_component_end = self
+            .completed_components
+            .iter()
+            .find(|component| component.start <= ordinal && component.end >= ordinal)
+            .map(|component| component.end);
+    }
+
     fn push_message(&mut self, message: &BoundaryMsg) -> bool {
+        self.last_appended_part_tokens = 0.0;
         let meta = (message.message_ordinal, message.message_id.clone());
         if message.role == Role::User && !has_meaningful_user_text(&message.blocks) {
             let tc_summaries = extract_tool_call_summaries(&message.blocks);
@@ -1578,12 +1702,15 @@ impl<'a> ChunkBuilder<'a> {
                 return true;
             }
             let tc_text = tc_summaries.join(" / ");
+            let tc_tokens = (self.token_estimator)(&tc_text) as f64;
             if let Some(current) = self
                 .current_block
                 .as_mut()
                 .filter(|block| block.role == "A")
             {
                 current.end_ordinal = message.message_ordinal;
+                self.last_appended_part_tokens =
+                    tc_tokens + if current.parts.is_empty() { 0.0 } else { 1.0 };
                 current.parts.push(tc_text);
                 current.meta.append(&mut self.pending_noise_meta);
                 current.meta.push(meta);
@@ -1599,6 +1726,7 @@ impl<'a> ChunkBuilder<'a> {
                 .unwrap_or(message.message_ordinal);
             let mut meta_list = std::mem::take(&mut self.pending_noise_meta);
             meta_list.push(meta);
+            self.last_appended_part_tokens = tc_tokens;
             self.current_block = Some(ChunkBlock {
                 role: "A".to_string(),
                 start_ordinal: start,
@@ -1627,12 +1755,15 @@ impl<'a> ChunkBuilder<'a> {
             return true;
         }
         let msg_has_narrative = !text_parts.is_empty();
+        let text_tokens = (self.token_estimator)(&text) as f64;
         if let Some(current) = self
             .current_block
             .as_mut()
             .filter(|block| block.role == role)
         {
             current.end_ordinal = message.message_ordinal;
+            self.last_appended_part_tokens =
+                text_tokens + if current.parts.is_empty() { 0.0 } else { 1.0 };
             current.parts.push(text);
             current.meta.append(&mut self.pending_noise_meta);
             current.meta.push(meta);
@@ -1654,6 +1785,7 @@ impl<'a> ChunkBuilder<'a> {
             .unwrap_or(message.message_ordinal);
         let mut meta_list = std::mem::take(&mut self.pending_noise_meta);
         meta_list.push(meta);
+        self.last_appended_part_tokens = text_tokens;
         self.current_block = Some(ChunkBlock {
             role,
             start_ordinal: start,
@@ -1684,35 +1816,21 @@ impl<'a> ChunkBuilder<'a> {
             self.commit_cluster_count += 1;
         }
         self.last_flushed_role.clone_from(&current_block.role);
-        self.last_ordinal = current_block
-            .meta
-            .last()
-            .map(|(ordinal, _)| *ordinal)
-            .unwrap_or(current_block.end_ordinal);
         self.messages_processed += current_block.meta.len();
         self.formatted_blocks.push(block_text);
         self.block_tokens.push(block_tokens);
         self.total_tokens += block_tokens;
-        self.measured_tokens += block_tokens;
+        self.current_block_approx_tokens = 0.0;
         true
     }
 
-    fn finish(
-        mut self,
-        total_message_count: u64,
-        eligible_end_ordinal: Option<u64>,
-    ) -> ChunkEstimate {
+    fn finish(mut self) -> ChunkEstimate {
         let _ = self.flush_current_block();
-        let terminal = eligible_end_ordinal
-            .map(|end| end.saturating_sub(1).min(total_message_count))
-            .unwrap_or(total_message_count);
-        let has_more = self.last_ordinal < terminal;
-        let tokens = if has_more && self.total_tokens < self.budget_stop && self.total_tokens > 0.0
-        {
-            self.budget_stop
-        } else {
-            self.total_tokens
-        };
+        // Only a rejected formatted block proves the scan ran out of budget.
+        // The final raw ordinal may belong to filtered tool results, ignored text,
+        // or reasoning; comparing it with the last emitted ordinal invents content.
+        let has_more = self.stopped_early;
+        let tokens = self.total_tokens;
         ChunkEstimate {
             tokens,
             has_more,
@@ -2162,6 +2280,7 @@ mod tests {
 
     fn boundary_ctx(json: &BoundaryCtxJson) -> BoundaryContext {
         BoundaryContext {
+            calibration: None,
             context_limit: json.context_limit,
             execute_threshold_percentage: json.execute_threshold_percentage,
             usage_percentage: json.usage_percentage,
@@ -2188,6 +2307,167 @@ mod tests {
             (got - value).abs() < f64::EPSILON,
             "constant {name} drifted: TS={got} Rust={value}"
         );
+    }
+
+    #[test]
+    fn issue_424_head_cap_matches_typescript_differential_cases() {
+        #[derive(Deserialize)]
+        struct FixtureSet {
+            _comment: String,
+            cases: Vec<Case>,
+        }
+        #[derive(Deserialize)]
+        struct Case {
+            label: String,
+            tokens: Vec<usize>,
+            offset: u64,
+            protected_tail_start: u64,
+            cap_tokens: f64,
+            recent_open_arc_cutoff: u64,
+            arcs: Vec<CaseArc>,
+            expected_end: u64,
+            expected_oversize: bool,
+        }
+        #[derive(Deserialize)]
+        struct CaseArc {
+            #[serde(rename = "invOrdinal")]
+            inv_ordinal: u64,
+            #[serde(rename = "resOrdinal")]
+            res_ordinal: Option<u64>,
+            result_shape: Option<String>,
+        }
+
+        let fixture_set: FixtureSet =
+            serde_json::from_str(include_str!("../testdata/issue-424-head-cap.json"))
+                .expect("head-cap differential cases");
+        for case in fixture_set.cases {
+            let mut messages = case
+                .tokens
+                .iter()
+                .enumerate()
+                .map(|(i, tokens)| {
+                    let mut message = text_msg(i as u64 + 1, Role::Assistant, "fixture");
+                    message.blocks[0].original_token_count = *tokens;
+                    message
+                })
+                .collect::<Vec<_>>();
+            for (arc_index, arc) in case.arcs.iter().enumerate() {
+                let arc_id = format!("fixture-call-{arc_index}");
+                let call_original: Arc<str> = Arc::from(
+                    serde_json::json!({
+                        "type": "tool",
+                        "callID": arc_id,
+                        "state": { "input": { "fixture": true } }
+                    })
+                    .to_string(),
+                );
+                messages
+                    .iter_mut()
+                    .find(|message| message.message_ordinal == arc.inv_ordinal)
+                    .expect("fixture invocation ordinal")
+                    .blocks
+                    .push(BoundaryBlock {
+                        id: format!("fixture-call-block-{arc_index}"),
+                        ordinal: 10_000 + arc_index as u64 * 2,
+                        kind: SelKind::ToolCall {
+                            name: "fixture".to_string(),
+                            input: serde_json::json!({ "fixture": true }),
+                        },
+                        provider_executed: false,
+                        byte_size: call_original.len(),
+                        arc_id: Some(arc_id.clone()),
+                        original: call_original,
+                        original_token_count: 0,
+                        rendered: None,
+                        ignored: false,
+                    });
+                let Some(result_ordinal) = arc.res_ordinal else {
+                    continue;
+                };
+                let result_original: Arc<str> = Arc::from(
+                    match arc.result_shape.as_deref() {
+                        Some("error") => serde_json::json!({
+                            "type": "tool",
+                            "callID": arc_id,
+                            "state": { "status": "error", "error": "fixture error" }
+                        }),
+                        Some("empty") => serde_json::json!({
+                            "type": "tool",
+                            "callID": arc_id,
+                            "state": { "status": "completed", "output": "" }
+                        }),
+                        _ => serde_json::json!({
+                            "type": "tool",
+                            "callID": arc_id,
+                            "state": { "status": "completed", "output": "fixture" }
+                        }),
+                    }
+                    .to_string(),
+                );
+                messages
+                    .iter_mut()
+                    .find(|message| message.message_ordinal == result_ordinal)
+                    .expect("fixture result ordinal")
+                    .blocks
+                    .push(BoundaryBlock {
+                        id: format!("fixture-result-block-{arc_index}"),
+                        ordinal: 10_001 + arc_index as u64 * 2,
+                        kind: SelKind::ToolResult {
+                            tool_name: "fixture".to_string(),
+                        },
+                        provider_executed: false,
+                        byte_size: result_original.len(),
+                        arc_id: Some(arc_id),
+                        original: result_original,
+                        original_token_count: 0,
+                        rendered: None,
+                        ignored: false,
+                    });
+            }
+            let index = TokenIndex::new(&messages);
+            let arcs = build_tool_arcs(&messages);
+            let actual_arcs = arcs
+                .iter()
+                .map(|arc| (arc.inv_ordinal, arc.res_ordinal))
+                .collect::<Vec<_>>();
+            let expected_arcs = case
+                .arcs
+                .iter()
+                .map(|arc| (arc.inv_ordinal, arc.res_ordinal))
+                .collect::<Vec<_>>();
+            assert_eq!(actual_arcs, expected_arcs, "{} ingress arcs", case.label);
+            let head = apply_head_cap(HeadCapArgs {
+                index: &index,
+                offset: case.offset,
+                protected_tail_start: case.protected_tail_start,
+                arcs: &arcs,
+                cap_tokens: case.cap_tokens,
+                recent_open_arc_cutoff: case.recent_open_arc_cutoff,
+            });
+            assert_eq!(
+                head.eligible_end_ordinal, case.expected_end,
+                "{}",
+                case.label
+            );
+            assert_eq!(
+                head.oversize_atomic_unit, case.expected_oversize,
+                "{}",
+                case.label
+            );
+            for arc in &arcs {
+                if let Some(result) = arc.res_ordinal {
+                    assert!(
+                        !completed_tool_arc_crosses_boundary(
+                            arc.inv_ordinal,
+                            result,
+                            head.eligible_end_ordinal
+                        ),
+                        "{}",
+                        case.label
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2377,6 +2657,7 @@ mod tests {
                 boundary: boundary_ctx(&case.ctx.boundary),
                 compartment_in_progress: case.ctx.compartment_in_progress,
                 projected_post_drop_percentage: case.ctx.projected_post_drop_percentage,
+                reclaim_ride_available: true,
                 commit_cluster_trigger_enabled: case.ctx.commit_cluster_trigger_enabled,
                 min_commit_clusters: case.ctx.min_commit_clusters,
             };
@@ -2489,8 +2770,393 @@ mod tests {
         ]
     }
 
+    /// Synthetic sensitivity fixture, not a replay of a captured provider session.
+    /// Each admission is assumed to publish successfully before the next step; the
+    /// pure trigger has no mid-turn input, so publication coalescing cannot help it.
+    #[test]
+    fn twenty_step_tool_cadence_without_mid_turn_coalescing() {
+        assert_eq!(derive_trigger_budget(167_000.0, 65.0), 5_428.0);
+        assert_eq!(derive_trigger_budget(872_000.0, 75.0), 32_700.0);
+        let output = "build output line with useful diagnostic details\n".repeat(500);
+        for (label, limit, threshold) in [
+            ("CC-T65", 167_000.0, 65.0),
+            ("CC-T75", 167_000.0, 75.0),
+            ("OC-T75", 872_000.0, 75.0),
+        ] {
+            println!("{label}: boundary.context_limit={limit}, threshold={threshold}, pre_clamp={}, rounded_clamped={}, tail_bar={}", limit * threshold / 100.0 * 0.05, derive_trigger_budget(limit, threshold), derive_trigger_budget(limit, threshold) * 3.0);
+            for policy in [
+                "HOLD-mid_turn-false",
+                "rewrite-at-most-4x",
+                "raw-since-publish-20k",
+                "budget-min-10k",
+            ] {
+                let mut messages = Vec::new();
+                let mut ctx = TriggerContext {
+                    boundary: BoundaryContext {
+                        calibration: None,
+                        context_limit: limit,
+                        execute_threshold_percentage: threshold,
+                        usage_percentage: 75.0,
+                        usage_input_tokens: limit * 0.75,
+                        ..BoundaryContext::default()
+                    },
+                    ..TriggerContext::default()
+                };
+                if policy == "budget-min-10k" {
+                    ctx.boundary.trigger_budget =
+                        Some(derive_trigger_budget(limit, threshold).max(10_000.0));
+                }
+                let mut publications = Vec::new();
+                let mut total_rewrite = 0;
+                let mut total_raw = 0;
+                println!("geometry,step,reason,start,end,messages,raw_tokens,tc_tokens,m1_tokens,tail_tokens,rewrite_tokens,rewrite_per_raw");
+                for step in 1..=20 {
+                    // The 2/4/6/8-message cycle models one to four complete tool arcs.
+                    for _ in 0..((step - 1) % 4 + 1) {
+                        let ordinal = messages.len() as u64 + 1;
+                        let arc = format!("arc-{ordinal}");
+                        messages.push(tool_call_msg(ordinal, &arc));
+                        messages.push(tool_result_msg(ordinal + 1, &arc, &output));
+                    }
+                    let decision = check_compartment_trigger(&messages, &ctx);
+                    if !decision.fire {
+                        continue;
+                    }
+                    let boundary = decision.boundary.as_ref().unwrap();
+                    let start = boundary.eligible_head.start;
+                    let end = decision.consume_through_ordinal.unwrap();
+                    assert!(end < boundary.protected_start_ordinal);
+                    assert!(ctx
+                        .boundary
+                        .last_compartment_end_ordinal
+                        .is_none_or(|last| start > last));
+                    let raw: usize = messages
+                        .iter()
+                        .filter(|m| (start..=end).contains(&m.message_ordinal))
+                        .flat_map(|m| &m.blocks)
+                        .map(|b| b.original_token_count)
+                        .sum();
+                    let chunk =
+                        chunked_message_estimate(&messages, start, Some(end + 1), 100_000.0);
+                    let formatted_tokens: f64 = chunk.block_tokens.iter().sum();
+                    assert!(formatted_tokens < derive_trigger_budget(limit, threshold));
+                    // Price a hypothetical next-wire rewrite, not provider billing:
+                    // fixed 8k prefix before m1, initial 2k m1, 256 tokens per summary,
+                    // and constant 75% pre-publication usage with no other reducers.
+                    let m1 = 2_000 + 256 * (publications.len() + 1);
+                    let rewrite = (limit * 0.75) as usize - 8_000 - raw + 256;
+                    let tail = rewrite - m1;
+                    let force = ctx.boundary.usage_percentage
+                        >= escalation_bands(threshold).force_materialize_percentage;
+                    let admitted = force
+                        || match policy {
+                            "rewrite-at-most-4x" => rewrite <= 4 * raw,
+                            "raw-since-publish-20k" => raw >= 20_000,
+                            _ => true,
+                        };
+                    if !admitted {
+                        continue;
+                    }
+                    total_rewrite += rewrite;
+                    total_raw += raw;
+                    println!("{label}/{policy},{step},{},{start},{end},{},{raw},{formatted_tokens},{m1},{tail},{rewrite},{:.2}", decision.reason.unwrap().as_str(), end - start + 1, rewrite as f64 / raw as f64);
+                    publications.push((step, start, end));
+                    ctx.boundary.last_compartment_end_ordinal = Some(end);
+                }
+                println!("{label}/{policy}: {} assumed publications over 20 steps: {publications:?}; total_raw={total_raw}, total_rewrite={total_rewrite}", publications.len());
+                let expected = match (label, policy) {
+                    ("OC-T75", "rewrite-at-most-4x") => 0,
+                    ("OC-T75", "raw-since-publish-20k") => 6,
+                    ("OC-T75", _) => 11,
+                    (_, "rewrite-at-most-4x") => 7,
+                    (_, "raw-since-publish-20k") => 8,
+                    _ => 14,
+                };
+                assert_eq!(publications.len(), expected, "{label}/{policy}");
+            }
+        }
+    }
+
+    /// Opt-in replay of private captures; only aggregate measurements are printed.
+    /// The capture directory stays outside version control because it contains user content.
+    #[test]
+    #[ignore = "requires CADENCE_REPLAY_DIR with private transform captures"]
+    fn captured_tool_cadence_measurements() {
+        let root = std::path::PathBuf::from(std::env::var("CADENCE_REPLAY_DIR").unwrap());
+        let load = |path: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(root.join(path)).unwrap()).unwrap()
+        };
+        let manifest = load("manifest.json");
+        let selected = manifest["selected_publications"].as_array().unwrap();
+        let mut prior_coverage = None;
+        let mut count = 0;
+        for exchange in manifest["exchanges"].as_array().unwrap() {
+            let paths = exchange["transform_files"].as_array().unwrap();
+            let request = load(paths[0].as_str().unwrap());
+            let response = load(paths[2].as_str().unwrap());
+            let parsed: crate::transform::TransformRequest =
+                serde_json::from_value(request.clone()).unwrap();
+            let coverage = response["coverage_ordinal"].as_u64().unwrap();
+            if selected.contains(&exchange["exchange"]) {
+                count += 1;
+                let start = prior_coverage.unwrap() + 1;
+                let projection = crate::ck_wire::project_messages(&parsed.messages).unwrap();
+                let cached = crate::boundary_messages(
+                    &parsed,
+                    &projection,
+                    &std::sync::Mutex::new(crate::BoundaryTokenCache::new(16 * 1024 * 1024)),
+                );
+                let (limit, input, percentage) =
+                    crate::usage_numbers(parsed.usage.as_ref(), parsed.geometry.as_ref());
+                let chunk = crate::historian_chunk::build_historian_chunk(
+                    &parsed.messages,
+                    &projection.blocks,
+                    start,
+                    100_000,
+                    coverage + 1,
+                );
+                let raw: usize = cached
+                    .messages
+                    .iter()
+                    .filter(|m| (start..=coverage).contains(&m.message_ordinal))
+                    .flat_map(|m| &m.blocks)
+                    .map(|b| b.original_token_count)
+                    .sum();
+                let raw_bytes: usize = cached
+                    .messages
+                    .iter()
+                    .filter(|m| (start..=coverage).contains(&m.message_ordinal))
+                    .flat_map(|m| &m.blocks)
+                    .map(|b| b.byte_size)
+                    .sum();
+                let output = response["ck_messages"].as_array().unwrap();
+                let m1_index = output
+                    .iter()
+                    .position(|m| {
+                        m["content"].as_array().unwrap().iter().any(|b| {
+                            b["kind"]["text"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("<session-history-since>"))
+                        })
+                    })
+                    .unwrap();
+                let texts = |message: &Value| -> String {
+                    message["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|b| {
+                            b["kind"]["text"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| serde_json::to_string(&b["kind"]).unwrap())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("")
+                };
+                let m1 = texts(&output[m1_index]);
+                let tail = output[m1_index + 1..]
+                    .iter()
+                    .map(texts)
+                    .collect::<Vec<_>>()
+                    .join("");
+                let rewrite_tokens = estimate_tokens(&m1) + estimate_tokens(&tail);
+                let native = load(&format!("captures/{}-fwd-body", exchange["exchange"]));
+                let native_messages = native["messages"].as_array().unwrap();
+                let native_m1 = serde_json::to_string(&native_messages[m1_index]).unwrap();
+                assert!(native_m1.contains("<session-history-since>"));
+                let native_tail: Vec<String> = native_messages[m1_index + 1..]
+                    .iter()
+                    .map(|m| serde_json::to_string(m).unwrap())
+                    .collect();
+                let native_tokens = estimate_tokens(&native_m1)
+                    + native_tail
+                        .iter()
+                        .map(|m| estimate_tokens(m))
+                        .sum::<usize>();
+                println!("NATIVE exchange={} m1_bytes={} tail_bytes={} rewrite_tokens={native_tokens} ratio={:.2}",exchange["exchange"],native_m1.len(),native_tail.iter().map(String::len).sum::<usize>(),native_tokens as f64 / raw as f64);
+                println!("CAPTURE exchange={} range={start}-{coverage} raw_tokens={raw} raw_bytes={raw_bytes} assembly_tokens={} m1_bytes={} tail_bytes={} rewrite_tokens={rewrite_tokens} rewrite_per_raw={:.2} context_limit={limit} usable_soft={} usable_hard={} input={input} pct={percentage:.3} host_threshold={} logged_progress={}", exchange["exchange"], chunk.token_estimate, m1.len(), tail.len(), rewrite_tokens as f64 / raw as f64, request["geometry"]["usable_soft"],request["geometry"]["usable_hard"],request["effective_execute_threshold"],response["historian"]["progress"]);
+                for threshold in [65.0, 75.0] {
+                    let ctx = TriggerContext {
+                        boundary: BoundaryContext {
+                            calibration: None,
+                            context_limit: limit,
+                            execute_threshold_percentage: threshold,
+                            usage_percentage: percentage,
+                            usage_input_tokens: input,
+                            last_compartment_end_ordinal: Some(start - 1),
+                            prior_boundary_ordinal: start - 1,
+                            migration_floor_active: true,
+                            ..BoundaryContext::default()
+                        },
+                        ..TriggerContext::default()
+                    };
+                    let decision = check_compartment_trigger(&cached.messages, &ctx);
+                    if exchange["exchange"] == 12978 && threshold == 65.0 {
+                        assert!(
+                            !decision.fire,
+                            "captured 12978 must not fire on trailing filtered noise"
+                        );
+                        assert_eq!(
+                            decision.no_fire_cause,
+                            Some(HistorianNoFireCause::BelowMinimumEligibleContent)
+                        );
+                    }
+                    let boundary = resolve_protected_tail_boundary(&cached.messages, &ctx.boundary);
+                    let measured = chunked_message_estimate(
+                        &cached.messages,
+                        start,
+                        Some(boundary.protected_start_ordinal),
+                        derive_trigger_budget(limit, threshold) * 3.0,
+                    );
+                    println!("REPLAY exchange={} T={threshold} fire={} reason={:?} protected={} raw_eligible={} formatted_tokens={} reported_tokens={} has_more={}",exchange["exchange"],decision.fire, decision.reason,boundary.protected_start_ordinal,boundary.true_raw_eligible_tokens,measured.block_tokens.iter().sum::<f64>(),measured.tokens,measured.has_more);
+                }
+                assert!(coverage >= start);
+                assert!(raw > 0);
+            }
+            prior_coverage = Some(coverage);
+        }
+        assert_eq!(count, 6);
+    }
+
+    #[test]
+    fn queued_drops_without_a_ride_do_not_suppress_a_runnable_historian() {
+        let messages = (1..=11)
+            .map(|ordinal| text_msg(ordinal, Role::User, &"eligible narrative ".repeat(500)))
+            .collect::<Vec<_>>();
+        let ctx = TriggerContext {
+            boundary: BoundaryContext {
+                context_limit: 20_000.0,
+                execute_threshold_percentage: 63.0,
+                usage_percentage: 61.0,
+                usage_input_tokens: 12_200.0,
+                ..ctx_for_tests()
+            },
+            projected_post_drop_percentage: Some(30.0),
+            commit_cluster_trigger_enabled: false,
+            ..TriggerContext::default()
+        };
+        let first = check_compartment_trigger(&messages, &ctx);
+        assert_eq!(first.reason, Some(TriggerReason::ProjectedHeadroom));
+        let with_ride = TriggerContext {
+            reclaim_ride_available: true,
+            ..ctx.clone()
+        };
+        assert_eq!(
+            check_compartment_trigger(&messages, &with_ride).no_fire_cause,
+            Some(HistorianNoFireCause::ProjectedPostDropSatisfied)
+        );
+        let force = TriggerContext {
+            boundary: BoundaryContext {
+                usage_percentage: 85.0,
+                usage_input_tokens: 17_000.0,
+                ..ctx.boundary
+            },
+            reclaim_ride_available: false,
+            ..ctx
+        };
+        assert_eq!(
+            check_compartment_trigger(&messages, &force).reason,
+            Some(TriggerReason::ForceBand)
+        );
+        assert_eq!(
+            check_compartment_trigger(
+                &messages,
+                &TriggerContext {
+                    reclaim_ride_available: true,
+                    ..force
+                }
+            )
+            .no_fire_cause,
+            Some(HistorianNoFireCause::ProjectedPostDropSatisfied)
+        );
+    }
+
+    #[test]
+    fn trailing_filtered_rows_do_not_inflate_chunk_progress() {
+        for kind in ["tool-result", "ignored", "reasoning", "all-noise"] {
+            let mut tail = vec![
+                tool_call_msg(1, "arc"),
+                tool_result_msg(2, "arc", "small output"),
+            ];
+            match kind {
+                "ignored" => {
+                    tail[1] = text_msg(2, Role::User, "ignored content");
+                    tail[1].blocks[0].ignored = true;
+                }
+                "reasoning" => {
+                    tail[1] = text_msg(2, Role::Assistant, "private reasoning");
+                    tail[1].blocks[0].kind = SelKind::Reasoning;
+                }
+                "all-noise" => tail[0].blocks[0].ignored = true,
+                _ => {}
+            }
+            let chunk = chunked_message_estimate(&tail, 1, Some(3), 16_284.0);
+            assert!(
+                !chunk.has_more,
+                "{kind}: exhausted formatted content is not a budget stop"
+            );
+            assert_eq!(
+                chunk.tokens,
+                chunk.block_tokens.iter().sum::<f64>(),
+                "{kind}"
+            );
+            assert!(chunk.tokens < 100.0, "{kind}");
+        }
+    }
+
+    #[test]
+    fn thin_filtered_tail_refuses_without_blocking_pressure_folds() {
+        let tail = vec![
+            tool_call_msg(1, "arc"),
+            tool_result_msg(2, "arc", &"output ".repeat(1_200)),
+            text_msg(3, Role::Assistant, &"protected ".repeat(20_000)),
+        ];
+        for fold_only in [false, true] {
+            let mut ctx = TriggerContext {
+                boundary: BoundaryContext {
+                    calibration: None,
+                    context_limit: 167_000.0,
+                    execute_threshold_percentage: 65.0,
+                    usage_percentage: 75.0,
+                    usage_input_tokens: 125_250.0,
+                    fold_is_only_reclaim: fold_only,
+                    prior_boundary_ordinal: 3,
+                    migration_floor_active: true,
+                    ..BoundaryContext::default()
+                },
+                ..TriggerContext::default()
+            };
+            let decision = check_compartment_trigger(&tail, &ctx);
+            assert!(!decision.fire);
+            assert_eq!(
+                decision.no_fire_cause.unwrap().canonical_cause(),
+                "below_min_chunk"
+            );
+            for pressure in [85.0, 95.0] {
+                ctx.boundary.usage_percentage = pressure;
+                ctx.boundary.usage_input_tokens = 167_000.0 * pressure / 100.0;
+                let forced = check_compartment_trigger(&tail, &ctx);
+                assert_eq!(forced.reason, Some(TriggerReason::ForceBand));
+            }
+        }
+    }
+
+    #[test]
+    fn real_formatted_budget_stop_preserves_measured_progress() {
+        let tail = vec![
+            text_msg(1, Role::User, "small"),
+            text_msg(2, Role::Assistant, &"substance ".repeat(100)),
+        ];
+        let chunk = chunked_message_estimate(&tail, 1, Some(3), 50.0);
+        assert!(chunk.has_more);
+        assert_eq!(chunk.tokens, chunk.block_tokens.iter().sum::<f64>());
+        assert!(chunk.tokens < 50.0);
+    }
+
     fn ctx_for_tests() -> BoundaryContext {
         BoundaryContext {
+            calibration: None,
             context_limit: 20_000.0,
             execute_threshold_percentage: 50.0,
             usage_percentage: 81.0,
@@ -2511,6 +3177,130 @@ mod tests {
         ctx.usage_input_tokens = 77_600.0;
         ctx.fold_is_only_reclaim = true;
         ctx
+    }
+
+    #[test]
+    fn no_fire_cause_taxonomy_discriminates_trigger_decision_sites() {
+        let in_flight = TriggerContext {
+            compartment_in_progress: true,
+            ..TriggerContext::default()
+        };
+        let in_flight_decision = check_compartment_trigger(&[], &in_flight);
+        assert_eq!(
+            in_flight_decision.no_fire_cause,
+            Some(HistorianNoFireCause::HistorianAlreadyInProgress)
+        );
+        assert_eq!(
+            in_flight_decision.no_fire_cause.unwrap().canonical_cause(),
+            "in_flight"
+        );
+
+        let no_new = check_compartment_trigger(&[], &TriggerContext::default());
+        assert_eq!(
+            no_new.no_fire_cause,
+            Some(HistorianNoFireCause::NoLiveMessageAtOrAfterOffset)
+        );
+        assert_eq!(
+            no_new.no_fire_cause.unwrap().canonical_cause(),
+            "no_new_raw_history"
+        );
+
+        let redundancy = TriggerContext {
+            boundary: ctx_for_tests(),
+            projected_post_drop_percentage: Some(20.0),
+            reclaim_ride_available: true,
+            ..TriggerContext::default()
+        };
+        let redundancy_decision = check_compartment_trigger(
+            &[text_msg(1, Role::Assistant, "queued drops cover this tail")],
+            &redundancy,
+        );
+        assert_eq!(
+            redundancy_decision.no_fire_cause,
+            Some(HistorianNoFireCause::ProjectedPostDropSatisfied)
+        );
+        assert_eq!(
+            redundancy_decision.no_fire_cause.unwrap().canonical_cause(),
+            "redundancy_skip"
+        );
+
+        let protected = TriggerContext {
+            boundary: ctx_for_tests(),
+            ..TriggerContext::default()
+        };
+        let protected_decision = check_compartment_trigger(
+            &[text_msg(1, Role::Assistant, "only protected live tail")],
+            &protected,
+        );
+        assert_eq!(
+            protected_decision.no_fire_cause,
+            Some(HistorianNoFireCause::ProtectedTailWindowEmpty)
+        );
+        assert_eq!(
+            protected_decision.no_fire_cause.unwrap().canonical_cause(),
+            "protected_tail"
+        );
+
+        let below_floor = check_compartment_trigger(
+            &[text_msg(1, Role::Assistant, "small low-pressure tail")],
+            &TriggerContext::default(),
+        );
+        assert_eq!(
+            below_floor.no_fire_cause,
+            Some(HistorianNoFireCause::BelowProactiveFloor)
+        );
+        assert_eq!(
+            below_floor.no_fire_cause.unwrap().canonical_cause(),
+            "below_proactive_floor"
+        );
+
+        let mut below_minimum = TriggerContext::default();
+        below_minimum.boundary.usage_percentage = 64.0;
+        below_minimum.boundary.usage_input_tokens = 81_920.0;
+        let thin_head = vec![
+            text_msg(1, Role::Assistant, &"thin head ".repeat(1_000)),
+            text_msg(2, Role::Assistant, &"protected suffix ".repeat(10_000)),
+        ];
+        let below_minimum_decision = check_compartment_trigger(&thin_head, &below_minimum);
+        assert_eq!(
+            below_minimum_decision.no_fire_cause,
+            Some(HistorianNoFireCause::BelowMinimumEligibleContent)
+        );
+        assert_eq!(
+            below_minimum_decision
+                .no_fire_cause
+                .unwrap()
+                .canonical_cause(),
+            "below_min_chunk"
+        );
+
+        let typescript_only_preflight_causes = [
+            (
+                HistorianNoFireCause::CheapGateBelowTriggerBudget,
+                "cheap_skip",
+            ),
+            (
+                HistorianNoFireCause::RawTailInspectionFailed,
+                "raw_history_unavailable",
+            ),
+            (HistorianNoFireCause::DrainBudgetSpent, "drain_budget"),
+            (
+                HistorianNoFireCause::MissingBoundarySnapshot,
+                "missing_boundary_snapshot",
+            ),
+            (
+                HistorianNoFireCause::StaleBoundarySnapshot,
+                "stale_boundary_snapshot",
+            ),
+            (HistorianNoFireCause::EmptyFilteredChunk, "below_min_chunk"),
+            (
+                HistorianNoFireCause::InvalidChunkCoverage,
+                "invalid_chunk_coverage",
+            ),
+        ];
+        for (cause, canonical) in typescript_only_preflight_causes {
+            assert_eq!(cause.canonical_cause(), canonical);
+        }
     }
 
     #[test]
@@ -3026,7 +3816,22 @@ mod tests {
     }
 
     #[test]
-    fn chunk_has_more_saturates_at_budget_stop() {
+    fn consecutive_completed_arcs_stop_after_the_component_crossing_the_budget() {
+        let mut messages = Vec::new();
+        for index in 0..8u64 {
+            let arc_id = format!("chain-{index}");
+            messages.push(tool_call_msg(index * 2 + 1, &arc_id));
+            messages.push(tool_result_msg(index * 2 + 2, &arc_id, "result"));
+        }
+        let prefix = chunked_message_estimate(&messages, 1, Some(7), f64::MAX);
+        let estimate = chunked_message_estimate(&messages, 1, None, (prefix.tokens - 1.0).max(1.0));
+        assert_eq!(estimate.formatted_blocks, prefix.formatted_blocks);
+        assert!(estimate.has_more);
+        assert!(estimate.message_count < messages.len());
+    }
+
+    #[test]
+    fn oversized_first_block_preserves_real_budget_stop() {
         let tail = vec![
             text_msg(1, Role::User, &"one ".repeat(200)),
             text_msg(2, Role::Assistant, &"two ".repeat(200)),

@@ -4,10 +4,20 @@ import {
     appendCompartments,
     getCompartments,
 } from "../../features/magic-context/compartment-storage";
+import {
+    readCoordinateRebaseNotice,
+    recoverUnresolvedCompartments,
+} from "../../features/magic-context/store-generation-rebase";
 // Re-export the historian-state-file helpers so existing callers
 // (compartment-runner-recomp.ts, compartment-runner.ts, tests) keep working
 // unchanged. The implementation moved to ./historian-state-file.ts so Pi
 // can import it without pulling in the full incremental runner.
+import { beginSqliteWriterAsync } from "../../shared/sqlite";
+import { producerSourceLocalBudget, resolveHistorianProducerLimits } from "./derive-budgets";
+import {
+    finishHistorianPublishStage,
+    startHistorianPublishStage,
+} from "./historian-publish-stage-logger";
 import { cleanupHistorianStateFile } from "./historian-state-file";
 
 export {
@@ -21,7 +31,10 @@ import {
     embedPromotedFacts,
     promoteSessionFactsDurable,
 } from "../../features/magic-context/memory";
-import { resolveProjectIdentity } from "../../features/magic-context/memory/project-identity";
+import {
+    resolveProjectIdentity,
+    shouldSkipHomeProjectMemory,
+} from "../../features/magic-context/memory/project-identity";
 import {
     getMemoriesByProject,
     ModuleMemoryAuthorityError,
@@ -31,9 +44,12 @@ import {
     clearEmergencyRecovery,
     clearHistorianDrainFailure,
     clearHistorianFailureState,
+    describeProtectedTailDrainBudgetSkip,
+    getHistorianFailureState,
     getOverflowState,
     incrementHistorianFailure,
     isWrapupInProgress,
+    loadProtectedTailMeta,
     recordHistorianDrainFailure,
     recordProtectedTailPublicationFloor,
     reserveProtectedTailDrainTokens,
@@ -53,38 +69,122 @@ import { insertUserMemoryCandidates } from "../../features/magic-context/user-me
 import { normalizeSDKResponse } from "../../shared";
 import { describeError } from "../../shared/error-message";
 import { sessionLog } from "../../shared/logger";
+import { getSdkOutputLimit } from "../../shared/models-dev-cache";
+import {
+    claimOpenCodeDbDiagnosticOnce,
+    openCodeDbPathExists,
+    resolveOpenCodeDbPath,
+} from "../../shared/opencode-db-path";
+import { toModelEntry } from "../../shared/resolve-fallbacks";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { updateCompactionMarkerAfterPublication } from "./compaction-marker-manager";
 import { buildCompartmentAgentPrompt } from "./compartment-prompt";
 import { queueDropsForCompartmentalizedMessages } from "./compartment-runner-drop-queue";
 import { runValidatedHistorianPass } from "./compartment-runner-historian";
-import type { CompartmentRunnerDeps } from "./compartment-runner-types";
+import type { HiddenCompartmentRunnerDeps } from "./compartment-runner-types";
 import {
     buildHistorianFailureNotice,
+    buildStoredCompartmentsInvalidNotice,
     HISTORIAN_BOUNDARY_HEALING_SLACK,
     shouldDiscardLastHistorianCompartment,
     validateChunkCoverage,
     validateStoredCompartments,
 } from "./compartment-runner-validation";
-import { clearInjectionCache, renderMemoryBlock } from "./inject-compartments";
+import { snapTerminalCompartmentToServedRow } from "./host-served-rows";
+import { clearInjectionCache, renderHistorianMemoryBlock } from "./inject-compartments";
 import { onNoteTrigger } from "./note-nudger";
+import { persistFilteredNoise } from "./persist-filtered-noise";
+import {
+    fitAtomicHistorianSourceToProducerWindow,
+    historianProducerReserve,
+    producerInputTokenLimit,
+    producerWindowFailureReason,
+} from "./producer-window-guard";
 import {
     createDefaultBoundarySnapshotForTests,
+    describeBoundaryDiagnostics,
     hasRunnableCompartmentWindow,
     recordHighPressureNoEligibleHead,
     resolveOpenCodeProtectedTailBoundary,
     selectPerRunCap,
     validateBoundarySnapshot,
 } from "./protected-tail-boundary";
-import { readSessionChunk } from "./read-session-chunk";
+import {
+    getRawSessionTagKeysThrough,
+    hasRawMessageProvider,
+    hasRawSessionMessageById,
+    readRawSessionMessageOrdinalById,
+    readRawSessionMessageRange,
+    readSessionChunk,
+} from "./read-session-chunk";
 import { getMessageTimesFromOpenCodeDb } from "./read-session-db";
 import { estimateTokens } from "./read-session-formatting";
+import { isStrictGapHealingMessage } from "./read-session-raw";
 import { buildReferenceBlocks } from "./reference-retrieval";
-import { sendIgnoredMessage } from "./send-session-notification";
+import { sendStatusNotification } from "./send-session-notification";
+
+const inconsistentProducerWindows = new Set<string>();
+function logInconsistentProducerWindowOnce(
+    sessionId: string,
+    model: string,
+    window: number,
+    reserve: number,
+): void {
+    if (inconsistentProducerWindows.has(model)) return;
+    inconsistentProducerWindows.add(model);
+    sessionLog(
+        sessionId,
+        `producer window inconsistent for ${model}: window=${window} reserve=${reserve}; sending unguarded`,
+    );
+}
 
 /** Suppress repeated historian failure notifications — at most once per 60 seconds per session */
 const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
+
+export function v2NonNarrativeStoredGapRanges(
+    db: HiddenCompartmentRunnerDeps["db"],
+    sessionId: string,
+    compartments: ReadonlyArray<{ startMessage: number; endMessage: number }>,
+): Array<{ start: number; end: number }> {
+    if (readCoordinateRebaseNotice(db, sessionId)?.generation !== "v2") return [];
+    const safeRanges: Array<{ start: number; end: number }> = [];
+    for (let index = 1; index < compartments.length; index += 1) {
+        const previous = compartments[index - 1];
+        const current = compartments[index];
+        if (!previous || !current) continue;
+        const start = previous.endMessage + 1;
+        const end = current.startMessage - 1;
+        if (end < start) continue;
+        const messages = readRawSessionMessageRange(sessionId, start, end);
+        const ordinals = new Set(messages.map((message) => message.ordinal));
+        const complete =
+            ordinals.size === end - start + 1 &&
+            messages.every((message) => isStrictGapHealingMessage(message));
+        if (complete) safeRanges.push({ start, end });
+    }
+    return safeRanges;
+}
 const lastHistorianAlertBySession = new Map<string, number>();
+
+/**
+ * How long the historian waits before re-checking stored compartments that
+ * failed validation with the same error. Those rows only change through a
+ * rebuild or a repair, so retrying on every trigger could never succeed.
+ */
+export const STORED_COMPARTMENT_FAILURE_BACKOFF_MS = 30 * 60 * 1000;
+
+function storedCompartmentFailureBackingOff(
+    db: HiddenCompartmentRunnerDeps["db"],
+    sessionId: string,
+    validationError: string,
+    now: number = Date.now(),
+): boolean {
+    if (getHistorianFailureState(db, sessionId).lastError !== validationError) return false;
+    const failedAt = loadProtectedTailMeta(db, sessionId).historianDrainFailureAt;
+    return (
+        failedAt > 0 && failedAt <= now && now - failedAt < STORED_COMPARTMENT_FAILURE_BACKOFF_MS
+    );
+}
 
 function shouldSuppressHistorianAlert(sessionId: string): boolean {
     const lastAlert = lastHistorianAlertBySession.get(sessionId);
@@ -95,21 +195,64 @@ function shouldSuppressHistorianAlert(sessionId: string): boolean {
     return false;
 }
 
+export interface DanglingPublicationBoundary {
+    sequence: number;
+    side: "start" | "end";
+    messageId: string;
+}
+
+/** Re-resolve the message IDs recorded in the historian snapshot immediately before
+ * publishing so concurrent history changes cannot persist stale boundaries. */
+export function findDanglingPublicationBoundary(
+    sessionId: string,
+    compartments: ReadonlyArray<{
+        sequence: number;
+        startMessageId: string;
+        endMessageId: string;
+    }>,
+    messageExists: (sessionId: string, messageId: string) => boolean = hasRawSessionMessageById,
+): DanglingPublicationBoundary | null {
+    for (const compartment of compartments) {
+        if (!messageExists(sessionId, compartment.startMessageId)) {
+            return {
+                sequence: compartment.sequence,
+                side: "start",
+                messageId: compartment.startMessageId,
+            };
+        }
+        if (!messageExists(sessionId, compartment.endMessageId)) {
+            return {
+                sequence: compartment.sequence,
+                side: "end",
+                messageId: compartment.endMessageId,
+            };
+        }
+    }
+    return null;
+}
+
 /** Clean up module-level session state on session deletion. */
 export function clearHistorianAlertState(sessionId: string): void {
     lastHistorianAlertBySession.delete(sessionId);
 }
 
-export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<void> {
+export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Promise<void> {
+    if (shouldSkipHomeProjectMemory(deps.directory ?? process.cwd())) return;
     const {
         client,
         db,
         sessionId,
-        historianChunkTokens,
+        historianChunkTokens: providerHistorianChunkTokens,
         directory,
         historianTimeoutMs,
         getNotificationParams,
     } = deps;
+    const producerKey =
+        (typeof deps.model === "string" ? deps.model : deps.model?.model) ?? deps.fallbackModelId;
+    const historianChunkTokens = producerSourceLocalBudget(
+        providerHistorianChunkTokens,
+        producerKey,
+    );
     let completedSuccessfully = false;
     let retainDrainReservationForRetryThrottle = false;
     let issueNotified = false;
@@ -135,7 +278,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                 : null;
         recordHistorianRun(db, {
             sessionId,
-            harness: "opencode",
+            harness: deps.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
             subagentInvocationId: invocationId,
             runKind: telemetry.runKind ?? "incremental",
             status: telemetry.status ?? "failed",
@@ -148,7 +291,9 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             compartmentIdMax: telemetry.compartmentIdMax ?? null,
             factsEmitted: telemetry.factsEmitted ?? 0,
             factsByCategory: telemetry.factsByCategory ?? null,
+            factsPromoted: telemetry.factsPromoted ?? 0,
             eventsEmitted: telemetry.eventsEmitted ?? 0,
+            eventsPublished: telemetry.eventsPublished ?? 0,
             importanceMin: telemetry.importanceMin ?? null,
             importanceMax: telemetry.importanceMax ?? null,
             importanceAvg: telemetry.importanceAvg ?? null,
@@ -164,7 +309,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             sessionLog(sessionId, "historian alert suppressed (cooldown):", message.slice(0, 100));
             return;
         }
-        await sendIgnoredMessage(client, sessionId, message, getNotificationParams?.() ?? {});
+        await sendStatusNotification(client, sessionId, message, getNotificationParams?.() ?? {});
     };
 
     const truncateHistorianInputIfNeeded = (text: string, budget: number): string => {
@@ -195,11 +340,67 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
     updateSessionMeta(db, sessionId, { compartmentInProgress: true });
 
     try {
-        const priorCompartments = getCompartments(db, sessionId);
+        const openCodeDbResolution = resolveOpenCodeDbPath();
+        if (!openCodeDbPathExists(openCodeDbResolution) && !hasRawMessageProvider(sessionId)) {
+            telemetry.status = "noop";
+            telemetry.failureReason = "opencode_db_missing";
+            if (claimOpenCodeDbDiagnosticOnce("historian-no-fire", openCodeDbResolution)) {
+                sessionLog(
+                    sessionId,
+                    `historian no-fire: reason=opencode_db_missing path=${openCodeDbResolution.path} source=${openCodeDbResolution.source}`,
+                );
+            }
+            return;
+        }
+        let priorCompartments = getCompartments(db, sessionId);
         // v2: session facts are no longer read here — the unbounded existing_state
         // dump is gone. Facts dedup against <project-memory> in the prompt instead.
 
-        const existingValidationError = validateStoredCompartments(priorCompartments);
+        let existingValidationError = validateStoredCompartments(
+            priorCompartments,
+            v2NonNarrativeStoredGapRanges(db, sessionId, priorCompartments),
+        );
+        // A compartment a store-projection rebase left unresolved keeps stale
+        // ordinals that can overlap its neighbour. Stored rows in that state do
+        // not change on their own, so this class of failure gets a repair
+        // attempt, a notice that names the rebuild, and a backoff.
+        const unresolvedInvolved =
+            existingValidationError !== null &&
+            priorCompartments.some((compartment) => compartment.rebaseStatus === "unresolved");
+        if (
+            unresolvedInvolved &&
+            existingValidationError &&
+            storedCompartmentFailureBackingOff(db, sessionId, existingValidationError)
+        ) {
+            // The same stored rows already failed this check recently. Nothing
+            // but a rebuild changes them, so re-running now would only repeat
+            // the failure and its notice.
+            sessionLog(
+                sessionId,
+                `historian no-op: stored compartments still invalid ("${existingValidationError}"); backing off`,
+            );
+            telemetry.status = "noop";
+            telemetry.failureReason = `existing-validation backoff: ${existingValidationError}`;
+            return;
+        }
+        if (unresolvedInvolved && existingValidationError) {
+            // The neighbours usually still say where the unresolved row belongs,
+            // so place it from them before giving up on the run.
+            const recovery = recoverUnresolvedCompartments({
+                db,
+                sessionId,
+                resolveOrdinal: (messageId) =>
+                    readRawSessionMessageOrdinalById(sessionId, messageId) ?? undefined,
+                reason: `historian pre-run check failed: ${existingValidationError}`,
+            });
+            if (recovery.rowsRewritten > 0) {
+                priorCompartments = getCompartments(db, sessionId);
+                existingValidationError = validateStoredCompartments(
+                    priorCompartments,
+                    v2NonNarrativeStoredGapRanges(db, sessionId, priorCompartments),
+                );
+            }
+        }
         if (existingValidationError) {
             sessionLog(
                 sessionId,
@@ -209,9 +410,16 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             // it so `doctor --issue` and the >=95% abort path can see it.
             const failCount = incrementHistorianFailure(db, sessionId, existingValidationError);
             telemetry.failureReason = `existing-validation: ${existingValidationError}`;
-            await notifyHistorianIssue(
-                buildHistorianFailureNotice(failCount, existingValidationError),
-            );
+            if (unresolvedInvolved) {
+                // Record the failure time like any other permanent historian
+                // failure, which is also what the backoff above measures from.
+                retainDrainReservationForRetryThrottle = true;
+                await notifyHistorianIssue(buildStoredCompartmentsInvalidNotice());
+            } else {
+                await notifyHistorianIssue(
+                    buildHistorianFailureNotice(failCount, existingValidationError),
+                );
+            }
             return;
         }
 
@@ -303,7 +511,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         if (protectedTailStart <= offset || eligibleEndOrdinal <= offset) {
             sessionLog(
                 sessionId,
-                `historian no-op: protectedTailStart=${protectedTailStart} eligibleEnd=${eligibleEndOrdinal} <= offset=${offset} — nothing to compact`,
+                `historian no-op: protectedTailStart=${protectedTailStart} eligibleEnd=${eligibleEndOrdinal} <= offset=${offset} — nothing to compact; ${describeBoundaryDiagnostics(boundarySnapshot)}`,
             );
             if (boundarySnapshot.usagePercentage < 80 && !boundarySnapshot.emergencyTailScale) {
                 if (!isWrapupInProgress(db, sessionId)) clearEmergencyRecovery(db, sessionId);
@@ -344,12 +552,9 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                   executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,
               });
         if (!reserve.ok) {
-            sessionLog(
-                sessionId,
-                `historian rate-limit skip: ${reserve.skippedReason ?? "quota exhausted"}`,
-            );
+            sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
             telemetry.status = "noop";
-            telemetry.failureReason = "protected-tail drain quota exhausted";
+            telemetry.failureReason = "internal protected-tail drain budget spent";
             return;
         }
         drainReservation = reserve.reservation;
@@ -360,6 +565,13 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         telemetry.chunkStartOrdinal = chunk.startIndex;
         telemetry.chunkEndOrdinal = chunk.endIndex;
         if (!chunk.text || chunk.messageCount === 0) {
+            if (persistFilteredNoise(db, sessionId, chunk, eligibleEndOrdinal)) {
+                telemetry.status = "noop";
+                telemetry.failureReason = "filtered noise skipped";
+                telemetry.chunkEndOrdinal = eligibleEndOrdinal - 1;
+                rollbackDrainReservation();
+                return;
+            }
             sessionLog(
                 sessionId,
                 `historian no-op: chunk empty after filtering (messageCount=${chunk.messageCount}, textLen=${chunk.text?.length ?? 0}) range=${offset}-${eligibleEndOrdinal - 1}`,
@@ -377,7 +589,71 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             rollbackDrainReservation();
             return;
         }
-        const chunkText = truncateHistorianInputIfNeeded(chunk.text, historianChunkTokens);
+        const producerModel = toModelEntry(deps.model)?.model ?? deps.fallbackModelId;
+        const modelParts = producerModel?.split("/");
+        const producerLimits = resolveHistorianProducerLimits(producerModel);
+        const producerContext =
+            producerLimits.context ??
+            (producerLimits.input === undefined ? deps.historianContextLimit : undefined);
+        const producerReserve = historianProducerReserve(
+            producerContext,
+            deps.historianMaxOutputTokens,
+            modelParts && modelParts.length > 1
+                ? getSdkOutputLimit(modelParts[0], modelParts.slice(1).join("/"))
+                : undefined,
+        );
+        const fittedAtomicSource = chunk.oversizeAtomicUnit
+            ? fitAtomicHistorianSourceToProducerWindow({
+                  text: chunk.text,
+                  resultBoundaries: chunk.toolResultBoundaries,
+                  contextLimitTokens: producerContext,
+                  inputLimitTokens: producerLimits.input,
+                  maxOutputTokens: producerReserve,
+              })
+            : null;
+        const chunkText = chunk.oversizeAtomicUnit
+            ? (fittedAtomicSource?.text ?? chunk.text)
+            : truncateHistorianInputIfNeeded(chunk.text, historianChunkTokens);
+        const producerSourceTokens = estimateTokens(chunkText);
+        if (boundarySnapshot.oversizeAtomicUnit || chunk.oversizeAtomicUnit) {
+            sessionLog(
+                sessionId,
+                `historian oversize admission: range=${chunk.startIndex}-${chunk.endIndex} rawComponentTokens=${boundarySnapshot.diagnostics?.head.completedFence.tokenMass ?? "unknown"} perRunCap=${perRunCap} producerSourceTokens=${producerSourceTokens} historianChunkTokens=${historianChunkTokens}; ${describeBoundaryDiagnostics(boundarySnapshot)}`,
+            );
+        }
+        if (fittedAtomicSource && fittedAtomicSource.removedTokens > 0) {
+            sessionLog(
+                sessionId,
+                `historian pathological component split: range=${chunk.startIndex}-${chunk.endIndex} resultBoundary=${fittedAtomicSource.splitBoundaryOrdinal ?? "midpoint"} removedTokens=${fittedAtomicSource.removedTokens} producerSourceTokens=${producerSourceTokens} producerInputLimitTokens=${fittedAtomicSource.producerInputLimitTokens ?? "unknown"}`,
+            );
+        }
+        const producerWindowFailure = producerWindowFailureReason({
+            producerSourceTokens,
+            contextLimitTokens: producerContext,
+            inputLimitTokens: producerLimits.input,
+            maxOutputTokens: producerReserve,
+        });
+        if (
+            deps.historianContextLimit !== undefined &&
+            producerInputTokenLimit(producerContext, producerReserve, producerLimits.input) ===
+                undefined
+        ) {
+            logInconsistentProducerWindowOnce(
+                sessionId,
+                producerModel ?? "unknown",
+                deps.historianContextLimit,
+                producerReserve,
+            );
+        }
+        if (producerWindowFailure) {
+            telemetry.failureReason = producerWindowFailure;
+            rollbackDrainReservation();
+            sessionLog(
+                sessionId,
+                `historian oversize admission refused before spawn: ${producerWindowFailure}`,
+            );
+            return;
+        }
         if (chunkText !== chunk.text) {
             sessionLog(
                 sessionId,
@@ -419,7 +695,11 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         // serialization limits.
         const projectPath = resolveProjectIdentity(directory ?? process.cwd());
         const memories = getMemoriesByProject(db, projectPath, ["active", "permanent"]);
-        const projectMemory = renderMemoryBlock(memories) ?? "";
+        // The historian dedups facts by content and never addresses a memory by
+        // id, so its block uses the id-free historian renderer (not the m0/m1
+        // `#id` wire that <memory-updates> corrections address). Byte-parity
+        // with the Rust port is pinned by the historian prompt golden.
+        const projectMemory = renderHistorianMemoryBlock(memories) ?? "";
 
         const references = buildReferenceBlocks({
             sessionId,
@@ -436,7 +716,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         });
 
         // Intentional: session.get failure is non-fatal — we fall back to deps.directory
-        const parentSessionResponse = await client.session
+        const parentSessionResponse = await client?.session
             .get({ path: { id: sessionId } })
             .catch(() => null);
         const parentSession = normalizeSDKResponse(
@@ -461,6 +741,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         retainDrainReservationForRetryThrottle = true;
         const validatedPass = await runValidatedHistorianPass({
             client,
+            hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
             db,
             parentSessionId: sessionId,
             sessionDirectory,
@@ -470,11 +751,23 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             sequenceOffset,
             dumpLabelBase: `incremental-${sessionId}-${chunk.startIndex}-${chunk.endIndex}`,
             timeoutMs: historianTimeoutMs,
+            maxOutputTokens: deps.historianMaxOutputTokens,
+            model: deps.model,
             fallbackModelId: deps.fallbackModelId,
             fallbackModels: deps.fallbackModels,
             twoPass: deps.historianTwoPass,
             language: deps.language,
         });
+        if (
+            !validatedPass.ok &&
+            /producer_prompt_(?:exceeds_window|fit_unavailable)/.test(validatedPass.error)
+        ) {
+            telemetry.failureReason = validatedPass.error;
+            retainDrainReservationForRetryThrottle = false;
+            rollbackDrainReservation();
+            sessionLog(sessionId, `historian producer admission refused: ${validatedPass.error}`);
+            return;
+        }
         if (!validatedPass.ok) {
             // Always track historian failures regardless of usage percentage.
             // The emergency abort path at 95% checks failureCount > 0, so failures
@@ -524,6 +817,24 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             );
         }
 
+        // The historian may end its last compartment on a row the host never
+        // serves by id (an OpenCode 2 instruction update). A request can never
+        // be trimmed at such a boundary, so end on the nearest served row and
+        // leave the unserved rows for the next run.
+        const servedBoundary = snapTerminalCompartmentToServedRow(
+            persistedCompartments,
+            chunk.lines,
+        );
+        if (servedBoundary.snapped) {
+            const before = persistedCompartments[persistedCompartments.length - 1];
+            const after = servedBoundary.compartments[servedBoundary.compartments.length - 1];
+            sessionLog(
+                sessionId,
+                `historian boundary moved off a row the host does not serve: ${before?.startMessage}-${before?.endMessage} -> ${after ? `${after.startMessage}-${after.endMessage}` : "(dropped)"}`,
+            );
+            persistedCompartments = servedBoundary.compartments;
+        }
+
         const newCompartments = persistedCompartments;
 
         const lastNewEnd = newCompartments[newCompartments.length - 1]?.endMessage ?? 0;
@@ -533,6 +844,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                 sessionId,
                 `historian failure: source=no-progress reason="historian returned compartments that did not advance past raw message ${offset - 1}" newCompartmentCount=${newCompartments.length} lastNewEnd=${lastNewEnd} priorEnd=${offset - 1}`,
             );
+            sessionLog(sessionId, "historian output discarded: reason=no_forward_progress");
             const failCount = incrementHistorianFailure(
                 db,
                 sessionId,
@@ -592,14 +904,17 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         // wrote project memories (with embeddings) even for users who
         // explicitly disabled the memory feature in config.
         // Two distinct gates:
-        //  - embeddingActive: embeddings + project registration fire whenever the
-        //    memory FEATURE is enabled. They are the substrate for ctx_search +
-        //    future dreamer cross-linking and must NOT depend on auto_promote.
-        //  - promotionActive: writing facts as project memories additionally
-        //    requires auto_promote (a user who disabled auto-promotion still wants
-        //    search/embedding, just not auto-written memories).
-        const embeddingActive = !!promotionDirectory && deps.memoryEnabled !== false;
-        const promotionActive = embeddingActive && deps.autoPromote !== false;
+        //  - embeddingActive: project registration + history (compartment chunk)
+        //    embedding fire whenever the session has a project directory. History
+        //    embedding is the ctx_search substrate and depends only on the
+        //    embedding provider (checked inside the embed call), never on
+        //    `memory.enabled` or auto_promote.
+        //  - promotionActive: writing facts as project memories requires the
+        //    memory feature AND auto_promote (a user who disabled auto-promotion
+        //    still wants search/embedding, just not auto-written memories).
+        const embeddingActive = !!promotionDirectory;
+        const promotionActive =
+            embeddingActive && deps.memoryEnabled !== false && deps.autoPromote !== false;
         const promotionProjectIdentity = promotionDirectory
             ? resolveProjectIdentity(promotionDirectory)
             : "";
@@ -616,7 +931,20 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             }
             return true;
         });
+        const unanchoredPromotionSkipReason = discardedLast
+            ? "discarded_last"
+            : weakLookaheadFinalCompartment
+              ? "weak_lookahead_final_compartment"
+              : null;
+        if (unanchoredPromotionSkipReason) {
+            sessionLog(
+                sessionId,
+                `historian unanchored promotion skipped: reason=${unanchoredPromotionSkipReason} facts=${validatedPass.facts?.length ?? 0} user_observations=${validatedPass.userObservations?.length ?? 0} primers=${validatedPass.primerCandidates?.length ?? 0} events_publishable=${publishableEvents.length}/${validatedPass.events?.length ?? 0}`,
+            );
+        }
         let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
+        let promotedFactCount = 0;
+        let publishedEventCount = 0;
         let persistedIds: number[] = [];
 
         // Append new compartments (existing stay untouched in DB) and publish all
@@ -626,12 +954,58 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         const holderId = deps.compartmentLeaseHolderId;
         if (!holderId) {
             sessionLog(sessionId, "historian publish skipped: missing compartment lease holder");
+            sessionLog(
+                sessionId,
+                "historian output discarded: reason=missing_compartment_lease_holder",
+            );
             rollbackDrainReservation();
             return;
         }
+        const boundaryCheckStarted = startHistorianPublishStage(
+            sessionId,
+            "dangling-boundary-check",
+            `compartments=${newCompartments.length}`,
+        );
+        const danglingBoundary = findDanglingPublicationBoundary(sessionId, newCompartments);
+        if (danglingBoundary) {
+            const reason = `compartment boundary disappeared before publication (sequence=${danglingBoundary.sequence} side=${danglingBoundary.side} missing_id=${danglingBoundary.messageId})`;
+            telemetry.failureReason = `publish-boundary: ${reason}`;
+            finishHistorianPublishStage(
+                sessionId,
+                "dangling-boundary-check",
+                boundaryCheckStarted,
+                "discarded",
+                `missing_id=${danglingBoundary.messageId}`,
+            );
+            sessionLog(
+                sessionId,
+                `historian publish refused: sequence=${danglingBoundary.sequence} side=${danglingBoundary.side} missing_id=${danglingBoundary.messageId}; raw snapshot changed during the historian run`,
+            );
+            sessionLog(sessionId, "historian output discarded: reason=dangling_boundary");
+            const failCount = incrementHistorianFailure(db, sessionId, reason);
+            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, reason));
+            rollbackDrainReservation();
+            return;
+        }
+        finishHistorianPublishStage(
+            sessionId,
+            "dangling-boundary-check",
+            boundaryCheckStarted,
+            "completed",
+        );
+        const dropsStarted = startHistorianPublishStage(
+            sessionId,
+            "post-publish-drops",
+            `range=${offset}-${lastCompartmentEnd}`,
+        );
+        const compartmentTagKeys = await getRawSessionTagKeysThrough(
+            sessionId,
+            lastCompartmentEnd,
+            { db, fromMessageIndex: offset },
+        );
         let published = false;
-        const transactionStartedAt = performance.now();
-        db.exec("BEGIN IMMEDIATE");
+        const transactionStartedAt = startHistorianPublishStage(sessionId, "publish-txn");
+        await beginSqliteWriterAsync(db, "historian-publish");
         try {
             if (!isCompartmentLeaseHeld(db, sessionId, holderId)) {
                 db.exec("ROLLBACK");
@@ -639,6 +1013,14 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                 sessionLog(
                     sessionId,
                     "historian publish skipped: compartment lease no longer held",
+                );
+                sessionLog(sessionId, "historian output discarded: reason=compartment_lease_lost");
+                finishHistorianPublishStage(
+                    sessionId,
+                    "publish-txn",
+                    transactionStartedAt,
+                    "discarded",
+                    "reason=compartment_lease_lost",
                 );
                 return;
             }
@@ -659,12 +1041,14 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             // project memories.
             if (promotionActive && !skipUnanchoredPromotion) {
                 try {
-                    promotedFactRefs = promoteSessionFactsDurable(
+                    const promotion = promoteSessionFactsDurable(
                         db,
                         sessionId,
                         promotionProjectIdentity,
                         validatedPass.facts ?? [],
                     );
+                    promotedFactRefs = promotion.newMemoryRefs;
+                    promotedFactCount = promotion.factsPromoted;
                 } catch (error) {
                     if (error instanceof ModuleMemoryAuthorityError) {
                         // A project flipped back to the TS transform can still have
@@ -674,6 +1058,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                         // entirely, which starves overflow recovery. Skip the facts,
                         // keep the compartments.
                         promotedFactRefs = [];
+                        promotedFactCount = 0;
                         sessionLog(
                             sessionId,
                             "fact promotion skipped: project memory is module-managed; compartments publish without facts",
@@ -691,6 +1076,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             if (publishableEvents.length > 0) {
                 try {
                     insertCompartmentEvents(db, sessionId, publishableEvents, persistedIds);
+                    publishedEventCount = publishableEvents.length;
                     sessionLog(
                         sessionId,
                         `stored ${publishableEvents.length} compartment event(s)`,
@@ -700,7 +1086,20 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                 }
             }
 
-            queueDropsForCompartmentalizedMessages(db, sessionId, lastCompartmentEnd);
+            queueDropsForCompartmentalizedMessages(
+                db,
+                sessionId,
+                lastCompartmentEnd,
+                compartmentTagKeys,
+                offset,
+            );
+            finishHistorianPublishStage(
+                sessionId,
+                "post-publish-drops",
+                dropsStarted,
+                "completed",
+                `range=${offset}-${lastCompartmentEnd}`,
+            );
 
             clearHistorianFailureState(db, sessionId);
             // Healthy historian progress — clear the drain-failure backoff so the
@@ -713,15 +1112,29 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             if (!isWrapupInProgress(db, sessionId)) clearEmergencyRecovery(db, sessionId);
             drainReservation = null;
             if (deferMarkerApplication && lastNewEndMessageId) {
-                setPendingCompactionMarkerState(db, sessionId, {
-                    ordinal: lastCompartmentEnd,
-                    endMessageId: lastNewEndMessageId,
-                    publishedAt: Date.now(),
-                });
+                (deps.compactionMarkerStrategy?.setPending ?? setPendingCompactionMarkerState)(
+                    db,
+                    sessionId,
+                    {
+                        ordinal: lastCompartmentEnd,
+                        endMessageId: lastNewEndMessageId,
+                        publishedAt: Date.now(),
+                    },
+                );
             }
             db.exec("COMMIT");
             published = true;
+            finishHistorianPublishStage(
+                sessionId,
+                "publish-txn",
+                transactionStartedAt,
+                "completed",
+                `compartments=${persistedCompartments.length}`,
+            );
             logSlowWriteTransaction("historian-publish", transactionStartedAt);
+        } catch (error) {
+            finishHistorianPublishStage(sessionId, "publish-txn", transactionStartedAt, "failed");
+            throw error;
         } finally {
             if (!published) {
                 try {
@@ -753,7 +1166,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         if (deferMarkerApplication) {
             deps.onDeferredMarkerPending?.(sessionId);
         } else {
-            updateCompactionMarkerAfterPublication(
+            (deps.compactionMarkerStrategy?.publish ?? updateCompactionMarkerAfterPublication)(
                 db,
                 sessionId,
                 lastCompartmentEnd,
@@ -780,7 +1193,9 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
             telemetry.compartmentIdMax = validIds.length > 0 ? Math.max(...validIds) : null;
             telemetry.factsEmitted = facts.length;
             telemetry.factsByCategory = facts.length > 0 ? tallyFactsByCategory(facts) : null;
-            telemetry.eventsEmitted = publishableEvents.length;
+            telemetry.factsPromoted = promotedFactCount;
+            telemetry.eventsEmitted = (validatedPass.events ?? []).length;
+            telemetry.eventsPublished = publishedEventCount;
             telemetry.importanceMin = imp.min;
             telemetry.importanceMax = imp.max;
             telemetry.importanceAvg = imp.avg;
@@ -792,6 +1207,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
         // v2: compute + store raw chunk embeddings (the ctx_search semantic
         // substrate over session history). Fire-and-forget, best-effort, gated by
         // memory flags so a memory-off user never hits the embedding endpoint.
+        const embeddingsStarted = startHistorianPublishStage(sessionId, "embeddings");
         if (embeddingActive) {
             const chunksToEmbed = persistedCompartments
                 .map((c, i) => ({
@@ -802,9 +1218,11 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                 }))
                 .filter((c) => typeof c.id === "number");
             void (async () => {
+                let failed = false;
                 try {
                     await deps.ensureProjectRegistered?.(promotionDirectory, db);
                 } catch (error) {
+                    failed = true;
                     sessionLog(sessionId, "project registration after publish failed:", error);
                 }
                 try {
@@ -815,6 +1233,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                         promotedFactRefs,
                     );
                 } catch (error) {
+                    failed = true;
                     sessionLog(sessionId, "promoted fact embedding dispatch failed:", error);
                 }
                 try {
@@ -825,9 +1244,26 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                         chunksToEmbed,
                     );
                 } catch (error) {
+                    failed = true;
                     sessionLog(sessionId, "compartment embedding dispatch failed:", error);
+                } finally {
+                    finishHistorianPublishStage(
+                        sessionId,
+                        "embeddings",
+                        embeddingsStarted,
+                        failed ? "failed" : "completed",
+                        `compartments=${chunksToEmbed.length}`,
+                    );
                 }
             })();
+        } else {
+            finishHistorianPublishStage(
+                sessionId,
+                "embeddings",
+                embeddingsStarted,
+                "completed",
+                "skipped=memory_disabled",
+            );
         }
 
         // Store user behavior observations as candidates ONLY when the user-memory
@@ -900,7 +1336,7 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                 const stored = insertPrimerCandidates(db, [
                     {
                         projectPath: promotionProjectIdentity,
-                        harness: "opencode",
+                        harness: deps.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
                         sessionId,
                         question: candidate.question,
                         sourceCompartmentStart: startC?.startMessage,
@@ -918,6 +1354,10 @@ export async function runCompartmentAgent(deps: CompartmentRunnerDeps): Promise<
                 sessionLog(sessionId, "failed to store primer candidates:", error);
             }
         }
+        sessionLog(
+            sessionId,
+            `historian publish completed: compartments=${persistedCompartments.length} range=${offset}-${lastCompartmentEnd}`,
+        );
     } catch (error: unknown) {
         // Historian runs are fail-closed because they update durable compartment state.
         const desc = describeError(error);

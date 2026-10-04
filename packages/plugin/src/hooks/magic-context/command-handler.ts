@@ -1,20 +1,23 @@
 import { randomUUID } from "node:crypto";
 import { COMPACTION_ENABLED_PATH } from "../../config/agent-disable";
-import type { DreamerConfig, SidekickConfig } from "../../config/schema/magic-context";
+import type { DreamerConfig, MagicContextConfig } from "../../config/schema/magic-context";
 import type { ResolvedTransformMode } from "../../config/transform-mode";
+import type { MagicContextBuiltinCommandName } from "../../features/builtin-commands/commands";
+import { summarizeManualDream } from "../../features/magic-context/dreamer/manual-summary";
+import { getFailingDreamTasks } from "../../features/magic-context/dreamer/storage-task-schedule";
 import { getDreamTaskBacklogs } from "../../features/magic-context/dreamer/task-gates";
 import {
     CANONICAL_DREAM_TASKS,
+    type DreamTaskFailureState,
     type DreamTaskName,
     formatDreamTaskBacklogs,
     isCanonicalDreamTask,
 } from "../../features/magic-context/dreamer/task-registry";
 import type { ManualRunResult } from "../../features/magic-context/dreamer/task-scheduler";
-import { runSidekick } from "../../features/magic-context/sidekick/agent";
 import { getCompartments, getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import type { RustSessionStatus } from "../../plugin/rpc-handlers";
-import type { PluginContext } from "../../plugin/types";
 import { sessionLog } from "../../shared";
+import type { ConfigParseFailure } from "../../shared/config-diagnostics";
 import { isTuiConnected, pushNotification } from "../../shared/rpc-notifications";
 import type { StatusDetail } from "../../shared/rpc-types";
 import type { Database } from "../../shared/sqlite";
@@ -24,17 +27,22 @@ import {
     type WireTailHygieneBaseline,
 } from "../../shared/tail-hygiene-status";
 import {
+    capabilityRefusalCode,
+    renderCapabilityRefusal,
+    renderUserFacingFailure,
+    userFacingFailureCode,
+} from "../../shared/user-facing-codes";
+import {
     type PartialRecompRange,
     snapRangeToCompartments,
 } from "./compartment-runner-partial-recomp";
 import { resolveContextWindowGeometry } from "./event-resolvers";
 import { executeFlush } from "./execute-flush";
 import { executeStatus } from "./execute-status";
-import { RUST_PARTIAL_RECOMP_REFUSAL, RUST_SESSION_UPGRADE_REFUSAL } from "./maintenance-authority";
+import { RUST_PARTIAL_RECOMP_REFUSAL } from "./maintenance-authority";
 import { MAX_WRAPUP_REQUEST_BUDGET_MS } from "./module-transport";
 import type { RustModeModuleClient } from "./rust-mode-transform";
 import type { NotificationParams } from "./send-session-notification";
-import { sendUserPrompt } from "./send-session-notification";
 
 /**
  * Track per-session recomp confirmation for Desktop (no dialog available).
@@ -134,6 +142,37 @@ export function parseWrapupArgs(
     return { ok: true, messagesToKeep };
 }
 
+const commandArgumentValidators: Record<MagicContextBuiltinCommandName, (raw: string) => boolean> =
+    {
+        "ctx-status": (raw) => {
+            const mode = raw.trim().toLowerCase();
+            return mode === "" || mode === "diagnostics";
+        },
+        "ctx-recomp": (raw) => parseRecompArgs(raw).kind !== "error",
+        "ctx-wrapup": (raw) => parseWrapupArgs(raw).ok,
+        "ctx-flush": (raw) => raw.trim() === "",
+        "ctx-dream": (raw) => {
+            const requested = raw.trim();
+            return requested === "" || isCanonicalDreamTask(requested);
+        },
+        "ctx-embed": (raw) => {
+            const subcommand = raw.trim().toLowerCase();
+            return subcommand === "" || subcommand === "start" || subcommand === "pause";
+        },
+    };
+
+/**
+ * Conservative pre-dispatch gate for Desktop prompts that lost their slash.
+ * The actual command handler still parses the accepted text, so intercepted and
+ * native slash commands share one execution path and one argument interpretation.
+ */
+export function acceptsMagicContextCommandArguments(
+    command: MagicContextBuiltinCommandName,
+    raw: string,
+): boolean {
+    return commandArgumentValidators[command](raw);
+}
+
 export interface CommandExecuteInput {
     command: string;
     sessionID: string;
@@ -216,6 +255,21 @@ function rustCommandId(operation: string): string {
     return `opencode-${operation}-${randomUUID()}`;
 }
 
+/** Summary text a module sends when it has no transform snapshot for the session.
+ *  Modules that predate the `transform_not_observed` reason send it under the
+ *  generic `snapshot_unavailable` reason, so this text is how a newer host still
+ *  recognizes that case when talking to an older module. */
+const LEGACY_TRANSFORM_NOT_OBSERVED_SUMMARY =
+    "wrapup unavailable until a full session transform has been observed";
+
+function wrapupNeedsSessionMessage(value: Record<string, unknown>): boolean {
+    if (value.reason === "transform_not_observed") return true;
+    return (
+        value.reason === "snapshot_unavailable" &&
+        value.summary === LEGACY_TRANSFORM_NOT_OBSERVED_SUMMARY
+    );
+}
+
 function formatRustOperationMessage(
     operation: "wrapup" | "recomp",
     value: Record<string, unknown>,
@@ -235,42 +289,29 @@ function formatRustOperationMessage(
                 // The module's nonterminal disposition: progress was made but the
                 // drain stopped short of the keep watermark for a retryable reason.
                 // The TypeScript orchestrator presents the same shape as a Partial
-                // with the prescribed continuation, not a terminal failure.
-                return `## Magic Wrapup — Partial\n\n${summary || "Wrapup made progress but stopped before the keep watermark."} Run /ctx-wrapup again to continue.`;
+                // with the prescribed continuation, not a terminal failure. The
+                // continuation depends on the reason: most clear on a retry, but a
+                // session the module has not seen since its route bound only clears
+                // after a message in that session.
+                return `## Magic Wrapup — Partial\n\n${
+                    wrapupNeedsSessionMessage(value)
+                        ? renderUserFacingFailure("history_compression_needs_message")
+                        : renderCapabilityRefusal("history_compression")
+                }`;
             default:
-                return `## Magic Wrapup — Failed\n\n${summary || "Wrapup failed; try /ctx-wrapup again."}${rounds > 0 ? ` (${rounds} round${rounds === 1 ? "" : "s"})` : ""}`;
+                return `## Magic Wrapup — Failed\n\n${renderCapabilityRefusal("history_compression")}`;
         }
     }
     switch (disposition) {
         case "started":
-            return "## Magic Recomp\n\nHistorian recomp started. Rebuilding compartments from raw session history now.";
+            return "## Magic Recomp\n\nRecomp started. Rebuilding the compressed history from raw session history now; saved memories are kept as they are.";
         case "already_in_progress":
-            return "## Magic Recomp — Skipped\n\nHistorian recomp is already running for this session. Wait for it to finish, then try /ctx-recomp again.";
+            return "## Magic Recomp — Skipped\n\nHistory compression is already running for this session. Wait for it to finish, then try /ctx-recomp again.";
         case "nothing_to_do":
             return "## Magic Recomp\n\nNothing to rebuild: this session has no published compartments.";
         default:
-            return `## Magic Recomp — Failed\n\n${summary || "Historian recomp failed; try /ctx-recomp again."}`;
+            return `## Magic Recomp — Failed\n\n${renderCapabilityRefusal("history_compression")}`;
     }
-}
-
-function formatRustStatusText(value: Record<string, unknown>): string {
-    const usage =
-        value.usage && typeof value.usage === "object"
-            ? (value.usage as Record<string, unknown>)
-            : {};
-    const tokens =
-        typeof usage.current_total_input_tokens === "number" ? usage.current_total_input_tokens : 0;
-    const limit = typeof usage.context_limit_tokens === "number" ? usage.context_limit_tokens : 0;
-    const coverage = value.coverage_ordinal == null ? "none" : String(value.coverage_ordinal);
-    const boundary = value.boundary_present === true ? "present" : "absent";
-    const compartments = typeof value.compartment_count === "number" ? value.compartment_count : 0;
-    return [
-        "### Module Cache",
-        `- Usage: ${tokens.toLocaleString()}${limit > 0 ? ` / ${limit.toLocaleString()} tokens` : " tokens"}`,
-        `- Boundary: ${boundary}`,
-        `- Coverage ordinal: ${coverage}`,
-        `- Compartments: ${compartments}`,
-    ].join("\n");
 }
 
 function executeRecompUpgradeStub(db: Database, sessionId: string): string {
@@ -279,123 +320,14 @@ function executeRecompUpgradeStub(db: Database, sessionId: string): string {
         return "## Magic Recomp Upgrade\n\nNothing to upgrade: this session has no legacy compartments.";
     }
 
-    // Legacy --upgrade flag is superseded by the /ctx-session-upgrade command.
+    // The legacy --upgrade flag no longer has a separate runner: a plain recomp
+    // rebuilds legacy compartments into the current format.
     return [
         "## Magic Recomp Upgrade",
         "",
         `Found ${legacyCount} legacy compartment${legacyCount === 1 ? "" : "s"} for this session.`,
-        "The `--upgrade` flag is deprecated. Run `/ctx-session-upgrade` to upgrade this session.",
+        "The `--upgrade` flag is deprecated. Run `/ctx-recomp` to rebuild them in the current format.",
     ].join("\n");
-}
-
-/**
- * Execute /ctx-session-upgrade: upgrade THIS session to the v2 history format.
- *
- * Two halves (locked design):
- *  1. Compartment upgrade — run a full recomp, which rebuilds every legacy v1
- *     compartment into the v2 tiered/scored shape (legacy=0). This is just the
- *     normal full-recomp path; recomp already produces v2 compartments.
- *  2. Memory migration (E3.2) — re-evaluate project memories into the 5-category
- *     taxonomy via a transient historian-model prompt, once per project. Wired
- *     in a follow-up; this command runs the compartment upgrade today and notes
- *     the pending migration step.
- *
- * Session-scoped: recomp rebuilds THIS session's compartments. The memory
- * migration is project-scoped and idempotent (guarded once-per-project).
- */
-async function executeSessionUpgrade(
-    deps: {
-        /** Runs the full session upgrade (compartment recomp → once-per-project
-         *  memory migration) via the shared orchestrator. Optional: unavailable
-         *  when no historian model is configured. The orchestrator gives the
-         *  command path identical model fallback + live progress + terminal
-         *  state as the RPC dialog path (dogfood 2026-05-30 unification). */
-        runUpgrade?: (sessionId: string) => Promise<string>;
-    },
-    sessionId: string,
-): Promise<string> {
-    if (!deps.runUpgrade) {
-        return "## Session Upgrade\n\nUpgrade is unavailable because the recomp handler is not configured.";
-    }
-    return deps.runUpgrade(sessionId);
-}
-
-/**
- * Execute /ctx-aug: run sidekick to augment the user's prompt with relevant memories,
- * then send the augmented prompt as a real user message.
- */
-async function executeAugmentation(
-    deps: {
-        db: Database;
-        sendNotification: (
-            sessionId: string,
-            text: string,
-            params: NotificationParams,
-        ) => Promise<void>;
-        sidekick?: {
-            config: SidekickConfig;
-            projectPath: string;
-            sessionDirectory?: string;
-            client: PluginContext["client"];
-            language?: string;
-        };
-    },
-    sessionId: string,
-    userPrompt: string,
-): Promise<never> {
-    if (!deps.sidekick?.config) {
-        await deps.sendNotification(
-            sessionId,
-            "## /ctx-aug\n\nSidekick is not configured. Add sidekick settings to `magic-context.jsonc` to use /ctx-aug.",
-            {},
-        );
-        throwSentinel("CTX-AUG");
-    }
-
-    const prompt = userPrompt.trim();
-    if (prompt.length === 0) {
-        await deps.sendNotification(
-            sessionId,
-            "## /ctx-aug\n\nUsage: `/ctx-aug <your prompt>`\n\nProvide a prompt to augment with project memory context.",
-            {},
-        );
-        throwSentinel("CTX-AUG");
-    }
-
-    // Step 1: Show "preparing" notification (hidden from LLM)
-    await deps.sendNotification(
-        sessionId,
-        "🔍 Preparing augmentation… this may take 2-10s depending on your sidekick provider.",
-        {},
-    );
-
-    // Step 2: Run sidekick
-    sessionLog(sessionId, "/ctx-aug: running sidekick");
-    const sidekickResult = await runSidekick({
-        client: deps.sidekick.client,
-        sessionId,
-        projectPath: deps.sidekick.projectPath,
-        sessionDirectory: deps.sidekick.sessionDirectory,
-        userMessage: prompt,
-        config: deps.sidekick.config,
-        language: deps.sidekick.language,
-    });
-
-    // Step 3: Build augmented prompt
-    let augmentedPrompt: string;
-    if (sidekickResult) {
-        augmentedPrompt = `${prompt}\n\n<sidekick-augmentation>\n${sidekickResult}\n</sidekick-augmentation>`;
-        sessionLog(sessionId, `/ctx-aug: sidekick returned ${sidekickResult.length} chars`);
-    } else {
-        // Sidekick returned nothing — send the prompt as-is with a note
-        augmentedPrompt = prompt;
-        sessionLog(sessionId, "/ctx-aug: sidekick returned no result, sending prompt as-is");
-    }
-
-    // Step 4: Send as a real user prompt (will be processed by the model)
-    await sendUserPrompt(deps.sidekick.client, sessionId, augmentedPrompt);
-
-    throwSentinel("CTX-AUG");
 }
 
 export type ManualDreamSummary = ManualRunResult;
@@ -413,36 +345,13 @@ function readDreamTaskBacklogsSafely(
     }
 }
 
-function summarizeManualDream(s: ManualDreamSummary): string {
-    const lines: string[] = ["## /ctx-dream", ""];
-    if (s.ran.length > 0) lines.push(`Ran: ${s.ran.join(", ")}`);
-    if (s.failed.length > 0) lines.push(`Failed: ${s.failed.join(", ")}`);
-    if ((s.failureDetails?.length ?? 0) > 0) {
-        lines.push("Failure details:", ...(s.failureDetails ?? []).map((detail) => `- ${detail}`));
+function readFailingDreamTasksSafely(db: Database, projectPath: string): DreamTaskFailureState[] {
+    try {
+        return getFailingDreamTasks(db, projectPath);
+    } catch {
+        // Same reason as the backlog read: status must survive an older/empty database.
+        return [];
     }
-    if (s.skippedNoWork.length > 0) lines.push(`Skipped (no work): ${s.skippedNoWork.join(", ")}`);
-    if (s.deferredBusy.length > 0)
-        lines.push(
-            // "Busy" means the task's DOMAIN lease is held — usually a sibling
-            // task (e.g. a scheduled verify blocking a manual curate), not
-            // this task itself. Say so, or the message reads as a lie.
-            `Busy: ${s.deferredBusy.join(", ")} — another dream task holds this domain's lease; retry in a minute`,
-        );
-    if (Object.keys(s.backlogBefore ?? {}).length > 0) {
-        lines.push("", "Backlog at run start:", formatDreamTaskBacklogs(s.backlogBefore ?? {}));
-    }
-    if (Object.keys(s.backlogAfter ?? {}).length > 0) {
-        lines.push("", "Backlog at run end:", formatDreamTaskBacklogs(s.backlogAfter ?? {}));
-    }
-    if (
-        s.ran.length === 0 &&
-        s.failed.length === 0 &&
-        s.skippedNoWork.length === 0 &&
-        s.deferredBusy.length === 0
-    ) {
-        lines.push("No enabled dream tasks to run.");
-    }
-    return lines.join("\n");
 }
 
 async function executeDreaming(
@@ -454,6 +363,7 @@ async function executeDreaming(
             params: NotificationParams,
         ) => Promise<void>;
         toastDurationMs?: number;
+        sampleToastDurationMs?: () => number | undefined;
         dreamer?: {
             config: DreamerConfig;
             projectPath: string;
@@ -466,7 +376,7 @@ async function executeDreaming(
     argText?: string,
 ): Promise<never> {
     const dreamNotificationParams: NotificationParams = {
-        toastDurationMs: deps.toastDurationMs ?? 5000,
+        toastDurationMs: deps.sampleToastDurationMs?.() ?? deps.toastDurationMs ?? 5000,
     };
 
     if (!deps.dreamer) {
@@ -512,22 +422,53 @@ async function executeDreaming(
         dreamNotificationParams,
     );
 
-    const summary = await deps.dreamer.runManual(task);
-
-    await deps.sendNotification(sessionId, summarizeManualDream(summary), dreamNotificationParams);
+    try {
+        const summary = await deps.dreamer.runManual(task);
+        // The starting backlog was already sent before the run, over the same task list.
+        // Re-read the end backlog over that list too, so both panels show the same tasks
+        // (the runner only reports the tasks it selected).
+        await deps.sendNotification(
+            sessionId,
+            summarizeManualDream({
+                ...summary,
+                // An empty map suppresses the summary's own start panel.
+                backlogBefore: {},
+                backlogAfter: readDreamTaskBacklogsSafely(
+                    deps.db,
+                    deps.dreamer.projectPath,
+                    backlogTasks,
+                ),
+            }),
+            dreamNotificationParams,
+        );
+    } catch (error) {
+        sessionLog(
+            sessionId,
+            `ctx-dream failed code=${userFacingFailureCode("dream_unknown")}`,
+            error,
+        );
+        await deps.sendNotification(
+            sessionId,
+            `## /ctx-dream\n\n${renderUserFacingFailure("dream_unknown")}`,
+            dreamNotificationParams,
+        );
+    }
     throwSentinel("CTX-DREAM");
 }
 
 export function createMagicContextCommandHandler(deps: {
     db: Database;
-    protectedTags: number;
     /** Boot-resolved mode; command paths must not re-read configuration. */
     compactionOff?: boolean;
     executeThresholdPercentage?: number | { default: number; [modelKey: string]: number };
     executeThresholdTokens?: { default?: number; [modelKey: string]: number | undefined };
     historyBudgetPercentage?: number;
     commitClusterTrigger?: { enabled: boolean; min_clusters: number };
+    sampleCommitClusterTrigger?: () => { enabled: boolean; min_clusters: number } | undefined;
     getLiveModelKey?: (sessionId: string) => string | undefined;
+    cacheTtlConfig?: MagicContextConfig["cache_ttl"];
+    cacheTtlConfigured?: boolean;
+    configParseFailures?: ConfigParseFailure[];
     /** Builds the status payload shared with the TUI dialog for a chat-only fallback. */
     getStatusDetail?: (sessionId: string, moduleStatus?: RustSessionStatus) => StatusDetail;
     /** Optional live context limit resolver — used for tokens-based threshold display. */
@@ -547,10 +488,6 @@ export function createMagicContextCommandHandler(deps: {
     ) => Promise<string>;
     /** Runs /ctx-wrapup over the live raw tail, keeping the newest N raw messages. */
     executeWrapup?: (sessionId: string, options: { messagesToKeep: number }) => Promise<string>;
-    /** Runs the once-per-project 5-cat memory migration for /ctx-session-upgrade.
-     *  Optional: when unavailable, /ctx-session-upgrade still upgrades compartments
-     *  via recomp and skips the memory re-evaluation. */
-    runUpgrade?: (sessionId: string) => Promise<string>;
     /** `/ctx-embed start` — backfill this session's compartment embeddings. */
     executeEmbedHistory?: (
         sessionId: string,
@@ -565,16 +502,10 @@ export function createMagicContextCommandHandler(deps: {
     ) => Promise<void>;
     /** Configured toast lifetime (ms) forwarded into diagnostics logs. */
     toastDurationMs?: number;
+    sampleToastDurationMs?: () => number | undefined;
     transformMode?: ResolvedTransformMode;
     rustModeModuleClient?: RustModeModuleClient;
     projectRoot?: string;
-    sidekick?: {
-        config: SidekickConfig;
-        projectPath: string;
-        sessionDirectory?: string;
-        client: PluginContext["client"];
-        language?: string;
-    };
     dreamer?: {
         config: DreamerConfig;
         projectPath: string;
@@ -590,7 +521,7 @@ export function createMagicContextCommandHandler(deps: {
     // throwSentinel and the raw command would be forwarded to the model (and a
     // real error logged). Wrap it once so a delivery failure is logged and
     // swallowed, never preempting the sentinel. Reassigning the deps method
-    // covers the handler AND the standalone executeAugmentation/executeDreaming,
+    // covers the handler and the standalone executeDreaming helper,
     // which receive this same deps reference.
     const rawSendNotification = deps.sendNotification;
     deps.sendNotification = async (sessionId, text, params) => {
@@ -608,9 +539,7 @@ export function createMagicContextCommandHandler(deps: {
     const isFlushCommand = (command: string): boolean => command === "ctx-flush";
     const isRecompCommand = (command: string): boolean => command === "ctx-recomp";
     const isWrapupCommand = (command: string): boolean => command === "ctx-wrapup";
-    const isAugCommand = (command: string): boolean => command === "ctx-aug";
     const isDreamCommand = (command: string): boolean => command === "ctx-dream";
-    const isSessionUpgradeCommand = (command: string): boolean => command === "ctx-session-upgrade";
     const isEmbedCommand = (command: string): boolean => command === "ctx-embed";
     const rustMode = deps.transformMode === "rust" && deps.rustModeModuleClient;
     const callRust = async (
@@ -640,21 +569,10 @@ export function createMagicContextCommandHandler(deps: {
             const isFlush = isFlushCommand(input.command);
             const isRecomp = isRecompCommand(input.command);
             const isWrapup = isWrapupCommand(input.command);
-            const isAug = isAugCommand(input.command);
             const isDream = isDreamCommand(input.command);
-            const isSessionUpgrade = isSessionUpgradeCommand(input.command);
             const isEmbed = isEmbedCommand(input.command);
 
-            if (
-                !isStatus &&
-                !isFlush &&
-                !isRecomp &&
-                !isWrapup &&
-                !isAug &&
-                !isDream &&
-                !isSessionUpgrade &&
-                !isEmbed
-            ) {
+            if (!isStatus && !isFlush && !isRecomp && !isWrapup && !isDream && !isEmbed) {
                 return;
             }
 
@@ -669,11 +587,6 @@ export function createMagicContextCommandHandler(deps: {
                     {},
                 );
                 throwSentinel(input.command);
-            }
-
-            if (isAug) {
-                await executeAugmentation(deps, sessionId, input.arguments);
-                return; // executeAugmentation throws sentinel internally
             }
 
             if (isDream) {
@@ -746,7 +659,12 @@ export function createMagicContextCommandHandler(deps: {
                                 ? "No pending operations to flush."
                                 : "Flushed: Changes take effect on next message.";
                     } catch (error) {
-                        result = `Error: Failed to flush context operations. ${error instanceof Error ? error.message : String(error)}`;
+                        sessionLog(
+                            sessionId,
+                            `ctx-flush failed code=${capabilityRefusalCode("context_cleanup")}`,
+                            error,
+                        );
+                        result = renderCapabilityRefusal("context_cleanup");
                     }
                 } else {
                     result = executeFlush(deps.db, sessionId);
@@ -792,8 +710,7 @@ export function createMagicContextCommandHandler(deps: {
                                   rustStatus as RustSessionStatus | undefined,
                               );
                     if (rustMode && !rustStatus) {
-                        combinedStatus =
-                            "## Magic Status — Unavailable\n\nRust module status could not be read. Canonical session usage, tags, and compartments live in mc-store, so context.db mirror values are intentionally omitted.";
+                        combinedStatus = `## Magic Status — Unavailable\n\n${renderUserFacingFailure("status_unavailable")}`;
                     } else if (detail) {
                         combinedStatus = formatStatusDetailMarkdown(detail);
                     } else {
@@ -820,11 +737,10 @@ export function createMagicContextCommandHandler(deps: {
                         const statusOutput = executeStatus(
                             deps.db,
                             sessionId,
-                            deps.protectedTags,
                             deps.executeThresholdPercentage,
                             liveModelKey,
                             deps.historyBudgetPercentage,
-                            deps.commitClusterTrigger,
+                            deps.sampleCommitClusterTrigger?.() ?? deps.commitClusterTrigger,
                             deps.executeThresholdTokens,
                             liveContextLimit,
                             deps.dreamer
@@ -835,18 +751,25 @@ export function createMagicContextCommandHandler(deps: {
                                           CANONICAL_DREAM_TASKS,
                                       ),
                                       progress: deps.getDreamerProgress?.() ?? null,
+                                      failures: readFailingDreamTasksSafely(
+                                          deps.db,
+                                          deps.dreamer.projectPath,
+                                      ),
                                   }
                                 : undefined,
                             windowGeometry,
                             tailHygiene,
+                            undefined,
+                            Boolean(rustMode),
+                            {
+                                cacheTtlConfig: deps.cacheTtlConfig ?? "5m",
+                                cacheTtlConfigured: deps.cacheTtlConfigured === true,
+                                configParseFailures: deps.configParseFailures ?? [],
+                                diagnostics: false,
+                                compactionEnabled: !deps.compactionOff,
+                            },
                         );
-                        const moduleStatus = rustStatus
-                            ? `\n\n${formatRustStatusText(rustStatus)}`
-                            : "";
-                        const modeStatus = deps.compactionOff
-                            ? `**Compaction:** disabled (${COMPACTION_ENABLED_PATH}: false) — native compaction owns the context window.\n\n`
-                            : "";
-                        combinedStatus = `${modeStatus}${statusOutput}${moduleStatus}`;
+                        combinedStatus = statusOutput;
                     }
                 } catch (error) {
                     sessionLog(
@@ -855,8 +778,8 @@ export function createMagicContextCommandHandler(deps: {
                         error,
                     );
                     combinedStatus = rustMode
-                        ? "## Magic Status — Unavailable\n\nRust module status failed while formatting. Canonical session usage, tags, and compartments live in mc-store, so context.db mirror values are intentionally omitted."
-                        : executeStatus(deps.db, sessionId, deps.protectedTags);
+                        ? `## Magic Status — Unavailable\n\n${renderUserFacingFailure("status_unavailable")}`
+                        : executeStatus(deps.db, sessionId);
                 }
                 result += result ? `\n\n${combinedStatus}` : combinedStatus;
             }
@@ -892,7 +815,12 @@ export function createMagicContextCommandHandler(deps: {
                         );
                         result = formatRustOperationMessage("wrapup", value);
                     } catch (error) {
-                        result = `## Magic Wrapup — Failed\n\n${error instanceof Error ? error.message : String(error)}`;
+                        sessionLog(
+                            sessionId,
+                            `ctx-wrapup failed code=${capabilityRefusalCode("history_compression")}`,
+                            error,
+                        );
+                        result = `## Magic Wrapup — Failed\n\n${renderCapabilityRefusal("history_compression")}`;
                     }
                 } else if (!deps.executeWrapup) {
                     result =
@@ -922,7 +850,12 @@ export function createMagicContextCommandHandler(deps: {
                         });
                         result = formatRustOperationMessage("recomp", value);
                     } catch (error) {
-                        result = `## Magic Recomp — Failed\n\n${error instanceof Error ? error.message : String(error)}`;
+                        sessionLog(
+                            sessionId,
+                            `ctx-recomp failed code=${capabilityRefusalCode("history_compression")}`,
+                            error,
+                        );
+                        result = `## Magic Recomp — Failed\n\n${renderCapabilityRefusal("history_compression")}`;
                     }
                 } else if (isTuiConnected(sessionId)) {
                     // In TUI, push an RPC action so the TUI poller shows a confirmation dialog.
@@ -962,7 +895,7 @@ export function createMagicContextCommandHandler(deps: {
                         } else {
                             await deps.sendNotification(
                                 sessionId,
-                                "## Magic Recomp\n\nHistorian recomp started. Rebuilding compartments and facts from raw session history now.",
+                                "## Magic Recomp\n\nRecomp started. Rebuilding the compressed history from raw session history now; saved memories are kept as they are.",
                                 {},
                             );
                             result = await deps.executeRecomp(sessionId);
@@ -1011,7 +944,7 @@ export function createMagicContextCommandHandler(deps: {
                                 "## ⚠️ Recomp Confirmation Required",
                                 "",
                                 `You currently have **${compartmentCount}** compartments.`,
-                                "Running /ctx-recomp will **regenerate all compartments and facts** from raw session history.",
+                                "Running /ctx-recomp will **rebuild the compressed history** from raw session history. Saved memories are not changed.",
                                 "",
                                 "This operation:",
                                 "- May take a long time (minutes to hours for long sessions)",
@@ -1025,20 +958,6 @@ export function createMagicContextCommandHandler(deps: {
                             result = warningLines.join("\n");
                         }
                     }
-                }
-            }
-
-            if (isSessionUpgrade) {
-                // TUI-no-session edge: before the first message, the prompt may
-                // not be bound to a session. Resolve defensively — nothing to
-                // upgrade without a session id.
-                if (!sessionId) {
-                    result =
-                        "## Session Upgrade\n\nThis prompt is not attached to a session yet — send a message first, then run `/ctx-session-upgrade`.";
-                } else if (rustMode) {
-                    result = `## Session Upgrade — Unavailable\n\n${RUST_SESSION_UPGRADE_REFUSAL}`;
-                } else {
-                    result = await executeSessionUpgrade(deps, sessionId);
                 }
             }
 

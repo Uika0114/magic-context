@@ -12,13 +12,16 @@ import {
     existsSync,
     mkdirSync,
     readFileSync,
+    readdirSync,
     realpathSync,
     statSync,
     writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { hostExtractCache } from '../host-extract-cache';
 import { prepareContextDatabase } from "../prepare-context-db";
+import { assertMockEndpoint, assertMockProviders, pinMockAgents } from "../mock-routing";
 import {
     buildHermeticBinaries,
     detectRustModePrereqs,
@@ -26,17 +29,30 @@ import {
 } from "../rust-runner/hermetic-subc";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../..");
-// Prefer the bundled `dist/index.js` (what published users actually run)
-// over raw `src/index.ts`. The bundled file is one ~5MB file with all imports
-// inlined; loading it is fast even on cold runners. The TS-source path
-// triggers Bun's runtime TS transpile + dynamic resolution across hundreds
-// of submodule imports — on slow Linux CI runners this can take long enough
-// to make `opencode serve` appear hung when it's just blocked in plugin
-// load. Production never loads from src/, so testing src/ doesn't reflect
-// reality and exposes us to a slowness path users never see.
+const PLUGIN_SRC_ROOT = join(REPO_ROOT, "packages/plugin/src");
 const PLUGIN_DIST_ENTRY = join(REPO_ROOT, "packages/plugin/dist/index.js");
-const PLUGIN_SRC_ENTRY = join(REPO_ROOT, "packages/plugin/src/index.ts");
-const PLUGIN_ENTRY = existsSync(PLUGIN_DIST_ENTRY) ? PLUGIN_DIST_ENTRY : PLUGIN_SRC_ENTRY;
+const PLUGIN_SRC_ENTRY = join(PLUGIN_SRC_ROOT, "index.ts");
+
+function newestSourceMtime(directory: string): number {
+    let newest = 0;
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        newest = Math.max(
+            newest,
+            entry.isDirectory() ? newestSourceMtime(path) : statSync(path).mtimeMs,
+        );
+    }
+    return newest;
+}
+
+// A fresh bundle is the closest production representation and avoids slow source
+// loading on CI. Ignored dist files can survive a local checkout, though, so never
+// let an older bundle silently test different code from the current source tree.
+const PLUGIN_ENTRY =
+    existsSync(PLUGIN_DIST_ENTRY) &&
+    statSync(PLUGIN_DIST_ENTRY).mtimeMs >= newestSourceMtime(PLUGIN_SRC_ROOT)
+        ? PLUGIN_DIST_ENTRY
+        : PLUGIN_SRC_ENTRY;
 
 export interface IsolatedEnv {
     configDir: string;
@@ -48,6 +64,7 @@ export interface IsolatedEnv {
 export interface SpawnedOpencode {
     url: string;
     port: number;
+    pid: number;
     env: IsolatedEnv;
     kill: () => Promise<void>;
     stdout: () => string;
@@ -59,18 +76,49 @@ export interface SpawnedOpencode {
 export interface SpawnOptions {
     /** URL of the mock Anthropic server, e.g. "http://127.0.0.1:12345" */
     mockProviderURL: string;
+    /** Provider id registered for the mock. Defaults to "mock-anthropic". */
+    mockProviderID?: string;
+    /** AI SDK provider package used by the mock. Defaults to "@ai-sdk/anthropic". */
+    mockProviderAPI?: "@ai-sdk/anthropic" | "@ai-sdk/openai";
+    /** Model id exposed by the mock provider. Defaults to "mock-sonnet". */
+    mockModelID?: string;
     /** Port for opencode serve. Default: random available */
     port?: number;
     /** magic-context.jsonc overrides. Defaults keep most features on. */
     magicContextConfig?: Record<string, unknown>;
     /** Extra opencode.json provider/model config, merged with defaults. */
     openCodeConfigExtra?: Record<string, unknown>;
+    /**
+     * Extra config written to OpenCode's GLOBAL config directory
+     * (`$XDG_CONFIG_HOME/opencode/opencode.json`) instead of the
+     * `$OPENCODE_CONFIG_DIR` layer everything else uses.
+     *
+     * The harness points both env vars at the same isolated tree but at
+     * DIFFERENT directories, so this reproduces the real-user shape where a
+     * launcher exports `OPENCODE_CONFIG_DIR` and the user's own settings still
+     * live in the global directory. OpenCode reads both and lets the
+     * `$OPENCODE_CONFIG_DIR` layer win ties. Default: nothing extra.
+     */
+    openCodeGlobalConfigExtra?: Record<string, unknown>;
+    /**
+     * Drop the harness's default `compaction` block from the
+     * `$OPENCODE_CONFIG_DIR` layer, leaving `openCodeGlobalConfigExtra` as the
+     * only place compaction is configured. Default: keep it.
+     */
+    omitConfigDirCompaction?: boolean;
     /** Override the mock model's context token limit. Default 200000. */
     modelContextLimit?: number;
+    /**
+     * Register a second model on the mock provider and pin the historian to it,
+     * so a scenario can keep a small window on the session model while the
+     * historian gets a window large enough to hold its prompt, as it does for
+     * real users. Default: the historian uses the session model.
+     */
+    historianMockModel?: { id: string; contextLimit: number };
     /** Pre-create the isolated Magic Context DB unless the test expects the plugin to stay disabled. */
     prepareContextDatabase?: boolean;
     /** Expected Magic Context state after startup; readiness waits for this state. Defaults to enabled. */
-    expectedMagicContextState?: "enabled" | "conflict-disabled";
+    expectedMagicContextState?: "enabled" | "configured-disabled" | "conflict-disabled";
     /**
      * Reuse a pre-created isolated env instead of allocating a fresh one. The
      * Rust-mode harness creates the env first so a hermetic subc daemon can
@@ -172,8 +220,18 @@ function processCwd(pid: number): string | null {
  * previously killed runner. Runs once per test process, before the first spawn.
  */
 export function sweepOrphanedServes(): number {
-    const ps = Bun.spawnSync(["ps", "-axo", "pid=,ppid=,command="]);
-    if (ps.exitCode !== 0) return 0;
+    // Best-effort hygiene: minimal container images (the Docker e2e host) ship
+    // no `ps`, and a fresh PID-namespaced container has no orphans to reap by
+    // construction. Missing tooling must degrade to "nothing swept", never
+    // throw ENOENT into the first spawn of every test file.
+    if (!Bun.which("ps")) return 0;
+    let ps: ReturnType<typeof Bun.spawnSync>;
+    try {
+        ps = Bun.spawnSync(["ps", "-axo", "pid=,ppid=,command="]);
+    } catch {
+        return 0;
+    }
+    if (ps.exitCode !== 0 || !ps.stdout) return 0;
     let reaped = 0;
     for (const line of ps.stdout.toString().split("\n")) {
         const m = line.match(/^\s*(\d+)\s+1\s+(.*opencode serve .*)$/);
@@ -197,16 +255,6 @@ export function sweepOrphanedServes(): number {
     return reaped;
 }
 
-/**
- * Pick a random free port by asking the OS for one. Uses Bun.serve + immediate stop.
- */
-async function pickFreePort(): Promise<number> {
-    const server = Bun.serve({ port: 0, fetch: () => new Response() });
-    const port: number = server.port ?? 0;
-    server.stop(true);
-    if (!port) throw new Error("could not allocate a free port");
-    return port;
-}
 
 /**
  * Create isolated config/data/cache dirs under a unique temp subdir.
@@ -233,9 +281,8 @@ export function createIsolatedEnv(): IsolatedEnv {
 /**
  * Write opencode.json + magic-context.jsonc + tui.json into config/workdir.
  *
- * - opencode.json: registers our plugin via file:// spec, defines a mock-anthropic
- *   provider and a mock model, sets provider.mock-anthropic.options.baseURL to the
- *   mock server's URL.
+ * - opencode.json: registers our plugin via file:// spec and defines a configurable
+ *   mock provider/model whose baseURL points to the local mock server.
  * - magic-context.jsonc: starts with small thresholds so tests trigger historian
  *   deterministically with modest scripted token counts.
  */
@@ -244,7 +291,42 @@ function writeConfigs(
     mockProviderURL: string,
     opts: SpawnOptions,
 ): void {
-    const pluginSpec = `file://${PLUGIN_ENTRY}`;
+    const pluginSpec = `file://${process.env.MC_E2E_PLUGIN_ENTRY ?? PLUGIN_ENTRY}`;
+    const mockProviderID = opts.mockProviderID ?? "mock-anthropic";
+    const mockProviderAPI = opts.mockProviderAPI ?? "@ai-sdk/anthropic";
+    const mockModelID = opts.mockModelID ?? "mock-sonnet";
+    const mockModel = (modelID: string, contextLimit: number): Record<string, unknown> => ({
+        id: modelID,
+        name: `Mock ${modelID}`,
+        cost: { input: 0, output: 0 },
+        limit: { context: contextLimit, output: 8192 },
+        modalities: {
+            input: ["text", "image", "pdf"],
+            output: ["text"],
+        },
+        options: {},
+    });
+    const historianModel = opts.historianMockModel;
+    const providerConfig = (
+        api: "@ai-sdk/anthropic" | "@ai-sdk/openai",
+        modelID: string,
+        withHistorianModel = false,
+    ): Record<string, unknown> => ({
+        api,
+        name: api === "@ai-sdk/openai" ? "Mock OpenAI Responses" : "Mock Anthropic",
+        npm: api,
+        env: [],
+        options: {
+            apiKey: "test-key-not-real",
+            baseURL: mockProviderURL,
+        },
+        models: {
+            [modelID]: mockModel(modelID, opts.modelContextLimit ?? 200000),
+            ...(withHistorianModel && historianModel
+                ? { [historianModel.id]: mockModel(historianModel.id, historianModel.contextLimit) }
+                : {}),
+        },
+    });
 
     const opencodeConfig: Record<string, unknown> = {
         $schema: "https://opencode.ai/config.json",
@@ -256,36 +338,29 @@ function writeConfigs(
         // detector disables itself and the plugin becomes a no-op.
         compaction: { auto: false, prune: false },
         provider: {
-            "mock-anthropic": {
-                api: "@ai-sdk/anthropic",
-                name: "Mock Anthropic",
-                npm: "@ai-sdk/anthropic",
-                env: [],
-                options: {
-                    apiKey: "test-key-not-real",
-                    baseURL: mockProviderURL,
-                },
-                models: {
-                    "mock-sonnet": {
-                        id: "mock-sonnet",
-                        name: "Mock Sonnet",
-                        cost: { input: 0, output: 0 },
-                        limit: { context: opts.modelContextLimit ?? 200000, output: 8192 },
-                        // Advertise image + pdf input support so OpenCode does
-                        // not substitute inline file parts with "this model
-                        // does not support X input" text messages. Matches the
-                        // real Sonnet capabilities this mock is standing in for.
-                        modalities: {
-                            input: ["text", "image", "pdf"],
-                            output: ["text"],
-                        },
-                        options: {},
-                    },
-                },
-            },
+            [mockProviderID]: providerConfig(mockProviderAPI, mockModelID, true),
+            ...(mockProviderAPI === "@ai-sdk/openai"
+                ? {
+                      "mock-anthropic-setup": providerConfig(
+                          "@ai-sdk/anthropic",
+                          "mock-sonnet",
+                      ),
+                  }
+                : {}),
         },
         ...(opts.openCodeConfigExtra ?? {}),
     };
+
+    const registeredProviders = opencodeConfig.provider as Record<string, { options?: { baseURL?: string } }>;
+    assertMockEndpoint(registeredProviders[mockProviderID]?.options?.baseURL, mockProviderURL);
+    for (const provider of Object.values(registeredProviders)) {
+        assertMockEndpoint(provider.options?.baseURL, mockProviderURL);
+    }
+    // Prevent environment credentials and the built-in catalog from enabling
+    // providers absent from the fixture, including automatic small-model calls.
+    opencodeConfig.enabled_providers = Object.keys(registeredProviders);
+    opencodeConfig.model = `${mockProviderID}/${mockModelID}`;
+    opencodeConfig.small_model = `${mockProviderID}/${mockModelID}`;
 
     // magic-context defaults tuned for fast triggering in tests. This is the
     // USER-tier config: thresholds live here because project-tier thresholds are
@@ -300,14 +375,23 @@ function writeConfigs(
         execute_threshold_percentage: 40,
         history_budget_percentage: 0.15,
         dreamer: { disable: true },
-        sidekick: { disable: true },
-        ...(opts.magicContextConfig ?? {}),
+        ...pinMockAgents(
+            opts.magicContextConfig,
+            `${mockProviderID}/${mockModelID}`,
+            "opencode",
+            historianModel ? { historian: `${mockProviderID}/${historianModel.id}` } : {},
+        ),
     };
     if (opts.userSubcConnectionFile) {
         magicContext.subc = { connection_file: opts.userSubcConnectionFile };
     }
 
+    if (opts.omitConfigDirCompaction) delete opencodeConfig.compaction;
+
     writeFileSync(join(env.configDir, "opencode.json"), JSON.stringify(opencodeConfig, null, 2));
+    if (process.env.MC_E2E_TRACE_PROVIDER === "1") {
+        console.error(`[mock-config] ${JSON.stringify({ configDir: env.configDir, mockProviderURL, opencodeConfig, magicContext })}`);
+    }
 
     // The plugin's loadPluginConfig() looks for magic-context.jsonc under
     // ${XDG_CONFIG_HOME}/opencode/magic-context.jsonc (user config) or
@@ -322,6 +406,19 @@ function writeConfigs(
         join(userConfigDir, "magic-context.jsonc"),
         JSON.stringify(magicContext, null, 2),
     );
+
+    // Same directory, but this file is OpenCode's own global config — the layer
+    // a launcher's OPENCODE_CONFIG_DIR sits on top of rather than replacing.
+    if (opts.openCodeGlobalConfigExtra) {
+        writeFileSync(
+            join(userConfigDir, "opencode.json"),
+            JSON.stringify(
+                { $schema: "https://opencode.ai/config.json", ...opts.openCodeGlobalConfigExtra },
+                null,
+                2,
+            ),
+        );
+    }
 
     // Project-tier config: written to the hard-cutover location the loader reads,
     // `<workdir>/.cortexkit/magic-context.jsonc`. Rust mode is opted in here via
@@ -350,9 +447,11 @@ function writeConfigs(
 }
 
 export interface ReadinessOptions {
-    expectedMagicContextState?: "enabled" | "conflict-disabled";
+    expectedMagicContextState?: "enabled" | "configured-disabled" | "conflict-disabled";
     pluginLogPath?: string;
     pluginLogStartOffset?: number;
+    mockProviderID?: string;
+    mockModelID?: string;
 }
 
 const CONFLICT_DISABLE_VERDICT = "[magic-context] disabled due to conflicts:";
@@ -400,6 +499,8 @@ export async function waitForReady(
     const deadline = Date.now() + timeoutMs;
     const FETCH_TIMEOUT_MS = 2_000;
     const expectedMagicContextState = options.expectedMagicContextState ?? "enabled";
+    const mockProviderID = options.mockProviderID ?? "mock-anthropic";
+    const mockModelID = options.mockModelID ?? "mock-sonnet";
     if (expectedMagicContextState === "conflict-disabled" && !options.pluginLogPath) {
         throw new Error("conflict-disabled readiness requires a plugin log path");
     }
@@ -469,7 +570,7 @@ export async function waitForReady(
                 throw new Error("Magic Context conflict-disable verdict is not ready");
             }
         });
-    } else {
+    } else if (expectedMagicContextState === "enabled") {
         await waitForStage("magicContext", async () => {
             const toolIds = await fetchJson(toolsUrl, "plugin tools");
             if (!Array.isArray(toolIds) || !toolIds.includes("ctx_search")) {
@@ -489,15 +590,15 @@ export async function waitForReady(
                   (provider) =>
                       provider &&
                       typeof provider === "object" &&
-                      (provider as { id?: unknown }).id === "mock-anthropic",
+                      (provider as { id?: unknown }).id === mockProviderID,
               )
             : null;
         const models =
             mockProvider && typeof mockProvider === "object"
                 ? (mockProvider as { models?: unknown }).models
                 : null;
-        if (!models || typeof models !== "object" || !("mock-sonnet" in models)) {
-            throw new Error("mock-anthropic/mock-sonnet provider config is not ready");
+        if (!models || typeof models !== "object" || !(mockModelID in models)) {
+            throw new Error(`${mockProviderID}/${mockModelID} provider config is not ready`);
         }
     });
 }
@@ -541,6 +642,10 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
               ...opts,
               existingEnv: resources.env,
               userSubcConnectionFile: resources.connectionFile,
+              magicContextConfig: {
+                  historian: { opencode: { model: "mock-anthropic/mock-sonnet" } },
+                  ...(opts.magicContextConfig ?? {}),
+              },
               projectMagicContextConfig: {
                   ...(opts.projectMagicContextConfig ?? {}),
                   transform_mode: "rust",
@@ -551,7 +656,10 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
     // Reuse a caller-provided env for the Rust-mode harness (connection file
     // pre-placed, data dir shared across a serve restart); otherwise allocate.
     const env = resolvedOpts.existingEnv ?? createIsolatedEnv();
-    const port = resolvedOpts.port ?? (await pickFreePort());
+    // Let OpenCode keep the listening socket it obtains from port 0. Selecting a
+    // free port in a separate process creates a release/rebind race with sibling
+    // test workers, which surfaces as an opaque ServeError under full-leg load.
+    let port = resolvedOpts.port ?? 0;
 
     if (resolvedOpts.prepareContextDatabase !== false) prepareContextDatabase(env.dataDir);
     writeConfigs(env, resolvedOpts.mockProviderURL, resolvedOpts);
@@ -569,6 +677,11 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         if (key === "OPENCODE_SERVER_PASSWORD") continue;
         if (key === "OPENCODE_SERVER_USERNAME") continue;
         if (key === "NODE_ENV") continue;
+        // Plugin unit-test preload sets this so bare openDatabase() cannot touch
+        // the developer's real DB. The OpenCode child must use the harness data
+        // dir instead; leaking the preload path makes the plugin look at a
+        // throwaway tree that is not the isolated session under test.
+        if (key === "MAGIC_CONTEXT_TEST_DATA_DIR") continue;
         // Strip any inherited subc supervised-launch identity. When the test
         // process is itself launched under a subc supervisor (e.g. an AFT/Alfonso
         // worktree sets SUBC_MODULE_ID=aft), the plugin's Rust module client would
@@ -585,6 +698,11 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
     childEnv.XDG_CONFIG_HOME = env.configDir;
     childEnv.XDG_DATA_HOME = env.dataDir;
     childEnv.XDG_CACHE_HOME = env.cacheDir;
+    childEnv.XDG_STATE_HOME = join(env.dataDir, "state");
+    childEnv.XDG_RUNTIME_DIR = join(env.dataDir, "runtime");
+    childEnv.OPENCODE_DB = join(env.dataDir, "opencode", "opencode.db");
+    // The child must not inherit a storage override pointing outside its per-test data home.
+    childEnv.MAGIC_CONTEXT_STORAGE_DIR = join(env.dataDir, "cortexkit", "magic-context");
     // Ensure anthropic doesn't bail for missing env vars — we use a fake key.
     childEnv.ANTHROPIC_API_KEY = "test-key-not-real";
     // Caller overrides (e.g. MAGIC_CONTEXT_LOG_PATH pointing the plugin log at a
@@ -593,6 +711,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
     for (const [key, value] of Object.entries(resolvedOpts.extraEnv ?? {})) {
         childEnv[key] = value;
     }
+    childEnv.TMPDIR = hostExtractCache();
     const pluginLogPath =
         childEnv.MAGIC_CONTEXT_LOG_PATH?.trim() ||
         join(env.dataDir, "cortexkit", "magic-context-e2e.log");
@@ -641,13 +760,40 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         stderrBuf += chunk.toString();
     });
 
-    const url = `http://127.0.0.1:${port}`;
+    let url = "";
     try {
+        if (port === 0) {
+            const portDeadline = Date.now() + 30_000;
+            while (Date.now() < portDeadline) {
+                const match = stdoutBuf.match(/opencode server listening on https?:\/\/[^:\s]+:(\d+)/);
+                if (match) {
+                    port = Number(match[1]);
+                    break;
+                }
+                if (child.exitCode !== null || child.signalCode !== null) {
+                    throw new Error(`opencode serve exited before reporting its bound port`);
+                }
+                await Bun.sleep(20);
+            }
+            if (port === 0) {
+                throw new Error(`opencode serve did not report its bound port within 30000ms`);
+            }
+        }
+        url = `http://127.0.0.1:${port}`;
         await waitForReady(url, env.workdir, 300_000, {
             expectedMagicContextState: resolvedOpts.expectedMagicContextState,
             pluginLogPath,
             pluginLogStartOffset,
+            mockProviderID: resolvedOpts.mockProviderID,
+            mockModelID: resolvedOpts.mockModelID,
         });
+        const providers = await fetch(`${url}/config/providers`).then((response) => response.json());
+        assertMockProviders(providers, resolvedOpts.mockProviderURL);
+        if (process.env.MC_E2E_TRACE_PROVIDER === "1") {
+            const endpoints = (providers as { providers: Array<{ id: string; options?: { baseURL?: string } }> }).providers
+                .map((provider) => ({ id: provider.id, baseURL: provider.options?.baseURL }));
+            console.error(`[mock-effective-providers] ${JSON.stringify({ url, endpoints })}`);
+        }
     } catch (err) {
         // Surface captured output on boot failure to help debugging.
         child.kill("SIGTERM");
@@ -667,6 +813,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
     return {
         url,
         port,
+        pid: child.pid!,
         env,
         stdout: () => stdoutBuf,
         stderr: () => stderrBuf,

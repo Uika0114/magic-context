@@ -3,6 +3,10 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
+import {
+    formatDreamerTickFailure,
+    getDreamerTickFailure,
+} from "@magic-context/core/features/magic-context/dreamer/tick-failure";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { getMagicContextStorageResolution } from "@magic-context/core/shared/data-path";
 import { loadPiConfig } from "@magic-context/pi-core/config";
@@ -20,6 +24,7 @@ import {
     type GhCommandResult,
     submitGithubIssue,
 } from "../lib/github-issue";
+import { formatLogFileInspection, inspectMagicContextLogs } from "../lib/log-lines";
 import {
     detectOmpBinary,
     getOmpSetting,
@@ -30,7 +35,6 @@ import {
     runOmpCommand,
 } from "../lib/omp-helpers";
 import {
-    getMagicContextLogPath,
     getOmpAgentDir,
     getOmpConfigPath,
     getOmpNonGlobalConfigSources,
@@ -70,6 +74,7 @@ interface DoctorDeps {
     runOmpCommand: typeof runOmpCommand;
     openExistingContextDatabase: typeof openExistingContextDatabase;
     now: () => Date;
+    inspectMagicContextLogs: typeof inspectMagicContextLogs;
     execFileSync: typeof execFileSync;
     spawnSync: typeof spawnSync;
 }
@@ -91,6 +96,7 @@ const DEFAULT_DEPS: DoctorDeps = {
     runOmpCommand,
     openExistingContextDatabase,
     now: () => new Date(),
+    inspectMagicContextLogs,
     execFileSync,
     spawnSync,
 };
@@ -291,6 +297,9 @@ async function runHealthChecks(options: {
                     "fail",
                     `SQLite integrity_check: ${String(integrity?.integrity_check)}\n${formatDatabaseRepairGuidance(dbPath)}`,
                 );
+            const tickFailure = db ? getDreamerTickFailure(db) : null;
+            if (tickFailure) add(results, "warn", formatDreamerTickFailure(tickFailure));
+            else if (db) add(results, "pass", "Background maintenance completed its last pass");
         } catch (error) {
             add(
                 results,
@@ -310,12 +319,19 @@ async function runHealthChecks(options: {
     for (const source of getOmpNonGlobalConfigSources(options.cwd)) {
         add(results, "info", `OMP non-global config: ${source}`);
     }
-    const logPath = getMagicContextLogPath("pi");
-    add(
-        results,
-        "info",
-        `Pi-compatible runtime log: ${logPath}${existsSync(logPath) ? "" : " (not created yet)"}`,
-    );
+    const logFiles = options.deps.inspectMagicContextLogs("omp");
+    const existingLogFiles = logFiles.filter((file) => file.exists);
+    if (existingLogFiles.length === 0) {
+        add(
+            results,
+            "info",
+            `No OMP runtime log yet; checked: ${logFiles.map((file) => file.path).join(", ")}`,
+        );
+    } else {
+        for (const file of existingLogFiles) {
+            add(results, "info", `OMP runtime log read: ${formatLogFileInspection(file)}`);
+        }
+    }
 
     if (!options.quiet) for (const result of results) printResult(options.prompts, result);
     return {
@@ -390,6 +406,7 @@ function timestamp(date: Date): string {
 function runGhCommandWithDeps(deps: DoctorDeps, args: string[]): GhCommandResult {
     if (args[0] === "issue") {
         const result = deps.spawnSync("gh", args, {
+            windowsHide: true,
             encoding: "utf-8",
             stdio: ["ignore", "pipe", "pipe"],
         });
@@ -402,6 +419,7 @@ function runGhCommandWithDeps(deps: DoctorDeps, args: string[]): GhCommandResult
 
     try {
         const output = deps.execFileSync("gh", args, {
+            windowsHide: true,
             encoding: "utf-8",
             stdio: ["ignore", "pipe", "pipe"],
         });

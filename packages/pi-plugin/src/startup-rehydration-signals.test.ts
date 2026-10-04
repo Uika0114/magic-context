@@ -1,13 +1,17 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
 
 describe("Pi startup rehydration signal contract", () => {
 	it("rehydrates pending Pi marker sessions into history and materialization signals", () => {
 		const source = readFileSync(join(import.meta.dir, "index.ts"), "utf8");
 		const block = source.slice(
 			source.indexOf("const pendingPiMarkerSessions"),
-			source.indexOf("const pendingOpsSessions"),
+			source.indexOf(
+				"Magic Context (pi) failed to rehydrate deferred Pi compaction markers",
+			),
 		);
 		const helper = source.slice(
 			source.indexOf("function signalPiDeferredCompactionMarkerDrain"),
@@ -19,31 +23,84 @@ describe("Pi startup rehydration signal contract", () => {
 		expect(block).not.toContain("signalPiPendingMaterialization(sid)");
 		expect(helper).not.toContain("signalPiPendingMaterialization(sessionId)");
 	});
+});
 
-	it("rehydrates sessions with queued pending ops into the flush-grade materialization signal", () => {
-		// Regression: the process-local materialization signal is lost on
-		// restart and on RPC/multi-process hosts (pi-web) rebuilding a session
-		// runtime in a fresh process — queued drops then sat in pending_ops
-		// until the force band (or forever in low-pressure sessions), even
-		// though /ctx-wrapup had already reported success. The boot path
-		// re-arms the flush-grade signal from durable pending_ops rows. A new
-		// runtime does not by itself prove the provider's prefix cache expired.
-		// The single-session rebuild case is covered by context-handler.test.ts
-		// ("materializes queued drops on the first low-pressure pass after startup
-		// rehydration"); startup-rehydration-context.test.ts characterizes the
-		// separate effect on another still-live session with a valid cache TTL.
+describe("G1 startup pending-op recovery", () => {
+	function rehydrate(compactionOff: boolean, failOps = false) {
 		const source = readFileSync(join(import.meta.dir, "index.ts"), "utf8");
-		const block = source.slice(
-			source.indexOf("const pendingOpsSessions"),
-			source.indexOf(
-				"Magic Context (pi) failed to rehydrate deferred Pi signals",
-			),
+		const ast = ts.createSourceFile(
+			"index.ts",
+			source,
+			ts.ScriptTarget.Latest,
+			true,
 		);
-		expect(block).toContain("getSessionsWithPendingOps(db)");
-		expect(block).toContain("signalPiPendingMaterialization(sid)");
-		expect(source).toMatch(
-			/from\s+"@magic-context\/core\/features\/magic-context\/storage"/,
-		);
-		expect(source).toContain("getSessionsWithPendingOps,");
+		const blocks: ts.IfStatement[] = [];
+		function visit(node: ts.Node): void {
+			if (
+				ts.isIfStatement(node) &&
+				node.expression.getText(ast) === "!compactionOff" &&
+				node.thenStatement
+					.getText(ast)
+					.includes("getSessionsWithPendingPiMarker")
+			)
+				blocks.push(node);
+			ts.forEachChild(node, visit);
+		}
+		visit(ast);
+		expect(blocks).toHaveLength(1);
+		const markerSignals: string[] = [];
+		const pendingSignals: string[] = [];
+		const warnings: string[] = [];
+		let queries = 0;
+		const block = blocks[0];
+		if (!block) throw new Error("startup recovery block missing");
+		runInNewContext(block.getText(ast), {
+			compactionOff,
+			db: {},
+			PREFIX: "fixture",
+			getSessionsWithPendingPiMarker: () => {
+				queries++;
+				return ["marker-only", "both"];
+			},
+			getSessionsWithPendingOps: () => {
+				queries++;
+				if (failOps) throw new Error("fixture-pending-op-error");
+				return ["ops-only", "both"];
+			},
+			signalPiDeferredCompactionMarkerDrain: (sid: string) =>
+				markerSignals.push(sid),
+			signalPiPendingMaterialization: (sid: string) => pendingSignals.push(sid),
+			log: () => {},
+			warn: (message: string) => warnings.push(message),
+		});
+		return { markerSignals, pendingSignals, warnings, queries };
+	}
+
+	it("re-arms every pending session without a process-once latch or running sessions", () => {
+		for (let initialization = 0; initialization < 2; initialization++) {
+			const state = rehydrate(false);
+			expect(state.markerSignals).toEqual(["marker-only", "both"]);
+			expect(state.pendingSignals).toEqual(["ops-only", "both"]);
+			expect(state.queries).toBe(2);
+			expect(state.warnings).toEqual([]);
+		}
+	});
+
+	it("does not enumerate or signal when compaction is disabled", () => {
+		expect(rehydrate(true)).toEqual({
+			markerSignals: [],
+			pendingSignals: [],
+			warnings: [],
+			queries: 0,
+		});
+	});
+
+	it("retains the pending-op DB diagnostic without discarding marker rehydration", () => {
+		const state = rehydrate(false, true);
+		expect(state.markerSignals).toEqual(["marker-only", "both"]);
+		expect(state.pendingSignals).toEqual([]);
+		expect(state.queries).toBe(2);
+		expect(state.warnings).toHaveLength(1);
+		expect(state.warnings[0]).toContain("fixture-pending-op-error");
 	});
 });

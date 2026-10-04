@@ -20,7 +20,7 @@ use crate::memory_render::{render_m0, render_memory_line, workspace_source_names
 use crate::project_docs::read_project_docs_canonical;
 
 pub(crate) const MEMORY_MURAL_BLOCK: &str =
-    "<memory-mural>\nThe project memory mural image follows.\n</memory-mural>";
+    "<memory-mural>\nThe project memory mural image follows.\nThe memory mural image lists project memories that did not fit `<project-memory>`, as compressed cues under category banners. A red cue is a prohibition (`⊘thing (reason)`), `→` means leads to. Run `ctx_search` with a cue's identifiers to recall the full memory.\n</memory-mural>";
 
 /// Why composing the HARD m0 from the store failed.
 #[derive(Debug)]
@@ -114,8 +114,8 @@ pub struct M0ComposeInputs<'a> {
     /// The expiry cutoff, FROZEN at the HARD (a memory expiring after this still renders;
     /// a later defer uses the same cutoff → identical bytes).
     pub now_ms: i64,
-    /// The history budget in tokens selected for this frozen render decision. The decay
-    /// renderer fits the compartments to it; under a loose budget the render is estimator-independent.
+    /// Local-token history allowance converted from the real budget at the HARD edge.
+    /// The decay curve and exact demotion loop both consume this same local allowance.
     pub history_budget_tokens: f64,
     /// System-role content that is no longer in the live tail because the current fold
     /// covers its ordinal. Passing it explicitly keeps m0 composition deterministic and
@@ -123,6 +123,8 @@ pub struct M0ComposeInputs<'a> {
     pub covered_system_messages: &'a [String],
     /// Disabled memory removes both project memories and the user-profile memory block.
     pub memory_enabled: bool,
+    /// Host-backed profiles expose context.db ids; Claude Code remains module-native.
+    pub host_backed_memory_ids: bool,
     /// Maximum token estimate for the grouped project-memory block.
     pub memory_budget_tokens: f64,
     /// Maximum token estimate for the user-profile block.
@@ -166,11 +168,25 @@ fn memory_selection_order(
     if left_permanent != right_permanent {
         return right_permanent.cmp(&left_permanent);
     }
-    right
+    let left_reinforced_at = left.last_seen_at.into_iter().chain(left.verified_at).max();
+    let right_reinforced_at = right
+        .last_seen_at
+        .into_iter()
+        .chain(right.verified_at)
+        .max();
+    let importance_order = right
         .importance
         .unwrap_or(i32::MIN)
-        .cmp(&left.importance.unwrap_or(i32::MIN))
-        .then_with(|| left.id.cmp(&right.id))
+        .cmp(&left.importance.unwrap_or(i32::MIN));
+    if importance_order != Ordering::Equal {
+        return importance_order;
+    }
+    match (left_reinforced_at, right_reinforced_at) {
+        (None, None) => left.id.cmp(&right.id),
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left_at), Some(right_at)) => right_at.cmp(&left_at),
+    }
 }
 
 fn memory_candidate_cost(
@@ -215,8 +231,9 @@ fn admit_memory(
 }
 
 /// Select the same grouped-block candidates as TypeScript: permanent memories first,
-/// then importance descending and id (the durable recency tie-break) ascending. Workspace
-/// renders additionally reserve an equal floor for each member before filling leftovers.
+/// then importance and latest re-observation/verification descending, with id only when
+/// both recency timestamps are absent. Workspace renders additionally reserve an equal floor for each
+/// member before filling leftovers.
 pub(crate) fn trim_memories_to_budget(
     memories: Vec<mc_store::StoredMemory>,
     membership: Option<&mc_store::WorkspaceMembership>,
@@ -332,11 +349,43 @@ fn history_slice_tokens(m0_text: &str, estimate_tokens: impl Fn(&str) -> usize) 
 
 /// Render m0 and, when the history slice overshoots, tighten decay pressure at most three times.
 /// The capped final render is retained even when its history still exceeds the slack threshold.
+#[cfg(test)]
 fn render_m0_with_decay_pressure_retry(
     inputs: &M0Inputs<'_>,
     estimate_tokens: impl Fn(&str) -> usize + Copy,
 ) -> String {
-    let render = |decay_pressure_multiplier| {
+    render_m0_retry(
+        inputs,
+        estimate_tokens,
+        false,
+        &mut ComposeTimings::default(),
+    )
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ComposeTimings {
+    pub decay_render_ms: f64,
+    pub tier_tokenize_ms: f64,
+    pub memory_render_ms: f64,
+    pub mural_ms: f64,
+    pub user_profile_ms: f64,
+    pub retry_attempts: usize,
+}
+
+fn render_m0_retry(
+    inputs: &M0Inputs<'_>,
+    estimate_tokens: impl Fn(&str) -> usize + Copy,
+    incremental: bool,
+    timings: &mut ComposeTimings,
+) -> String {
+    let start = std::time::Instant::now();
+    let mut prepared = crate::decay_render::PreparedDecay::new(inputs.compartments);
+    let generic_tokenize_ms = std::cell::Cell::new(0.0);
+    let mut render = |decay_pressure_multiplier| {
+        if incremental {
+            let history = prepared.render(inputs.history_budget_tokens / decay_pressure_multiplier);
+            return crate::memory_render::render_m0_with_history(inputs, &history);
+        }
         render_m0(
             &M0Inputs {
                 project_docs: inputs.project_docs,
@@ -348,7 +397,13 @@ fn render_m0_with_decay_pressure_retry(
                 history_budget_tokens: inputs.history_budget_tokens,
                 decay_pressure_multiplier,
             },
-            estimate_tokens,
+            |text| {
+                let start = std::time::Instant::now();
+                let count = estimate_tokens(text);
+                generic_tokenize_ms
+                    .set(generic_tokenize_ms.get() + start.elapsed().as_secs_f64() * 1000.0);
+                count
+            },
         )
     };
     let mut decay_pressure_multiplier = 1.0;
@@ -363,6 +418,9 @@ fn render_m0_with_decay_pressure_retry(
         m0_bytes = render(decay_pressure_multiplier);
         attempts += 1;
     }
+    timings.retry_attempts += attempts;
+    timings.decay_render_ms += start.elapsed().as_secs_f64() * 1000.0;
+    timings.tier_tokenize_ms += prepared.tokenize_ms + generic_tokenize_ms.get();
     m0_bytes
 }
 
@@ -372,6 +430,22 @@ pub fn compose_m0_from_store(
     store: &McStore,
     inputs: &M0ComposeInputs<'_>,
     estimate_tokens: impl Fn(&str) -> usize + Copy,
+) -> Result<M0Composition, M0ComposeError> {
+    compose_m0_from_store_timed(
+        store,
+        inputs,
+        estimate_tokens,
+        false,
+        &mut ComposeTimings::default(),
+    )
+}
+
+pub(crate) fn compose_m0_from_store_timed(
+    store: &McStore,
+    inputs: &M0ComposeInputs<'_>,
+    estimate_tokens: impl Fn(&str) -> usize + Copy,
+    incremental: bool,
+    timings: &mut ComposeTimings,
 ) -> Result<M0Composition, M0ComposeError> {
     // --- compartments: the session history, coverage anchor, and folded watermark ---
     let compartments = store.load_compartments(inputs.session_id)?;
@@ -392,6 +466,7 @@ pub fn compose_m0_from_store(
             None => (String::new(), None, None, 0),
         };
 
+    let memory_start = std::time::Instant::now();
     // --- memories: rows and watermarks share one SQLite snapshot ---
     let membership = store.resolve_workspace_membership(inputs.project_path)?;
     let snapshot = if inputs.memory_enabled {
@@ -406,21 +481,36 @@ pub fn compose_m0_from_store(
             revision: MemoryRevision::default(),
         }
     };
-    let source_name_by_id = membership
+    let source_name_by_module_id = membership
         .as_ref()
         .map(|value| workspace_source_names(&snapshot.memories, value))
         .unwrap_or_else(HashMap::new);
     let selected_memories = trim_memories_to_budget(
         snapshot.memories,
         membership.as_ref(),
-        &source_name_by_id,
+        &source_name_by_module_id,
         inputs.memory_budget_tokens,
         estimate_tokens,
     );
-    let rendered_memory_ids: Vec<i64> = selected_memories.iter().map(|memory| memory.id).collect();
+    let mut rendered_memories = selected_memories.clone();
+    if inputs.host_backed_memory_ids {
+        for memory in &mut rendered_memories {
+            memory.id = memory.host_row_id.unwrap_or(0);
+        }
+    }
+    let source_name_by_id = membership
+        .as_ref()
+        .map(|value| workspace_source_names(&rendered_memories, value))
+        .unwrap_or_else(HashMap::new);
+    let rendered_memory_ids: Vec<i64> = rendered_memories
+        .iter()
+        .filter_map(|memory| (memory.id > 0).then_some(memory.id))
+        .collect();
     let max_memory_id = snapshot.revision.max_memory_id;
     let memory_mutation_cursor = snapshot.revision.mutation_cursor;
 
+    timings.memory_render_ms += memory_start.elapsed().as_secs_f64() * 1000.0;
+    let profile_start = std::time::Instant::now();
     // --- user-profile + project-docs ---
     let user_profile = if inputs.memory_enabled {
         store.load_active_user_memories()?
@@ -432,6 +522,7 @@ pub fn compose_m0_from_store(
         inputs.user_profile_budget_tokens,
         estimate_tokens,
     );
+    timings.user_profile_ms += profile_start.elapsed().as_secs_f64() * 1000.0;
     let docs = if inputs.inject_docs {
         read_project_docs_canonical(inputs.project_directory)
     } else {
@@ -451,22 +542,26 @@ pub fn compose_m0_from_store(
             rendered
         })
         .collect();
+    let mural_start = std::time::Instant::now();
     let mural = inputs
         .memory_enabled
         .then(|| resolved_mural(inputs.mural))
         .flatten();
-    let mut m0_bytes = render_m0_with_decay_pressure_retry(
+    timings.mural_ms += mural_start.elapsed().as_secs_f64() * 1000.0;
+    let mut m0_bytes = render_m0_retry(
         &M0Inputs {
             project_docs: &docs.rendered_block,
             user_profile: &user_profile,
             covered_system_messages: inputs.covered_system_messages,
             compartments: &decay_compartments,
-            memories: &selected_memories,
+            memories: &rendered_memories,
             source_name_by_id: &source_name_by_id,
             history_budget_tokens: inputs.history_budget_tokens,
             decay_pressure_multiplier: 1.0,
         },
         estimate_tokens,
+        incremental,
+        timings,
     );
     if mural.is_some() {
         m0_bytes.push_str("\n\n");
@@ -552,6 +647,50 @@ mod tests {
     }
 
     #[test]
+    fn importance_50_budget_selects_the_verified_memory() {
+        let never_verified = mc_store::StoredMemory {
+            id: 1,
+            category: "CONSTRAINTS".to_string(),
+            content: "memory alpha record".to_string(),
+            importance: Some(50),
+            status: "active".to_string(),
+            last_seen_at: Some(1_000),
+            verified_at: None,
+            ..Default::default()
+        };
+        let verified_yesterday = mc_store::StoredMemory {
+            id: 2,
+            category: "CONSTRAINTS".to_string(),
+            content: "memory bravo record".to_string(),
+            importance: Some(50),
+            status: "active".to_string(),
+            last_seen_at: Some(1_000),
+            verified_at: Some(2_000),
+            ..Default::default()
+        };
+        let estimate = |text: &str| text.len();
+        let categories = HashSet::new();
+        let sources = HashMap::new();
+        let budget = estimate("<project-memory>\n</project-memory>")
+            + memory_candidate_cost(&never_verified, &categories, &sources, estimate).max(
+                memory_candidate_cost(&verified_yesterday, &categories, &sources, estimate),
+            ) as usize;
+
+        let selected = trim_memories_to_budget(
+            vec![never_verified, verified_yesterday],
+            None,
+            &sources,
+            budget as f64,
+            estimate,
+        );
+
+        assert_eq!(
+            selected.iter().map(|memory| memory.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
     fn mural_requires_enabled_vision_and_data_url() {
         let enabled = M0MuralInput {
             enabled: true,
@@ -586,6 +725,67 @@ mod tests {
     }
 
     #[test]
+    fn compose_substage_writers_record_live_work() {
+        let fixture = FixtureBuilder::store();
+        let store = &fixture.store;
+        store
+            .replace_compartments("ses", &[comp(1, 1, 10, "m10")])
+            .unwrap();
+        seed_user_profile(store, &["profile".into()]);
+        store
+            .seed_memory(1, "git:proj", "CONSTRAINTS", "memory", 50)
+            .unwrap();
+        let mural = M0MuralInput {
+            enabled: true,
+            supports_vision: true,
+            data_url: Some("data:image/png;base64,cG5n".into()),
+            content_hash: None,
+        };
+        let inputs = M0ComposeInputs {
+            session_id: "ses",
+            project_path: "git:proj",
+            project_directory: fixture.dir.path().to_str().unwrap(),
+            now_ms: 0,
+            history_budget_tokens: 60_000.0,
+            covered_system_messages: &[],
+            memory_enabled: true,
+            host_backed_memory_ids: false,
+            memory_budget_tokens: 15_000.0,
+            user_profile_budget_tokens: 4_000.0,
+            inject_docs: false,
+            temporal_awareness: true,
+            mural: Some(&mural),
+        };
+        let mut timings = ComposeTimings::default();
+        let start = std::time::Instant::now();
+        let composed = compose_m0_from_store_timed(
+            store,
+            &inputs,
+            mc_tokenizer::estimate_tokens,
+            true,
+            &mut timings,
+        )
+        .unwrap();
+        let total = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(composed.m0_bytes.contains("memory"));
+        assert!(composed.mural.is_some());
+        for (name, value) in [
+            ("decay", timings.decay_render_ms),
+            ("tokenize", timings.tier_tokenize_ms),
+            ("memory", timings.memory_render_ms),
+            ("mural", timings.mural_ms),
+            ("profile", timings.user_profile_ms),
+        ] {
+            assert!(
+                value > 0.0 && value <= total,
+                "{name}={value}, total={total}"
+            );
+        }
+        assert!(timings.decay_render_ms >= timings.tier_tokenize_ms);
+        assert_eq!(timings.retry_attempts, 0);
+    }
+
+    #[test]
     fn composes_m0_from_compartments_with_coverage_anchor() {
         let fixture = FixtureBuilder::store();
         let dir = &fixture.dir;
@@ -606,13 +806,14 @@ mod tests {
             history_budget_tokens: 60_000.0,
             covered_system_messages: &[],
             memory_enabled: true,
+            host_backed_memory_ids: false,
             memory_budget_tokens: 8_000.0,
             user_profile_budget_tokens: 4_000.0,
             inject_docs: true,
             temporal_awareness: true,
             mural: None,
         };
-        let m0 = compose_m0_from_store(&store, &inputs, no_estimate).unwrap();
+        let m0 = compose_m0_from_store(store, &inputs, no_estimate).unwrap();
 
         // coverage anchors at the LAST compartment (the m0+m1 coverage end)
         assert_eq!(m0.boundary_id, "m20");
@@ -639,13 +840,14 @@ mod tests {
             history_budget_tokens: 60_000.0,
             covered_system_messages: &[],
             memory_enabled: true,
+            host_backed_memory_ids: false,
             memory_budget_tokens: 8_000.0,
             user_profile_budget_tokens: 4_000.0,
             inject_docs: false,
             temporal_awareness: true,
             mural: None,
         };
-        let composed = compose_m0_from_store(&store, &inputs, no_estimate).unwrap();
+        let composed = compose_m0_from_store(store, &inputs, no_estimate).unwrap();
         assert!(!composed.m0_bytes.contains("secret docs"));
         assert!(!composed.m0_bytes.contains("<project-docs>"));
         assert!(composed.docs_hash.is_empty());
@@ -667,13 +869,14 @@ mod tests {
             history_budget_tokens: 60_000.0,
             covered_system_messages: &[],
             memory_enabled: true,
+            host_backed_memory_ids: false,
             memory_budget_tokens: 8_000.0,
             user_profile_budget_tokens: 4_000.0,
             inject_docs: true,
             temporal_awareness: true,
             mural: None,
         };
-        let m0 = compose_m0_from_store(&store, &inputs, no_estimate).unwrap();
+        let m0 = compose_m0_from_store(store, &inputs, no_estimate).unwrap();
 
         // nothing summarized → no covered prefix → empty anchor, the whole array is tail
         assert_eq!(m0.boundary_id, "");
@@ -716,6 +919,7 @@ mod tests {
             history_budget_tokens: 60_000.0,
             covered_system_messages: &[],
             memory_enabled: false,
+            host_backed_memory_ids: false,
             memory_budget_tokens: 8_000.0,
             user_profile_budget_tokens: 4_000.0,
             inject_docs: true,
@@ -723,7 +927,7 @@ mod tests {
             mural: Some(&mural),
         };
 
-        let composed = compose_m0_from_store(&store, &inputs, no_estimate).unwrap();
+        let composed = compose_m0_from_store(store, &inputs, no_estimate).unwrap();
         assert!(!composed.m0_bytes.contains("must stay hidden"));
         assert!(!composed.m0_bytes.contains("<project-memory>"));
         assert!(!composed.m0_bytes.contains("<user-profile>"));
@@ -733,6 +937,31 @@ mod tests {
         assert!(composed.rendered_memory_ids.is_empty());
         assert_eq!(composed.max_memory_id, 0);
         assert_eq!(composed.memory_mutation_cursor, 0);
+
+        for (enabled, supports_vision, data_url, expected) in [
+            (true, true, Some("data:image/png;base64,YQ=="), true),
+            (false, true, Some("data:image/png;base64,YQ=="), false),
+            (true, false, Some("data:image/png;base64,YQ=="), false),
+            (true, true, None, false),
+        ] {
+            let image = M0MuralInput {
+                enabled,
+                supports_vision,
+                data_url: data_url.map(str::to_string),
+                content_hash: Some("legend-test".to_string()),
+            };
+            let active_inputs = M0ComposeInputs {
+                memory_enabled: true,
+                mural: Some(&image),
+                ..inputs
+            };
+            let active = compose_m0_from_store(store, &active_inputs, no_estimate).unwrap();
+            assert_eq!(active.m0_bytes.contains(MEMORY_MURAL_BLOCK), expected);
+            assert_eq!(
+                active.m0_bytes.contains("The memory mural image lists"),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -756,13 +985,14 @@ mod tests {
             history_budget_tokens: 60_000.0,
             covered_system_messages: &[],
             memory_enabled: true,
+            host_backed_memory_ids: false,
             memory_budget_tokens: 8_000.0,
             user_profile_budget_tokens: 4_000.0,
             inject_docs: true,
             temporal_awareness: true,
             mural: None,
         };
-        let composed = compose_m0_from_store(&store, &inputs, no_estimate).unwrap();
+        let composed = compose_m0_from_store(store, &inputs, no_estimate).unwrap();
         assert_eq!(composed.coverage_ordinal, Some(30));
         assert_eq!(composed.boundary_id, "m30");
     }
@@ -808,6 +1038,7 @@ mod tests {
             history_budget_tokens: 300.0,
             covered_system_messages: &[],
             memory_enabled: false,
+            host_backed_memory_ids: false,
             memory_budget_tokens: 0.0,
             user_profile_budget_tokens: 0.0,
             inject_docs: false,
@@ -1000,6 +1231,13 @@ mod tests {
         };
 
         let rendered = render_m0_with_decay_pressure_retry(&inputs, estimator);
+        let mut timings = ComposeTimings::default();
+        let optimized = render_m0_retry(&inputs, mc_tokenizer::estimate_tokens, true, &mut timings);
+        assert_eq!(optimized, rendered, "incremental TS retry bytes");
+        assert_eq!(timings.retry_attempts, fixture.attempts);
+        assert!(timings.decay_render_ms > 0.0);
+        assert!(timings.tier_tokenize_ms > 0.0);
+        assert!(timings.decay_render_ms >= timings.tier_tokenize_ms);
         let history = extract_m0_block(&rendered, "session-history").expect("history slice");
         let body = history
             .strip_prefix("<session-history>\n")
@@ -1047,6 +1285,136 @@ mod tests {
     }
 
     #[test]
+    fn host_backed_m0_uses_acknowledged_host_ids_and_hides_unacknowledged_module_ids() {
+        let fixture = FixtureBuilder::store();
+        let store = &fixture.store;
+        store
+            .seed_memory(1, "git:proj", "CONSTRAINTS", "stable", 50)
+            .unwrap();
+        let project_directory = fixture.dir.path().to_str().unwrap();
+        let module = compose_m0_from_store(
+            store,
+            &M0ComposeInputs {
+                session_id: "ses",
+                project_path: "git:proj",
+                project_directory,
+                now_ms: 0,
+                history_budget_tokens: 60_000.0,
+                covered_system_messages: &[],
+                memory_enabled: true,
+                host_backed_memory_ids: false,
+                memory_budget_tokens: 8_000.0,
+                user_profile_budget_tokens: 4_000.0,
+                inject_docs: false,
+                temporal_awareness: true,
+                mural: None,
+            },
+            no_estimate,
+        )
+        .unwrap();
+        let pending = compose_m0_from_store(
+            store,
+            &M0ComposeInputs {
+                session_id: "ses",
+                project_path: "git:proj",
+                project_directory,
+                now_ms: 0,
+                history_budget_tokens: 60_000.0,
+                covered_system_messages: &[],
+                memory_enabled: true,
+                host_backed_memory_ids: true,
+                memory_budget_tokens: 8_000.0,
+                user_profile_budget_tokens: 4_000.0,
+                inject_docs: false,
+                temporal_awareness: true,
+                mural: None,
+            },
+            no_estimate,
+        )
+        .unwrap();
+        assert!(!pending.m0_bytes.contains("#1:"));
+        assert!(pending.m0_bytes.contains("waiting for the host mirror"));
+        assert!(pending.rendered_memory_ids.is_empty());
+
+        let feed_head_before_ack = store.changefeed_head("memories").unwrap();
+        store
+            .acknowledge_host_memory_ids(
+                "git:proj",
+                &[mc_store::HostMemoryIdentityAck {
+                    module_row_id: 1,
+                    host_row_id: 101,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            store.changefeed_head("memories").unwrap(),
+            feed_head_before_ack,
+            "host identity acknowledgements must not create mirror feedback rows"
+        );
+        let host = compose_m0_from_store(
+            store,
+            &M0ComposeInputs {
+                session_id: "ses",
+                project_path: "git:proj",
+                project_directory,
+                now_ms: 0,
+                history_budget_tokens: 60_000.0,
+                covered_system_messages: &[],
+                memory_enabled: true,
+                host_backed_memory_ids: true,
+                memory_budget_tokens: 8_000.0,
+                user_profile_budget_tokens: 4_000.0,
+                inject_docs: false,
+                temporal_awareness: true,
+                mural: None,
+            },
+            no_estimate,
+        )
+        .unwrap();
+        assert_eq!(host.m0_bytes, module.m0_bytes.replace("#1:", "#101:"));
+        assert_eq!(host.rendered_memory_ids, vec![101]);
+    }
+
+    #[test]
+    fn review_claude_code_m0_identity_pin() {
+        let fixture = FixtureBuilder::store();
+        fixture
+            .store
+            .seed_memory(1, "git:proj", "CONSTRAINTS", "stable", 50)
+            .unwrap();
+        let inputs = M0ComposeInputs {
+            session_id: "ses",
+            project_path: "git:proj",
+            project_directory: fixture.dir.path().to_str().unwrap(),
+            now_ms: 0,
+            history_budget_tokens: 60_000.0,
+            covered_system_messages: &[],
+            memory_enabled: true,
+            host_backed_memory_ids: false,
+            memory_budget_tokens: 8_000.0,
+            user_profile_budget_tokens: 4_000.0,
+            inject_docs: false,
+            temporal_awareness: true,
+            mural: None,
+        };
+        let before = compose_m0_from_store(&fixture.store, &inputs, no_estimate).unwrap();
+        assert!(before.m0_bytes.contains("#1:"));
+        fixture
+            .store
+            .acknowledge_host_memory_ids(
+                "git:proj",
+                &[mc_store::HostMemoryIdentityAck {
+                    module_row_id: 1,
+                    host_row_id: 901,
+                }],
+            )
+            .unwrap();
+        let after = compose_m0_from_store(&fixture.store, &inputs, no_estimate).unwrap();
+        assert_eq!(before.m0_bytes, after.m0_bytes);
+        assert_eq!(after.rendered_memory_ids, vec![1]);
+    }
+
+    #[test]
     fn determinism_same_inputs_same_bytes() {
         let fixture = FixtureBuilder::store();
         let dir = &fixture.dir;
@@ -1065,14 +1433,15 @@ mod tests {
             history_budget_tokens: 60_000.0,
             covered_system_messages: &[],
             memory_enabled: true,
+            host_backed_memory_ids: false,
             memory_budget_tokens: 8_000.0,
             user_profile_budget_tokens: 4_000.0,
             inject_docs: true,
             temporal_awareness: true,
             mural: None,
         };
-        let a = compose_m0_from_store(&store, &inputs, no_estimate).unwrap();
-        let b = compose_m0_from_store(&store, &inputs, no_estimate).unwrap();
+        let a = compose_m0_from_store(store, &inputs, no_estimate).unwrap();
+        let b = compose_m0_from_store(store, &inputs, no_estimate).unwrap();
         assert_eq!(
             a.m0_bytes, b.m0_bytes,
             "same store + inputs → identical m0 bytes"

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:te
 
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { initializeDatabase } from "../storage-db";
 import { CATEGORY_DEFAULT_TTL } from "./constants";
 import type { EmbeddingProvider } from "./embedding-provider";
 import { computeNormalizedHash } from "./normalize-hash";
@@ -116,9 +117,15 @@ function makeMemoryDatabase(): Database {
     return database;
 }
 
-function registerTestEmbeddingProvider(database: Database): string {
+function registerTestEmbeddingProvider(_database: Database): string {
+    // Registration records embedding identities (history chunks are always
+    // tracked while a provider is on), which needs the full schema. The memory
+    // fixture above only creates memory tables, so register against a fully
+    // initialized throwaway database; the registry itself is process-global.
+    const registrationDb = new Database(":memory:");
+    initializeDatabase(registrationDb);
     return registerProjectEmbedding(
-        database,
+        registrationDb,
         TEST_PROJECT_PATH,
         { provider: "local", model: "mock:model" },
         { memoryEnabled: false, gitCommitEnabled: false },
@@ -151,7 +158,7 @@ describe("promotion", () => {
         it("promotes a new ARCHITECTURE_DECISIONS fact", () => {
             db = makeMemoryDatabase();
 
-            promoteSessionFactsDurable(db, "ses-1", "/repo/project", [
+            const result = promoteSessionFactsDurable(db, "ses-1", "/repo/project", [
                 {
                     category: "ARCHITECTURE_DECISIONS",
                     content: "Use SQLite for cross-session memory",
@@ -165,6 +172,8 @@ describe("promotion", () => {
                 computeNormalizedHash("Use SQLite for cross-session memory"),
             );
 
+            expect(result.factsPromoted).toBe(1);
+            expect(result.newMemoryRefs).toHaveLength(1);
             expect(memory).not.toBeNull();
             expect(memory?.sourceSessionId).toBe("ses-1");
             expect(memory?.sourceType).toBe("historian");
@@ -290,7 +299,7 @@ describe("promotion", () => {
                 content: "Use createX naming for factories",
             });
 
-            promoteSessionFactsDurable(db, "ses-2", "/repo/project", [
+            const result = promoteSessionFactsDurable(db, "ses-2", "/repo/project", [
                 { category: "NAMING", content: "use createx naming for factories" },
             ]);
 
@@ -301,6 +310,7 @@ describe("promotion", () => {
                 computeNormalizedHash("Use createX naming for factories"),
             );
 
+            expect(result).toEqual({ newMemoryRefs: [], factsPromoted: 1 });
             expect(memory?.seenCount).toBe(2);
         });
 

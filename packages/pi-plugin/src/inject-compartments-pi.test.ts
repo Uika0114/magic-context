@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,10 +20,17 @@ import {
 	getActiveUserMemories,
 	insertUserMemory,
 } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
-import { COMPARTMENT_RENDER_EPOCH } from "@magic-context/core/hooks/magic-context/compartment-render-epoch";
+import {
+	COMPARTMENT_RENDER_EPOCH,
+	encodeCachedM0UpgradeIdentity,
+	MEMORY_RENDER_FORMAT_EPOCH,
+} from "@magic-context/core/hooks/magic-context/compartment-render-epoch";
+import { renderMemoryBlockV2 } from "@magic-context/core/hooks/magic-context/inject-compartments";
+import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	__test,
+	createPiM0M1PassSnapshot,
 	injectM0M1Pi,
 	materializeM0Pi,
 	materializeM0PiWithRetry,
@@ -143,6 +151,56 @@ describe("workspace memory sharing", () => {
 			const m0 = renderM0Pi(state, db, "");
 			expect(m0).toContain("own malformed Pi memory remains visible");
 			expect(m0).not.toContain("foreign malformed Pi memory is hidden");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+			closeQuietly(db);
+		}
+	});
+});
+
+describe("Pi memory budget selection", () => {
+	it("selects the verified memory when an importance-50 budget admits one", () => {
+		const db = createTestDb();
+		const dir = mkdtempSync(join(tmpdir(), "mc-pi-memory-recency-"));
+		try {
+			const projectIdentity = resolveProjectIdentity(dir);
+			const neverVerified = insertMemory(db, {
+				projectPath: projectIdentity,
+				category: "CONSTRAINTS",
+				content: "memory alpha record",
+				importance: 50,
+			});
+			const verifiedYesterday = insertMemory(db, {
+				projectPath: projectIdentity,
+				category: "CONSTRAINTS",
+				content: "memory bravo record",
+				importance: 50,
+			});
+			db.prepare(
+				"UPDATE memories SET last_seen_at = 1000, verified_at = CASE WHEN id = ? THEN 2000 ELSE NULL END WHERE id IN (?, ?)",
+			).run(verifiedYesterday.id, neverVerified.id, verifiedYesterday.id);
+			const memories = getMemoriesByProject(db, projectIdentity);
+			const budget = Math.max(
+				...memories.map((memory) =>
+					estimateTokens(renderMemoryBlockV2([memory])),
+				),
+			);
+
+			const m0 = renderM0Pi(
+				{
+					sessionId: "pi-memory-recency",
+					projectIdentity,
+					projectDirectory: dir,
+					injectionBudgetTokens: budget,
+				},
+				db,
+				"",
+				1,
+				memories,
+			);
+
+			expect(m0).toContain("memory bravo record");
+			expect(m0).not.toContain("memory alpha record");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 			closeQuietly(db);
@@ -590,6 +648,35 @@ describe("injectM0M1Pi", () => {
 		}
 	});
 
+	it("reads project docs once on a HARD fold and replays byte-identical output", () => {
+		const db = createTestDb();
+		const cwd = mkdtempSync(join(tmpdir(), "pi-m0m1-docs-snapshot-"));
+		let reads = 0;
+		const restoreObserver = __test.setProjectDocsReadObserverForTests(() => {
+			reads += 1;
+		});
+		try {
+			writeFileSync(join(cwd, "AGENTS.md"), "# Stable project rules\n");
+			const state = piState("ses-pi-docs-snapshot", cwd);
+			const hashPass = (): string => {
+				const messages = [userMessage("same user input", 10)];
+				injectM0M1Pi(state, db, messages as never);
+				return createHash("sha256")
+					.update(JSON.stringify(messages))
+					.digest("hex");
+			};
+
+			const firstHash = hashPass();
+			expect(reads).toBe(1);
+			expect(hashPass()).toBe(firstHash);
+			expect(reads).toBe(1);
+		} finally {
+			restoreObserver();
+			rmSync(cwd, { recursive: true, force: true });
+			closeQuietly(db);
+		}
+	});
+
 	it("gates project docs block and hash with injectDocs=false", () => {
 		const db = createTestDb();
 		const cwd = mkdtempSync(join(tmpdir(), "pi-m0m1-docs-gate-"));
@@ -721,6 +808,95 @@ describe("injectM0M1Pi", () => {
 		}
 	});
 
+	it("replays the pre-epoch memory order on defer and applies recency on one natural HARD", () => {
+		const db = createTestDb();
+		const cwd = mkdtempSync(join(tmpdir(), "pi-m0m1-memory-epoch-"));
+		try {
+			const projectIdentity = resolveProjectIdentity(cwd);
+			const neverVerified = insertMemory(db, {
+				projectPath: projectIdentity,
+				category: "CONSTRAINTS",
+				content: "memory alpha record",
+				importance: 50,
+			});
+			const verifiedYesterday = insertMemory(db, {
+				projectPath: projectIdentity,
+				category: "CONSTRAINTS",
+				content: "memory bravo record",
+				importance: 50,
+			});
+			db.prepare(
+				"UPDATE memories SET last_seen_at = 1000, verified_at = CASE WHEN id = ? THEN 2000 ELSE NULL END WHERE id IN (?, ?)",
+			).run(verifiedYesterday.id, neverVerified.id, verifiedYesterday.id);
+			const memories = getMemoriesByProject(db, projectIdentity);
+			const budget = Math.max(
+				...memories.map((memory) =>
+					estimateTokens(renderMemoryBlockV2([memory])),
+				),
+			);
+			const state = {
+				sessionId: "ses-pi-memory-epoch",
+				projectIdentity,
+				projectDirectory: cwd,
+				injectionBudgetTokens: budget,
+				hardSignals: {
+					systemHash: "system",
+					modelKey: "provider/old",
+					cacheExpired: false,
+					lastResponseTime: 0,
+				},
+			};
+			injectM0M1Pi(state, db, [userMessage("first", 10)] as never);
+			const oldMemory = memories.find(
+				(memory) => memory.id === neverVerified.id,
+			);
+			if (!oldMemory) throw new Error("pre-epoch memory fixture missing");
+			const oldM0 = Buffer.from(
+				`<session-history></session-history>\n\n${renderMemoryBlockV2([oldMemory])}`,
+			);
+			db.prepare(
+				"UPDATE session_meta SET cached_m0_bytes = ?, cached_m0_upgrade_state = ? WHERE session_id = ?",
+			).run(
+				oldM0,
+				encodeCachedM0UpgradeIdentity(
+					"pi-m0m1-v2:ready",
+					COMPARTMENT_RENDER_EPOCH,
+					false,
+					`m${budget}-h60000`,
+					null,
+				),
+				state.sessionId,
+			);
+
+			expect(mustMaterializePi(state, db)).toEqual({
+				value: false,
+				reason: null,
+			});
+			const deferMessages = [userMessage("defer", 11)];
+			const defer = injectM0M1Pi(state, db, deferMessages as never);
+			expect(defer.m0Materialized).toBe(false);
+			expect(textOf(deferMessages[0] as never)).toBe(oldM0.toString("utf8"));
+			expect(
+				getOrCreateSessionMeta(db, state.sessionId).cachedM0UpgradeState,
+			).not.toContain(MEMORY_RENDER_FORMAT_EPOCH);
+
+			state.hardSignals.modelKey = "provider/new";
+			const hardMessages = [userMessage("hard", 12)];
+			const hard = injectM0M1Pi(state, db, hardMessages as never);
+			const hardText = textOf(hardMessages[0] as never);
+			expect(hard.m0Materialized).toBe(true);
+			expect(hard.m0Reason).toBe("model_change");
+			expect(hardText).toContain("memory bravo record");
+			expect(hardText).not.toContain("memory alpha record");
+			expect(
+				getOrCreateSessionMeta(db, state.sessionId).cachedM0UpgradeState,
+			).toContain(MEMORY_RENDER_FORMAT_EPOCH);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+			closeQuietly(db);
+		}
+	});
+
 	it("rematerializes m[0] when a LEGACY compartment appears (upgrade_state HARD flip)", () => {
 		const db = createTestDb();
 		const cwd = mkdtempSync(join(tmpdir(), "pi-m0m1-compartment-"));
@@ -732,7 +908,7 @@ describe("injectM0M1Pi", () => {
 
 			// A LEGACY compartment (no p1 tier → legacy=1) flips upgrade_state
 			// "ready"→"legacy", which is a genuine HARD trigger (the session now
-			// needs /ctx-session-upgrade). This is NOT the new-compartment path — a
+			// needs a /ctx-recomp rebuild). This is NOT the new-compartment path — a
 			// v2 compartment (with p1) is a SOFT m[1] delta and does NOT re-
 			// materialize m[0] (see the SOFT-delta test below). Asserting the legacy
 			// HARD path here keeps the upgrade-detection contract pinned.
@@ -762,7 +938,7 @@ describe("injectM0M1Pi", () => {
 		}
 	});
 
-	it("SOFT pass: new v2 compartment surfaces in m[1] WITHOUT re-materializing m[0], raw messages trimmed", () => {
+	it("SOFT m[1] refresh keeps the cached m[0] sha256 unchanged while publishing a new compartment", () => {
 		const db = createTestDb();
 		const cwd = mkdtempSync(join(tmpdir(), "pi-m0m1-soft-delta-"));
 		try {
@@ -785,6 +961,9 @@ describe("injectM0M1Pi", () => {
 			const r0 = injectM0M1Pi(state, db, firstPass as never, ["entry-0"]);
 			expect(r0.m0Materialized).toBe(true);
 			const baselineM0 = textOf(firstPass[0] as never);
+			const baselineM0Sha = createHash("sha256")
+				.update(baselineM0)
+				.digest("hex");
 			expect(baselineM0).toContain("first compartment body");
 
 			// Historian publishes a SECOND v2 compartment (the delta). This is the
@@ -822,6 +1001,8 @@ describe("injectM0M1Pi", () => {
 			// (b) m[0] bytes byte-identical to the baseline (the whole point of the
 			// split: the stable prefix stays cached).
 			const m0 = textOf(secondPass[0] as never);
+			const refreshedM0Sha = createHash("sha256").update(m0).digest("hex");
+			expect(refreshedM0Sha).toBe(baselineM0Sha);
 			expect(m0).toBe(baselineM0);
 			expect(m0).not.toContain("second compartment body");
 			// (c) new compartment surfaces in m[1].
@@ -1067,7 +1248,17 @@ describe("injectM0M1Pi", () => {
 				return originalExec(sql);
 			}) as typeof db.exec;
 
-			const { m0, snapshotMarkers } = materializeM0PiWithRetry(state, db);
+			const passSnapshot = createPiM0M1PassSnapshot({
+				db,
+				sessionId: state.sessionId,
+				compactionOff: false,
+			});
+			const { m0, snapshotMarkers } = materializeM0PiWithRetry(
+				state,
+				db,
+				3,
+				passSnapshot,
+			);
 
 			expect(injectedRace).toBe(true);
 			expect(snapshotMarkers.maxCompartmentSeq).toBe(0);
@@ -2530,4 +2721,67 @@ describe("injectM0M1Pi m[1]-rendered coverage watermark (marker-drain liveness)"
 			closeQuietly(db);
 		}
 	});
+});
+
+it("Fable HARD history uses the real-token budget in Pi", () => {
+	const db = createTestDb();
+	try {
+		const compartments = Array.from({ length: 52 }, (_, i) => ({
+			startMessage: i + 1,
+			endMessage: i + 1,
+			title: `Arc ${i}`,
+			content: "",
+			p1: "P1 summary code decision result ".repeat(640),
+			p2: "P2 summary code decision result ".repeat(320),
+			p3: "P3 summary code decision result ".repeat(160),
+			p4: "P4 summary code decision result ".repeat(48),
+			importance: 50,
+			legacy: 0,
+		}));
+		const state = {
+			sessionId: "calibration-history",
+			projectIdentity: "",
+			projectDirectory: "",
+			memoryEnabled: false,
+			injectDocs: false,
+			historyBudgetTokens: 60000,
+			hardSignals: {
+				modelKey: "anthropic/claude-fable-5-1",
+				systemHash: "",
+				cacheExpired: false,
+				lastResponseTime: 0,
+			},
+		};
+		const actual = renderM0Pi(state, db, "", 1, [], compartments, []);
+		const expected = renderM0Pi(
+			{
+				...state,
+				historyBudgetTokens: 38173,
+				hardSignals: { ...state.hardSignals, modelKey: "unknown/neutral" },
+			},
+			db,
+			"",
+			1,
+			[],
+			compartments,
+			[],
+		);
+		expect(actual).toBe(expected);
+		expect(actual).not.toBe(
+			renderM0Pi(
+				{
+					...state,
+					hardSignals: { ...state.hardSignals, modelKey: "unknown/neutral" },
+				},
+				db,
+				"",
+				1,
+				[],
+				compartments,
+				[],
+			),
+		);
+	} finally {
+		closeQuietly(db);
+	}
 });

@@ -18,6 +18,8 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import type { HostCapabilities, HostHarness } from "./host-harness";
+import { assertHistorianMockRouting } from "./mock-routing";
 import { MockProvider, type MockResponse } from "./mock-provider/server";
 import { spawnOpencode, type SpawnedOpencode, type SpawnOptions } from "./opencode-runner/spawn";
 
@@ -26,10 +28,18 @@ export interface TestHarnessOptions {
     magicContextConfig?: Record<string, unknown>;
     /** Extra opencode.json config. Merged onto test defaults. */
     openCodeConfigExtra?: Record<string, unknown>;
+    /** Extra config for OpenCode's GLOBAL config dir, the layer $OPENCODE_CONFIG_DIR sits on top of. */
+    openCodeGlobalConfigExtra?: Record<string, unknown>;
+    /** Leave the default `compaction` block out of the $OPENCODE_CONFIG_DIR layer. */
+    omitConfigDirCompaction?: boolean;
     /** Override the mock model's context token limit. Default 200000. */
     modelContextLimit?: number;
     /** Set false only when the test intentionally verifies conflict-based self-disable behavior. */
     expectMagicContext?: boolean;
+    /** Debug harnesses may boot the plugin with hooks configured off while retaining diagnostics. */
+    expectedMagicContextState?: "enabled" | "configured-disabled" | "conflict-disabled";
+    /** Leave schema initialization to an older released plugin during compatibility probes. */
+    prepareContextDatabase?: boolean;
     /**
      * Default response used when the mock queue is empty. Lets tests send extra
      * prompts without worrying about scripting every one.
@@ -50,7 +60,7 @@ export interface SdkClient {
                 parts: Array<{ type: "text"; text: string }>;
                 agent?: string;
             };
-        }) => Promise<{ data?: unknown }>;
+        }) => Promise<{ data?: unknown; error?: unknown }>;
     };
 }
 
@@ -64,27 +74,60 @@ const DEFAULT_MOCK_RESPONSE: MockResponse = {
     },
 };
 
-export class TestHarness {
+export class TestHarness implements HostHarness {
+    readonly host = "opencode" as const;
+    readonly harnessId = "opencode" as const;
+    readonly capabilities: HostCapabilities = {
+        childSessions: true,
+        nativeCompact: true,
+        sessionRemove: true,
+        steerDelivery: false,
+    };
     readonly mock: MockProvider;
-    readonly opencode: SpawnedOpencode;
-    readonly client: SdkClient;
-    /** Provides Rust-mode-only access to the historian and status interfaces running in the module's Rust stack. */
-    readonly rustStack: SpawnedOpencode["rustStack"];
 
+    private opencodeInstance: SpawnedOpencode;
+    private clientInstance: SdkClient;
     private contextDbCached: Database | null = null;
     private readonly expectMagicContext: boolean;
+    private readonly spawnOptions: SpawnOptions;
 
     private constructor(
         mock: MockProvider,
         opencode: SpawnedOpencode,
         client: SdkClient,
         expectMagicContext: boolean,
+        spawnOptions: SpawnOptions,
     ) {
         this.mock = mock;
-        this.opencode = opencode;
-        this.client = client;
-        this.rustStack = opencode.rustStack;
+        this.opencodeInstance = opencode;
+        this.clientInstance = client;
         this.expectMagicContext = expectMagicContext;
+        this.spawnOptions = spawnOptions;
+    }
+
+    get opencode(): SpawnedOpencode {
+        return this.opencodeInstance;
+    }
+
+    get client(): SdkClient {
+        return this.clientInstance;
+    }
+
+    get serverUrl(): string {
+        return this.opencode.url;
+    }
+
+    get workdir(): string {
+        return this.opencode.env.workdir;
+    }
+
+    get dataDir(): string {
+        return this.opencode.env.dataDir;
+    }
+
+    /** Provides Rust-mode-only access to the historian and status interfaces running in the module's Rust stack. */
+    get rustStack(): SpawnedOpencode["rustStack"] {
+        return this.opencodeInstance.rustStack;
     }
 
     static async create(options: TestHarnessOptions = {}): Promise<TestHarness> {
@@ -94,25 +137,56 @@ export class TestHarness {
         // Always install a default so unexpected extra requests don't 500.
         mock.setDefault(options.mockDefault ?? DEFAULT_MOCK_RESPONSE);
 
-        const expectMagicContext = options.expectMagicContext !== false;
+        const expectedMagicContextState =
+            options.expectedMagicContextState ??
+            (options.expectMagicContext === false ? "conflict-disabled" : "enabled");
+        const expectMagicContext = expectedMagicContextState === "enabled";
         const spawnOpts: SpawnOptions = {
             mockProviderURL: baseURL,
             magicContextConfig: options.magicContextConfig,
             openCodeConfigExtra: options.openCodeConfigExtra,
+            openCodeGlobalConfigExtra: options.openCodeGlobalConfigExtra,
+            omitConfigDirCompaction: options.omitConfigDirCompaction,
             modelContextLimit: options.modelContextLimit,
-            prepareContextDatabase: expectMagicContext,
-            expectedMagicContextState: expectMagicContext ? "enabled" : "conflict-disabled",
+            prepareContextDatabase: options.prepareContextDatabase ?? expectMagicContext,
+            expectedMagicContextState,
         };
         let opencode: SpawnedOpencode | undefined;
         try {
             opencode = await spawnOpencode(spawnOpts);
             const sdk = await import("@opencode-ai/sdk");
             const client = sdk.createOpencodeClient({ baseUrl: opencode.url }) as unknown as SdkClient;
-            return new TestHarness(mock, opencode, client, expectMagicContext);
+            return new TestHarness(mock, opencode, client, expectMagicContext, spawnOpts);
         } catch (error) {
             await Promise.allSettled([opencode?.kill() ?? Promise.resolve(), mock.stop()]);
             throw error;
         }
+    }
+
+    /** Restart OpenCode with the same isolated files and user config. */
+    async restart(): Promise<void> {
+        if (this.contextDbCached) {
+            try {
+                this.contextDbCached.close();
+            } catch {
+                // ignore close errors in test helpers
+            }
+            this.contextDbCached = null;
+        }
+        const env = this.opencodeInstance.env;
+        await this.opencodeInstance.kill();
+        this.opencodeInstance = await spawnOpencode({
+            ...this.spawnOptions,
+            existingEnv: env,
+        });
+        const sdk = await import("@opencode-ai/sdk");
+        this.clientInstance = sdk.createOpencodeClient({
+            baseUrl: this.opencodeInstance.url,
+        }) as unknown as SdkClient;
+    }
+
+    async reloadPlugin(): Promise<void> {
+        await this.restart();
     }
 
     /** Create a session bound to the isolated workdir. Throws on failure. */
@@ -121,6 +195,40 @@ export class TestHarness {
             () => this.client.session.create({ query: { directory: this.opencode.env.workdir } }),
             "session.create",
         );
+    }
+
+    /**
+     * Run OpenCode's own compaction on a session, the request `/compact` sends.
+     * Resolves once the host has written its summary.
+     */
+    async compactSession(
+        sessionId: string,
+        model: { providerID: string; modelID: string } = {
+            providerID: "mock-anthropic",
+            modelID: "mock-sonnet",
+        },
+    ): Promise<void> {
+        const response = await fetch(
+            `${this.opencode.url}/session/${encodeURIComponent(sessionId)}/summarize`,
+            {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ ...model, auto: false }),
+            },
+        );
+        if (!response.ok) {
+            throw new Error(
+                `session compaction failed with HTTP ${response.status}: ${await response.text()}`,
+            );
+        }
+    }
+
+    async removeSession(sessionId: string): Promise<void> {
+        const response = await fetch(
+            `${this.opencode.url}/session/${encodeURIComponent(sessionId)}`,
+            { method: "DELETE" },
+        );
+        if (!response.ok) throw new Error(`session removal failed with HTTP ${response.status}`);
     }
 
     /**
@@ -275,12 +383,28 @@ export class TestHarness {
                 ...(options.agent ? { agent: options.agent } : {}),
             },
         });
-        const timeout = new Promise<null>((r) => setTimeout(() => r(null), timeoutMs));
-        const result = await Promise.race([promptPromise, timeout]);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), timeoutMs);
+        });
+        const result = await Promise.race([promptPromise, timeout]).finally(() => clearTimeout(timer));
         if (result === null) {
             throw new Error(
                 `sendPrompt did not complete within ${timeoutMs}ms. stderr:\n${this.opencode.stderr().slice(-2000)}`,
             );
+        }
+        if (result.data === undefined) {
+            throw new Error(
+                `sendPrompt returned without session data: ${JSON.stringify(result.error ?? null)}\n` +
+                    `stdout:\n${this.opencode.stdout().slice(-2000)}\n` +
+                    `stderr:\n${this.opencode.stderr().slice(-2000)}`,
+            );
+        }
+        // OpenCode returns provider failures inside a successful HTTP/SDK envelope.
+        // Presence of session data does not prove that the assistant answered.
+        const assistant = result.data as { info?: { error?: unknown } } | null;
+        if (assistant?.info?.error) {
+            throw new Error(`sendPrompt assistant error: ${JSON.stringify(assistant.info.error)}`);
         }
         this.assertMagicContextProcessed(sessionId);
         return result;
@@ -338,16 +462,15 @@ export class TestHarness {
      * Open the magic-context SQLite database in read-only mode.
      * Cached per harness so repeated calls share the handle.
      */
+    contextDbPath(): string {
+        return join(this.dataDir, "cortexkit", "magic-context", "context.db");
+    }
+
     contextDb(): Database {
         if (this.contextDbCached) return this.contextDbCached;
         // Plugin v0.16+ uses the shared cortexkit/magic-context path so OpenCode
         // and Pi can share state. See packages/plugin/src/shared/data-path.ts.
-        const dbPath = join(
-            this.opencode.env.dataDir,
-            "cortexkit",
-            "magic-context",
-            "context.db",
-        );
+        const dbPath = this.contextDbPath();
         if (!existsSync(dbPath)) {
             throw new Error(`context.db not found at ${dbPath} — plugin may not have initialized yet.`);
         }
@@ -357,13 +480,7 @@ export class TestHarness {
 
     /** Whether the plugin has created its database yet. */
     hasContextDb(): boolean {
-        const dbPath = join(
-            this.opencode.env.dataDir,
-            "cortexkit",
-            "magic-context",
-            "context.db",
-        );
-        return existsSync(dbPath);
+        return existsSync(this.contextDbPath());
     }
 
     /** Poll until `predicate` returns true or `timeoutMs` elapses. */
@@ -422,16 +539,30 @@ export class TestHarness {
         return this.mock.requests();
     }
 
-    async dispose(): Promise<void> {
-        if (this.contextDbCached) {
-            try {
-                this.contextDbCached.close();
-            } catch {
-                // ignore close errors
-            }
-            this.contextDbCached = null;
+    diagnostics(): string {
+        return `stdout:\n${this.opencode.stdout()}\nstderr:\n${this.opencode.stderr()}`;
+    }
+
+    assertHistorianRequestsUseMock(): void {
+        if (this.expectMagicContext && this.hasContextDb()) {
+            assertHistorianMockRouting(this.contextDb(), "opencode", "mock-anthropic/mock-sonnet");
         }
-        await this.opencode.kill();
-        await this.mock.stop();
+    }
+
+    async dispose(): Promise<void> {
+        try {
+            this.assertHistorianRequestsUseMock();
+        } finally {
+            if (this.contextDbCached) {
+                try {
+                    this.contextDbCached.close();
+                } catch {
+                    // The child still needs cleanup if a cached reader was already closed.
+                }
+                this.contextDbCached = null;
+            }
+            await this.opencode.kill();
+            await this.mock.stop();
+        }
     }
 }

@@ -1,3 +1,4 @@
+import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import type { ContextDatabase } from "../../features/magic-context/storage";
 import {
     getActiveTagsBySession,
@@ -12,10 +13,13 @@ import {
 } from "../../features/magic-context/storage-meta-persisted";
 import type { TagEntry } from "../../features/magic-context/types";
 import { sessionLog } from "../../shared";
+import { applyNewToolDrop, hasSmallToolInput } from "./apply-operations";
 import { applyCavemanCleanup, type CavemanCleanupConfig } from "./caveman-cleanup";
+import type { DroppedTokenReduction } from "./dropped-token-estimate";
 import {
     type EmergencyDropTag,
     estimateEmergencyDropReclaimTokens,
+    measureEmergencyTag,
     planEmergencyDrop,
 } from "./emergency-drop";
 import { stripSystemInjection } from "./system-injection-stripper";
@@ -40,17 +44,30 @@ export function applyHeuristicCleanup(
     targets: Map<number, TagTarget>,
     messageTagNumbers: Map<MessageLike, number>,
     config: {
-        protectedTags: number;
+        /** Exact token-window membership in tag-number space. */
+        protectedTagNumbers: ReadonlySet<number>;
         /**
-         * Tiered target-headroom emergency drop. Provided only on the the derived force band
-         * force-materialize (cache-busting) pass; undefined on routine execute
-         * passes (Phase 2 removed routine age-based tool drops entirely). When
+         * Exact token-window cutoff in tag-number space. A null cutoff means the
+         * persisted tool population is empty and applies no tag-number threshold.
+         */
+        protectedCutoff: number | null;
+        /**
+         * Tiered target-headroom emergency drop. Provided only on force-materialization
+         * passes at or above the derived force band; undefined on routine execute
+         * passes, which do not perform age-based tool drops. When
          * present, the emergency drop runs before dedup/injection-strip.
          */
         emergency?: {
             currentTotalInputTokens: number;
             ceilingTokens: number;
+            usagePercentage?: number;
         };
+        /**
+         * Whether ordinary deduplication, injection stripping, and caveman
+         * compression may first-apply on this pass. Emergency selection remains
+         * independent so a force-band edge can still reclaim enough headroom.
+         */
+        routine?: boolean;
         /**
          * Age-tier caveman text compression settings. Caller is responsible
          * for forwarding this only for primary sessions where caveman is enabled.
@@ -66,32 +83,30 @@ export function applyHeuristicCleanup(
     emergencyReclaimedTokens: number;
     compressedTextTags: number;
     mutatedTextTags: number;
+    droppedTokenReductions: DroppedTokenReduction[];
 } {
     // All work in this function short-circuits on `tag.status !== "active"`,
     // so callers can pass active-only tags without behavior change. When no
     // preload is provided we now load active-only directly (the partial
     // index makes this O(active rows) instead of O(all rows)).
     const tags = preloadedTags ?? getActiveTagsBySession(db, sessionId);
-    // `maxTag` must reflect the true session max (including dropped/compacted
-    // rows) so the protected-cutoff window stays anchored to the most recent
-    // tag regardless of status. Previous code computed this from `tags`,
-    // which was correct only when `tags` was the full set; we now look up
-    // the authoritative max via an O(log N) backward index seek so the
-    // contract holds whether `tags` is full or active-only.
+    // Emergency floor accounting still needs the true session max, including
+    // dropped and compacted rows. Protection itself comes only from the canonical
+    // window projections supplied by the transform entry.
     const maxTag = getMaxTagNumberBySession(db, sessionId);
-    const protectedCutoff = maxTag - config.protectedTags;
 
     let droppedTools = 0;
     let emergencyDroppedTools = 0;
     let emergencyReclaimedTokens = 0;
     let deduplicatedTools = 0;
     let droppedInjections = 0;
+    const droppedTokenReductions: DroppedTokenReduction[] = [];
 
     // ── Tiered target-headroom emergency drop (Phase 2) ──
     // Replaces the old need-blind routine age-drop + `dropAllTools` nuke. Runs
-    // only when the caller supplies `emergency` (i.e. the derived force band force-materialize
-    // cache-busting pass). Selection is pure (`planEmergencyDrop`); we apply the
-    // returned plan and advance the persisted watermark so each tag drops once.
+    // only when the caller supplies `emergency` on a force-materialization pass.
+    // Selection is pure (`planEmergencyDrop`); we apply the
+    // returned plan and latch the pressure episode so it cannot trickle.
     if (config.emergency) {
         const emergency = config.emergency;
         const priorInputSample = getEmergencyInputSample(db, sessionId);
@@ -100,104 +115,156 @@ export function applyHeuristicCleanup(
         // would no-op on). This keeps the floor math equal to the on-wire tail
         // and guarantees every selected tag reclaims — no phantom tag counted as
         // reclaimed (which makes the plan stop early and under-evict).
-        const droppableTags = tags.filter(
+        const candidateTags = tags.filter(
             (t) =>
                 t.status === "active" && t.type === "tool" && targets.get(t.tagNumber)?.canDrop?.(),
         );
         // Floor accounting needs the FULL active live-window set (all types) —
         // narrowing it to the droppable subset folds real conversation/
         // reasoning tail into the "irreducible prefix" and under-evicts.
-        const activeTags = tags.filter((t) => t.status === "active");
+        const recentTags = new Set(
+            candidateTags
+                .slice()
+                .sort((a, b) => b.tagNumber - a.tagNumber)
+                .slice(0, 20)
+                .map((tag) => tag.tagNumber),
+        );
+        const calibration = sessionDecisionCalibration(db, sessionId);
+        const activeTags = tags
+            .filter((t) => t.status === "active")
+            .map((tag) =>
+                measureEmergencyTag(
+                    tag,
+                    targets.get(tag.tagNumber),
+                    calibration,
+                    targets.get(tag.tagNumber)?.requiresToolArcSkeleton === true ||
+                        ((emergency.usagePercentage ?? 0) < 95 &&
+                            recentTags.has(tag.tagNumber) &&
+                            hasSmallToolInput(targets.get(tag.tagNumber))),
+                ),
+            );
+        const measuredByTag = new Map(activeTags.map((tag) => [tag.tagNumber, tag]));
+        const droppableTags = candidateTags
+            .flatMap((tag) => {
+                const measured = measuredByTag.get(tag.tagNumber);
+                return measured ? [measured] : [];
+            })
+            .filter((tag) => (tag.reclaimableTokens ?? 0) > 0);
         const plan = planEmergencyDrop({
             tags: droppableTags as readonly EmergencyDropTag[],
             floorTags: activeTags as readonly EmergencyDropTag[],
             maxTag,
-            protectedTags: config.protectedTags,
+            protectedCutoff: config.protectedCutoff,
             currentTotalInputTokens: emergency.currentTotalInputTokens,
             ceilingTokens: emergency.ceilingTokens,
+            usagePercentage: emergency.usagePercentage,
             priorInputSample,
             hasPriorDrop: priorInputSample > 0,
         });
         if (plan.shouldDrop) {
             const toDrop = new Set(plan.tagNumbers);
-            const newestEmergencyTags = new Set(
-                droppableTags
-                    .slice()
-                    .sort((left, right) => right.tagNumber - left.tagNumber)
-                    .slice(0, 20)
-                    .map((tag) => tag.tagNumber),
-            );
+            const newestEmergencyTags = recentTags;
             db.transaction(() => {
                 for (const tag of tags) {
                     if (!toDrop.has(tag.tagNumber)) continue;
                     if (tag.status !== "active" || tag.type !== "tool") continue;
                     const target = targets.get(tag.tagNumber);
-                    const recent = newestEmergencyTags.has(tag.tagNumber);
-                    const result = recent
-                        ? (target?.truncate?.() ?? target?.drop?.() ?? "absent")
-                        : (target?.drop?.() ?? "absent");
+                    const recent =
+                        (emergency.usagePercentage ?? 0) < 95 &&
+                        newestEmergencyTags.has(tag.tagNumber);
+                    // Removing the result separator beside native reasoning lets Anthropic
+                    // merge signed assistant turns, so this safety case always keeps the
+                    // pair, with its real arguments.
+                    const { result, mode } = applyNewToolDrop(target, {
+                        inWindow: recent,
+                        keepSkeleton: target?.requiresToolArcSkeleton === true,
+                    });
                     if (result === "removed" || result === "truncated") {
                         updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
-                        updateTagDropMode(
-                            db,
-                            sessionId,
-                            tag.tagNumber,
-                            recent ? "truncated" : "full",
-                        );
+                        // Persist the mode applied (including drop() keeping the
+                        // call whose result ends the request) so replays match.
+                        updateTagDropMode(db, sessionId, tag.tagNumber, mode);
                         droppedTools++;
                         emergencyDroppedTools++;
-                        emergencyReclaimedTokens += estimateEmergencyDropReclaimTokens(tag);
+                        droppedTokenReductions.push({
+                            tagNumber: tag.tagNumber,
+                            mode: result === "removed" ? "full" : "truncated",
+                        });
+                        emergencyReclaimedTokens += estimateEmergencyDropReclaimTokens(
+                            measuredByTag.get(tag.tagNumber) ?? tag,
+                        );
                     }
                 }
-            })();
+            }).immediate();
             sessionLog(sessionId, `emergency tiered drop: ${plan.reason}`);
         } else {
             sessionLog(sessionId, `emergency tiered drop skipped: ${plan.reason}`);
         }
-        // Record every acting emergency sample, including a pass where the selector
-        // found no eligible target. This prevents repeated cache busts on stale input.
-        setEmergencyDropSample(db, sessionId, emergency.currentTotalInputTokens);
+        // A no-op spent no cache rewrite and must not consume the episode's batch.
+        if (emergencyDroppedTools > 0) {
+            setEmergencyDropSample(db, sessionId, emergency.currentTotalInputTokens);
+        }
     }
 
-    db.transaction(() => {
-        // Strip or drop system injections (todo continuation, skill reminders, etc.)
-        for (const tag of tags) {
-            if (tag.status !== "active") continue;
-            if (tag.tagNumber > protectedCutoff) continue;
-            if (tag.type !== "message") continue;
+    if (config.routine !== false) {
+        db.transaction(() => {
+            // Strip or drop system injections (todo continuation, skill reminders, etc.)
+            for (const tag of tags) {
+                if (tag.status !== "active") continue;
+                if (config.protectedCutoff !== null && tag.tagNumber >= config.protectedCutoff) {
+                    continue;
+                }
+                if (tag.type !== "message") continue;
 
-            const target = targets.get(tag.tagNumber);
-            if (!target) continue;
+                const target = targets.get(tag.tagNumber);
+                if (!target) continue;
 
-            const content = target.getContent?.();
-            if (!content) continue;
+                const content = target.getContent?.();
+                if (!content) continue;
 
-            const stripped = stripSystemInjection(content);
-            if (stripped === null) continue;
-            const strippedSource = stripTagPrefix(stripped);
+                const stripped = stripSystemInjection(content);
+                if (stripped === null) continue;
+                const strippedSource = stripTagPrefix(stripped);
 
-            if (strippedSource.trim().length === 0) {
-                const dropResult = target.drop?.() ?? "absent";
-                const didReplace =
-                    dropResult === "absent"
-                        ? target.setContent(`[dropped §${tag.tagNumber}§]`)
-                        : false;
-                if (dropResult === "removed" || dropResult === "absent") {
-                    replaceSourceContent(db, sessionId, tag.tagNumber, "");
-                    updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
-                    if (dropResult === "removed" || didReplace) {
+                if (strippedSource.trim().length === 0) {
+                    const dropResult = target.drop?.() ?? "absent";
+                    const replacement = `[dropped §${tag.tagNumber}§]`;
+                    const didReplace =
+                        dropResult === "absent" ? target.setContent(replacement) : false;
+                    if (dropResult === "removed" || dropResult === "absent") {
+                        replaceSourceContent(db, sessionId, tag.tagNumber, "");
+                        updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
+                        if (dropResult === "removed" || didReplace) {
+                            droppedInjections++;
+                            droppedTokenReductions.push(
+                                dropResult === "removed"
+                                    ? { tagNumber: tag.tagNumber, mode: "full" }
+                                    : {
+                                          tagNumber: tag.tagNumber,
+                                          mode: "partial",
+                                          removedCharacters: Math.max(
+                                              0,
+                                              content.length - replacement.length,
+                                          ),
+                                      },
+                            );
+                        }
+                    }
+                } else {
+                    const didSet = target.setContent(stripped);
+                    if (didSet) {
+                        replaceSourceContent(db, sessionId, tag.tagNumber, strippedSource);
                         droppedInjections++;
+                        droppedTokenReductions.push({
+                            tagNumber: tag.tagNumber,
+                            mode: "partial",
+                            removedCharacters: Math.max(0, content.length - stripped.length),
+                        });
                     }
                 }
-            } else {
-                const didSet = target.setContent(stripped);
-                if (didSet) {
-                    replaceSourceContent(db, sessionId, tag.tagNumber, strippedSource);
-                    droppedInjections++;
-                }
             }
-        }
-    })();
+        }).immediate();
+    }
 
     // Deduplication: auto-drop older identical tool calls (same tool + same params)
     //
@@ -213,7 +280,7 @@ export function applyHeuristicCleanup(
     //     dedup as expected.
     const allMessages = Array.from(messageTagNumbers.keys());
     const toolFingerprints = buildToolFingerprints(allMessages);
-    if (toolFingerprints.size > 0) {
+    if (config.routine !== false && toolFingerprints.size > 0) {
         const tagsByCompositeKey = new Map<string, TagEntry>();
         for (const tag of tags) {
             if (tag.type === "tool" && tag.status === "active" && tag.messageId) {
@@ -228,7 +295,7 @@ export function applyHeuristicCleanup(
         const fingerprintGroups = new Map<string, TagEntry[]>();
         for (const [compositeKey, fingerprint] of toolFingerprints) {
             const tag = tagsByCompositeKey.get(compositeKey);
-            if (!tag || tag.tagNumber > protectedCutoff) continue;
+            if (!tag || config.protectedTagNumbers.has(tag.tagNumber)) continue;
             const group = fingerprintGroups.get(fingerprint) ?? [];
             group.push(tag);
             fingerprintGroups.set(fingerprint, group);
@@ -244,17 +311,22 @@ export function applyHeuristicCleanup(
                     const tag = group[i];
                     const target = targets.get(tag.tagNumber);
                     // Deduplication remains a full drop; only the emergency newest-window
-                    // arm preserves skeleton bytes.
-                    const result = target?.drop?.() ?? "absent";
+                    // arm preserves skeleton bytes. A call that cannot be removed keeps
+                    // its real arguments.
+                    const { result, mode } = applyNewToolDrop(target, { inWindow: false });
                     if (result === "incomplete") continue;
-                    updateTagDropMode(db, sessionId, tag.tagNumber, "full");
+                    updateTagDropMode(db, sessionId, tag.tagNumber, mode);
                     updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
                     if (result === "removed" || result === "truncated") {
                         deduplicatedTools++;
+                        droppedTokenReductions.push({
+                            tagNumber: tag.tagNumber,
+                            mode: result === "removed" ? "full" : "truncated",
+                        });
                     }
                 }
             }
-        })();
+        }).immediate();
     }
 
     if (droppedTools > 0 || deduplicatedTools > 0 || droppedInjections > 0) {
@@ -271,17 +343,23 @@ export function applyHeuristicCleanup(
     // check enabled.
     let compressedTextTags = 0;
     let mutatedTextTags = 0;
-    if (config.caveman?.enabled) {
+    if (config.routine !== false && config.caveman?.enabled) {
         const cavemanResult = applyCavemanCleanup(sessionId, db, targets, tags, {
             enabled: true,
             minChars: config.caveman.minChars,
-            protectedTags: config.protectedTags,
+            protectedCutoff: config.protectedCutoff,
         });
         compressedTextTags =
             cavemanResult.compressedToLite +
             cavemanResult.compressedToFull +
             cavemanResult.compressedToUltra;
         mutatedTextTags = cavemanResult.mutatedTextTags;
+        droppedTokenReductions.push(
+            ...cavemanResult.textReductions.map((reduction) => ({
+                ...reduction,
+                mode: "partial" as const,
+            })),
+        );
     }
 
     return {
@@ -292,6 +370,7 @@ export function applyHeuristicCleanup(
         emergencyReclaimedTokens,
         compressedTextTags,
         mutatedTextTags,
+        droppedTokenReductions,
     };
 }
 

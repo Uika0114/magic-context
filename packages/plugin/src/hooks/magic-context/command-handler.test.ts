@@ -1,6 +1,9 @@
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { CANONICAL_DREAM_TASKS } from "../../features/magic-context/dreamer/task-registry";
+import { runMigrations } from "../../features/magic-context/migrations";
+import { initializeDatabase } from "../../features/magic-context/storage-db";
 import {
     __resetNotificationStateForTests,
     drainNotifications,
@@ -276,7 +279,6 @@ describe("createMagicContextCommandHandler", () => {
         const sendNotification = mock(async () => {});
         const handler = createMagicContextCommandHandler({
             db,
-            protectedTags: 3,
             sendNotification,
         });
 
@@ -296,7 +298,6 @@ describe("createMagicContextCommandHandler", () => {
         const executeWrapup = mock(async () => "should not run");
         const handler = createMagicContextCommandHandler({
             db,
-            protectedTags: 3,
             sendNotification,
             executeWrapup,
         });
@@ -328,7 +329,6 @@ describe("createMagicContextCommandHandler", () => {
             const onFlush = mock(() => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 compactionOff: true,
                 executeWrapup,
                 executeRecomp,
@@ -363,7 +363,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 compactionOff: false,
                 executeWrapup: async () => "wrapup ran",
                 executeRecomp: async () => "recomp ran",
@@ -387,18 +386,24 @@ describe("createMagicContextCommandHandler", () => {
     });
 
     describe("knowledge-layer commands in compaction-off mode", () => {
+        // The mode used to be labelled by a diagnostics-only prefix naming the
+        // config path. `/ctx-status` now has one view and no argument to reach
+        // that prefix, so the summary's own compression line labels the mode.
         it("keeps /ctx-status functional and labels the mode", async () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 compactionOff: true,
                 sendNotification,
             });
 
             await expectSentinel(
                 handler["command.execute.before"](
-                    { command: "ctx-status", sessionID: "ses-status-off", arguments: "" },
+                    {
+                        command: "ctx-status",
+                        sessionID: "ses-status-off",
+                        arguments: "",
+                    },
                     makeOutput(""),
                     {},
                 ),
@@ -407,9 +412,7 @@ describe("createMagicContextCommandHandler", () => {
 
             expect(sendNotification).toHaveBeenCalledWith(
                 "ses-status-off",
-                expect.stringContaining(
-                    "**Compaction:** disabled (compaction.enabled: false) — native compaction owns the context window.",
-                ),
+                expect.stringContaining("- **Automatic compression:** Off"),
                 {},
             );
         });
@@ -418,7 +421,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 compactionOff: true,
                 getEmbedStatusText: () => "embedding is ready",
                 sendNotification,
@@ -450,7 +452,6 @@ describe("createMagicContextCommandHandler", () => {
             }));
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 compactionOff: true,
                 sendNotification,
                 dreamer: { config: {} as never, projectPath: "/repo", runManual },
@@ -467,49 +468,6 @@ describe("createMagicContextCommandHandler", () => {
 
             expect(runManual).toHaveBeenCalledWith(undefined);
         });
-
-        it("keeps /ctx-aug functional", async () => {
-            const sendNotification = mock(async () => {});
-            const client = {
-                session: {
-                    create: mock(async () => ({ data: { id: "sidekick-child" } })),
-                    promptAsync: mock(async () => undefined),
-                    messages: mock(async () => ({
-                        data: [
-                            {
-                                info: { role: "assistant", time: { created: Date.now() } },
-                                parts: [{ type: "text", text: "Use Bun" }],
-                            },
-                        ],
-                    })),
-                    delete: mock(async () => ({ data: undefined })),
-                },
-            };
-            const handler = createMagicContextCommandHandler({
-                db,
-                protectedTags: 3,
-                compactionOff: true,
-                sendNotification,
-                sidekick: {
-                    config: { timeout_ms: 5_000 },
-                    projectPath: "/repo",
-                    sessionDirectory: "/repo",
-                    client: client as never,
-                },
-            });
-
-            await expectSentinel(
-                handler["command.execute.before"](
-                    { command: "ctx-aug", sessionID: "ses-aug-off", arguments: "Check this" },
-                    makeOutput(""),
-                    {},
-                ),
-                "__CONTEXT_MANAGEMENT_CTX-AUG_HANDLED__",
-            );
-
-            expect(client.session.create).toHaveBeenCalledTimes(1);
-            expect(client.session.promptAsync).toHaveBeenCalledTimes(1);
-        });
     });
 
     describe("ctx-flush", () => {
@@ -517,7 +475,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 sendNotification,
             });
 
@@ -545,7 +502,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 sendNotification,
             });
 
@@ -574,7 +530,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 sendNotification,
                 onFlush,
             });
@@ -610,7 +565,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 5,
                 sendNotification,
             });
 
@@ -627,29 +581,36 @@ describe("createMagicContextCommandHandler", () => {
                 [string, string, unknown]
             >;
             const [, text] = calls[0]!;
-            expect(text).toContain("## Magic Status");
-            expect(text).toContain("### Tags");
-            expect(text).toContain("### Pending Queue");
-            expect(text).toContain("### Cache TTL");
-            expect(text).toContain("- Active: 2");
-            expect(text).toContain("- Dropped: 1");
-            expect(text).toContain("- Drops: 1");
-            expect(text).toContain("**Protected tags:** 5");
+            expect(text).toContain("## Magic Context Status");
+            expect(text).toContain("**Context:**");
+            expect(text).toContain("**History compression:**");
+            expect(text).toContain("**Memory:**");
+            expect(text).toContain("**Search indexing:**");
+            expect(text).not.toContain("### Tags");
+            expect(text).not.toContain("Protected tool tags");
+            expect(text).not.toContain("Host backends → MODULE");
         });
 
-        it("lists queued drop operations", async () => {
+        // Was "lists queued drop operations": that per-tag list belongs to the
+        // legacy dump, which `/ctx-status diagnostics` used to reach. The
+        // argument is gone, so chat gets the summary; the legacy renderer still
+        // lists the queue and execute-status.test.ts covers that directly.
+        it("answers with the status summary, not the legacy per-tag dump", async () => {
             insertTag(db, "ses-status-ops", 10, 300);
             insertPendingOp(db, "ses-status-ops", 10);
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 sendNotification,
             });
 
             await expectSentinel(
                 handler["command.execute.before"](
-                    { command: "ctx-status", sessionID: "ses-status-ops", arguments: "" },
+                    {
+                        command: "ctx-status",
+                        sessionID: "ses-status-ops",
+                        arguments: "",
+                    },
                     makeOutput(""),
                     {},
                 ),
@@ -660,16 +621,15 @@ describe("createMagicContextCommandHandler", () => {
                 [string, string, unknown]
             >;
             const [, text] = calls[0]!;
-            expect(text).toContain("### Queued Operations");
-            expect(text).toContain("§10§ → drop");
-            expect(text).toContain("- Drops: 1");
+            expect(text).toContain("## Magic Context Status");
+            expect(text).not.toContain("### Queued Operations");
+            expect(text).not.toContain("§10§ → drop");
         });
 
         it("returns defaults for an empty session", async () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 2,
                 sendNotification,
             });
 
@@ -686,10 +646,10 @@ describe("createMagicContextCommandHandler", () => {
                 [string, string, unknown]
             >;
             const [, text] = calls[0]!;
-            expect(text).toContain("- Active: 0");
-            expect(text).toContain("- Dropped: 0");
-            expect(text).toContain("- Total queued: 0");
-            expect(text).toContain("**Protected tags:** 2");
+            expect(text).toContain("## Magic Context Status");
+            expect(text).toContain("0 memories · 0 notes");
+            expect(text).not.toContain("Total queued");
+            expect(text).not.toContain("Protected tool tags");
         });
     });
 
@@ -721,10 +681,10 @@ describe("createMagicContextCommandHandler", () => {
 
         it("renders shared status markdown through the normal response path without a live TUI sink", async () => {
             const sendNotification = mock(async () => {});
+            const getStatusDetail = mock(statusDetail);
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
-                getStatusDetail: statusDetail,
+                getStatusDetail,
                 sendNotification,
             });
 
@@ -739,9 +699,12 @@ describe("createMagicContextCommandHandler", () => {
 
             expect(sendNotification).toHaveBeenCalledWith(
                 "ses-sinkless",
-                expect.stringContaining("**Usage:** 75.0% (96,000 / 128,000 usable tokens)"),
+                expect.stringContaining(
+                    "**Context:** 75.0% of usable context (96,000 / 128,000 tokens)",
+                ),
                 {},
             );
+            expect(getStatusDetail).toHaveBeenCalledTimes(1);
             expect(drainNotifications()).toEqual([]);
         });
 
@@ -756,7 +719,6 @@ describe("createMagicContextCommandHandler", () => {
             const getStatusDetail = mock(statusDetail);
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 getStatusDetail,
                 sendNotification,
             });
@@ -783,7 +745,6 @@ describe("createMagicContextCommandHandler", () => {
             const sinklessNotification = mock(async () => {});
             const sinklessHandler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 executeRecomp: async () => "should not run",
                 sendNotification: sinklessNotification,
             });
@@ -812,7 +773,6 @@ describe("createMagicContextCommandHandler", () => {
             const liveNotification = mock(async () => {});
             const liveHandler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 executeRecomp: async () => "should not run",
                 sendNotification: liveNotification,
             });
@@ -841,7 +801,6 @@ describe("createMagicContextCommandHandler", () => {
             const executeRecomp = mock(async () => "## Magic Recomp\n\nRebuilt state.");
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 executeRecomp,
                 sendNotification,
             });
@@ -881,7 +840,7 @@ describe("createMagicContextCommandHandler", () => {
             expect(sendNotification).toHaveBeenNthCalledWith(
                 1,
                 "ses-recomp",
-                expect.stringContaining("Historian recomp started"),
+                expect.stringContaining("Recomp started"),
                 {},
             );
             expect(sendNotification).toHaveBeenNthCalledWith(
@@ -897,7 +856,6 @@ describe("createMagicContextCommandHandler", () => {
             const executeRecomp = mock(async () => "## Magic Recomp\n\nRebuilt state.");
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 executeRecomp,
                 sendNotification,
             });
@@ -923,13 +881,12 @@ describe("createMagicContextCommandHandler", () => {
             );
         });
 
-        it("points /ctx-recomp --upgrade at the new /ctx-session-upgrade command", async () => {
+        it("points /ctx-recomp --upgrade at a plain rebuild", async () => {
             insertLegacyCompartment(db, "ses-upgrade-legacy");
             const sendNotification = mock(async () => {});
             const executeRecomp = mock(async () => "## Magic Recomp\n\nRebuilt state.");
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 executeRecomp,
                 sendNotification,
             });
@@ -947,11 +904,13 @@ describe("createMagicContextCommandHandler", () => {
                 "__CONTEXT_MANAGEMENT_CTX-RECOMP_HANDLED__",
             );
 
-            // Deprecated flag does not run recomp itself; it redirects to the command.
+            // Deprecated flag does not run recomp itself; it points at /ctx-recomp.
             expect(executeRecomp).not.toHaveBeenCalled();
             expect(sendNotification).toHaveBeenCalledWith(
                 "ses-upgrade-legacy",
-                expect.stringContaining("/ctx-session-upgrade"),
+                expect.stringContaining(
+                    "The `--upgrade` flag is deprecated. Run `/ctx-recomp` to rebuild them in the current format.",
+                ),
                 {},
             );
         });
@@ -966,7 +925,6 @@ describe("createMagicContextCommandHandler", () => {
             });
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: {
                     call: async () => {
@@ -993,7 +951,7 @@ describe("createMagicContextCommandHandler", () => {
             expect(getStatusDetail).not.toHaveBeenCalled();
             expect(sendNotification).toHaveBeenCalledWith(
                 "ses-rust-status-unavailable",
-                expect.stringContaining("Rust module status could not be read"),
+                expect.stringContaining("(MC-S01)"),
                 {},
             );
             const text = String(sendNotification.mock.calls[0]?.[1]);
@@ -1005,7 +963,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: {
                     call: async (request) => {
@@ -1058,7 +1015,6 @@ describe("createMagicContextCommandHandler", () => {
             );
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: { call: moduleCall },
                 sendNotification,
@@ -1099,16 +1055,13 @@ describe("createMagicContextCommandHandler", () => {
             );
         });
 
-        it("refuses Rust partial recomp and session upgrade without touching either authority store", async () => {
+        it("refuses Rust partial recomp without touching either authority store", async () => {
             const sendNotification = mock(async () => {});
             const moduleCall = mock(async () => ({ disposition: "started" }));
-            const runUpgrade = mock(async () => "TS upgrade ran");
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: { call: moduleCall },
-                runUpgrade,
                 sendNotification,
             });
 
@@ -1124,26 +1077,16 @@ describe("createMagicContextCommandHandler", () => {
                 ),
                 "__CONTEXT_MANAGEMENT_CTX-RECOMP_HANDLED__",
             );
-            await expectSentinel(
-                handler["command.execute.before"](
-                    {
-                        command: "ctx-session-upgrade",
-                        sessionID: "ses-rust-maintenance",
-                        arguments: "",
-                    },
-                    makeOutput(""),
-                    {},
-                ),
-                "__CONTEXT_MANAGEMENT_CTX-SESSION-UPGRADE_HANDLED__",
-            );
 
             expect(moduleCall).not.toHaveBeenCalled();
-            expect(runUpgrade).not.toHaveBeenCalled();
             const text = (sendNotification.mock.calls as unknown as Array<[string, string]>)
                 .map(([, notification]) => notification)
                 .join("\n");
-            expect(text).toContain("module supports only a full-session recomp");
-            expect(text).toContain("switch authority through the documented drain flow");
+            expect(text).toContain("Run /ctx-recomp without a range. (MC-C06)");
+            expect(text).not.toContain("standard mode");
+            for (const forbidden of ["authority", "MODULE", "drain", "facade", "changefeed"]) {
+                expect(text).not.toContain(forbidden);
+            }
         });
 
         it("maps every shared wrapup state cell to the TypeScript outcome contract", async () => {
@@ -1188,7 +1131,6 @@ describe("createMagicContextCommandHandler", () => {
                 }));
                 const handler = createMagicContextCommandHandler({
                     db,
-                    protectedTags: 3,
                     transformMode: "rust",
                     rustModeModuleClient: { call: moduleCall },
                     sendNotification,
@@ -1209,13 +1151,13 @@ describe("createMagicContextCommandHandler", () => {
                     .map(([, notification]) => notification)
                     .join("\n");
                 expect(text, row.cell).toContain(row.expectedHeading);
-                if (row.disposition !== "already_in_progress") {
+                if (row.disposition !== "already_in_progress" && row.disposition !== "retryable") {
                     expect(text, row.cell).toContain(`matrix:${row.cell}`);
                 }
                 if (row.forbiddenHeading)
                     expect(text, row.cell).not.toContain(row.forbiddenHeading);
                 if (row.disposition === "retryable") {
-                    expect(text, row.cell).toContain("Run /ctx-wrapup again to continue.");
+                    expect(text, row.cell).toContain("Retry in a moment. (MC-C09)");
                     expect(text, row.cell).not.toContain("— Failed");
                 }
             }
@@ -1232,7 +1174,6 @@ describe("createMagicContextCommandHandler", () => {
             }));
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: { call: moduleCall },
                 sendNotification,
@@ -1252,8 +1193,70 @@ describe("createMagicContextCommandHandler", () => {
                 .map(([, text]) => text)
                 .join("\n");
             expect(texts).toContain("## Magic Wrapup — Partial");
-            expect(texts).toContain("Run /ctx-wrapup again to continue.");
+            expect(texts).toContain("Retry in a moment. (MC-C09)");
             expect(texts).not.toContain("— Failed");
+        });
+
+        it("renders each retryable Rust wrapup reason with what unblocks it", async () => {
+            const sendMessageFirst =
+                "Send a message in this session first, then run /ctx-wrapup again. (MC-C12)";
+            const retry = "Retry in a moment. (MC-C09)";
+            const cases = [
+                {
+                    reason: "transform_not_observed",
+                    summary: "anything",
+                    expected: sendMessageFirst,
+                },
+                // A module that predates `transform_not_observed` reports the missing
+                // snapshot under the generic reason with this summary.
+                {
+                    reason: "snapshot_unavailable",
+                    summary: "wrapup unavailable until a full session transform has been observed",
+                    expected: sendMessageFirst,
+                },
+                {
+                    reason: "snapshot_unavailable",
+                    summary: "too many concurrent wrapups",
+                    expected: retry,
+                },
+                { reason: "budget_exhausted", summary: "budget expired", expected: retry },
+                { reason: "snapshot_stale", summary: "stale", expected: retry },
+                { reason: "backoff_active", summary: "backoff", expected: retry },
+                { reason: "some_future_reason", summary: "future", expected: retry },
+            ];
+            for (const [index, row] of cases.entries()) {
+                const sendNotification = mock(async () => {});
+                const moduleCall = mock(async () => ({
+                    ok: false,
+                    disposition: "retryable",
+                    reason: row.reason,
+                    summary: row.summary,
+                }));
+                const handler = createMagicContextCommandHandler({
+                    db,
+                    transformMode: "rust",
+                    rustModeModuleClient: { call: moduleCall },
+                    sendNotification,
+                });
+                const sessionId = `ses-rust-wrapup-reason-${index}`;
+                await expectSentinel(
+                    handler["command.execute.before"](
+                        { command: "ctx-wrapup", sessionID: sessionId, arguments: "" },
+                        makeOutput(""),
+                        {},
+                    ),
+                    "__CONTEXT_MANAGEMENT_CTX-WRAPUP_HANDLED__",
+                );
+                const text = (sendNotification.mock.calls as unknown as Array<[string, string]>)
+                    .filter(([notified]) => notified === sessionId)
+                    .map(([, notification]) => notification)
+                    .join("\n");
+                const label = `${row.reason}/${row.summary}`;
+                expect(text, label).toContain("## Magic Wrapup — Partial");
+                expect(text, label).toContain(row.expected);
+                const other = row.expected === retry ? sendMessageFirst : retry;
+                expect(text, label).not.toContain(other);
+            }
         });
 
         it("keeps /ctx-embed on the TypeScript subsystem in Rust mode", async () => {
@@ -1263,7 +1266,6 @@ describe("createMagicContextCommandHandler", () => {
             });
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: { call: moduleCall },
                 getEmbedStatusText: () => "embedding is ready",
@@ -1286,40 +1288,52 @@ describe("createMagicContextCommandHandler", () => {
             );
         });
 
-        it("merges structured module status into the desktop status output", async () => {
+        // Was "merges structured module status into the desktop status output":
+        // the module cache block and the host-backends line were text only the
+        // diagnostics view printed, and /ctx-status now has one view with no
+        // argument. Rust mode still asks the module for status; what chat shows
+        // is the summary built from what it answered.
+        it("asks the module for session status and answers with the summary", async () => {
+            const methods: string[] = [];
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: {
-                    call: async () => ({
-                        ok: true,
-                        usage: {
-                            current_total_input_tokens: 42_000,
-                            context_limit_tokens: 100_000,
-                        },
-                        boundary_present: true,
-                        coverage_ordinal: 17,
-                        compartment_count: 4,
-                    }),
+                    call: async (request) => {
+                        methods.push(request.method);
+                        return {
+                            ok: true,
+                            usage: {
+                                current_total_input_tokens: 42_000,
+                                context_limit_tokens: 100_000,
+                            },
+                            boundary_present: true,
+                            coverage_ordinal: 17,
+                            compartment_count: 4,
+                        };
+                    },
                 },
                 sendNotification,
             });
 
             await expectSentinel(
                 handler["command.execute.before"](
-                    { command: "ctx-status", sessionID: "ses-rust-status", arguments: "" },
+                    {
+                        command: "ctx-status",
+                        sessionID: "ses-rust-status",
+                        arguments: "",
+                    },
                     makeOutput(""),
                     {},
                 ),
                 "__CONTEXT_MANAGEMENT_CTX-STATUS_HANDLED__",
             );
-            expect(sendNotification).toHaveBeenCalledWith(
-                "ses-rust-status",
-                expect.stringContaining("- Coverage ordinal: 17"),
-                {},
-            );
+            expect(methods).toEqual(["session.status"]);
+            const text = String(sendNotification.mock.calls[0]?.[1]);
+            expect(text).toContain("## Magic Context Status");
+            expect(text).not.toContain("Coverage ordinal");
+            expect(text).not.toContain("MODULE");
         });
 
         it("routes wrapup and recomp forwarding the requested keep and command ids", async () => {
@@ -1327,7 +1341,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 rustModeModuleClient: {
                     call: async (request) => {
@@ -1373,7 +1386,7 @@ describe("createMagicContextCommandHandler", () => {
             );
             expect(sendNotification).toHaveBeenCalledWith(
                 "ses-rust-ops",
-                expect.stringContaining("Historian recomp started"),
+                expect.stringContaining("Recomp started"),
                 {},
             );
         });
@@ -1382,7 +1395,6 @@ describe("createMagicContextCommandHandler", () => {
             const sendNotification = mock(async () => {});
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 transformMode: "rust",
                 getEmbedStatusText: () => "Embedding is ready.",
                 sendNotification,
@@ -1403,90 +1415,24 @@ describe("createMagicContextCommandHandler", () => {
             );
         });
     });
-
-    describe("ctx-session-upgrade", () => {
-        it("runs the managed upgrade (recomp + migration) and throws the sentinel", async () => {
-            insertLegacyCompartment(db, "ses-su-legacy");
-            const sendNotification = mock(async () => {});
-            // The command path now delegates to the unified `runUpgrade` (shared
-            // recomp-orchestrator: full recomp → once-per-project memory
-            // migration), so it gets the same fallback + progress as the RPC
-            // dialog path. The command handler just invokes it and reports.
-            const runUpgrade = mock(
-                async () => "## Session Upgrade — Complete\n\nRebuilt 1 compartment.",
-            );
-            const handler = createMagicContextCommandHandler({
-                db,
-                protectedTags: 3,
-                runUpgrade,
-                sendNotification,
-            });
-
-            await expectSentinel(
-                handler["command.execute.before"](
-                    {
-                        command: "ctx-session-upgrade",
-                        sessionID: "ses-su-legacy",
-                        arguments: "",
-                    },
-                    makeOutput(""),
-                    {},
-                ),
-                "__CONTEXT_MANAGEMENT_CTX-SESSION-UPGRADE_HANDLED__",
-            );
-
-            expect(runUpgrade).toHaveBeenCalledWith("ses-su-legacy");
-            expect(sendNotification).toHaveBeenCalledWith(
-                "ses-su-legacy",
-                expect.stringContaining("Session Upgrade"),
-                {},
-            );
-        });
-
-        it("reports a no-session message when the prompt has no session id", async () => {
-            const sendNotification = mock(async () => {});
-            const executeRecomp = mock(async () => "rebuilt");
-            const handler = createMagicContextCommandHandler({
-                db,
-                protectedTags: 3,
-                executeRecomp,
-                sendNotification,
-            });
-
-            await expectSentinel(
-                handler["command.execute.before"](
-                    {
-                        command: "ctx-session-upgrade",
-                        sessionID: "",
-                        arguments: "",
-                    },
-                    makeOutput(""),
-                    {},
-                ),
-                "__CONTEXT_MANAGEMENT_CTX-SESSION-UPGRADE_HANDLED__",
-            );
-
-            expect(executeRecomp).not.toHaveBeenCalled();
-            expect(sendNotification).toHaveBeenCalledWith(
-                "",
-                expect.stringContaining("not attached to a session"),
-                {},
-            );
-        });
-    });
-
     describe("ctx-dream", () => {
         it("runs all enabled tasks, sends summary, and throws the sentinel", async () => {
+            // A migrated store, so the backlog panels have real rows to count.
+            const dreamDb = new Database(":memory:");
+            initializeDatabase(dreamDb);
+            runMigrations(dreamDb);
             const sendNotification = mock(async () => {});
             const runManual = mock(async () => ({
                 ran: ["verify"],
+                details: ["curate: 8 memory operations applied"],
                 skippedNoWork: [],
                 deferredBusy: [],
                 failed: [],
+                // The runner reports only the task it selected.
+                backlogAfter: { verify: { pending: 0, total: 0 } },
             }));
             const handler = createMagicContextCommandHandler({
-                db,
-                protectedTags: 3,
+                db: dreamDb,
                 sendNotification,
                 dreamer: {
                     // command handler only reads `config` for presence; runManual is the entry.
@@ -1515,6 +1461,72 @@ describe("createMagicContextCommandHandler", () => {
                 expect.stringContaining("Ran: verify"),
                 { toastDurationMs: 5000 },
             );
+            expect(sendNotification.mock.calls[1]?.[1]).toContain(
+                "curate: 8 memory operations applied",
+            );
+            const before = String(sendNotification.mock.calls[0]?.[1]);
+            const after = String(sendNotification.mock.calls[1]?.[1]);
+            // The end panel appears once and lists exactly the tasks the start panel listed,
+            // even though the runner only reported the task it ran.
+            expect(after.split("Backlog at run end:").length - 1).toBe(1);
+            expect(after).not.toContain("Backlog at run start:");
+            const taskNames = (panel: string) =>
+                panel
+                    .split("\n")
+                    .map((line) => /^\s*[-*]?\s*([a-z-]+):/.exec(line)?.[1])
+                    .filter((name): name is string =>
+                        CANONICAL_DREAM_TASKS.includes(name as never),
+                    );
+            const beforeTasks = taskNames(before.split("Backlog before starting:")[1] ?? "");
+            const afterTasks = taskNames(after.split("Backlog at run end:")[1] ?? "");
+            expect(beforeTasks.length).toBe(CANONICAL_DREAM_TASKS.length);
+            expect(afterTasks).toEqual(beforeTasks);
+        });
+
+        it("samples toast duration once when a dream run starts", async () => {
+            let duration = 3000;
+            const sampleToastDurationMs = mock(() => duration);
+            const sendNotification = mock(async () => {});
+            const handler = createMagicContextCommandHandler({
+                db,
+                sendNotification,
+                sampleToastDurationMs,
+                dreamer: {
+                    config: {} as never,
+                    projectPath: "/repo/project",
+                    runManual: async () => {
+                        duration = 9000;
+                        return {
+                            ran: ["verify"],
+                            details: [],
+                            skippedNoWork: [],
+                            deferredBusy: [],
+                            failed: [],
+                        };
+                    },
+                },
+            });
+            const run = () =>
+                expectSentinel(
+                    handler["command.execute.before"](
+                        { command: "ctx-dream", sessionID: "ses-dream", arguments: "" },
+                        makeOutput(""),
+                        {},
+                    ),
+                    "__CONTEXT_MANAGEMENT_CTX-DREAM_HANDLED__",
+                );
+            await run();
+            expect(sampleToastDurationMs).toHaveBeenCalledTimes(1);
+            expect(sendNotification.mock.calls.slice(0, 2).map((call) => call[2])).toEqual([
+                { toastDurationMs: 3000 },
+                { toastDurationMs: 3000 },
+            ]);
+            await run();
+            expect(sampleToastDurationMs).toHaveBeenCalledTimes(2);
+            expect(sendNotification.mock.calls.slice(2, 4).map((call) => call[2])).toEqual([
+                { toastDurationMs: 9000 },
+                { toastDurationMs: 9000 },
+            ]);
         });
 
         it("force-runs a single named task when given an argument", async () => {
@@ -1527,7 +1539,6 @@ describe("createMagicContextCommandHandler", () => {
             }));
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 sendNotification,
                 dreamer: {
                     config: {} as never,
@@ -1560,7 +1571,6 @@ describe("createMagicContextCommandHandler", () => {
             }));
             const handler = createMagicContextCommandHandler({
                 db,
-                protectedTags: 3,
                 sendNotification,
                 dreamer: {
                     config: {} as never,
@@ -1587,96 +1597,6 @@ describe("createMagicContextCommandHandler", () => {
         });
     });
 
-    describe("ctx-aug", () => {
-        it("runs sidekick in a child session and sends the augmented prompt", async () => {
-            const sendNotification = mock(async () => {});
-            const client = {
-                session: {
-                    create: mock(async () => ({ data: { id: "sidekick-child" } })),
-                    prompt: mock(async () => undefined),
-                    promptAsync: mock(async () => undefined),
-                    messages: mock(async () => ({
-                        data: [
-                            {
-                                info: { role: "assistant", time: { created: Date.now() } },
-                                parts: [{ type: "text", text: "Use Bun for commands" }],
-                            },
-                        ],
-                    })),
-                    delete: mock(async () => ({ data: undefined })),
-                },
-            };
-            const handler = createMagicContextCommandHandler({
-                db,
-                protectedTags: 3,
-                sendNotification,
-                sidekick: {
-                    config: {
-                        timeout_ms: 5_000,
-                    },
-                    projectPath: "/repo/project",
-                    sessionDirectory: "/repo/project",
-                    client: client as never,
-                },
-            });
-
-            await expectSentinel(
-                handler["command.execute.before"](
-                    {
-                        command: "ctx-aug",
-                        sessionID: "ses-aug",
-                        arguments: "Implement sidekick migration",
-                    },
-                    makeOutput(""),
-                    {},
-                ),
-                "__CONTEXT_MANAGEMENT_CTX-AUG_HANDLED__",
-            );
-
-            expect(sendNotification).toHaveBeenCalledWith(
-                "ses-aug",
-                "🔍 Preparing augmentation… this may take 2-10s depending on your sidekick provider.",
-                {},
-            );
-            expect(client.session.create).toHaveBeenCalledTimes(1);
-            expect(client.session.promptAsync).toHaveBeenCalledWith({
-                path: { id: "ses-aug" },
-                body: {
-                    parts: [
-                        {
-                            type: "text",
-                            text: "Implement sidekick migration\n\n<sidekick-augmentation>\nUse Bun for commands\n</sidekick-augmentation>",
-                        },
-                    ],
-                },
-            });
-        });
-
-        it("reports when sidekick is not configured", async () => {
-            const sendNotification = mock(async () => {});
-            const handler = createMagicContextCommandHandler({
-                db,
-                protectedTags: 3,
-                sendNotification,
-            });
-
-            await expectSentinel(
-                handler["command.execute.before"](
-                    { command: "ctx-aug", sessionID: "ses-aug-missing", arguments: "Help" },
-                    makeOutput(""),
-                    {},
-                ),
-                "__CONTEXT_MANAGEMENT_CTX-AUG_HANDLED__",
-            );
-
-            expect(sendNotification).toHaveBeenCalledWith(
-                "ses-aug-missing",
-                expect.stringContaining("Sidekick is not configured"),
-                {},
-            );
-        });
-    });
-
     it("handles flush and status as independent commands", async () => {
         insertTag(db, "ses-both", 1, 200);
         insertPendingOp(db, "ses-both", 1);
@@ -1684,12 +1604,10 @@ describe("createMagicContextCommandHandler", () => {
         const sendNotificationStatus = mock(async () => {});
         const handlerFlush = createMagicContextCommandHandler({
             db,
-            protectedTags: 4,
             sendNotification: sendNotificationFlush,
         });
         const handlerStatus = createMagicContextCommandHandler({
             db,
-            protectedTags: 4,
             sendNotification: sendNotificationStatus,
         });
 
@@ -1720,14 +1638,13 @@ describe("createMagicContextCommandHandler", () => {
         const [, flushText] = flushCalls[0]!;
         const [, statusText] = statusCalls[0]!;
         expect(flushText).toContain("1 dropped");
-        expect(statusText).toContain("## Magic Status");
+        expect(statusText).toContain("## Magic Context Status");
     });
 
     it("delivers notification text before throwing the sentinel", async () => {
         const sendNotification = mock(async () => {});
         const handler = createMagicContextCommandHandler({
             db,
-            protectedTags: 3,
             sendNotification,
         });
 
@@ -1752,7 +1669,6 @@ describe("createMagicContextCommandHandler", () => {
         const sendNotification = mock(async () => {});
         const handler = createMagicContextCommandHandler({
             db,
-            protectedTags: 3,
             sendNotification,
         });
 
@@ -1772,7 +1688,7 @@ describe("createMagicContextCommandHandler", () => {
 
         expect(sendNotification).toHaveBeenCalledWith(
             "ses-stable-model",
-            expect.stringContaining("## Magic Status"),
+            expect.stringContaining("## Magic Context Status"),
             {},
         );
     });

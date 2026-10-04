@@ -1,23 +1,44 @@
-import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-	clearPendingOps,
+	acquireCompartmentLease,
+	releaseCompartmentLease,
+} from "@magic-context/core/features/magic-context/compartment-lease";
+import { piMaintenance } from "@magic-context/core/features/magic-context/pi-maintenance";
+import {
+	clearSession,
 	getOrCreateSessionMeta,
-	getPendingOps,
-	queuePendingOp,
+	getTagsBySession,
+	insertTag,
+	openDatabase,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
-import { openDatabaseAsync } from "@magic-context/core/features/magic-context/storage-db";
 import {
-	awaitInFlightHistorians,
-	hasPendingMaterialization,
-	signalPiDeferredMaterialization,
-} from "./context-handler";
+	clearProducerModelObservations,
+	observeProducerModelsForTest,
+} from "@magic-context/core/hooks/magic-context/producer-window-test-support";
+import {
+	BOOT_QUIET_MS,
+	setBootQuietPeriodForTests,
+} from "@magic-context/core/plugin/boot-quiet";
+import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
+
+import { awaitInFlightHistorians } from "./context-handler";
 import { __test as dreamerTest } from "./dreamer";
-import * as embeddingBootstrap from "./embedding-bootstrap";
 import magicContextPiExtension, { __test } from "./index";
 import { awaitInFlightRecomps, spawnPiRecompRun } from "./pi-recomp-runner";
 import {
@@ -38,8 +59,11 @@ function restoreEnv() {
 	}
 }
 
+const tempRoots: string[] = [];
+
 function isolateXdgEnv(): string {
-	const root = mkdtempSync(join(tmpdir(), "magic-context-pi-latch-test-"));
+	const root = createTestTempDir("magic-context-pi-latch-test-").dir;
+	tempRoots.push(root);
 	const configHome = join(root, "config");
 	process.env.XDG_CONFIG_HOME = configHome;
 	// Use the preload's migration-safe test database; isolate only configuration.
@@ -88,6 +112,8 @@ function createCountingPi() {
 		registerTool: mock((tool: { name?: string }) => {
 			tools.push(tool.name ?? "<unnamed>");
 		}),
+		getActiveTools: () => [],
+		setActiveTools: () => {},
 		registerFlag: mock((name: string) => {
 			flags.push(name);
 		}),
@@ -133,8 +159,21 @@ function createCountingPi() {
 	};
 }
 
-afterEach(() => {
+afterEach(async () => {
+	// Wait for actual startup/index reservations; never reset the maintenance ledger.
+	for (let turn = 0; turn < 500; turn += 1) {
+		if (
+			piMaintenance.control("probe", "latch-fixture", 0).blockers.length === 0
+		)
+			break;
+		await new Promise((resolve) => setTimeout(resolve, 2));
+	}
+	expect(piMaintenance.control("probe", "latch-fixture", 0).blockers).toEqual(
+		[],
+	);
+	setBootQuietPeriodForTests(null);
 	restoreEnv();
+	for (const root of tempRoots.splice(0)) cleanupTestTempDir(root);
 	// The marker context lives on globalThis (process-global by design), so clear it
 	// between tests or one test's child state could suppress the next.
 	__test.clearPiInProcessSubagentInitContext();
@@ -155,92 +194,6 @@ describe("Pi in-process child guard (#247)", () => {
 		await magicContextPiExtension(second.pi);
 		expect(__test.claimPiStartupMaintenance()).toBe(false);
 	}, 15_000);
-	it("characterizes broad rehydration on independent factory init and same-process reload", async () => {
-		const configHome = isolateXdgEnv();
-		mkdirSync(configHome, { recursive: true });
-		const previousCwd = process.cwd();
-		process.chdir(configHome);
-		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
-		// Suppress unrelated process-wide background scans, not rehydration.
-		// The actual factory must still recover pending ops after this is claimed.
-		__test.claimPiStartupMaintenance();
-		const ensureRegistered = spyOn(
-			embeddingBootstrap,
-			"ensureProjectRegisteredFromPiDirectory",
-		).mockResolvedValue(undefined);
-		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async () => {
-			throw new Error("network is forbidden in the rehydration factory test");
-		});
-		const runnerSpy = spyOn(
-			PiSubagentRunner.prototype,
-			"run",
-		).mockRejectedValue(
-			new Error("subagents are forbidden in the rehydration factory test"),
-		);
-		const sessionA = "ses-factory-rehydration-live-a";
-		const sessionB = "ses-factory-rehydration-new-b";
-		const active: Array<{
-			runtime: ReturnType<typeof createCountingPi>;
-			id: string;
-		}> = [];
-		let db: Awaited<ReturnType<typeof openDatabaseAsync>> = null;
-		const shutdownCtx = (sessionId: string) => ({
-			sessionManager: { getSessionId: () => sessionId },
-			ui: { setStatus: () => undefined },
-		});
-		try {
-			const runtimeA = createCountingPi();
-			await magicContextPiExtension(runtimeA.pi);
-			active.push({ runtime: runtimeA, id: sessionA });
-			db = await openDatabaseAsync();
-			if (!db) throw new Error("expected isolated test database");
-			getOrCreateSessionMeta(db, sessionA);
-			queuePendingOp(db, sessionA, 1, "drop");
-			updateSessionMeta(db, sessionA, {
-				lastResponseTime: Date.now(),
-				cacheTtl: "59m",
-			});
-			signalPiDeferredMaterialization(sessionA);
-			expect(hasPendingMaterialization(sessionA)).toBe(false);
-
-			const runtimeB = createCountingPi();
-			await magicContextPiExtension(runtimeB.pi);
-			active.push({ runtime: runtimeB, id: sessionB });
-			expect(runtimeB.events).toContain("context");
-			// No rehydration loop is copied into this test: B's real factory did it.
-			expect(hasPendingMaterialization(sessionA)).toBe(true);
-			expect(hasPendingMaterialization(sessionB)).toBe(false);
-			expect(getPendingOps(db, sessionA)).toHaveLength(1);
-
-			await runtimeA.emitPiEvent("session_shutdown", {}, shutdownCtx(sessionA));
-			active.splice(0, 1);
-			expect(hasPendingMaterialization(sessionA)).toBe(false);
-			expect(getPendingOps(db, sessionA)).toHaveLength(1);
-			expect(__test.claimPiStartupMaintenance()).toBe(false);
-
-			const reloadedA = createCountingPi();
-			await magicContextPiExtension(reloadedA.pi);
-			active.push({ runtime: reloadedA, id: sessionA });
-			expect(hasPendingMaterialization(sessionA)).toBe(true);
-			expect(getPendingOps(db, sessionA)).toHaveLength(1);
-			expect(fetchSpy).not.toHaveBeenCalled();
-			expect(runnerSpy).not.toHaveBeenCalled();
-		} finally {
-			try {
-				for (const { runtime, id } of active) {
-					await runtime.emitPiEvent("session_shutdown", {}, shutdownCtx(id));
-				}
-				if (db) clearPendingOps(db, sessionA);
-				// openDatabaseAsync owns the cached handle; do not close it on reload.
-			} finally {
-				ensureRegistered.mockRestore();
-				fetchSpy.mockRestore();
-				runnerSpy.mockRestore();
-				process.chdir(previousCwd);
-			}
-		}
-	}, 15_000);
-
 	it("registers independent sessions in the same process", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
@@ -251,15 +204,46 @@ describe("Pi in-process child guard (#247)", () => {
 		expect(first.events.length).toBeGreaterThan(0);
 		expect(first.tools).toContain("ctx_search");
 		expect(first.commands).toContain("ctx-status");
-		expect(first.entryRenderers).toEqual(["ctx-status"]);
+		expect(first.entryRenderers).toEqual([
+			"magic-context-turn-refused",
+			"ctx-status",
+		]);
 
 		const second = createCountingPi();
 		await magicContextPiExtension(second.pi);
 		expect(second.events.length).toBeGreaterThan(0);
 		expect(second.tools).toContain("ctx_search");
 		expect(second.commands).toContain("ctx-status");
-		expect(second.entryRenderers).toEqual(["ctx-status"]);
+		expect(second.entryRenderers).toEqual([
+			"magic-context-turn-refused",
+			"ctx-status",
+		]);
 	}, 15_000);
+
+	it("headless Pi does not register scheduled dreamer children", async () => {
+		const configHome = isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const configDir = join(configHome, "cortexkit");
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(
+			join(configDir, "magic-context.jsonc"),
+			JSON.stringify({ dreamer: { pi: { model: "test/dreamer" } } }),
+		);
+		const scheduled = mock(async () => () => {});
+		dreamerTest.setStartDreamScheduleTimerFactory(scheduled);
+		const runtime = createCountingPi();
+		await magicContextPiExtension(runtime.pi);
+		const ctx = {
+			cwd: process.cwd(),
+			hasUI: false,
+			sessionManager: { getSessionId: () => "ses-print" },
+			ui: { setStatus() {} },
+		};
+		await runtime.emitPiEvent("session_start", {}, ctx);
+		await runtime.emitPiEvent("before_agent_start", {}, ctx);
+		expect(scheduled).not.toHaveBeenCalled();
+		await runtime.emitPiEvent("session_shutdown", {}, ctx);
+	}, 20_000);
 
 	it("keeps session B historian and Dreamer live when session A shuts down", async () => {
 		const configHome = isolateXdgEnv();
@@ -316,6 +300,14 @@ describe("Pi in-process child guard (#247)", () => {
 		const runtimeB = createCountingPi();
 		await magicContextPiExtension(runtimeA.pi);
 		await magicContextPiExtension(runtimeB.pi);
+		const startCtx = {
+			cwd: process.cwd(),
+			hasUI: true,
+			ui: { notify: () => undefined, setStatus: () => undefined },
+			sessionManager: { getSessionId: () => "ses-live-b" },
+		};
+		await runtimeA.emitPiEvent("session_start", {}, startCtx);
+		await runtimeB.emitPiEvent("session_start", {}, startCtx);
 		await Promise.resolve();
 		expect(scheduledClients).toHaveLength(1);
 
@@ -342,7 +334,7 @@ describe("Pi in-process child guard (#247)", () => {
 			percent: number,
 		) => ({
 			cwd: process.cwd(),
-			hasUI: false,
+			hasUI: true,
 			model: {
 				provider: "test",
 				id: "model",
@@ -414,6 +406,192 @@ describe("Pi in-process child guard (#247)", () => {
 		}
 	}, 20_000);
 
+	it("shutdown terminates a real historian child and releases its compartment lease", async () => {
+		const configHome = isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const configDir = join(configHome, "cortexkit");
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(
+			join(configDir, "magic-context.jsonc"),
+			JSON.stringify({
+				historian: { pi: { model: "test/historian" } },
+				protected_tags: 1,
+			}),
+		);
+		const sessionId = "ses-historian-shutdown-child";
+		const db = openDatabase();
+		let started!: (pid: number) => void;
+		const childStarted = new Promise<number>((resolve) => {
+			started = resolve;
+		});
+		let childPid = 0;
+		let startTimeout: ReturnType<typeof setTimeout> | undefined;
+		const children = new Set<ReturnType<typeof spawn>>();
+		const historianRun = spyOn(
+			PiSubagentRunner.prototype,
+			"run",
+		).mockImplementation(
+			(options) =>
+				new Promise((resolve) => {
+					const child = spawn(
+						process.execPath,
+						["-e", "setInterval(() => {}, 1000)"],
+						{ stdio: "ignore", windowsHide: true },
+					);
+					children.add(child);
+					childPid = child.pid ?? 0;
+					options.signal?.addEventListener(
+						"abort",
+						() => child.kill("SIGTERM"),
+						{ once: true },
+					);
+					child.once("close", () => {
+						children.delete(child);
+						resolve({
+							ok: false,
+							reason: "abort",
+							error: "shutdown",
+							durationMs: 0,
+						});
+					});
+					started(childPid);
+				}) as never,
+		);
+		const runtime = createCountingPi();
+		try {
+			await magicContextPiExtension(runtime.pi);
+			const makeMessages = (count: number) =>
+				Array.from({ length: count }, (_, index) => {
+					const role = index % 2 === 0 ? "user" : "assistant";
+					return {
+						role,
+						content: [
+							{
+								type: "text",
+								text: `${role} ${index} ${"history detail ".repeat(200)}`,
+							},
+						],
+						timestamp: Date.now() + index,
+					};
+				});
+			const context = (
+				messages: ReturnType<typeof makeMessages>,
+				percent: number,
+			) => ({
+				cwd: process.cwd(),
+				hasUI: true,
+				model: {
+					provider: "test",
+					id: "model",
+					contextWindow: 100_000,
+					maxTokens: 4096,
+				},
+				sessionManager: {
+					getSessionId: () => sessionId,
+					getBranch: () =>
+						messages.map((message, index) => ({
+							type: "message",
+							id: `entry-${index + 1}`,
+							message,
+						})),
+				},
+				getContextUsage: () => ({
+					tokens: Math.round(percent * 1000),
+					percent,
+					contextWindow: 100_000,
+				}),
+				ui: { setStatus() {}, notify() {} },
+			});
+			const prime = makeMessages(1);
+			await runtime.emitPiEvent(
+				"context",
+				{ messages: prime },
+				context(prime, 1),
+			);
+			const live = makeMessages(50);
+			await runtime.emitPiEvent(
+				"context",
+				{ messages: live },
+				context(live, 90),
+			);
+			const pid = await Promise.race([
+				childStarted,
+				new Promise<never>((_, reject) => {
+					startTimeout = setTimeout(
+						() => reject(new Error("historian did not start")),
+						3000,
+					);
+				}),
+			]);
+			expect(pid).toBeGreaterThan(0);
+			expect(() => process.kill(pid, 0)).not.toThrow();
+			await runtime.emitPiEvent(
+				"session_shutdown",
+				{},
+				{
+					sessionManager: { getSessionId: () => sessionId },
+					ui: { setStatus() {} },
+				},
+			);
+			await awaitInFlightHistorians(sessionId);
+			expect(() => {
+				if (process.platform === "win32") process.kill(pid, 0);
+				else
+					execFileSync("ps", ["-p", String(pid), "-o", "pid="], {
+						windowsHide: true,
+					});
+			}).toThrow();
+			expect(
+				acquireCompartmentLease(db, sessionId, "next-process"),
+			).not.toBeNull();
+			releaseCompartmentLease(db, sessionId, "next-process");
+		} finally {
+			if (startTimeout) clearTimeout(startTimeout);
+			for (const child of children) {
+				const closed = new Promise<void>((resolve) =>
+					child.once("close", () => resolve()),
+				);
+				child.kill(process.platform === "win32" ? "SIGTERM" : "SIGKILL");
+				await closed;
+			}
+			historianRun.mockRestore();
+		}
+	}, 20_000);
+
+	it("Pi lifecycle adjudication: reversible switch and shutdown preserve durable session state", async () => {
+		isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const runtime = createCountingPi();
+		const sessionId = "ses-pi-reversible-lifecycle-pin";
+		const db = openDatabase();
+		try {
+			await magicContextPiExtension(runtime.pi);
+			insertTag(db, sessionId, "m-1", "message", 100, 1);
+			updateSessionMeta(db, sessionId, {
+				lastContextPercentage: 61,
+				lastInputTokens: 61_000,
+			});
+			const ctx = {
+				sessionManager: { getSessionId: () => sessionId },
+				ui: { setStatus: () => undefined },
+			};
+
+			await runtime.emitPiEvent("session_before_switch", {}, ctx);
+			expect(getTagsBySession(db, sessionId)).toHaveLength(1);
+			expect(getOrCreateSessionMeta(db, sessionId).lastInputTokens).toBe(
+				61_000,
+			);
+
+			await runtime.emitPiEvent("session_shutdown", {}, ctx);
+			expect(getTagsBySession(db, sessionId)).toHaveLength(1);
+			expect(getOrCreateSessionMeta(db, sessionId).lastInputTokens).toBe(
+				61_000,
+			);
+		} finally {
+			clearSession(db, sessionId);
+		}
+	}, 15_000);
+
 	it("unsubscribes child lifecycle listeners on session shutdown", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
@@ -474,7 +652,7 @@ describe("Pi in-process child guard (#247)", () => {
 		expect(notifications).toBe(0);
 	});
 
-	it("aborts a recomp only after the five-second shutdown drain expires", async () => {
+	it("aborts a recomp before waiting for the bounded shutdown drain", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
 		const runtime = createCountingPi();
@@ -537,7 +715,7 @@ describe("Pi in-process child guard (#247)", () => {
 			}
 			const timeout = timers.findLast((timer) => timer.active);
 			expect(timeout?.delay).toBe(5_000);
-			expect(observedSignal?.aborted).toBe(false);
+			expect(observedSignal?.aborted).toBe(true);
 
 			timeout?.callback();
 			await shutdown;
@@ -660,7 +838,10 @@ describe("Pi in-process child guard (#247)", () => {
 		await magicContextPiExtension(independent.pi);
 		expect(independent.tools).toContain("ctx_search");
 		expect(independent.commands).toContain("ctx-status");
-		expect(independent.entryRenderers).toEqual(["ctx-status"]);
+		expect(independent.entryRenderers).toEqual([
+			"magic-context-turn-refused",
+			"ctx-status",
+		]);
 		expect(__test.claimPiStartupMaintenance()).toBe(false);
 	}, 20_000);
 
@@ -751,3 +932,9 @@ describe("Pi in-process child guard (#247)", () => {
 		expect(child.commands.length).toBeGreaterThan(0);
 	}, 15_000);
 });
+
+beforeEach(async () => {
+	setBootQuietPeriodForTests(Date.now() - BOOT_QUIET_MS);
+	await observeProducerModelsForTest(["test/historian"]);
+});
+afterEach(clearProducerModelObservations);

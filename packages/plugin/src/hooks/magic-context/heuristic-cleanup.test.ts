@@ -8,6 +8,7 @@ import {
 } from "../../features/magic-context/storage-meta-persisted";
 import { Database } from "../../shared/sqlite";
 import { applyHeuristicCleanup } from "./heuristic-cleanup";
+import { estimateTokens } from "./read-session-formatting";
 import type { MessageLike, TagTarget } from "./tag-messages";
 
 function makeMemoryDatabase(): Database {
@@ -75,6 +76,17 @@ function makeMemoryDatabase(): Database {
 function makeTarget(message: { parts: unknown[] }): TagTarget {
     return {
         message: message as TagTarget["message"],
+        measureReclaim: (skeleton) => {
+            const part = message.parts.find((p: any) => p.type === "tool") as
+                | { state?: { output?: string } }
+                | undefined;
+            return {
+                beforeTools: estimateTokens(part?.state?.output ?? ""),
+                afterTools: skeleton ? estimateTokens("[dropped]") : 0,
+                beforeProse: 0,
+                afterProse: 0,
+            };
+        },
         setContent: (content: string) => {
             const textPart = message.parts.find((p: any) => p.type === "text") as any;
             if (!textPart) return false;
@@ -165,7 +177,8 @@ describe("applyHeuristicCleanup", () => {
 
                 //#when
                 applyHeuristicCleanup(SESSION, db, targets, buildMessageTagNumbers([[1, msg]]), {
-                    protectedTags: 0,
+                    protectedTagNumbers: new Set(),
+                    protectedCutoff: null,
                 });
 
                 //#then — reasoning preserved because it has real content
@@ -191,43 +204,47 @@ describe("applyHeuristicCleanup", () => {
                             {
                                 type: "tool",
                                 tool: "bash",
-                                state: { output: "x".repeat(4000), status: "completed" },
+                                state: { output: "word ".repeat(999), status: "completed" },
                             },
                         ],
                     }),
                 );
             }
 
-            //#when 10 tags × 4000 bytes × 0.25 = 10000 tokens of tail; usage 10000,
+            //#when ten measured 1000-token outputs make 10000 tokens of tail; usage 10000,
             // ceiling 6000 → target = 0 + 0.30×6000 = 1800 → reclaim ≈ 8200 tokens.
             const result = applyHeuristicCleanup(SESSION, db, targets, new Map(), {
-                protectedTags: 2,
-                emergency: { currentTotalInputTokens: 10_000, ceilingTokens: 6_000 },
+                protectedTagNumbers: new Set([9, 10]),
+                protectedCutoff: 9,
+                emergency: {
+                    currentTotalInputTokens: 10_000,
+                    ceilingTokens: 6_000,
+                    usagePercentage: 95,
+                },
             });
 
-            //#then the oldest tags drop first, including the bash tool at tag 3, while the newest protected window retains its persisted skeleton.
-            expect(result.droppedTools).toBeGreaterThan(0);
+            //#then the >=95% backstop yields the token window and drops oldest-first until the target is met.
+            expect(result.droppedTools).toBe(9);
             const tags = getTagsBySession(db, SESSION);
             const dropped = tags
                 .filter((t) => t.status === "dropped")
                 .map((t) => t.tagNumber)
                 .sort((a, b) => a - b);
-            // protected tail (tags 9,10) never dropped.
-            expect(dropped).not.toContain(9);
-            expect(dropped).not.toContain(10);
-            // oldest dropped first.
-            expect(dropped[0]).toBe(1);
+            // Nine 1k-token drops are needed to exceed the 8.2k reclaim target;
+            // tag 10 survives because selection stops once that target is met.
+            expect(dropped).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            expect(tags.find((tag) => tag.tagNumber === 10)?.status).toBe("active");
             expect(
-                tags.filter((t) => t.status === "dropped").every((t) => t.dropMode === "truncated"),
+                tags.filter((t) => t.status === "dropped").every((t) => t.dropMode === "full"),
             ).toBe(true);
         });
 
         it("#then clears the sample latch after abort so the retry drops more", () => {
-            for (let i = 1; i <= 10; i++) {
+            for (let i = 1; i <= 20; i++) {
                 insertTag(db, SESSION, `abort-call-${i}`, "tool", 4000, i, 0, "bash");
             }
             const targets = new Map<number, TagTarget>();
-            for (let i = 1; i <= 10; i++) {
+            for (let i = 1; i <= 20; i++) {
                 targets.set(
                     i,
                     makeTarget({
@@ -235,23 +252,25 @@ describe("applyHeuristicCleanup", () => {
                             {
                                 type: "tool",
                                 tool: "bash",
-                                state: { output: "x".repeat(4000), status: "completed" },
+                                state: { output: "word ".repeat(999), status: "completed" },
                             },
                         ],
                     }),
                 );
             }
-            const emergency = { currentTotalInputTokens: 10_000, ceilingTokens: 10_000 };
+            const emergency = { currentTotalInputTokens: 20_000, ceilingTokens: 20_000 };
 
             const first = applyHeuristicCleanup(SESSION, db, targets, new Map(), {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
                 emergency,
             });
             expect(first.emergencyDroppedTools).toBeGreaterThan(0);
-            expect(getEmergencyInputSample(db, SESSION)).toBe(10_000);
+            expect(getEmergencyInputSample(db, SESSION)).toBe(20_000);
 
             const latched = applyHeuristicCleanup(SESSION, db, targets, new Map(), {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
                 emergency,
             });
             expect(latched.emergencyDroppedTools).toBe(0);
@@ -260,7 +279,8 @@ describe("applyHeuristicCleanup", () => {
             // sample the latch normally waits for, so the abort path releases it.
             clearEmergencyDropSample(db, SESSION);
             const retry = applyHeuristicCleanup(SESSION, db, targets, new Map(), {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
                 emergency,
             });
             expect(retry.emergencyDroppedTools).toBeGreaterThan(0);
@@ -279,7 +299,8 @@ describe("applyHeuristicCleanup", () => {
             ]);
             // usage 1000 well under ceiling 100000 → reclaim negative → no-op.
             const result = applyHeuristicCleanup(SESSION, db, targets, new Map(), {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
                 emergency: { currentTotalInputTokens: 1_000, ceilingTokens: 100_000 },
             });
             expect(result.droppedTools).toBe(0);
@@ -297,7 +318,8 @@ describe("applyHeuristicCleanup", () => {
                 );
             }
             const result = applyHeuristicCleanup(SESSION, db, targets, new Map(), {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
             });
             // No routine tool drops anymore — only dedup/injection-strip run.
             expect(result.droppedTools).toBe(0);
@@ -358,7 +380,8 @@ describe("applyHeuristicCleanup", () => {
             messageTagNumbers.set(msgB, 60);
 
             const result = applyHeuristicCleanup(SESSION, db, targets, messageTagNumbers, {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
             });
 
             //#then — neither tag is deduplicated (cross-owner pair).
@@ -401,7 +424,8 @@ describe("applyHeuristicCleanup", () => {
             messageTagNumbers.set(msg, 80); // newest
 
             const result = applyHeuristicCleanup(SESSION, db, targets, messageTagNumbers, {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
             });
 
             //#then — older tag dropped, newer kept.
@@ -435,7 +459,8 @@ describe("applyHeuristicCleanup", () => {
             messageTagNumbers.set(msg, 100);
 
             const result = applyHeuristicCleanup(SESSION, db, targets, messageTagNumbers, {
-                protectedTags: 0,
+                protectedTagNumbers: new Set(),
+                protectedCutoff: null,
             });
 
             expect(result.deduplicatedTools).toBe(0);

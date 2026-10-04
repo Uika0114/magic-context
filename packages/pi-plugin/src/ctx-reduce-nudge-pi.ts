@@ -12,12 +12,11 @@
 //
 //   Channel 2 (ceiling nudge): OpenCode delivers via the in-process client's
 //   `promptAsync` (which joins the in-flight runner on OpenCode >= 1.17.7). Pi
-//   queues a hidden custom message through `pi.sendMessage` with
-//   `deliverAs: "nextTurn"`. The `channel2_nudge_state` lease is persisted and
-//   token-bound, so sibling processes sharing a session database cannot change a
-//   lease after another process has claimed it. It carries the intent from the
-//   pipeline point that records it to the later `tool_result` or `agent_end`
-//   event that delivers it.
+//   sends a hidden custom steer at the next model boundary. The
+//   `channel2_nudge_state` lease is persisted and token-bound, so sibling
+//   processes sharing a session database cannot change a lease after another
+//   process has claimed it. It carries the intent from the pipeline point that
+//   records it to the later `tool_result` or `agent_end` event that delivers it.
 
 import { randomUUID } from "node:crypto";
 import {
@@ -28,7 +27,9 @@ import {
 	getChannel2NudgeClaim,
 	getChannel2NudgeState,
 	getLastNudgeUndropped,
-	resetLastNudgeCycle,
+	getPendingOps,
+	getTagsByNumbers,
+	markChannel1PostReduceGracePending,
 	setChannel1NudgeState,
 	setLastNudgeUndropped,
 } from "@magic-context/core/features/magic-context/storage";
@@ -40,7 +41,6 @@ import {
 	evaluateChannel2,
 	reclaimableToolOutputCount,
 	type Channel1State as SharedChannel1State,
-	shouldUseStickyChannel1Reminder,
 } from "@magic-context/core/hooks/magic-context/ctx-reduce-nudge";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { Database } from "@magic-context/core/shared/sqlite";
@@ -72,7 +72,7 @@ export function clearPiChannel1State(sessionId: string): void {
 	channel1StateBySession.delete(sessionId);
 }
 
-/** Mark that the agent ran ctx_reduce since the last baseline refresh (suppress self-nag). */
+/** Mark compliance now; the next post-drop walk supplies the grace U baseline. */
 export function markPiChannel1Reduced(sessionId: string, db?: Database): void {
 	const state = channel1StateBySession.get(sessionId);
 	if (state) {
@@ -80,7 +80,14 @@ export function markPiChannel1Reduced(sessionId: string, db?: Database): void {
 		state.evaluable = false;
 		state.generationInvalidated = true;
 	}
-	if (db) resetLastNudgeCycle(db, sessionId);
+	if (!db) return;
+	const grace = markChannel1PostReduceGracePending(db, sessionId);
+	if (state) {
+		state.channel1PostReduceGrace = {
+			pending: true,
+			preReduceLevel: grace.postReduceGracePreLevel ?? grace.level,
+		};
+	}
 }
 
 interface PiTextContent {
@@ -124,10 +131,7 @@ export function maybeChannel1ReminderForToolResult(args: {
 	if (!state) return null; // primary-only: no baseline ⇒ subagent ⇒ off
 
 	if (toolName === "ctx_reduce") {
-		state.reducedSinceRefresh = true;
-		state.evaluable = false;
-		state.generationInvalidated = true;
-		resetLastNudgeCycle(db, sessionId);
+		markPiChannel1Reduced(sessionId, db);
 		return null;
 	}
 
@@ -140,7 +144,7 @@ export function maybeChannel1ReminderForToolResult(args: {
 	// tail tokens (T), while reclaimable tokens (U) remain unchanged.
 	const deltaTokens = measurePiToolResultDelta(args.content);
 	if (deltaTokens === 0) return null;
-	state.turnDeltaT += deltaTokens;
+	state.turnDeltaT += deltaTokens * (state.toolsRatio ?? 1);
 
 	if (state.agentDropsAppliedThisPass) return null;
 
@@ -149,36 +153,45 @@ export function maybeChannel1ReminderForToolResult(args: {
 		...state,
 		lastNudgeUndropped: getLastNudgeUndropped(db, sessionId),
 		lastNudgeLevel: nudgeState.level,
+		lastFireOrdinal: nudgeState.ordinal,
+		currentRealUserTurnCount: state.realUserTurnCount,
 		hasRecentReduce: state.reducedSinceRefresh,
+		postReduceGracePending: nudgeState.postReduceGracePending,
+		postReduceGraceBaselineU: nudgeState.postReduceGraceBaselineU,
+		postReduceGracePreLevel: nudgeState.postReduceGracePreLevel,
 	});
 
 	setLastNudgeUndropped(db, sessionId, decision.nextLastNudge);
+	const nextNudgeState = {
+		...nudgeState,
+		level: decision.nextLastNudgeLevel,
+		ordinal: decision.nextLastNudgeLevel === "" ? 0 : nudgeState.ordinal,
+		postReduceGracePending: decision.clearPostReduceGrace
+			? undefined
+			: nudgeState.postReduceGracePending,
+		postReduceGraceBaselineU: decision.clearPostReduceGrace
+			? undefined
+			: nudgeState.postReduceGraceBaselineU,
+		postReduceGracePreLevel: decision.clearPostReduceGrace
+			? undefined
+			: nudgeState.postReduceGracePreLevel,
+	};
 	if (!decision.fire) {
-		setChannel1NudgeState(db, sessionId, {
-			level: decision.nextLastNudgeLevel,
-			ordinal: decision.nextLastNudgeLevel === "" ? 0 : nudgeState.ordinal,
-		});
+		setChannel1NudgeState(db, sessionId, nextNudgeState);
 		return null;
 	}
-
-	const sticky = shouldUseStickyChannel1Reminder({
-		lastLevel: nudgeState.level,
-		lastOrdinal: nudgeState.ordinal,
-		level: decision.level,
-		currentRealUserTurnCount: state.realUserTurnCount,
-	});
 	const block = {
 		type: "text" as const,
 		text: buildChannel1Reminder(
 			decision.level,
 			decision.undroppedTokens,
 			reclaimableToolOutputCount(state.baselineParts),
-			state.oldestReclaimableToolTags,
-			sticky,
+			currentReclaimHints(db, sessionId, state.oldestReclaimableToolTags),
+			decision.sticky,
 		),
 	};
 	setChannel1NudgeState(db, sessionId, {
-		level: decision.level,
+		...nextNudgeState,
 		ordinal: state.realUserTurnCount,
 	});
 	return block;
@@ -204,7 +217,7 @@ interface PiSendMessage {
 			details?: unknown;
 		},
 		options?: {
-			deliverAs?: "steer" | "followUp" | "nextTurn";
+			deliverAs?: "steer" | "followUp";
 			triggerTurn?: boolean;
 		},
 	) => void;
@@ -212,16 +225,22 @@ interface PiSendMessage {
 
 const CHANNEL2_NUDGE_CUSTOM_TYPE = "magic-context:ceiling-nudge";
 
+// Pi 0.83 and oh-my-pi (OMP) 18.1.7 finish ordinary current-step tools before
+// draining a steer ahead of the next model call. OMP may cancel only tools that
+// explicitly opt into interruption, and emits paired synthetic results for them.
+const CHANNEL2_NUDGE_DELIVERY_MODE = "steer" as const;
+
 /**
  * Deliver a pending Channel 2 ceiling nudge for `sessionId`, if any. Safe to
  * call from both delivery sites; no-ops unless a `pending` intent exists.
  * Delivered as a hidden custom message (`sendMessage` + `display:false`) so it
  * reaches the model but is not presented as a literal user turn.
  *
- * Both delivery sites queue the message with deliverAs "nextTurn". Pi adds it
- * to the next real user turn instead of steering the active turn or starting an
- * autonomous follow-up. This avoids a busy-session race where an external user
- * prompt can be refused while Pi drains the synthetic continuation.
+ * Both delivery sites steer the active run at its next model boundary. Pi and
+ * OMP first finish ordinary tools in the current step, then append the nudge
+ * before the next model call. OMP pairs a synthetic result with any explicitly
+ * interruptible wait it cancels. On an idle session, `triggerTurn:true` starts a
+ * turn with the nudge just as OpenCode's `promptAsync` does.
  *
  * Lease: pending → claimed(token) → delivered. A token is issued while claiming,
  * re-checked immediately before send, and required to confirm or revert. This
@@ -268,7 +287,7 @@ export function maybeDeliverChannel2Pi(
 			content: buildChannel2Reminder(
 				undropped,
 				reclaimableToolOutputCount(baseline.baselineParts),
-				baseline.oldestReclaimableToolTags,
+				currentReclaimHints(db, sessionId, baseline.oldestReclaimableToolTags),
 			),
 			display: false,
 			details: { kind: "channel-2-ceiling-nudge" },
@@ -282,8 +301,11 @@ export function maybeDeliverChannel2Pi(
 			return false;
 		}
 		// display:false keeps the synthetic entry out of the Pi TUI while
-		// convertToLlm still presents it to the model on the next real user turn.
-		pi.sendMessage(message, { deliverAs: "nextTurn" });
+		// convertToLlm presents it to the model at the next model boundary.
+		pi.sendMessage(message, {
+			deliverAs: CHANNEL2_NUDGE_DELIVERY_MODE,
+			triggerTurn: true,
+		});
 	} catch (error) {
 		try {
 			const restored = casChannel2NudgeClaim(
@@ -342,4 +364,30 @@ export function maybeDeliverChannel2Pi(
 		);
 		return false;
 	}
+}
+
+// Delivery can follow a sibling emergency drop or an agent queue operation after the baseline was saved.
+function currentReclaimHints(
+	db: Database,
+	sessionId: string,
+	hints: SharedChannel1State["oldestReclaimableToolTags"],
+): NonNullable<SharedChannel1State["oldestReclaimableToolTags"]> {
+	if (!hints?.length) return [];
+	const active = new Set(
+		getTagsByNumbers(
+			db,
+			sessionId,
+			hints.map((tag) => tag.tagNumber),
+		)
+			.filter((tag) => tag.status === "active")
+			.map((tag) => tag.tagNumber),
+	);
+	const queued = new Set(
+		getPendingOps(db, sessionId)
+			.filter((op) => op.operation === "drop")
+			.map((op) => op.tagId),
+	);
+	return hints.filter(
+		(tag) => active.has(tag.tagNumber) && !queued.has(tag.tagNumber),
+	);
 }

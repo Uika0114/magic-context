@@ -1,10 +1,18 @@
 /// <reference types="bun-types" />
 
-import { describe, expect, it, mock } from "bun:test";
-import { readFileSync } from "node:fs";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
 import { join } from "node:path";
 import {
 	acquireCompartmentLease,
+	COMPARTMENT_LEASE_TTL_MS,
 	releaseCompartmentLease,
 } from "@magic-context/core/features/magic-context/compartment-lease";
 import {
@@ -12,6 +20,9 @@ import {
 	getCompartments,
 	getLastCompartmentEndMessage,
 } from "@magic-context/core/features/magic-context/compartment-storage";
+import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
+import { promoteSessionFactsDurable } from "@magic-context/core/features/magic-context/memory/promotion";
+import { getMemoriesByProject } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
@@ -22,20 +33,30 @@ import {
 	recordOverflowDetected,
 	setPendingPiCompactionMarkerState,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
+import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
+import { recordChildInvocation } from "@magic-context/core/features/magic-context/subagent-token-capture";
+import {
+	clearProducerModelObservations,
+	observeProducerModelsForTest,
+} from "@magic-context/core/hooks/magic-context/producer-window-test-support";
+import * as logger from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import type {
+	SubagentRunner,
+	SubagentRunOptions,
+} from "@magic-context/core/shared/subagent-runner";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	consumeDeferredHistoryRefresh,
 	consumeDeferredMaterialization,
-	consumePendingMaterialization,
 } from "../context-handler";
 import {
 	parseWrapupArgs,
 	type RegisterCtxWrapupDeps,
+	registerCtxWrapupCommand,
 	runPiWrapup,
 } from "./ctx-wrapup";
-
-const INDEX_SRC = readFileSync(join(import.meta.dir, "../index.ts"), "utf8");
 
 function createDb(): Database {
 	const db = new Database(":memory:");
@@ -200,6 +221,64 @@ describe("Pi /ctx-wrapup", () => {
 		expect(parseWrapupArgs("two").ok).toBe(false);
 	});
 
+	it("promotes facts from every non-final wrapup window and skips only the final window", async () => {
+		const db = createDb();
+		try {
+			const sessionId = "pi-wrapup-multi-promotion";
+			const project = resolveProjectIdentity("/tmp/pi-wrapup");
+			const forceKeepFlags: boolean[] = [];
+			const runPiHistorianForWrapup = mock(async (args) => {
+				const finalWindow = args.forceKeepLastCompartment === true;
+				forceKeepFlags.push(finalWindow);
+				const chunkNumber = forceKeepFlags.length;
+				if (!finalWindow) {
+					promoteSessionFactsDurable(db, sessionId, project, [
+						{
+							category: "PROJECT_RULES",
+							content: `Durable Pi wrapup fact from chunk ${chunkNumber}.`,
+						},
+					]);
+				}
+				const start = Math.max(
+					1,
+					getLastCompartmentEndMessage(db, sessionId) + 1,
+				);
+				const end = args.boundarySnapshot.eligibleEndOrdinal - 1;
+				appendRange(db, sessionId, start, end);
+				args.onPublished?.();
+			});
+
+			const longBranch = branch(12).map((entry) => ({
+				...entry,
+				message: {
+					...entry.message,
+					content: `${entry.message.content} ${"alpha beta gamma delta ".repeat(5_000)}`,
+				},
+			}));
+			const result = await runPiWrapup(
+				pi().api,
+				deps(db, { runPiHistorianForWrapup }),
+				ctx(sessionId, longBranch),
+				sessionId,
+				3,
+			);
+
+			expect(result).not.toContain("Magic Wrapup — Partial");
+			expect(forceKeepFlags.length).toBeGreaterThan(1);
+			expect(forceKeepFlags.at(-1)).toBe(true);
+			expect(forceKeepFlags.slice(0, -1).every((flag) => !flag)).toBe(true);
+			const promoted = getMemoriesByProject(db, project).map(
+				(memory) => memory.content,
+			);
+			expect(promoted).toHaveLength(forceKeepFlags.length - 1);
+			expect(promoted).not.toContain(
+				`Durable Pi wrapup fact from chunk ${forceKeepFlags.length}.`,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("refuses subagent sessions", async () => {
 		const db = createDb();
 		try {
@@ -281,7 +360,108 @@ describe("Pi /ctx-wrapup", () => {
 		}
 	});
 
-	it("signals deferred history refresh and flush-grade materialization after a wrapup publish", async () => {
+	it("shutdown interrupts the lease wait and releases the wrapup marker", async () => {
+		const db = createDb();
+		const sessionId = "pi-wrapup-shutdown-wait";
+		const controller = new AbortController();
+		try {
+			expect(acquireCompartmentLease(db, sessionId, "foreign")).not.toBeNull();
+			const run = runPiWrapup(
+				pi().api,
+				deps(db, {
+					shutdownSignal: controller.signal,
+					wrapupLeaseWaitTimeoutMs: 60_000,
+				}),
+				ctx(sessionId, 8),
+				sessionId,
+				2,
+			);
+			await Promise.resolve();
+			controller.abort();
+			const result = await run;
+			expect(result).toContain("## Magic Wrapup — Partial");
+			expect(getWrapupInProgressState(db, sessionId)).toBeNull();
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("contains SQLITE_BUSY while releasing a wrapup compartment lease", async () => {
+		const { dir, cleanup } = createTestTempDir(
+			"mc-test-temp-dir-helper-",
+			"pi-wrapup-lease-release-",
+		);
+		const path = join(dir, "context.db");
+		const db = new Database(path);
+		initializeDatabase(db);
+		runMigrations(db);
+		db.exec("PRAGMA busy_timeout = 1");
+		const blocker = new Database(path);
+		blocker.exec("PRAGMA busy_timeout = 1");
+		const sessionId = "pi-wrapup-release-contention";
+		const now = 2_000_000;
+		const nowSpy = spyOn(Date, "now").mockImplementation(() => now);
+		let holderId = "";
+		let resolveRun!: () => void;
+		const underlyingRun = new Promise<void>((resolve) => {
+			resolveRun = resolve;
+		});
+		const runPiHistorianForWrapup = mock(async (args) => {
+			holderId = args.compartmentLeaseHolderId ?? "";
+			const start = getLastCompartmentEndMessage(db, sessionId) + 1;
+			appendRange(
+				db,
+				sessionId,
+				start,
+				args.boundarySnapshot.eligibleEndOrdinal - 1,
+			);
+			await underlyingRun;
+		});
+		let blockerTransactionOpen = false;
+		let releaseFailure: string | undefined;
+		const logSpy = spyOn(logger, "sessionLog").mockImplementation(
+			(_sid, message) => {
+				if (!message.startsWith("lease release failed (")) return;
+				releaseFailure = message;
+				blocker.exec("ROLLBACK");
+				blockerTransactionOpen = false;
+			},
+		);
+		try {
+			const wrapup = runPiWrapup(
+				pi().api,
+				deps(db, { runPiHistorianForWrapup }),
+				ctx(sessionId, 8),
+				sessionId,
+				2,
+			);
+			while (runPiHistorianForWrapup.mock.calls.length === 0)
+				await Promise.resolve();
+			expect(holderId).not.toBe("");
+
+			blocker.exec("BEGIN IMMEDIATE");
+			blockerTransactionOpen = true;
+			resolveRun();
+
+			await expect(wrapup).resolves.toContain("## Magic Wrapup");
+			expect(releaseFailure).toMatch(
+				/^lease release failed \(.+\); row expires on its TTL$/,
+			);
+			nowSpy.mockImplementation(() => now + COMPARTMENT_LEASE_TTL_MS + 1);
+			expect(
+				acquireCompartmentLease(db, sessionId, "replacement-holder"),
+			).not.toBeNull();
+		} finally {
+			if (blockerTransactionOpen) blocker.exec("ROLLBACK");
+			logSpy.mockRestore();
+			nowSpy.mockRestore();
+			closeQuietly(blocker);
+			closeQuietly(db);
+			cleanup();
+		}
+	});
+
+	it("signals deferred history and materialization after a wrapup publish", async () => {
 		const db = createDb();
 		try {
 			const sessionId = "pi-wrapup-signals";
@@ -300,16 +480,77 @@ describe("Pi /ctx-wrapup", () => {
 
 			expect(result).toContain("## Magic Wrapup");
 			expect(consumeDeferredHistoryRefresh(sessionId)).toBe(true);
-			// Flush-grade signal: the next pass materializes the queued drops
-			// regardless of pressure (see ctx-wrapup-signals.test.ts).
-			expect(consumePendingMaterialization(sessionId)).toBe(true);
-			expect(consumeDeferredMaterialization(sessionId)).toBe(false);
+			expect(consumeDeferredMaterialization(sessionId)).toBe(true);
 		} finally {
 			closeQuietly(db);
 		}
 	});
 
-	it("passes the active session model and historian execution options to wrapup", async () => {
+	it("persists tokens when wrapup uses the real Pi historian", async () => {
+		const db = createDb();
+		try {
+			const sessionId = "pi-wrapup-persisted-tokens";
+			const runner = {
+				harness: "pi",
+				run: mock(async (options: SubagentRunOptions) => {
+					const model = options.model?.split("/") ?? [];
+					recordChildInvocation({
+						db,
+						parentSessionId: options.accountingSessionId ?? "",
+						harness: "pi",
+						subagent: options.accountingSubagent ?? "historian",
+						startedAt: Date.now(),
+						status: "completed",
+						tokens: { input: 900, output: 100, cacheRead: 200, cacheWrite: 10 },
+						providerId: model[0] ?? null,
+						modelId: model.slice(1).join("/") || null,
+					});
+					const ranges = [
+						...options.userMessage.matchAll(/Messages (\d+)-(\d+):/g),
+					];
+					const range = ranges.at(-1);
+					if (!range)
+						throw new Error("historian prompt did not include a message range");
+					return {
+						ok: true as const,
+						assistantText: `<compartment start="${range[1]}" end="${range[2]}" title="Pi wrapup"><p1>Summarized the eligible Pi history.</p1></compartment>`,
+						durationMs: 1,
+					};
+				}),
+			} as SubagentRunner;
+
+			const result = await runPiWrapup(
+				pi().api,
+				deps(db, {
+					runner,
+					runPiHistorianForWrapup: undefined,
+					historianChunkTokens: 100_000,
+				}),
+				ctx(sessionId, 8),
+				sessionId,
+				2,
+			);
+
+			expect(result).toContain("## Magic Wrapup");
+			expect(result).not.toContain("## Magic Wrapup — Partial");
+			const rows = getSubagentInvocations(db, sessionId);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({
+				harness: "pi",
+				subagent: "historian",
+				providerId: "test",
+				modelId: "model",
+				inputTokens: 900,
+				outputTokens: 100,
+				cacheReadTokens: 200,
+				cacheWriteTokens: 10,
+			});
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("passes the active session model as the wrapup historian last-resort fallback", async () => {
 		const db = createDb();
 		try {
 			const sessionId = "pi-wrapup-session-model";
@@ -320,35 +561,18 @@ describe("Pi /ctx-wrapup", () => {
 
 			await runPiWrapup(
 				pi().api,
-				deps(db, {
-					runPiHistorianForWrapup,
-					historianThinkingLevel: "max",
-					twoPass: true,
-				}),
+				deps(db, { runPiHistorianForWrapup }),
 				ctx(sessionId, 8),
 				sessionId,
 				2,
 			);
 
 			expect(runPiHistorianForWrapup).toHaveBeenCalledWith(
-				expect.objectContaining({
-					fallbackModelId: "anthropic/claude",
-					thinkingLevel: "max",
-					twoPass: true,
-				}),
+				expect.objectContaining({ fallbackModelId: "anthropic/claude" }),
 			);
 		} finally {
 			closeQuietly(db);
 		}
-	});
-
-	it("wires historian.two_pass from boot and runtime project config", () => {
-		expect(INDEX_SRC).toContain(
-			"twoPass: bootProjectDeps.config.historian?.two_pass === true",
-		);
-		expect(INDEX_SRC).toContain(
-			"twoPass: current.config.historian?.two_pass === true",
-		);
 	});
 
 	it("aborts when wrapup marker ownership is lost and leaves the foreign marker", async () => {
@@ -433,8 +657,7 @@ describe("Pi /ctx-wrapup", () => {
 				expect.objectContaining({ ordinal: 6, endMessageId: "m-6" }),
 			);
 			expect(consumeDeferredHistoryRefresh(sessionId)).toBe(true);
-			expect(consumePendingMaterialization(sessionId)).toBe(true);
-			expect(consumeDeferredMaterialization(sessionId)).toBe(false);
+			expect(consumeDeferredMaterialization(sessionId)).toBe(true);
 		} finally {
 			closeQuietly(db);
 		}
@@ -463,3 +686,91 @@ describe("Pi /ctx-wrapup", () => {
 		}
 	});
 });
+
+describe("G1 manual wrapup two-pass propagation", () => {
+	for (const twoPass of [undefined, false, true]) {
+		it(`passes boot two-pass=${twoPass} to every manual chunk`, async () => {
+			const db = createDb();
+			try {
+				const sessionId = `pi-wrapup-two-pass-boot-${twoPass}`;
+				const seenTwoPass: Array<boolean | undefined> = [];
+				const defaultHistorian = deps(db).runPiHistorianForWrapup;
+				if (!defaultHistorian) throw new Error("historian fixture missing");
+				const options = deps(db, {
+					historianTwoPass: twoPass,
+					runPiHistorianForWrapup: async (args) => {
+						seenTwoPass.push(args.twoPass);
+						await defaultHistorian(args);
+					},
+				});
+				const result = await runPiWrapup(
+					pi().api,
+					options,
+					ctx(sessionId, 10),
+					sessionId,
+					2,
+				);
+				expect(result).not.toContain("Magic Wrapup — Partial");
+				expect(seenTwoPass.length).toBeGreaterThan(1);
+				for (const actual of seenTwoPass) {
+					expect(actual).toBe(twoPass);
+				}
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+
+	for (const runtimeTwoPass of [undefined, false, true]) {
+		it(`uses runtime two-pass=${runtimeTwoPass} instead of boot config`, async () => {
+			const db = createDb();
+			try {
+				const sessionId = `pi-wrapup-two-pass-runtime-${runtimeTwoPass}`;
+				const seenTwoPass: Array<boolean | undefined> = [];
+				const defaultHistorian = deps(db).runPiHistorianForWrapup;
+				if (!defaultHistorian) throw new Error("historian fixture missing");
+				const runtime = deps(db, {
+					historianTwoPass: runtimeTwoPass,
+					runPiHistorianForWrapup: async (args) => {
+						seenTwoPass.push(args.twoPass);
+						await defaultHistorian(args);
+					},
+				});
+				const commands = new Map<
+					string,
+					(args: string, context: ReturnType<typeof ctx>) => Promise<void>
+				>();
+				const api = {
+					...(pi().api as object),
+					registerCommand: (
+						name: string,
+						command: {
+							handler: (
+								args: string,
+								context: ReturnType<typeof ctx>,
+							) => Promise<void>;
+						},
+					) => commands.set(name, command.handler),
+				};
+				registerCtxWrapupCommand(api as never, {
+					...deps(db, { historianTwoPass: runtimeTwoPass !== true }),
+					resolveRuntimeDeps: () => runtime,
+				});
+				const handler = commands.get("ctx-wrapup");
+				if (!handler) throw new Error("wrapup command not registered");
+				await handler("2", ctx(sessionId, 10));
+				expect(seenTwoPass.length).toBeGreaterThan(1);
+				for (const actual of seenTwoPass) {
+					expect(actual).toBe(runtimeTwoPass);
+				}
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+});
+
+beforeEach(async () => {
+	await observeProducerModelsForTest(["test/model"]);
+});
+afterEach(clearProducerModelObservations);

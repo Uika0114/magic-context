@@ -1,5 +1,6 @@
 import { log } from "../../../shared/logger";
 import type { Database } from "../../../shared/sqlite";
+import { logSlowWriteTransaction } from "../../../shared/write-transaction-timing";
 import { getPendingSmartNotes, type Note, type NoteCheckStatus } from "../storage-notes";
 import {
     SMART_NOTE_CHECK_LIVENESS_RECHECK_MS,
@@ -51,6 +52,7 @@ export function commitSmartNoteState(
     // does not apply to upgrades, so concurrent processes produced spurious
     // "database is locked" failures here. Taking the write lock at BEGIN time
     // waits under busy_timeout like every other writer.
+    const transactionStartedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
     let leaseLost = false;
     let committed = false;
@@ -65,6 +67,7 @@ export function commitSmartNoteState(
             committed = true;
         }
         db.exec("COMMIT");
+        logSlowWriteTransaction("smart_note_commit", transactionStartedAt);
     } catch (error) {
         try {
             db.exec("ROLLBACK");
@@ -211,6 +214,7 @@ export function storeCompiledSmartNoteCheck(
              check_failure_count = 0,
              check_network_failure_count = 0,
              check_quarantined_until = NULL,
+             ready_reason = NULL,
              check_next_due_at = ?,
              check_compiled_at = ?,
              check_false_since_at = COALESCE(check_false_since_at, ?),
@@ -312,17 +316,34 @@ export function markSmartNoteCompilationFailure(
     noteId: number,
     now: number,
     maxFailures: number,
+    error: string,
+    persistent: boolean,
 ): void {
     const failureCount = readFailureCount(db, noteId, "check_failure_count") + 1;
-    const status: NoteCheckStatus = failureCount >= maxFailures ? "fallback" : "uncompiled";
+    const status: NoteCheckStatus = persistent
+        ? "uncompiled"
+        : failureCount >= maxFailures
+          ? "fallback"
+          : "uncompiled";
+    const nextDueAt = now + (persistent ? 7 * 24 * 60 * 60 * 1_000 : backoffMs(failureCount));
     db.prepare(
         `UPDATE notes
          SET check_failure_count = ?,
              check_status = ?,
              check_next_due_at = ?,
+             ready_reason = ?,
              updated_at = ?
          WHERE id = ? AND type = 'smart'`,
-    ).run(failureCount, status, now + backoffMs(failureCount), now, noteId);
+    ).run(
+        failureCount,
+        status,
+        nextDueAt,
+        // Only a failure that will repeat regardless of the watched event asks the
+        // owner to rewrite the condition; a transient failure just retries.
+        persistent ? `Condition can't be checked: ${error}; rewrite it` : null,
+        now,
+        noteId,
+    );
 }
 
 function readFailureCount(db: Database, noteId: number, column: string): number {

@@ -1,14 +1,14 @@
 import { statSync } from "node:fs";
 
 import type { DreamerConfig } from "../config/schema/magic-context";
+import { getAuthorityManagedMarker } from "../features/magic-context/context-authority";
 import type { ClassifyModuleClient } from "../features/magic-context/dreamer/classify";
 import { acquireLease, releaseLease } from "../features/magic-context/dreamer/lease";
+import { logDreamerNotOwnerOnce } from "../features/magic-context/dreamer/module-apply";
 import { openOpenCodeDb } from "../features/magic-context/dreamer/open-opencode-db";
 import {
-    HISTORIAN_CHILD_TITLE_MATCHES,
     historianOrphanStaleMs,
     PRIVACY_SENSITIVE_CHILD_TASKS,
-    PRIVACY_SENSITIVE_CHILD_TITLE_MATCHES,
     retrospectiveOrphanStaleMs,
     sweepOrphanedRetrospectiveChildren,
 } from "../features/magic-context/dreamer/retrospective-orphan-sweep";
@@ -27,7 +27,13 @@ import type {
     DreamTaskProgress,
 } from "../features/magic-context/dreamer/task-registry";
 import { leaseKeyFor } from "../features/magic-context/dreamer/task-registry";
+import type { DreamTaskRuntimeConfig } from "../features/magic-context/dreamer/task-scheduler";
 import { runDueTasksForProject } from "../features/magic-context/dreamer/task-scheduler";
+import {
+    clearDreamerTickFailure,
+    type DreamerTickFailure,
+    recordDreamerTickFailure,
+} from "../features/magic-context/dreamer/tick-failure";
 import {
     acquireGitSweepLease,
     embedUnembeddedCommits,
@@ -42,6 +48,7 @@ import {
     embedUnembeddedMemoriesForProject,
     getProjectEmbeddingSnapshot,
 } from "../features/magic-context/memory/embedding";
+import { isUsableProjectIdentity } from "../features/magic-context/memory/project-identity";
 import { sweepOrphanedOpenCodeMessageIndexes } from "../features/magic-context/message-index";
 import {
     isPiMaintenancePaused,
@@ -54,16 +61,22 @@ import {
 import { runDueCompiledSmartNoteChecks } from "../features/magic-context/smart-notes/runner";
 import {
     openDatabase,
+    retryPendingRustSessionCleanupsForProject,
     retryPendingSessionCleanups,
     runSqliteOptimize,
 } from "../features/magic-context/storage";
+import { pruneStaleLkgSlots } from "../hooks/magic-context/lkg-persist";
 import type { RawMessageProvider } from "../hooks/magic-context/read-session-chunk";
 import { getErrorMessage } from "../shared/error-message";
 import { log } from "../shared/logger";
 import type { ModelHarness } from "../shared/model-resolution";
 import type { Database } from "../shared/sqlite";
 import { closeQuietly } from "../shared/sqlite-helpers";
-import { beginBootQuietPeriod, scheduleAfterBootQuiet } from "./boot-quiet";
+import {
+    beginBootQuietPeriod,
+    scheduleAfterBootQuiet,
+    setBootQuietPeriodForTests,
+} from "./boot-quiet";
 import type { PluginContext } from "./types";
 
 /** Check interval for dream schedule (15 minutes). */
@@ -86,6 +99,13 @@ interface ProjectRegistration {
     harness: ModelHarness;
     client: PluginContext["client"];
     dreamerConfig?: DreamerConfig;
+    validateTaskModels?: (tasks: DreamTaskRuntimeConfig[]) => DreamTaskRuntimeConfig[];
+    sampleDreamRun?: () => Partial<
+        Pick<
+            ProjectRegistration,
+            "dreamerConfig" | "mural" | "historianChildSweep" | "gitCommitIndexing"
+        >
+    >;
     language?: string;
     gitCommitIndexing?: {
         enabled: boolean;
@@ -132,6 +152,10 @@ interface ProjectRegistration {
             projectRoot?: string;
             domain: "memories" | "notes";
         }) => Promise<{ authority: { state?: string; generation?: number } | null }>;
+    };
+    sessionCleanupModuleClient?: {
+        deleteSession(sessionId: string, projectRoot: string): Promise<void>;
+        closeSession?(sessionId: string): void;
     };
 }
 
@@ -180,6 +204,16 @@ function openTimerDatabaseOrNull(context: string): Database | null {
     }
     return db;
 }
+const refusedEmptyIdentityDirectories = new Set<string>();
+
+function logEmptyIdentityRefusalOnce(directory: string): void {
+    if (refusedEmptyIdentityDirectories.has(directory)) return;
+    refusedEmptyIdentityDirectories.add(directory);
+    log(
+        `[dreamer] not registering ${directory}: it has no project identity, so no project-scoped work runs for it`,
+    );
+}
+
 /** All projects that have called startDreamScheduleTimer in this process,
  *  keyed by directory so re-registration of the same directory is idempotent. */
 const registeredProjects = new Map<string, ProjectRegistration>();
@@ -214,6 +248,15 @@ function stopDreamScheduleTimerIfIdle(): void {
 export async function startDreamScheduleTimer(
     args: ProjectRegistration,
 ): Promise<(() => void) | undefined> {
+    // An unresolved directory (home, filesystem root) has no project identity.
+    // Every per-project stage keys its work by this identity, so a blank one
+    // would run dreamer tasks, embedding sweeps, and commit indexing for a
+    // project named "". Hosts are expected to skip registration themselves;
+    // this is the last line of defense.
+    if (!isUsableProjectIdentity(args.projectIdentity)) {
+        logEmptyIdentityRefusalOnce(args.directory);
+        return undefined;
+    }
     beginBootQuietPeriod();
     const db = openTimerDatabaseOrNull("schedule timer registration");
     if (!db) return;
@@ -288,8 +331,30 @@ export async function startDreamScheduleTimer(
 }
 
 /**
+ * The stages one tick runs, reached through this object so a test can replace a
+ * stage with a throwing one and prove that its failure stays local.
+ */
+const tickStages = {
+    runMessageHistoryMaintenance,
+    runProjectMaintenance,
+};
+
+/** Swap tick stages for a test; the returned function puts the real ones back. */
+export function _setDreamTimerStagesForTests(overrides: Partial<typeof tickStages>): () => void {
+    const original = { ...tickStages };
+    Object.assign(tickStages, overrides);
+    return () => {
+        Object.assign(tickStages, original);
+    };
+}
+
+/**
  * Single tick body. Runs global message-history maintenance once, then
  * iterates every registered project for its per-directory work.
+ *
+ * Every stage is contained on its own. One stage throwing used to end the whole
+ * tick, which meant a failure in the global maintenance stage silently stopped
+ * task scheduling for every project, on every tick, forever (issue 496).
  */
 function runTick(origin: "startup" | "interval"): void {
     if (isPiMaintenancePaused()) return;
@@ -298,18 +363,40 @@ function runTick(origin: "startup" | "interval"): void {
         try {
             const db = openTimerDatabaseOrNull("maintenance tick");
             if (!db) return;
-            runMessageHistoryMaintenance(db);
+            // The first stage to fail is the one worth showing: later stages
+            // may well be failing because of it, and one clear cause beats a
+            // list the user has to triage.
+            let failure: DreamerTickFailure | null = null;
+            const noteFailure = (stage: string, error: unknown): void => {
+                failure ??= { at: Date.now(), stage, message: getErrorMessage(error) };
+            };
+
+            try {
+                await tickStages.runMessageHistoryMaintenance(db);
+            } catch (error) {
+                log("[magic-context] timer-triggered message-history maintenance failed:", error);
+                noteFailure("message-history maintenance", error);
+            }
             // Per-project work — git commit indexing, dream schedule check,
             // dream queue processing. We iterate all registered projects so
             // Desktop's "open all projects at once" workflow indexes every one,
             // not just whichever project happened to register the timer first.
             for (const reg of registeredProjects.values()) {
-                if (origin === "startup") {
-                    scheduleInitialProjectRun(reg, db);
-                } else {
-                    await runProjectMaintenance(reg, origin, db);
+                try {
+                    if (origin === "startup") {
+                        scheduleInitialProjectRun(reg, db);
+                    } else {
+                        await tickStages.runProjectMaintenance(reg, origin, db);
+                    }
+                } catch (error) {
+                    log(
+                        `[magic-context] timer-triggered maintenance failed for ${reg.projectIdentity}:`,
+                        error,
+                    );
+                    noteFailure(`project ${reg.projectIdentity}`, error);
                 }
             }
+            persistTickOutcome(db, failure);
             if (origin === "startup") return;
             // Refresh planner stats once per tick (after per-project work).
             // Self-gating: a no-op unless a table's row count drifted enough to
@@ -318,15 +405,58 @@ function runTick(origin: "startup" | "interval"): void {
         } catch (error) {
             log("[magic-context] timer-triggered maintenance check failed:", error);
         }
+    }).catch((error) => {
+        log("[magic-context] timer-triggered maintenance check failed:", error);
     });
 }
 
-function runMessageHistoryMaintenance(db: Database): void {
+/**
+ * Save what this tick did, so `/ctx-status` and `doctor` can tell a dreamer
+ * with nothing to do apart from a dreamer that never got to its work. Storage
+ * trouble here must not itself end the tick.
+ */
+function persistTickOutcome(db: Database, failure: DreamerTickFailure | null): void {
+    try {
+        if (failure) recordDreamerTickFailure(db, failure);
+        else clearDreamerTickFailure(db);
+    } catch (error) {
+        log("[dreamer] could not persist the outcome of this tick:", error);
+    }
+}
+
+async function runMessageHistoryMaintenance(db: Database): Promise<void> {
+    try {
+        pruneStaleLkgSlots(db);
+    } catch (error) {
+        // A busy writer should not prevent unrelated maintenance from running.
+        log("[magic-context] LKG pruning deferred:", error);
+    }
     const cleanup = retryPendingSessionCleanups(db);
     if (cleanup.cleared > 0 || cleanup.failedSessionIds.length > 0) {
         log(
             `[message-index] pending session cleanup: cleared=${cleanup.cleared} failed=${cleanup.failedSessionIds.length}`,
         );
+    }
+
+    for (const registration of registeredProjects.values()) {
+        const moduleClient = registration.sessionCleanupModuleClient;
+        if (!moduleClient) continue;
+        const rustCleanup = await retryPendingRustSessionCleanupsForProject(
+            db,
+            registration.projectIdentity,
+            async (sessionId) => {
+                try {
+                    await moduleClient.deleteSession(sessionId, registration.directory);
+                } finally {
+                    moduleClient.closeSession?.(sessionId);
+                }
+            },
+        );
+        if (rustCleanup.cleared > 0 || rustCleanup.failedSessionIds.length > 0) {
+            log(
+                `[message-index] pending Rust session cleanup: cleared=${rustCleanup.cleared} failed=${rustCleanup.failedSessionIds.length}`,
+            );
+        }
     }
 
     const sweep = sweepOrphanedOpenCodeMessageIndexes(db, openOpenCodeDb);
@@ -392,7 +522,8 @@ async function runProjectMaintenanceImpl(
         // Compartment-chunk backfill remains demand-driven to avoid bursty
         // requests to local embedding endpoints.
     }
-    await sweepProject(reg, origin, db);
+    const sampled = reg.sampleDreamRun?.();
+    await sweepProject(sampled ? { ...reg, ...sampled } : reg, origin, db);
 }
 
 /**
@@ -456,10 +587,26 @@ async function sweepProject(
         );
     }
 
-    await sweepOrphanedHistorianChildren(reg);
-
     const dreamerConfig = reg.dreamerConfig;
     const dreamingEnabled = Boolean(dreamerConfig && dreamerConfig.disable !== true);
+    const configuredTasks =
+        dreamingEnabled && dreamerConfig
+            ? buildDreamTaskRuntimeConfigs(
+                  dreamerConfig,
+                  reg.harness,
+                  reg.language,
+                  reg.mural?.model,
+              )
+            : [];
+    const runtimeConfigs = reg.validateTaskModels?.(configuredTasks) ?? configuredTasks;
+    await sweepOrphanedInternalChildren(
+        reg,
+        runtimeConfigs
+            .filter((config) =>
+                (PRIVACY_SENSITIVE_CHILD_TASKS as readonly string[]).includes(config.task),
+            )
+            .map((config) => config.timeoutMinutes),
+    );
     if (commitIndexingEnabled && reg.gitCommitIndexing) {
         await sweepGitCommits({
             directory: reg.directory,
@@ -475,18 +622,16 @@ async function sweepProject(
 
     try {
         await runCompiledSmartNoteSweep(reg, db);
+    } catch (error) {
+        log(`[dreamer] compiled smart-note sweep failed for ${reg.projectIdentity}:`, error);
+    }
 
+    try {
         // Dreamer v2: per-task cron scheduling. The scheduler seeds/reads
         // task_schedule_state, evaluates each task's cron + activity gate, and
         // runs due tasks grouped by conflict-domain under keyed leases. The
         // executor runs in THIS registration's own checkout (not a sibling
         // worktree the shared git:<sha> identity might resolve to).
-        const runtimeConfigs = buildDreamTaskRuntimeConfigs(
-            dreamerConfig,
-            "opencode",
-            reg.language,
-            reg.mural?.model,
-        );
         const executor = createDreamTaskExecutor({
             client: reg.client,
             sessionDirectory: reg.directory,
@@ -521,41 +666,17 @@ async function sweepProject(
         if (ran > 0) {
             log(`[dreamer] timer tick (${origin}) ${reg.projectIdentity} — ran ${ran} task(s)`);
         }
-
-        // PRIVACY backstop: remove crash-orphaned children carrying raw user or
-        // project text only after the longest swept task's timeout has elapsed.
-        // OpenCode-only (Pi subprocess children die with their process); skip
-        // when no opencode.db.
-        const privacySweepTimeouts = runtimeConfigs
-            .filter((c) => (PRIVACY_SENSITIVE_CHILD_TASKS as readonly string[]).includes(c.task))
-            .map((c) => c.timeoutMinutes);
-        const ocDb = openOpenCodeDb();
-        if (ocDb) {
-            try {
-                await sweepOrphanedRetrospectiveChildren({
-                    opencodeDb: ocDb,
-                    client: reg.client,
-                    sessionDirectory: reg.directory,
-                    staleMs: retrospectiveOrphanStaleMs(privacySweepTimeouts),
-                    titleMatches: PRIVACY_SENSITIVE_CHILD_TITLE_MATCHES,
-                });
-            } catch (sweepError) {
-                log(
-                    `[dreamer] retrospective orphan sweep failed for ${reg.projectIdentity}:`,
-                    sweepError,
-                );
-            } finally {
-                closeQuietly(ocDb);
-            }
-        }
     } catch (error) {
         log(`[dreamer] timer-triggered task scheduling failed for ${reg.projectIdentity}:`, error);
     }
 }
 
-async function sweepOrphanedHistorianChildren(reg: ProjectRegistration): Promise<void> {
+async function sweepOrphanedInternalChildren(
+    reg: ProjectRegistration,
+    privacyTimeoutMinutes: readonly number[],
+): Promise<void> {
     const config = reg.historianChildSweep;
-    if (!config || config.keepSubagents) return;
+    if (!config) return;
 
     const ocDb = openOpenCodeDb();
     if (!ocDb) return;
@@ -564,12 +685,15 @@ async function sweepOrphanedHistorianChildren(reg: ProjectRegistration): Promise
             opencodeDb: ocDb,
             client: reg.client,
             sessionDirectory: reg.directory,
-            staleMs: historianOrphanStaleMs(config.timeoutMs, config.fallbackModelCount),
-            titleMatches: HISTORIAN_CHILD_TITLE_MATCHES,
+            staleMs: {
+                privacy: retrospectiveOrphanStaleMs(privacyTimeoutMinutes),
+                historian: historianOrphanStaleMs(config.timeoutMs, config.fallbackModelCount),
+            },
+            keepSubagents: config.keepSubagents,
         });
     } catch (error) {
         log(
-            `[magic-context] historian child orphan sweep failed for ${reg.projectIdentity}:`,
+            `[magic-context] internal child orphan sweep failed for ${reg.projectIdentity}:`,
             error,
         );
     } finally {
@@ -577,7 +701,30 @@ async function sweepOrphanedHistorianChildren(reg: ProjectRegistration): Promise
     }
 }
 
+export function _resetDreamTimerForTests(): void {
+    if (activeTimer) {
+        clearInterval(activeTimer);
+        activeTimer = null;
+    }
+    if (startupTickTimer) {
+        clearTimeout(startupTickTimer);
+        startupTickTimer = null;
+    }
+    for (const timer of startupTimers.values()) {
+        clearTimeout(timer);
+    }
+    startupTimers.clear();
+    startupJitters.clear();
+    nextStartupJitterSlot = 0;
+    registeredProjects.clear();
+    setBootQuietPeriodForTests(null);
+}
+
 async function runCompiledSmartNoteSweep(reg: ProjectRegistration, db: Database): Promise<void> {
+    if (getAuthorityManagedMarker(db, reg.projectIdentity)) {
+        logDreamerNotOwnerOnce(reg.projectIdentity);
+        return;
+    }
     const leaseKey = leaseKeyFor("evaluate-smart-notes", reg.projectIdentity);
     const holderId = crypto.randomUUID();
     if (!acquireLease(db, holderId, leaseKey)) return;

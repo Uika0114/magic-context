@@ -17,24 +17,31 @@ import {
     getMagicContextStorageDir,
 } from "../../shared/data-path";
 import { getErrorMessage } from "../../shared/error-message";
+import { harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
 import {
+    type AsyncProcessInspection,
     classifyProcessKind,
     inspectLivePiProcesses,
+    inspectProcessesAsync,
+    isOwnRpcServerRecord,
     isPidAlive,
     isPidIdentityPlausible,
     parseRpcPortFile,
     readProcessProbeEvidence,
 } from "../../shared/rpc-utils";
-import { Database } from "../../shared/sqlite";
+import { Database, detectSqliteRuntime, registerSlowWriteReporter } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { shouldEnforcePrivateStoragePermissions } from "../../shared/storage-permissions";
+import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+
 import { ensureContextStoreUuid } from "./context-authority";
 import {
     attachFailClosedBlockingProcessEvidence,
     type FailClosedBlockingProcess,
     type FailClosedProcessKind,
 } from "./fail-closed-block";
+import { startMessageFtsRowidMapBackfill } from "./message-fts-rowid-map";
 import { FORK_MIGRATION_VERSION_FLOOR, runMigrations, runMigrationsWithRetry } from "./migrations";
 import { ensureColumn, healAllNullColumns } from "./storage-schema-helpers";
 import {
@@ -42,6 +49,11 @@ import {
     setDatabase as setToolDefinitionDatabase,
 } from "./tool-definition-tokens";
 import { runToolOwnerBackfill } from "./tool-owner-backfill";
+
+// The SQLite chokepoint cannot import the logging chain itself (it is executed
+// directly by Node in the backend smoke); every storage open path runs through
+// this module, so registering here covers privileged writes on both runtimes.
+registerSlowWriteReporter(logSlowWriteTransaction);
 
 // Re-exported so existing `from "./storage-db"` importers (and tests) keep
 // resolving these; the definitions live in the leaf module to break the
@@ -96,7 +108,14 @@ export function __resetSchemaFenceStateForTests(): void {
     lastMigrationOnOpenRefusal = null;
 }
 
-export const LATEST_SUPPORTED_VERSION = 82;
+export const LATEST_SUPPORTED_VERSION = 91;
+
+/**
+ * Every runtime backend receives the same finite wait before the first schema
+ * read. Five seconds preserves the established contention tolerance while
+ * remaining well inside the server-wide 15 second boot budget.
+ */
+export const BOOT_SQLITE_BUSY_TIMEOUT_MS = 5_000;
 
 // chmod is meaningless on Windows (POSIX modes are not honored), so all
 // permission tightening is skipped there. mkdir's `mode` is likewise ignored.
@@ -158,9 +177,39 @@ function restrictDatabaseFilePermissions(dbPath: string): void {
     }
 }
 
+export interface DatabaseBootTimings {
+    openMs: number;
+    guardMs: number;
+    migrateMs: number;
+}
+
 export interface OpenDatabaseOptions {
     dbPath?: string;
     latestSupportedVersion?: number;
+    /** Test/diagnostic override; production uses BOOT_SQLITE_BUSY_TIMEOUT_MS. */
+    busyTimeoutMs?: number;
+    /** Boot-only timing sink; omitted by ordinary storage callers. */
+    onBootTimings?: (timings: DatabaseBootTimings) => void;
+    /** Receives the exact busy-timeout diagnostic emitted during a fresh database open. */
+    onBootBusyTimeout?: (message: string) => void;
+}
+
+function resolveBootBusyTimeoutMs(value: number | undefined): number {
+    if (value === undefined) return BOOT_SQLITE_BUSY_TIMEOUT_MS;
+    if (!Number.isFinite(value)) return BOOT_SQLITE_BUSY_TIMEOUT_MS;
+    return Math.max(0, Math.min(BOOT_SQLITE_BUSY_TIMEOUT_MS, Math.floor(value)));
+}
+
+function installBootBusyTimeout(
+    db: Database,
+    dbPath: string,
+    timeoutMs: number,
+    report: (message: string) => void = log,
+): void {
+    db.exec(`PRAGMA busy_timeout=${timeoutMs}`);
+    report(
+        `[magic-context] SQLite boot busy timeout: backend=${detectSqliteRuntime()} timeout=${timeoutMs}ms path=${dbPath}`,
+    );
 }
 
 // Exported for the test-isolation guard test. Returns a PATH only — opens no DB —
@@ -477,7 +526,10 @@ function classifyJunkDiscovery(
  * evidence is fail-closed because it could be a concurrent write or an I/O
  * permission problem.
  */
-export function inspectRpcServerDiscovery(storageDir: string): RpcServerDiscovery {
+export function inspectRpcServerDiscovery(
+    storageDir: string,
+    processes?: AsyncProcessInspection,
+): RpcServerDiscovery {
     const rpcRoot = join(storageDir, "rpc");
     let projectEntries: Dirent[];
     try {
@@ -531,12 +583,18 @@ export function inspectRpcServerDiscovery(storageDir: string): RpcServerDiscover
             if (junk) return junk;
             continue;
         }
-        const liveness = isPidAlive(record.pid);
+        // This process's own RPC server runs this build, so it can never be a host
+        // still holding an older one. Skipped before the liveness check so the file
+        // is neither reported as a blocker nor deleted as stale.
+        if (isOwnRpcServerRecord(record)) continue;
+        const liveness = processes ? processes.liveness(record.pid) : isPidAlive(record.pid);
         if (liveness === "dead") {
             staleFiles.push(portFile);
             continue;
         }
-        const evidence = readProcessProbeEvidence(record.pid);
+        const evidence = processes
+            ? processes.evidence(record.pid)
+            : readProcessProbeEvidence(record.pid);
         const identity = isPidIdentityPlausible(record, evidence);
         if (identity === "plausible") {
             pids.add(record.pid);
@@ -620,19 +678,31 @@ export function formatInconclusiveOpenCodeMigrationWarning(
     return `[magic-context] storage warning: continuing migration for ${dbPath}; OpenCode server PID ${pids.join(", ")} was not confirmed because its liveness or identity check could not run. This commonly means an OS sandbox denied kill(0) or ps. No live OpenCode server was confirmed.`;
 }
 
+export function formatInconclusivePiMigrationWarning(
+    dbPath: string,
+    pids: readonly number[],
+): string {
+    return `[magic-context] storage warning: continuing migration for ${dbPath}; Pi/OMP PID ${pids.join(", ")} was not confirmed as a live harness because the process image or command line was ambiguous. No live Pi harness was confirmed.`;
+}
+
 function logInconclusiveMigrationProbes(
     dbPath: string,
     discovery: RpcServerDiscovery,
-    piProbeState: "known" | "unreadable",
+    piDiscovery: {
+        state: "known" | "unreadable" | "inconclusive";
+        inconclusivePids?: readonly number[];
+    },
 ): void {
     const uncertainPids = discovery.inconclusivePids ?? [];
     if (uncertainPids.length > 0) {
         log(formatInconclusiveOpenCodeMigrationWarning(dbPath, uncertainPids));
     }
-    if (piProbeState === "unreadable") {
+    if (piDiscovery.state === "unreadable") {
         log(
             `[magic-context] storage warning: continuing migration for ${dbPath}; the Pi/OMP process-list probe could not run, which commonly means an OS sandbox denied ps. No live Pi harness was confirmed.`,
         );
+    } else if ((piDiscovery.inconclusivePids?.length ?? 0) > 0) {
+        log(formatInconclusivePiMigrationWarning(dbPath, piDiscovery.inconclusivePids ?? []));
     }
 }
 
@@ -681,21 +751,32 @@ function enforceMigrationOnOpenGuard(
     dbPath: string,
     dbDir: string,
     latestSupportedVersion: number,
+    processes?: AsyncProcessInspection,
 ): boolean {
     const persistedVersion = getPersistedSchemaVersion(db);
     if (persistedVersion >= latestSupportedVersion) {
         lastMigrationOnOpenRefusal = null;
         return true;
     }
-    const discovery = inspectRpcServerDiscovery(dbDir);
-    const piDiscovery = inspectLivePiProcesses();
+    const discovery = inspectRpcServerDiscovery(dbDir, processes);
+    const piDiscovery = processes?.pi ?? inspectLivePiProcesses();
     const piPids = migrationBlockingPiPids(dbPath, discovery, piDiscovery.processIds);
     const serverProcesses =
         discovery.serverProcesses ??
         (discovery.state === "live"
             ? discovery.serverPids.map((pid) => ({ kind: "process" as const, pid }))
             : []);
-    const blockingProcesses = [...serverProcesses, ...piPids.map(createPiBlockingProcess)];
+    const blockingProcesses = [
+        ...serverProcesses,
+        ...piPids.map((pid) =>
+            processes
+                ? attachFailClosedBlockingProcessEvidence(
+                      { kind: "Pi", pid },
+                      processes.evidence(pid),
+                  )
+                : createPiBlockingProcess(pid),
+        ),
+    ];
     if (
         (discovery.state === "absent" ||
             discovery.state === "stale" ||
@@ -703,7 +784,7 @@ function enforceMigrationOnOpenGuard(
         piPids.length === 0
     ) {
         lastMigrationOnOpenRefusal = null;
-        logInconclusiveMigrationProbes(dbPath, discovery, piDiscovery.state);
+        logInconclusiveMigrationProbes(dbPath, discovery, piDiscovery);
         return true;
     }
     const blockingPids = [...new Set([...discovery.serverPids, ...piPids])].sort(
@@ -807,18 +888,50 @@ function finishDatabaseOpen(
     // SQLite errors, and per-session failures are logged but
     // never fail-close the plugin. Lazy adoption covers rows the backfill could
     // not reach.
+    //
+    // The tool-owner and message-time backfills fill context.db rows from
+    // OpenCode's session store, which only an OpenCode process may read. In a Pi
+    // process they would walk every OpenCode session of every project, and the
+    // message-time pass would also advance its shared durable cursor past rows
+    // that the OpenCode process still has to fill. The rowid-map backfill reads
+    // only context.db and runs in every harness.
     if (!explicitDbPath) {
-        const runBackfill = () => {
-            try {
-                runToolOwnerBackfill(db);
-            } catch (error) {
-                log(
-                    `[magic-context] tool-owner backfill failed (continuing with lazy adoption fallback): ${getErrorMessage(error)}`,
-                );
+        const readsOpenCodeStore = harnessOwnsOpenCodeStore();
+        const runBackfills = () => {
+            if (readsOpenCodeStore) {
+                try {
+                    runToolOwnerBackfill(db);
+                } catch (error) {
+                    log(
+                        `[magic-context] tool-owner backfill failed (continuing with lazy adoption fallback): ${getErrorMessage(error)}`,
+                    );
+                }
             }
+            void startMessageFtsRowidMapBackfill(db)
+                .then(async () => {
+                    if (!readsOpenCodeStore) return;
+                    const [
+                        { readRawSessionMessagePage, readRawSessionMessages },
+                        { startMessageTimeBackfill },
+                    ] = await Promise.all([
+                        import("../../hooks/magic-context/read-session-chunk"),
+                        import("./message-time-backfill"),
+                    ]);
+                    await startMessageTimeBackfill(
+                        db,
+                        Object.assign(readRawSessionMessages, {
+                            readPage: readRawSessionMessagePage,
+                        }),
+                    );
+                })
+                .catch((error) => {
+                    log(
+                        `[magic-context] message-index backfill failed (will resume next startup): ${getErrorMessage(error)}`,
+                    );
+                });
         };
-        if (bootQuietRemainingMs() > 0) scheduleAfterBootQuiet(runBackfill);
-        else runBackfill();
+        if (bootQuietRemainingMs() > 0) scheduleAfterBootQuiet(runBackfills);
+        else runBackfills();
     }
     // Wire the persistence-backed tool-definition measurement store and
     // rehydrate the in-memory map from any prior writes. Doing this here
@@ -840,12 +953,14 @@ function finishDatabaseOpen(
     return db;
 }
 
-export function initializeDatabase(db: Database): void {
-    // Install the busy timeout BEFORE any file-level PRAGMAs like WAL. Two
-    // processes can cold-open the same DB at once (real OpenCode/Pi startup, or
-    // the subprocess lease tests); without the timeout this connection can throw
-    // SQLITE_BUSY immediately while the sibling is switching journal mode.
-    db.exec("PRAGMA busy_timeout=5000");
+export function initializeDatabase(
+    db: Database,
+    busyTimeoutMs = BOOT_SQLITE_BUSY_TIMEOUT_MS,
+): void {
+    // Keep the same finite timeout through schema creation and migrations. The
+    // open paths install it before their first read; direct initializer callers
+    // receive it here before any file-level PRAGMA such as WAL.
+    db.exec(`PRAGMA busy_timeout=${resolveBootBusyTimeoutMs(busyTimeoutMs)}`);
     // SQLite per-connection PRAGMAs. foreign_keys MUST run before any reads
     // or writes: it defaults to OFF, which silently breaks every ON DELETE
     // CASCADE / SET NULL declared in the schema below and in migrations.
@@ -882,7 +997,7 @@ export function initializeDatabase(db: Database): void {
       tag_id INTEGER,
       session_id TEXT,
       content TEXT,
-      created_at INTEGER,
+      created_at INTEGER, -- epoch ms; Date.now() on source writes, preserved on session clones
       harness TEXT NOT NULL DEFAULT 'opencode',
       PRIMARY KEY(session_id, tag_id)
     );
@@ -906,7 +1021,7 @@ export function initializeDatabase(db: Database): void {
       p1_embedding BLOB,
       p1_embedding_model_id TEXT,
       legacy INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       harness TEXT NOT NULL DEFAULT 'opencode',
       UNIQUE(session_id, sequence)
     );
@@ -925,7 +1040,7 @@ export function initializeDatabase(db: Database): void {
       model_id TEXT NOT NULL,
       dims INTEGER NOT NULL,
       vector BLOB NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       UNIQUE(compartment_id, model_id, window_index)
     );
     CREATE INDEX IF NOT EXISTS idx_cce_session ON compartment_chunk_embeddings(session_id);
@@ -948,7 +1063,7 @@ export function initializeDatabase(db: Database): void {
       kind TEXT NOT NULL,
       at_compartment INTEGER,
       fields_json TEXT NOT NULL DEFAULT '{}',
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       harness TEXT NOT NULL DEFAULT 'opencode'
     );
     CREATE INDEX IF NOT EXISTS idx_compartment_events_session
@@ -957,6 +1072,7 @@ export function initializeDatabase(db: Database): void {
     CREATE TABLE IF NOT EXISTS compartment_state_lease (
       session_id TEXT PRIMARY KEY NOT NULL,
       holder_id TEXT NOT NULL,
+      owner_pid INTEGER,
       acquired_at INTEGER NOT NULL,
       expires_at INTEGER NOT NULL
     );
@@ -977,7 +1093,7 @@ export function initializeDatabase(db: Database): void {
       session_id TEXT NOT NULL,
       category TEXT NOT NULL,
       content TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       updated_at INTEGER NOT NULL,
       harness TEXT NOT NULL DEFAULT 'opencode'
     );
@@ -996,7 +1112,7 @@ export function initializeDatabase(db: Database): void {
       source_message_time INTEGER NOT NULL,
       question_embedding BLOB,
       question_embedding_model_id TEXT,
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       UNIQUE(project_path, harness, session_id, source_start_message_id, source_end_message_id)
     );
     CREATE INDEX IF NOT EXISTS idx_primer_candidates_project_time
@@ -1019,7 +1135,7 @@ export function initializeDatabase(db: Database): void {
       answer_refreshed_at INTEGER,
       source_candidate_ids TEXT NOT NULL DEFAULT '[]',
       source_candidate_provenance TEXT,
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_primers_project_status_observed
@@ -1132,7 +1248,7 @@ export function initializeDatabase(db: Database): void {
       job_id TEXT,
       cursor TEXT,
       status TEXT NOT NULL DEFAULT 'pending',
-      created_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT 0, -- epoch ms (Date.now())
       updated_at INTEGER NOT NULL DEFAULT 0,
       UNIQUE(session_id, request_key)
     );
@@ -1173,7 +1289,7 @@ export function initializeDatabase(db: Database): void {
       shadow_epoch INTEGER NOT NULL DEFAULT 0,
       corpus_hash TEXT NOT NULL DEFAULT '',
       coverage_json TEXT NOT NULL DEFAULT '{}',
-      created_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT 0, -- epoch ms (Date.now())
       UNIQUE(dedup_key, cohort_key)
     );
     CREATE INDEX IF NOT EXISTS idx_embedding_measurement_session
@@ -1373,6 +1489,44 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       tokenize='porter unicode61'
     );
 
+    CREATE TABLE IF NOT EXISTS message_fts_rowid_map (
+      session_id TEXT NOT NULL,
+      message_ordinal INTEGER NOT NULL,
+      fts_rowid INTEGER NOT NULL,
+      message_time_ms INTEGER,
+      PRIMARY KEY(session_id, message_ordinal)
+    );
+
+    CREATE TABLE IF NOT EXISTS message_fts_rowid_map_backfill_state (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      watermark_rowid INTEGER NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0, 1)),
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO message_fts_rowid_map_backfill_state
+      (id, watermark_rowid, completed, updated_at)
+    VALUES (1, 0, 0, 0);
+
+    CREATE TABLE IF NOT EXISTS message_time_backfill_state (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      cursor_session_id TEXT NOT NULL DEFAULT '',
+      cursor_ordinal INTEGER NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0, 1)),
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO message_time_backfill_state
+      (id, cursor_session_id, cursor_ordinal, completed, updated_at)
+    VALUES (1, '', 0, 0, 0);
+
+    -- Highest memory id another writer (the Rust module in single-store mode) put
+    -- into memories for a project, and how far this host has embedded. Migration v91.
+    CREATE TABLE IF NOT EXISTS memory_embedding_watermarks (
+      project_path TEXT PRIMARY KEY,
+      written_memory_id INTEGER NOT NULL DEFAULT 0,
+      embedded_memory_id INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE TABLE IF NOT EXISTS message_history_index (
       session_id TEXT PRIMARY KEY,
       last_indexed_ordinal INTEGER NOT NULL DEFAULT 0,
@@ -1427,6 +1581,7 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       last_response_time INTEGER,
       cache_ttl TEXT,
       counter INTEGER DEFAULT 0,
+      tags_version INTEGER NOT NULL DEFAULT 0,
       last_nudge_tokens INTEGER DEFAULT 0,
       last_nudge_band TEXT DEFAULT '',
       last_nudge_undropped INTEGER DEFAULT 0,
@@ -1482,10 +1637,8 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       pending_pi_compaction_marker_state TEXT,
       new_work_tokens INTEGER NOT NULL DEFAULT 0,
       total_input_tokens INTEGER NOT NULL DEFAULT 0,
-      -- deferred_execute_state: intentionally NULLABLE without a default.
-      -- Absence is SQL NULL; presence is a JSON blob written via
-      -- setDeferredExecutePendingIfAbsent. Excluded from the
-      -- healAllNullColumns fallback list.
+      -- Retired columns remain in place so existing databases keep the same schema:
+      -- deferred_execute_state was used by the removed turn-boundary execute hold.
       deferred_execute_state TEXT,
       cached_m0_bytes BLOB,
       cached_m0_project_memory_epoch INTEGER,
@@ -1500,6 +1653,8 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       last_observed_model_key TEXT,
       last_usage_context_limit INTEGER NOT NULL DEFAULT 0,
       prior_boundary_ordinal INTEGER NOT NULL DEFAULT 1,
+      protected_tokens_effective INTEGER,
+      protected_tokens_pre_snapshot TEXT,
       protected_tail_policy_version INTEGER NOT NULL DEFAULT 0,
       protected_tail_drain_window_started_at INTEGER NOT NULL DEFAULT 0,
       protected_tail_drain_tokens INTEGER NOT NULL DEFAULT 0,
@@ -1516,8 +1671,9 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       cached_m0_system_hash TEXT,
       cached_m0_tool_set_hash TEXT,
       cached_m0_model_key TEXT,
-      cached_m0_project_identity TEXT,
-      cached_m0_last_baseline_end_message_id TEXT,
+       cached_m0_project_identity TEXT,
+       cached_m0_last_baseline_end_message_id TEXT,
+       thinking_binding_recovery_target TEXT NOT NULL DEFAULT '',
        upgrade_reminded_at INTEGER,
        pi_stable_id_scheme INTEGER
     );
@@ -1578,7 +1734,7 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       importance_avg REAL,
       discarded_last INTEGER NOT NULL DEFAULT 0,
       legacy INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL -- epoch ms (Date.now())
     );
     CREATE INDEX IF NOT EXISTS idx_historian_runs_session
       ON historian_runs(session_id, created_at DESC);
@@ -1610,6 +1766,50 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
 
     CREATE INDEX IF NOT EXISTS idx_tags_session_tag_number ON tags(session_id, tag_number);
     CREATE INDEX IF NOT EXISTS idx_tags_session_message_id ON tags(session_id, message_id);
+
+    -- Clone/import paths can write tags before session bootstrap. Keep trigger-created
+    -- metadata rows aligned with the explicit defaults in ensureSessionMetaRow.
+    CREATE TRIGGER IF NOT EXISTS tags_version_ai AFTER INSERT ON tags BEGIN
+      INSERT INTO session_meta(
+        session_id, harness, last_response_time, cache_ttl, counter, tags_version,
+        last_nudge_tokens, last_nudge_band, last_transform_error, is_subagent,
+        last_context_percentage, last_input_tokens, observed_safe_input_tokens,
+        cache_alert_sent, times_execute_threshold_reached, compartment_in_progress,
+        system_prompt_hash, cleared_reasoning_through_tag
+      ) VALUES(NEW.session_id, NEW.harness, 0, '5m', 0, 1, 0, '', '', 0, 0, 0, 0, 0, 0, 0, '', 0)
+      ON CONFLICT(session_id) DO UPDATE SET tags_version = tags_version + 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS tags_version_ad AFTER DELETE ON tags BEGIN
+      INSERT INTO session_meta(
+        session_id, harness, last_response_time, cache_ttl, counter, tags_version,
+        last_nudge_tokens, last_nudge_band, last_transform_error, is_subagent,
+        last_context_percentage, last_input_tokens, observed_safe_input_tokens,
+        cache_alert_sent, times_execute_threshold_reached, compartment_in_progress,
+        system_prompt_hash, cleared_reasoning_through_tag
+      ) VALUES(OLD.session_id, OLD.harness, 0, '5m', 0, 1, 0, '', '', 0, 0, 0, 0, 0, 0, 0, '', 0)
+      ON CONFLICT(session_id) DO UPDATE SET tags_version = tags_version + 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS tags_version_au
+    AFTER UPDATE OF session_id, message_id, tag_number, type, tool_owner_message_id, status ON tags BEGIN
+      INSERT INTO session_meta(
+        session_id, harness, last_response_time, cache_ttl, counter, tags_version,
+        last_nudge_tokens, last_nudge_band, last_transform_error, is_subagent,
+        last_context_percentage, last_input_tokens, observed_safe_input_tokens,
+        cache_alert_sent, times_execute_threshold_reached, compartment_in_progress,
+        system_prompt_hash, cleared_reasoning_through_tag
+      ) VALUES(OLD.session_id, OLD.harness, 0, '5m', 0, 1, 0, '', '', 0, 0, 0, 0, 0, 0, 0, '', 0)
+      ON CONFLICT(session_id) DO UPDATE SET tags_version = tags_version + 1;
+      INSERT INTO session_meta(
+        session_id, harness, last_response_time, cache_ttl, counter, tags_version,
+        last_nudge_tokens, last_nudge_band, last_transform_error, is_subagent,
+        last_context_percentage, last_input_tokens, observed_safe_input_tokens,
+        cache_alert_sent, times_execute_threshold_reached, compartment_in_progress,
+        system_prompt_hash, cleared_reasoning_through_tag
+      )
+      SELECT NEW.session_id, NEW.harness, 0, '5m', 0, 1, 0, '', '', 0, 0, 0, 0, 0, 0, 0, '', 0
+      WHERE NEW.session_id != OLD.session_id
+      ON CONFLICT(session_id) DO UPDATE SET tags_version = tags_version + 1;
+    END;
     CREATE INDEX IF NOT EXISTS idx_pending_ops_session ON pending_ops(session_id);
     CREATE INDEX IF NOT EXISTS idx_pending_ops_session_tag_id ON pending_ops(session_id, tag_id);
     CREATE INDEX IF NOT EXISTS idx_source_contents_session ON source_contents(session_id);
@@ -1631,7 +1831,7 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       importance INTEGER NOT NULL DEFAULT 50,
       episode_type TEXT,
       pass_number INTEGER NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       harness TEXT NOT NULL DEFAULT 'opencode',
       UNIQUE(session_id, sequence)
     );
@@ -1642,7 +1842,7 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
       category TEXT NOT NULL,
       content TEXT NOT NULL,
       pass_number INTEGER NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, -- epoch ms (Date.now())
       harness TEXT NOT NULL DEFAULT 'opencode'
     );
 
@@ -1654,6 +1854,12 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
     CREATE INDEX IF NOT EXISTS idx_memories_project_category_hash ON memories(project_path, category, normalized_hash);
     CREATE INDEX IF NOT EXISTS idx_message_history_index_updated_at ON message_history_index(updated_at);
   `);
+
+    ensureColumn(db, "message_fts_rowid_map", "message_time_ms", "INTEGER");
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_message_fts_rowid_map_session_time
+        ON message_fts_rowid_map(session_id, message_time_ms);
+    `);
 
     ensureColumn(db, "primer_candidates", "harness", "TEXT NOT NULL DEFAULT 'opencode'");
     ensureColumn(db, "primer_candidates", "source_start_message_id", "TEXT NOT NULL DEFAULT ''");
@@ -1741,6 +1947,16 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
     ensureColumn(db, "session_meta", "historian_last_failure_at", "INTEGER DEFAULT NULL");
     ensureColumn(db, "session_meta", "system_prompt_hash", "TEXT DEFAULT ''");
     ensureColumn(db, "session_meta", "cleared_reasoning_through_tag", "INTEGER DEFAULT 0");
+    // The tags_version_* triggers above are DURABLE schema: their bodies write this
+    // column on every tag write, and SQLite re-resolves a trigger body whenever it
+    // reparses the schema (any ALTER TABLE ... RENAME does). A database whose
+    // session_meta predates the column therefore carries a trigger that cannot be
+    // compiled, and the migration chain that would eventually add the column has to
+    // get past its own table rebuilds first — the embedding rebuild dropped
+    // memory_embeddings and then could not rename its replacement into place. Heal
+    // the column here, alongside every other column those trigger bodies name, so
+    // the schema is always compilable before any migration runs.
+    ensureColumn(db, "session_meta", "tags_version", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(db, "session_meta", "tool_reclaim_watermark", "INTEGER DEFAULT 0");
     ensureColumn(db, "session_meta", "stripped_placeholder_ids", "TEXT DEFAULT ''");
     // Frozen replay watermark for the stale-ctx_reduce strip: message ids whose
@@ -1751,7 +1967,9 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
     ensureColumn(db, "session_meta", "stale_reduce_stripped_ids", "TEXT DEFAULT ''");
     ensureColumn(db, "session_meta", "processed_image_stripped_ids", "TEXT DEFAULT ''");
     ensureColumn(db, "session_meta", "merged_reasoning_stripped_ids", "TEXT DEFAULT ''");
+    ensureColumn(db, "session_meta", "thinking_binding_recovery_target", "TEXT DEFAULT ''");
     ensureColumn(db, "session_meta", "trailing_blank_decisions", "TEXT DEFAULT ''");
+    ensureColumn(db, "compartment_state_lease", "owner_pid", "INTEGER");
     ensureColumn(db, "compartments", "start_message_id", "TEXT DEFAULT ''");
     ensureColumn(db, "compartments", "end_message_id", "TEXT DEFAULT ''");
     ensureColumn(db, "memory_embeddings", "model_id", "TEXT");
@@ -1911,6 +2129,8 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
     ensureColumn(db, "session_meta", "last_observed_model_key", "TEXT");
     ensureColumn(db, "session_meta", "last_usage_context_limit", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(db, "session_meta", "prior_boundary_ordinal", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(db, "session_meta", "protected_tokens_effective", "INTEGER");
+    ensureColumn(db, "session_meta", "protected_tokens_pre_snapshot", "TEXT");
     ensureColumn(db, "session_meta", "protected_tail_policy_version", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(
         db,
@@ -1959,6 +2179,17 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
     ensureColumn(db, "session_meta", "upgrade_reminder_count", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(db, "session_meta", "cached_m0_mural_data_url", "TEXT");
     ensureColumn(db, "session_meta", "cached_m0_mural_hash", "TEXT");
+    // v88 (issue 492). The OpenCode host store exists in two projections and a
+    // user can move between them in both directions, which renumbers the
+    // positional ordinals every saved coordinate is expressed in. These columns
+    // record which projection a session's coordinates were last derived against
+    // and which compartments could not be re-derived from a surviving message id.
+    // coordinate_generation is deliberately NULLABLE with no default: NULL means
+    // "never recorded", which is not the same as either projection.
+    ensureColumn(db, "session_meta", "coordinate_generation", "TEXT");
+    ensureColumn(db, "session_meta", "coordinate_rebase_notice", "TEXT");
+    ensureColumn(db, "compartments", "rebase_status", "TEXT NOT NULL DEFAULT 'ok'");
+    ensureColumn(db, "recomp_compartments", "rebase_status", "TEXT NOT NULL DEFAULT 'ok'");
 
     db.exec(`
       CREATE TABLE IF NOT EXISTS project_state (
@@ -2185,6 +2416,7 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
     const explicitDbPath = options?.dbPath !== undefined;
     const { dbDir, dbPath } = resolveDatabasePath(options?.dbPath);
     const latestSupportedVersion = getRuntimeLatestSupportedVersion(options);
+    const busyTimeoutMs = resolveBootBusyTimeoutMs(options?.busyTimeoutMs);
     lastSchemaFenceRejection = null;
     lastMigrationOnOpenRefusal = null;
     const existing = databases.get(dbPath);
@@ -2210,6 +2442,7 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
         ensureSecureStorageDir(dbDir);
 
         const db = new Database(dbPath);
+        installBootBusyTimeout(db, dbPath, busyTimeoutMs, options?.onBootBusyTimeout);
         if (!enforceSchemaFence(db, dbPath, latestSupportedVersion)) {
             closeQuietly(db);
             return null;
@@ -2218,7 +2451,7 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
             closeQuietly(db);
             return null;
         }
-        initializeDatabase(db);
+        initializeDatabase(db, busyTimeoutMs);
         runMigrations(db);
         ensureContextStoreUuid(db);
         return finishDatabaseOpen(db, dbPath, explicitDbPath, latestSupportedVersion);
@@ -2246,14 +2479,23 @@ export async function openDatabaseAsync(
     const explicitDbPath = options?.dbPath !== undefined;
     const { dbDir, dbPath } = resolveDatabasePath(options?.dbPath);
     const latestSupportedVersion = getRuntimeLatestSupportedVersion(options);
+    const busyTimeoutMs = resolveBootBusyTimeoutMs(options?.busyTimeoutMs);
     lastSchemaFenceRejection = null;
     lastMigrationOnOpenRefusal = null;
     const existing = databases.get(dbPath);
     if (existing) {
-        if (!enforceSchemaFence(existing, dbPath, latestSupportedVersion)) return null;
-        if (!persistenceByDatabase.has(existing)) persistenceByDatabase.set(existing, true);
-        healWedgedChannel2Claims(existing);
-        return existing;
+        const startedAt = performance.now();
+        const accepted = enforceSchemaFence(existing, dbPath, latestSupportedVersion);
+        if (accepted) {
+            if (!persistenceByDatabase.has(existing)) persistenceByDatabase.set(existing, true);
+            healWedgedChannel2Claims(existing);
+        }
+        options?.onBootTimings?.({
+            openMs: performance.now() - startedAt,
+            guardMs: 0,
+            migrateMs: 0,
+        });
+        return accepted ? existing : null;
     }
 
     const pending = pendingAsyncOpens.get(dbPath);
@@ -2261,23 +2503,44 @@ export async function openDatabaseAsync(
 
     const opening = (async (): Promise<Database | null> => {
         let db: Database | undefined;
+        const openStartedAt = performance.now();
+        let openMs = 0;
+        let guardMs = 0;
+        let migrateMs = 0;
+        let guardStartedAt: number | null = null;
+        let migrateStartedAt: number | null = null;
         try {
             if (!explicitDbPath) migrateLegacyStorageIfNeeded(dbPath, dbDir);
             ensureSecureStorageDir(dbDir);
 
             db = new Database(dbPath);
+            installBootBusyTimeout(db, dbPath, busyTimeoutMs, options?.onBootBusyTimeout);
+            openMs = performance.now() - openStartedAt;
+            guardStartedAt = performance.now();
             if (!enforceSchemaFence(db, dbPath, latestSupportedVersion)) {
+                guardMs = performance.now() - guardStartedAt;
                 closeQuietly(db);
                 return null;
             }
-            if (!enforceMigrationOnOpenGuard(db, dbPath, dbDir, latestSupportedVersion)) {
+            const processes =
+                getPersistedSchemaVersion(db) < latestSupportedVersion
+                    ? await inspectProcessesAsync()
+                    : undefined;
+            if (
+                !enforceMigrationOnOpenGuard(db, dbPath, dbDir, latestSupportedVersion, processes)
+            ) {
+                guardMs = performance.now() - guardStartedAt;
                 closeQuietly(db);
                 return null;
             }
-            initializeDatabase(db);
+            guardMs = performance.now() - guardStartedAt;
+            migrateStartedAt = performance.now();
+            initializeDatabase(db, busyTimeoutMs);
             await runMigrationsWithRetry(db);
             ensureContextStoreUuid(db);
-            return finishDatabaseOpen(db, dbPath, explicitDbPath, latestSupportedVersion);
+            const opened = finishDatabaseOpen(db, dbPath, explicitDbPath, latestSupportedVersion);
+            migrateMs = performance.now() - migrateStartedAt;
+            return opened;
         } catch (error) {
             if (db) closeQuietly(db);
             const detail = getErrorMessage(error);
@@ -2285,6 +2548,15 @@ export async function openDatabaseAsync(
             throw new Error(
                 `[magic-context] storage unavailable: ${detail}. Magic Context is disabled for this run; check log for details.`,
             );
+        } finally {
+            if (openMs === 0) openMs = performance.now() - openStartedAt;
+            if (guardStartedAt !== null && guardMs === 0) {
+                guardMs = performance.now() - guardStartedAt;
+            }
+            if (migrateStartedAt !== null && migrateMs === 0) {
+                migrateMs = performance.now() - migrateStartedAt;
+            }
+            options?.onBootTimings?.({ openMs, guardMs, migrateMs });
         }
     })();
     pendingAsyncOpens.set(dbPath, opening);

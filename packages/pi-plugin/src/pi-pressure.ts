@@ -19,7 +19,7 @@
  * message's `usage` field, exactly the way OpenCode's
  * `event-handler.ts` does:
  *
- *     inputTokens = usage.input + usage.cacheRead + usage.cacheWrite
+ *     inputTokens = min(input + cacheRead + cacheWrite, totalTokens - output)
  *     percentage  = (inputTokens / contextLimit) * 100
  *
  * The contextLimit MUST already be the output-reserved safe window, with any
@@ -28,7 +28,10 @@
  * OpenCode's `resolveContextLimit()` path.
  */
 
-interface PiAssistantUsage {
+import { sessionLog } from "@magic-context/core/shared/logger";
+import { MIN_PLAUSIBLE_CONTEXT_LIMIT } from "@magic-context/core/shared/window-geometry";
+
+export interface PiAssistantUsage {
 	input?: number;
 	output?: number;
 	cacheRead?: number;
@@ -77,17 +80,244 @@ export function extractAssistantUsage(
  * exactly:
  *
  *     totalInputTokens = info.tokens.input + info.tokens.cache.read + info.tokens.cache.write
+ *
+ * OpenAI reports cached input as a subset of input tokens. Pi versions before
+ * its cached-input normalization exposed both the inclusive input value and
+ * cacheRead. `totalTokens - output` is therefore a second prompt-only reading:
+ * taking the smaller value handles either representation without adding output.
  */
 export function computePiPressure(
 	usage: PiAssistantUsage | null,
 	contextLimit: number,
+	absoluteWall?: number,
 ): PiPressure | null {
 	if (!usage) return null;
 	const input = usage.input ?? 0;
 	const cacheRead = usage.cacheRead ?? 0;
 	const cacheWrite = usage.cacheWrite ?? 0;
-	const inputTokens = input + cacheRead + cacheWrite;
-	if (inputTokens === 0) return null;
+	const componentPromptTokens = input + cacheRead + cacheWrite;
+	const totalPromptTokens =
+		typeof usage.totalTokens === "number" &&
+		Number.isFinite(usage.totalTokens) &&
+		typeof usage.output === "number" &&
+		Number.isFinite(usage.output)
+			? Math.max(0, usage.totalTokens - usage.output)
+			: undefined;
+	let inputTokens =
+		totalPromptTokens !== undefined && totalPromptTokens > 0
+			? Math.min(componentPromptTokens, totalPromptTokens)
+			: componentPromptTokens;
+	if (inputTokens <= 0 || !Number.isFinite(inputTokens)) return null;
+	if (
+		typeof absoluteWall === "number" &&
+		Number.isFinite(absoluteWall) &&
+		absoluteWall > 0 &&
+		inputTokens > absoluteWall
+	) {
+		inputTokens = absoluteWall;
+	}
 	const percentage = contextLimit > 0 ? (inputTokens / contextLimit) * 100 : 0;
 	return { inputTokens, percentage };
+}
+
+export interface PiPressureSnapshot extends PiPressure {
+	/** Usable prompt-token denominator used for both percentage and display. */
+	contextLimit?: number;
+}
+
+export interface ResolvePiPressureSnapshotArgs {
+	persistedPercentage: number;
+	persistedInputTokens: number;
+	liveInputTokens?: number | null;
+	usableContextLimit?: number;
+	/** Scheduler recovery latch, used for historian admission, never a display denominator. */
+	minimumPercentage?: number;
+}
+
+/**
+ * Resolve one pressure pair for every Pi scheduler and display consumer.
+ *
+ * Pi's live estimate protects long, tool-heavy turns between assistant usage rows,
+ * while the persisted input count is the provider-reported prompt-token source.
+ * Whichever numerator is larger is divided by the actual usable window exactly
+ * once. A separate safety-scaled denominator would make the percentage disagree
+ * with the token/limit pair shown to users.
+ */
+export function resolvePiPressureSnapshot(
+	args: ResolvePiPressureSnapshotArgs,
+): PiPressureSnapshot {
+	const persistedInputTokens =
+		Number.isFinite(args.persistedInputTokens) && args.persistedInputTokens > 0
+			? args.persistedInputTokens
+			: 0;
+	const liveInputTokens =
+		typeof args.liveInputTokens === "number" &&
+		Number.isFinite(args.liveInputTokens) &&
+		args.liveInputTokens > 0
+			? args.liveInputTokens
+			: 0;
+	const inputTokens = Math.max(persistedInputTokens, liveInputTokens);
+	const contextLimit =
+		typeof args.usableContextLimit === "number" &&
+		Number.isFinite(args.usableContextLimit) &&
+		args.usableContextLimit >= MIN_PLAUSIBLE_CONTEXT_LIMIT
+			? args.usableContextLimit
+			: undefined;
+
+	if (contextLimit !== undefined) {
+		return {
+			inputTokens,
+			percentage: Math.max(
+				inputTokens > 0 ? (inputTokens / contextLimit) * 100 : 0,
+				Number.isFinite(args.minimumPercentage)
+					? (args.minimumPercentage ?? 0)
+					: 0,
+			),
+			contextLimit,
+		};
+	}
+
+	const inferredLimit = persistedInputTokens / (args.persistedPercentage / 100);
+	const validInferredLimit =
+		Number.isFinite(inferredLimit) &&
+		inferredLimit >= MIN_PLAUSIBLE_CONTEXT_LIMIT;
+	return {
+		inputTokens,
+		percentage: validInferredLimit ? (inputTokens / inferredLimit) * 100 : 0,
+		...(validInferredLimit ? { contextLimit: inferredLimit } : {}),
+	};
+}
+
+// Sessions whose current run of set-aside estimates has already been logged.
+// Cleared when a usable reading arrives, so each run logs exactly once.
+const estimateSetAsideLogged = new Set<string>();
+
+/** A usable reading ends the set-aside episode for the session. */
+export function notePiUsageReadingUsed(sessionId: string): void {
+	estimateSetAsideLogged.delete(sessionId);
+}
+
+function entryUsageTokens(usage: unknown): number {
+	if (!usage || typeof usage !== "object") return 0;
+	const u = usage as Record<string, unknown>;
+	const n = (value: unknown) =>
+		typeof value === "number" && Number.isFinite(value) ? value : 0;
+	return (
+		n(u.totalTokens) ||
+		n(u.input) + n(u.output) + n(u.cacheRead) + n(u.cacheWrite)
+	);
+}
+
+/**
+ * Whether Pi's `getContextUsage().tokens` is currently a character-count
+ * estimate of the whole raw session branch rather than a figure anchored on
+ * recorded provider usage.
+ *
+ * Pi (0.87, `estimateProjectedContextTokens`) trusts the last assistant usage
+ * only while no `context_edit` or `compaction` entry follows it. When one does
+ * (Pi appends a `context_edit` to hide a failed attempt before an automatic
+ * retry, e.g. after a WebSocket close), it re-estimates every message on the
+ * branch at chars/4. Pi's branch is the unreduced session file, so that figure
+ * ignores everything Magic Context removed from the served request and says
+ * nothing about what the provider actually receives.
+ *
+ * Mirrors Pi's rule on the raw branch: the newest assistant entry with usable
+ * usage (not aborted or errored, non-zero) against the newest invalidating
+ * entry.
+ */
+export function isPiLiveUsageRawBranchEstimate(
+	branchEntries: readonly unknown[] | null | undefined,
+): boolean {
+	if (!branchEntries) return false;
+	for (let index = branchEntries.length - 1; index >= 0; index -= 1) {
+		const entry = branchEntries[index] as
+			| { type?: unknown; message?: unknown }
+			| null
+			| undefined;
+		if (!entry || typeof entry !== "object") continue;
+		if (entry.type === "context_edit" || entry.type === "compaction")
+			return true;
+		if (entry.type !== "message") continue;
+		const message = entry.message as
+			| { role?: unknown; stopReason?: unknown; usage?: unknown }
+			| undefined;
+		if (
+			message?.role === "assistant" &&
+			message.stopReason !== "aborted" &&
+			message.stopReason !== "error" &&
+			entryUsageTokens(message.usage) > 0
+		) {
+			return false;
+		}
+	}
+	return false;
+}
+
+/** Log a set-aside raw-branch estimate once per episode for the session. */
+export function noteRawBranchEstimateSetAside(
+	sessionId: string,
+	reading: number,
+	source: string,
+): void {
+	if (estimateSetAsideLogged.has(sessionId)) return;
+	estimateSetAsideLogged.add(sessionId);
+	sessionLog(
+		sessionId,
+		`usage reading ${reading} set aside (${source}): Pi re-estimated its whole unreduced session branch because a context edit or compaction follows the last recorded usage (for example after a retried request); keeping the previous reading until provider usage arrives`,
+	);
+}
+
+/**
+ * `resolvePiPressureSnapshot` for the pressure decision, with Pi's raw-branch
+ * estimate (see isPiLiveUsageRawBranchEstimate) left out at any size: it is
+ * Pi's own figure, not a provider report, and it ignores everything Magic
+ * Context removed from the served request. The previous provider reading
+ * stands instead, and the first set-aside figure of an episode is logged.
+ *
+ * No reading is compared with the model window. A provider report is the size
+ * of a request the provider accepted, and the window is a configured figure
+ * that can be smaller than what the model serves, so a reading past it is real
+ * overflow for the scheduler to handle.
+ */
+export function resolvePiPressureSnapshotWithEstimateGuard(
+	args: ResolvePiPressureSnapshotArgs & {
+		sessionId: string;
+		source: string;
+		/** Pi's live figure is a raw-branch estimate (see isPiLiveUsageRawBranchEstimate). */
+		liveIsRawBranchEstimate?: boolean;
+		/**
+		 * `persistedInputTokens` is itself Pi's live figure (the caller had no
+		 * persisted provider reading and fell back to `getContextUsage()`), so
+		 * it is set aside together with the live figure.
+		 */
+		persistedFromLive?: boolean;
+	},
+): PiPressureSnapshot {
+	const live =
+		typeof args.liveInputTokens === "number" &&
+		Number.isFinite(args.liveInputTokens)
+			? args.liveInputTokens
+			: 0;
+	const setAsideEstimate = args.liveIsRawBranchEstimate === true && live > 0;
+	const snapshot = resolvePiPressureSnapshot(
+		setAsideEstimate
+			? {
+					...args,
+					liveInputTokens: undefined,
+					...(args.persistedFromLive
+						? { persistedInputTokens: 0, persistedPercentage: 0 }
+						: {}),
+				}
+			: args,
+	);
+	if (setAsideEstimate) {
+		noteRawBranchEstimateSetAside(args.sessionId, live, args.source);
+	} else if (snapshot.inputTokens > 0) {
+		notePiUsageReadingUsed(args.sessionId);
+	}
+	return snapshot;
+}
+
+export function formatPiPressureForLog(snapshot: PiPressureSnapshot): string {
+	return `usage=${snapshot.percentage.toFixed(1)}% (${snapshot.inputTokens} tokens, limit=${snapshot.contextLimit ?? "?"})`;
 }
