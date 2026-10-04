@@ -1,5 +1,7 @@
 # Magic Context — Pi / OMP extension
 
+> **Pi runtime mechanism (0.44.3 release line):** [中文机制说明](../../docs/pi-runtime-mechanism.md) covers request assembly, Prompt layers, cache/materialization, persistence, and configuration scopes. It is a version-scoped reference, not an installation record or an update to the package baseline below.
+
 > **Private fork:** current source package identity is `@uika0114/pi-magic-context@0.40.1-uika.6`, based on upstream commit `4e429da9fe69a9aa1adc1d8ed65d1b0169681efb` plus the private Pi `0.84.4` compatibility line. It includes PR #350's Pi Web multi-session fix, resolves hidden subagents through the host's declared package bin, makes `/ctx-wrapup` honor `historian.two_pass`, preserves terminal Provider errors even when the assistant text is empty, and adds Historian admission cooldown plus bounded tokenizer/redaction freeze hardening. The package is not published; deploy it only as a commit-bound local tarball. Unreleased source changes below do not change an already installed artifact. Installation commands below describe the upstream `@cortexkit/pi-magic-context` package.
 
 Cross-session memory and context management for [Pi coding agent](https://github.com/earendil-works/pi-mono) and [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). The same extension package runs on both hosts and shares its SQLite database with the [OpenCode plugin](https://www.npmjs.com/package/@cortexkit/opencode-magic-context).

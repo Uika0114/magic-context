@@ -7,6 +7,7 @@ Magic Context ships three npm packages from this repo (`@cortexkit/magic-context
 - Pi subagent token accounting now recognizes the Pi harness `AssistantMessage.usage` shape in `tokenObjectFromMessage` (fallback branch after the OpenCode `info.tokens`/`tokens` shapes), so `subagent_invocations` token columns stop recording zeros for Pi-path historian/editor/sidekick/dreamer children. Colocated `subagent-token-capture.test.ts` covers the Pi usage shape plus OpenCode regression; see PATCH.md MC-09. Offline verification only; no package identity or installation change.
 
 
+- Docs: added root [FORK.md](./FORK.md) for the private fork's purpose, scope, non-goals, upstream synchronization, and patch retirement principles; linked it from README. Concrete implementation details remain in PATCH.md; no runtime behavior or package identity changed.
 - Docs: added the root [PATCH.md](./PATCH.md) inventory of private differences, regression entrypoints, and maintenance proposals awaiting owner review; no runtime behavior or package identity changed.
 - Tests: added a component-level control/treatment comparison for startup rehydration affecting another still-live session's background queue inside cache TTL, plus an actual factory/shutdown/re-init test showing same-process reload still needs recovery. Retained the existing manual-wrapup/rebuild signal checks; clarified that fresh local runtime state does not prove provider cache expiry. Recovery policy and production code remain unchanged.
 

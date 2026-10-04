@@ -1,4 +1,4 @@
-> **Private Pi fork:** see [PATCH.md](./PATCH.md) for the current local differences, regression checks, and proposals awaiting owner review. The upstream product documentation and installation instructions follow below.
+> **Private Pi fork:** see [FORK.md](./FORK.md) for its purpose and maintenance boundaries, and [PATCH.md](./PATCH.md) for the current local differences, regression checks, and proposals awaiting owner review. The upstream product documentation and installation instructions follow below.
 
 <p align="center">
   <strong>English</strong> |
