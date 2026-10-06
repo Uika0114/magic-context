@@ -2,7 +2,7 @@
 
 2026-10-06。本页是 D2 实施与验证状态的唯一入口：授权事实、R01–R22 结果映射与 G 系列状态在此维护。设计条款、不变量与情景定义以[设计稿](../specs/pi-pending-recovery-cache-safety.md)为准，不在此复制。代码与测试实现由主 Agent 负责；本页维护方（general-purpose）只做文档、状态与证据维护，不修改产品代码／测试／依赖。
 
-**当前状态（2026-10-06：G1 已收口；同日 U1 按上游既定契约核定，GW 亦已按 gw- 系列收口）：D2 与局部 ack 源码完成（含主 Agent 终检删除一处不可达旧 contention 分支），R01–R22 全部已有通过证据，G1 源码验收已按 final 系列收口（final-pi-full 1508/3/0＋final-lint exit 0＋final-c1-typecheck exit 0＋固定 C1 真实 SDK 行为验证 sdk-c1-behavior-05 PASS）。G2 仅 D2 源码隔离部分完成：未造 clean archive 候选包、未做正常装配与制品准入，GW（手动合同：按上游契约 deferred 采纳＋/ctx-flush 分工）已按 gw- 系列收口（源码级：命令提示仅文案修正＋M1–M7 行为回归全绿＋完整性回执 PASS，见「GW 轮验证记录」节）。候选仍未 ready：G2 制品准入未做（未造 clean archive 候选包、未正常装配），G3／G4 未授权；制品／现役／真实缓存均未验，未 push／tag／部署。同日稍后用户将 G2 候选制品构建与验收委派本页维护方（general-purpose），入口核对已完成（见「G2 准入核对与验收准备」节）；随后用户**授权本地提交本次任务相关变更并继续 G2**（不 push／tag／部署／真实 Provider），主 Agent 核定候选版本 `0.44.3-uika.4` 并已完成 manifest＋`private-package-metadata.test.ts` 更新：固定 Bun `install --lockfile-only --ignore-scripts` 将 `bun.lock` workspace `.2`→`.4`（仅 1 行，依赖 graph 不变；frozen install 无变化），新 Run 前置验证全过（`freeze-pi-full-01` 1515／3／0、82432 expect；`freeze-lock-01`／`freeze-install-01` exit 0）。当前处于 freeze 准备收尾（尚未 commit／造包）：G2 进行中未通过，G3／G4 仍未授权。**
+**当前状态（2026-10-06）：G1／GW 源码与 G2 制品准入均已通过；候选 `@uika0114/pi-magic-context@0.44.3-uika.4` 固定源 `9983e4ab`，详细身份／证据／局限性见「G2 执行记录」节（Run 回执 `g2-final-receipt.json`）。G3／G4 未授权未执行：未装现役、未 push／tag／部署、无真实模型请求，不签现役成功。**
 
 ## 授权事实与分工
 
@@ -10,9 +10,9 @@
 - 手动命令契约已按上游既定分工核定，U1–U4 结论见[设计稿 §7](../specs/pi-pending-recovery-cache-safety.md)（合同正文唯一处）；静态核对轮已完成。GW 实施授权见下条；不实施 W1、不新增 schema、不部署。
 - 2026-10-06（同日稍后）用户授权 GW 按上游契约收口实施（主 Agent）：修正 `commands/ctx-wrapup.ts` 成功提示条件（仅文案，不改发布／信号接线）并补真实命令 callback→暖 context→flush／自然 bust 行为回归；explore 同步只读映射既有恢复／竞争／branch／clone 测试，结果用于 M 系列核对。不新增阻断或持久强制状态；不开新分支，不 commit／tag／push／部署，不造候选制品。新增证据以 `gw-` 前缀记录于同一运行目录，旧 final 系列不覆盖；验证数据与收口结果见「GW 轮验证记录」节。
 - 分工：主 Agent＝全部产品代码与测试实现；general-purpose＝文档、R 映射与证据维护，另按下方 G2 委派承担既定构建验收与产物核查（验收方案与代码／测试实现仍归主 Agent）。general-purpose 可独立只读核验代码或执行授权范围内的离线验收，但先与主 Agent 协调，不与其正运行的测试重复。
-- G2 委派与执行授权（2026-10-06）：用户将 G2 候选制品构建与验收交 general-purpose，入口核对已完成——build／pack／正常 npm 装配／生产审计的既有入口、副作用与冻结输入及最小验收项目映射见「G2 准入核对与验收准备」节；随后用户明确**允许本地提交本次任务相关变更并继续 G2**（不 push／tag／部署／真实 Provider）。候选版本定为 `0.44.3-uika.4`（`.3` 已在 `92964a1d` 生产构建并冻结打包，不复用）；主 Agent 已完成 manifest＋`private-package-metadata.test.ts` 的 `.4` 更新与 lock 同步（`install --lockfile-only --ignore-scripts`，workspace `.2`→`.4` 仅 1 行，依赖 graph 不变），新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 前置验证全过（freeze-pi-full-01 1515／3／0、freeze-lock-01／freeze-install-01 exit 0；`run.mjs` 由主 Agent 基于 D2 运行器编写并清理 `NODE_ENV`／测试变量），固定 commit 待其给出；包级行为夹具由主 Agent 实现、与构建链并行。G2 进行中未通过、不造候选；本轮（freeze 前文档轮）未 build／pack／装配，未改 manifest／lock／Gate。
-- 实施基线：`develop` HEAD `f1bd6f8e0c3085bb774b48a9ccf92e0278dd0bb1` 工作树；未建分支，不 commit／tag／push；不运行现役实例或真实 Provider。源码检查边界沿用 [PATCH.md](../../PATCH.md) 的 G1 口径：固定 Bun `1.4.2`、Pi peer `1.0.0`、固定 C1 SDK `1.0.0+uika.1`；测试用隔离状态与合成数据。
-- 本轮改动面（主 Agent）：7 个 tracked 文件修改＋3 个新测试文件；**产品代码仅 `packages/pi-plugin/src/index.ts` 与 `context-handler.ts` 两个文件，共享生产函数／manifest／lock 均无修改**。
+- G2 委派与执行授权（2026-10-06）：用户将 G2 候选制品构建与验收交 general-purpose，入口核对已完成（见「G2 准入核对与验收准备」节）；随后用户明确**允许本地提交本次任务相关变更并继续 G2**（不 push／tag／部署／真实 Provider）。候选版本定为 `0.44.3-uika.4`；主 Agent 完成 manifest＋lock 同步与新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 前置验证后按授权执行 freeze 本地提交（9983e4ab，24 路径）并委派正式执行；包级行为/native 夹具（verify-packed.mjs／verify-native.mjs）与 bundle 清单采集脚本（collect-bundle-inventory.mjs／audit-bundled.mjs）由主 Agent 实现，general-purpose 负责 hash 核对、双位置正式执行与回执。全链已收口（固定 commit/tgz hash/Run 回执见「G2 执行记录」节），G2 已过；freeze 前文档轮未 build/pack/装配、未改 manifest/lock/Gate 的边界同样保留。
+- 实施基线（D2 初始阶段口径）：`develop` HEAD `f1bd6f8e0c3085bb774b48a9ccf92e0278dd0bb1` 工作树（当时未提交；其后按授权 freeze 为本地提交 `9983e4ab`）；未建分支，不 commit／tag／push；不运行现役实例或真实 Provider。源码检查边界沿用 [PATCH.md](../../PATCH.md) 的 G1 口径：固定 Bun `1.4.2`、Pi peer `1.0.0`、固定 C1 SDK `1.0.0+uika.1`；测试用隔离状态与合成数据。
+- 本轮改动面（主 Agent，D2 初始阶段时点，当时未提交）：7 个 tracked 文件修改＋3 个新测试文件；**产品代码仅 `packages/pi-plugin/src/index.ts` 与 `context-handler.ts` 两个文件，共享生产函数／manifest／lock 均无修改**。
 - GW 轮改动面（主 Agent，2026-10-06 已收口；完整性回执见「GW 轮验证记录」）：产品代码在 D2 两文件外仅新增 `packages/pi-plugin/src/commands/ctx-wrapup.ts` 成功提示文案改动（此前“仅两产品文件”口径自本轮起按此扩展），新提示为 “queued and materializes on the next model message that busts context. If you want it applied on the very next message, run /ctx-flush first.”，未改发布／信号接线（对 HEAD 除该提示替换外完全相同）；测试新增 `packages/pi-plugin/src/commands/ctx-wrapup-context.test.ts`（5 条：4 条命令→context 契约＋M6 分支导航）与 `context-handler.test.ts` 的 M4／M5 两条，并扩展 `packages/pi-plugin/src/pending-recovery-fixture.test.ts`（暴露 context helper 与可选合成尾部，原 fixture 调用不变）。共享生产函数／manifest／lock 仍无修改；最终改动面以 `git status` 为准。
 
 ## 源码完成与只读核对
@@ -99,11 +99,11 @@
 - gw-pi-full-02：按既定入口 1511/3/1，唯一 child 测试在同时冷安装 955 依赖时超自身 5s timeout；未改源码、未放宽 timeout，独占重跑全绿。
 - 中间通过记录（被最终系列覆盖，保留溯源）：gw-manual-04/06、gw-marker-02、gw-pi-full-03、gw-lint-02、gw-c1-typecheck-02、主仓 `git diff --check` 无错误。
 
-lint 口径：仅修新 test 格式（2 个测试文件），未批量改主仓 CRLF 基线。**GW 源码 Gate 已收口（2026-10-06，M1–M7 映射＋最终全量／lint／typecheck／format／完整性回执）**：收口 ≠ G2 ready ≠ 可部署——G2 制品准入（clean archive、正常装配、生产审计）、G3 现役、G4 真实缓存均未完成；无候选制品，未 commit／tag／push／部署。
+lint 口径：仅修新 test 格式（2 个测试文件），未批量改主仓 CRLF 基线。**GW 源码 Gate 已收口（2026-10-06，M1–M7 映射＋最终全量／lint／typecheck／format／完整性回执）**：收口时（GW 收口时点）：G2 制品准入（clean archive、正常装配、生产审计）、G3 现役、G4 真实缓存均未完成；无候选制品，未 commit／tag／push／部署——其中 G2 制品准入与 freeze 本地提交已于同日稍后完成（见「G2 执行记录」节），G3／G4 仍未授权。
 
-## G2 准入核对与验收准备（2026-10-06，general-purpose 受委派；未造候选）
+## G2 准入核对与验收准备（2026-10-06 freeze 前历史快照，general-purpose 受委派；当时未造候选——正式执行与收口见后文「G2 执行记录」节）
 
-委派与边界：用户将 G2 候选制品构建与验收委派本页维护方；本轮先后做准入核对（入口、副作用、冻结输入、旧绑定排查）与 freeze 前文档更新，未 build／pack／装配，未改产品代码／测试／manifest／lock／Gate。现阶段状态（2026-10-06 更新）：**本地提交与 G2 执行已获用户授权；入口核对已完成；候选版本已定 `0.44.3-uika.4`，manifest／lock 已同步，新 Run 前置验证全过——尚未 commit／造包**。主 Agent 已完成 manifest＋`private-package-metadata.test.ts` 的 `.4` 更新，固定 Bun `install --lockfile-only --ignore-scripts` 将 `bun.lock` workspace `.2`→`.4`（仅 1 行，依赖 graph 不变；frozen install 无变化）；新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 前置验证：`freeze-pi-full-01` 1515 pass／3 既有 skip／0 fail（82432 expect）、`freeze-lock-01`／`freeze-install-01` exit 0（`run.mjs` 由主 Agent 基于 D2 运行器编写并清理 `NODE_ENV`／测试变量）。固定 commit 待主 Agent 给出后 general-purpose 开始正式构建；包级行为夹具由主 Agent 实现并与构建链并行推进（见⑥）。工作树相对 `f1bd6f8e` 的 D2／GW 源码／测试／文档改动（含 3 个产品文件）待主 Agent 本地提交；pi-plugin README 要求 independent archive of a clean source commit 再 `npm pack --ignore-scripts`，现有 `source-check`／`gw-source-check-lf` 胶囊是 tracked base＋overlay 的验证副本，不能作候选来源，也不以临时 commit／commit-tree／临时 index 伪装满足（不改 Gate 准入条件）。
+委派与边界（本节为 freeze 前快照，保留历史口径，不回写为当时已通过；正式执行结果见「G2 执行记录」节）：用户将 G2 候选制品构建与验收委派本页维护方；本轮先后做准入核对（入口、副作用、冻结输入、旧绑定排查）与 freeze 前文档更新，未 build／pack／装配，未改产品代码／测试／manifest／lock／Gate。freeze 前快照状态（2026-10-06）：**本地提交与 G2 执行已获用户授权；入口核对已完成；候选版本已定 `0.44.3-uika.4`，manifest／lock 已同步，新 Run 前置验证全过——尚未 commit／造包**。主 Agent 已完成 manifest＋`private-package-metadata.test.ts` 的 `.4` 更新，固定 Bun `install --lockfile-only --ignore-scripts` 将 `bun.lock` workspace `.2`→`.4`（仅 1 行，依赖 graph 不变；frozen install 无变化）；新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 前置验证：`freeze-pi-full-01` 1515 pass／3 既有 skip／0 fail（82432 expect）、`freeze-lock-01`／`freeze-install-01` exit 0（`run.mjs` 由主 Agent 基于 D2 运行器编写并清理 `NODE_ENV`／测试变量）。固定 commit 待主 Agent 给出后 general-purpose 开始正式构建；包级行为夹具由主 Agent 实现并与构建链并行推进（见⑥）。工作树相对 `f1bd6f8e` 的 D2／GW 源码／测试／文档改动（含 3 个产品文件）待主 Agent 本地提交；pi-plugin README 要求 independent archive of a clean source commit 再 `npm pack --ignore-scripts`，现有 `source-check`／`gw-source-check-lf` 胶囊是 tracked base＋overlay 的验证副本，不能作候选来源，也不以临时 commit／commit-tree／临时 index 伪装满足（不改 Gate 准入条件）。
 
 最小验收项目与已有入口——上一轮完整链的参考实现均在 Run `C:/Users/admin/.pi/agent-lab/runs/pi-ecosystem-1.0.0-20261002-135004`（helpers／logs／capsules），其回执与断言硬绑定旧值（`e105fd6d`／`0.44.3-uika.2`／2722 归档文件／24 tar 文件／1487 pass 等），不能照搬，须按新候选值重制：
 
@@ -123,14 +123,36 @@ lint 口径：仅修新 test 格式（2 个测试文件），未批量改主仓 
 
 clean 提交后的执行序（全部既定入口，无新框架；新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 已就绪——`run.mjs` 清理 `NODE_ENV`／测试变量，前置验证 freeze-pi-full-01／freeze-lock-01／freeze-install-01 全过）：主 Agent clean commit → ①归档＋blob 对照 → 归档树 frozen install＋③build（环境不继承 `NODE_ENV`／测试标志）→ ④pack → ⑤kit＋双位置装配＋delivery → ⑥packed smoke（mc-packed-import）＋实际 tgz 装配加载的包级离线行为验证 → ⑦audit → 重制 mc-admission 型汇总回执（新 SHA／版本／文件数）。**顺序说明**：clean 提交＋版本固定后即可开始①–⑤与⑦构建链，与主 Agent 的包级行为夹具实现并行；夹具是⑥与 G2 整体收口的前置，不是 build 前置，不构成新增门槛。运行器／核对脚本属验收工具（非产品测试实现），届时在新 Run 内编写；⑥行为夹具属产品测试实现，归主 Agent。
 
+## G2 执行记录（2026-10-06，已收口）
+
+固定输入：clean commit `9983e4abfe4942bde592b5ed6b884db6017f3652`（tree `c302d074deb57713e7646513d6e10753e2a8817b`，develop，24 个本任务路径，提交后工作树净；回执 `freeze-source.json`）；`@uika0114/pi-magic-context@0.44.3-uika.4`；固定 Bun `1.4.2`／Node `24.16.0`／npm `11.13.0`；冻结 C1 八包 tgz（绑 `b19ab2d0`／`1.0.0+uika.1`，SRI 对 core-kit lock 逐一复核）。全部命令经 `Run/run.mjs`（清理 NODE_ENV／测试变量／凭据，隔离 HOME／AgentDir／SessionDir／XDG／temp，后期版本含 APPDATA／LOCALAPPDATA 隔离并入回执；日志 `wx` 不覆盖）。
+
+| # | 结果 | 关键证据（Run 相对路径） |
+|---|---|---|
+| ① 归档↔blob | **PASS**：2760/2760 文件字节等于 Git blob、无缺失/多余/symlink，24 个 freeze 路径 hash 全符。事故：首档被系统 `core.autocrlf=true` 污染为 CRLF（2688 mismatch），弃用并以 `-c core.autocrlf=false -c core.eol=lf` 重制 | `proofs/archive-proof.json`、`archives/mc-9983e4ab-lf.tar` |
+| ② frozen install＋build | **PASS**：955 包 85.6s；完整 build 链（check-bun→retina tsc→clean-dist→transformers-web→wasm 构建器→三入口 splitting）exit 0。NODE_ENV 警戒兑现：回执 nodeEnvUnset、dist 零 `process.env.NODE_ENV` 引用、无 `if(true)` 折叠、存储 env 为运行时查询 | `logs/capsule-install-02`、`logs/build-01` |
+| ④ pack＋清单 | **PASS**：`npm pack --ignore-scripts --json`（跳过 prepublishOnly）；三入口/files 合规/无泄漏/无 test-only 导出/manifest 与 peer 口径正确 | `proofs/pack-check.json`、`packages/uika0114-pi-magic-context-0.44.3-uika.4.tgz`（sha256 `e5121e8c…496005`，24 文件） |
+| ⑤ 双位置装配身份 | **PASS**：install-a（npm install，lock 落盘）／install-b（npm ci，同 recipe＋lock）；9 包 lock resolved/SRI 对真实 tgz 字节；MC `.4`＋SDK `1.0.0+uika.1`；24/24 安装字节＝tarball、零多余文件（非手替换胶囊）。终轮复验另存，初轮证据保留 | `logs/kit-install-a-01`、`logs/kit-install-b-01`、`proofs/install-identity.json`、`proofs/final-install-identity.json` |
+| ⑥ 包级行为（双位置） | **PASS**：canonical `verify-packed.mjs`（sha `06b7c935…ae7b0`，三份同字节）于 install-a/b 各正式执行一次：11 mock 请求／3 公开命令／4 loader reload／2 session reload／networkAttempts 实测 0／0 extension 错误／正常退出；较新工具 token 总量 44,460（旧 read＋3 大新 grep，非旧单 tool 方案）；公开 flush 真实 SQLite writer-lock BUSY（5039/5037ms）失败保留重试后成功；合成 published marker deferred→flush 经真实 C1 native journal 恰一次、无重复采纳 | `packed-a-final-01.proof.json`、`packed-b-final-01.proof.json`＋logs 三件套 |
+| ⑥ native（双位置） | **PASS**：canonical `verify-native.mjs`（sha `985ebeae…aae86`）于双位置执行：ONNX CPU InferenceSession＋本地 Identity 图推理 [1,2,3,4]；onnxruntime-web WASM 真实同图推理＋release（二进制为正常 npm 安装的 `ort-wasm-simd-threaded.wasm`，12,942,611 字节，proof 记路径/sha）；包内 `transformers-node-wasm.js` 为 JS shim 装载——**ONNX 二进制来自正常 npm 的 onnxruntime-web，非“JS 内嵌二进制”**；QuickJS singlefile 嵌入 WASM 为另一组件（eval 42＋dispose）；sharp 真实渲染并解码 2x2 | `native-a-final-01.proof.json`、`native-b-final-01.proof.json` |
+| ⑦ 两层 audit | **PASS**：生产安装图 `npm audit --omit=dev` 双位置 0 漏洞（registry 元数据出站、隔离无凭据、非离线）；bundle 层——主 Agent 影子构建清单（22/22 输出字节等于已验 install-a dist，12 包精确版本，final 与 dev inventory 同 sha `b46b7585…4d5522b`）POST npm 公共 bulk advisory endpoint：HTTP 200、advisoryCount 0；补充而非替代安装图审计，非“无全部漏洞证明”。先前字符串扫描分类被 metafile 取代（`proofs/audit-coverage.json` 保留撤回记录） | `logs/audit-a-01`、`logs/audit-b-01`、`bundle-inventory-bundle-inventory-final-01/`、`bundled-audit-final-01.proof.json` |
+
+smoke 证据定位：`smoke-a-02`／`smoke-b-01` 仅作 packed ESM import＋default export 形态＋sharp 渲染＋零副作用证据；其 ONNX Tensor 构造、WASM 枚举与硬编码网络计数不据以 PASS，已被 formal native 双位置证据取代。
+
+局限性：本轮未运行实际 historian 子进程；手动 wrapup 的发布／回调与 R12 精确内部时序沿用 G1／GW 源码夹具证据；旧 C1／G1 源 fixture 非生产包；全量 1515/3/0 沿 freeze（freeze-pi-full-01）与 GW 轮，本轮未重跑全量。
+
+失败／中断保留（不回写为绿，未清理）：`capsule-install-01`（工具超时杀进程树中断，冷缓存下载中，无 result.json；-02 复用其缓存完成）；`smoke-a-01`（smoke 脚本缺目录创建 bug，-02 修复后过）；`bundle-inventory-01/02`（误以为 Bun API write:false 阻止 outdir 写入，实际污染了 capsule 的**生成 dist**——无 Git 源码/tgz/install-a/b 变化、其后未 repack；capsule 工作 dist 不再作候选参考，候选＝tgz＋双安装，字节终核未变）；`-03`（CLI --metafile 须用 `=` 语法）、`-04`（多余 chunks 覆盖集失败）。dev 轮 `dev-packed-a-01`／`dev-native-a-01` 保留。
+
+终核（全部通过；快照时点＝更新本验收文档前）：主仓 HEAD＝`9983e4ab`、status 0 项、对 freeze diff 为空（其后本页与 spec 指针的文档更新本身不涉制品来源，候选来源始终 `9983e4ab`）；原 tgz 与 kit 副本 sha 一致；`final-install-identity` 双位置 24/24；4 份 formal proof 的 harness sha 与当前文件实算值绑定复核；整体回执 `g2-final-receipt.json`（含 11 个 runner/夹具/核对脚本 sha256，round2/audit-coverage 等中间证据不覆盖）。主 Agent 侧另有独立终核回执 `main-final-verification.json`（`logs/main-final-02` 三件套，exit 0）：PASS——source `9983e4ab`、tgz sha `e5121e8c…496005`、双位置×9 锁包＋24 文件、4 formal proofs、11 helper hashes、22 JS／12 bundled 版本／advisory 0、`postFreezeProductChanges=0`（属对既有回执的独立复核，非行为测试重跑）；其首轮 `main-final-01` 因 GNU tar 将 `D:` 解释为远程地址而失败（终核夹具失败，非制品失败），日志保留。
+
 ## Gate 状态
 
 | Gate | 状态 | 说明 |
 |---|---|---|
-| G0 D2 源码准入 | 已准入 | 2026-10-06 用户授权；实施 ref＝develop `f1bd6f8e` 工作树（未提交）。 |
+| G0 D2 源码准入 | 已准入 | 2026-10-06 用户授权；实施 ref＝develop `f1bd6f8e` 工作树（未提交，D2 初始阶段口径；freeze 本地提交后为 `9983e4ab`）。 |
 | G1 D2 源码／mock | **已通过（2026-10-06 按 final 系列收口）** | 分层证据（final）：① 源码完成并经只读核对（含终检删不可达 contention 分支）。② mock：final-pi-full 全量 1508 pass／3 既有辅助 skip／0 fail（135 文件，含 recovery／ack／factory／context／signal-peek 全部专项）；final-shared-callback 4/0。③ 公开 SDK `1.0.0`：source-typecheck-01／capsule-typecheck-01 过；lint 仅 LF 归一化胶囊内过（final-lint exit 0，14 warning／1 info；工作树 lint-01／capsule-lint-01 因基线 CRLF 失败，非本轮引入）；覆盖哈希 source-check-final-manifest.json。④ 固定 C1 SDK `1.0.0+uika.1`（Node 24.16.0）：final-c1-typecheck 过（隔离 LF 副本 `tsconfig.c1.json` 映射公开宿主 Pi/TUI 到固定 C1 包）；真实 SDK 行为验证 sdk-bundle-04＋sdk-c1-behavior-05 PASS（6 factories／5 合成请求／0 network，proof.json），scope 明示 "source fixture, fixed C1 real SDK/public lifecycle, offline synthetic Provider; not a release product or live install"。 |
-| GW 手动合同收口 | **已通过（2026-10-06 按 gw- 系列收口，源码级）** | U1 按上游契约核定（deferred 采纳＋/ctx-flush 分工，不实施 W1）；U2／U3／U4 均已定。命令提示已修正（仅文案，未改发布／信号接线，无 W1／schema／新阻断／持久强制）；M1–M7 映射＋最终回执见「GW 轮验证记录」（gw-manual-07 5/0、gw-marker-03 2/0、gw-pi-full-04 1515/3/0、gw-lint-03、gw-c1-typecheck-03、gw-format-03、gw-source-integrity PASS）。**源码级收口不等于候选 ready／可部署**：候选可部署性现由 G2 制品准入阻断。 |
-| G2 隔离 SDK／候选制品 | **D2 源码隔离部分完成；制品部分进行中——本地提交与 G2 执行已授权，freeze 准备收尾（前置验证已过，未造候选）** | 已完成：LF 归一化胶囊源码检查（final 覆盖哈希 source-check-final-manifest.json）、固定 C1 隔离安装（sdk-c1-install-01，冻结 core-kit 8 tgz＋`npm ci --ignore-scripts`，122 包）、真实 SDK 行为验证（sdk-bundle-04＋sdk-c1-behavior-05）及源码／夹具完整性回执 `final-source-integrity.json`（PASS：10 文件主仓＝胶囊 hash、8 tgz hash、C1 安装 8 包 version/resolved/integrity 与冻结原 kit 逐个一致、主仓 bun.lock/package.json/Pi manifest 无 diff；purpose 明示 "not candidate package acceptance"）。未做：clean archive 候选包构建、正常 npm 装配、制品准入与生产审计。不宣称候选 ready。2026-10-06 用户将 G2 构建验收委派 general-purpose，入口核对已完成（可复用入口与旧绑定见「G2 准入核对与验收准备」节），随后授权本地提交本次任务变更并继续 G2（不 push／tag／部署／真实 Provider）：候选版本定为 `0.44.3-uika.4`（`.3` 已在 `92964a1d` 生产构建冻结，不复用），manifest／lock `.4` 已固定（lock workspace `.2`→`.4` 仅 1 行、依赖 graph 不变），新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 前置验证全过（freeze-pi-full-01 1515／3／0、freeze-lock-01／freeze-install-01 exit 0），固定 commit 待主 Agent 给出；包级行为夹具由主 Agent 实现并与构建链并行，是⑥与 G2 整体收口前置而非 build 前置。G2 进行中未通过；未 build／pack／装配。 |
+| GW 手动合同收口 | **已通过（2026-10-06 按 gw- 系列收口，源码级）** | U1 按上游契约核定（deferred 采纳＋/ctx-flush 分工，不实施 W1）；U2／U3／U4 均已定。命令提示已修正（仅文案，未改发布／信号接线，无 W1／schema／新阻断／持久强制）；M1–M7 映射＋最终回执见「GW 轮验证记录」（gw-manual-07 5/0、gw-marker-03 2/0、gw-pi-full-04 1515/3/0、gw-lint-03、gw-c1-typecheck-03、gw-format-03、gw-source-integrity PASS）。**源码级收口不等于候选 ready／可部署**：G2 制品准入已于同日稍后通过（见下行 G2 行）。 |
+| G2 隔离 SDK／候选制品 | **已通过（2026-10-06）** | 制品准入按「G2 执行记录」节与 Run `mc-g2-0.44.3-uika.4-20261006-1843` 的 `g2-final-receipt.json` 收口（固定 `9983e4ab`／`.4` 实际 tgz、双位置装配／包级行为／native／两层 audit；详细身份、口径与局限性见该节）。D2 源码隔离部分历史证据见上行。**G2 过不授权 G3**：未装现役、未 reload／重启、未 push／tag／部署、无真实模型请求。 |
 | G3 现役部署 | 未授权 | 须汇合 G1＋GW＋G2 后另获独立授权。 |
 | G4 真实缓存 | 未授权 | 出站数据、费用与观测范围另行裁决。 |
 
@@ -171,6 +193,6 @@ clean 提交后的执行序（全部既定入口，无新框架；新 Run `D:/Pi
 
 ## 维护约定与剩余项
 
-- 剩余：① GW——已收口（源码级，2026-10-06，见「GW 轮验证记录」）；② G2 候选制品（**现为可部署性阻断项；构建链已授权，freeze 准备收尾**）——入口核对完成，候选版本 `.4` 已定且 manifest／lock 已同步（freeze-pi-full-01 等前置验证全过），待主 Agent 给出固定 commit 后在新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 执行 clean archive、正常装配、制品准入与生产审计（含包级离线行为验证；夹具归主 Agent、与构建链并行，为⑥与整体收口前置而非 build 前置）；③ G3 现役启用、G4 真实缓存——均需另行授权；④ 工作树改动已获本地提交授权（2026-10-06，不 push／tag／部署），由主 Agent 执行 freeze 提交。
-- 本页＋本轮机器日志即本阶段证据载体，不另建 Record 或 Validation 索引；后续若 GW／G2 推进需要固化深度证据，再议。
+- 剩余：① GW——已收口（源码级，2026-10-06）；② G2 候选制品——**已收口（2026-10-06，固定 `9983e4ab`／`.4`／tgz `e5121e8c…`，Run 回执 `g2-final-receipt.json`，见「G2 执行记录」节）**；③ G3 现役启用、G4 真实缓存——均需另行授权（未授权未执行，不签现役成功）；④ freeze 本地提交已完成（`9983e4ab`，不 push／tag／部署）。
+- 本页＋本轮机器日志即本阶段证据载体，不另建 Record 或 Validation 索引。
 - 不以导入成功、AST 断言或旧 PASS 代替行为回归；未运行或未通过的检查如实记录，不杜撰 PASS。
