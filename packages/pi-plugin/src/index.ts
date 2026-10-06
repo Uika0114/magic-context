@@ -67,8 +67,6 @@ import type { ContextDatabase } from "@magic-context/core/features/magic-context
 import {
 	getOrCreateSessionMeta,
 	getPendingPiCompactionMarkerState,
-	getSessionsWithPendingOps,
-	getSessionsWithPendingPiMarker,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
 import {
@@ -149,6 +147,7 @@ import {
 	clearPiM0Cache,
 	clearSystemPromptRefresh,
 	hasSystemPromptRefresh,
+	invalidatePiOrdinaryRecovery,
 	type PiAutoSearchHandlerOptions,
 	type PiContextHandlerOptions,
 	type PiHistorianOptions,
@@ -1335,41 +1334,6 @@ async function startPiMagicContextRuntime(
 	// boot-resolved rather than following later /cd project config changes.
 	const compactionOff = !isCompactionEnabled(config);
 	setCtxReduceRegisteredGlobally(!compactionOff);
-	if (!compactionOff) {
-		try {
-			const pendingPiMarkerSessions = getSessionsWithPendingPiMarker(db);
-			for (const sid of pendingPiMarkerSessions) {
-				signalPiDeferredCompactionMarkerDrain(sid);
-			}
-			if (pendingPiMarkerSessions.length > 0) {
-				log(
-					`${PREFIX} rehydrated ${pendingPiMarkerSessions.length} Pi deferred compaction marker session(s)`,
-				);
-			}
-		} catch (err) {
-			warn(
-				`Magic Context (pi) failed to rehydrate deferred Pi compaction markers: ${err instanceof Error ? err.message : String(err)}`,
-			);
-		}
-		try {
-			// Restore durable pending-op Session ID signals on each runtime rebuild.
-			// This does not open sessions or run models; queued operations are still
-			// consumed by their next eligible context pass within the current harness.
-			const pendingOpsSessions = getSessionsWithPendingOps(db);
-			for (const sid of pendingOpsSessions) {
-				signalPiPendingMaterialization(sid);
-			}
-			if (pendingOpsSessions.length > 0) {
-				log(
-					`${PREFIX} rehydrated ${pendingOpsSessions.length} Pi session(s) with queued pending ops`,
-				);
-			}
-		} catch (err) {
-			warn(
-				`Magic Context (pi) failed to rehydrate pending operation signals: ${err instanceof Error ? err.message : String(err)}`,
-			);
-		}
-	}
 	// The allowlist is user-tier only, so configure all child runners once at
 	// boot. Project config is stripped before this merged config is returned.
 	configurePiSubagentExtensions(config.pi?.subagent_extensions);
@@ -1762,10 +1726,15 @@ async function startPiMagicContextRuntime(
 			});
 		}
 
-		await handlePiCloneSessionStart(event, ctx, {
+		const inheritance = await handlePiCloneSessionStart(event, ctx, {
 			db,
 			signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
 		});
+		if (inheritance?.kind === "migrated" && sessionId) {
+			// A target may have reached context before the async inheritance finished.
+			// Recheck its durable work next time, including markerless pending ops.
+			invalidatePiOrdinaryRecovery(sessionId);
+		}
 	});
 
 	const readLastTodoState = (sessionId: string) =>

@@ -5350,7 +5350,8 @@ describe("registerPiContextHandler", () => {
 			sessionId: string;
 			appendCompaction?: (...args: unknown[]) => string | undefined;
 			contextPercent?: number;
-		}): Promise<void> {
+			extraTail?: boolean;
+		}): Promise<{ messages: never[] }> {
 			const fake = createFakePi();
 			registerPiContextHandler(fake.pi as never, {
 				db: args.db,
@@ -5364,11 +5365,12 @@ describe("registerPiContextHandler", () => {
 				userMessage("first", 1),
 				assistantMessage("second", 2),
 				userMessage("third", 3),
+				...(args.extraTail ? [userMessage("fourth", 4)] : []),
 			] as never[];
 			const ctx = fakeContext(
 				args.sessionId,
 				process.cwd(),
-				["entry-1", "entry-2", "entry-3"],
+				messages.map((_, index) => `entry-${index + 1}`),
 				messages as never,
 			) as never as {
 				sessionManager: {
@@ -5398,7 +5400,7 @@ describe("registerPiContextHandler", () => {
 					contextWindow: 100_000,
 				});
 			}
-			await handler({ messages }, ctx as never);
+			return handler({ messages }, ctx as never);
 		}
 
 		it("drains a deferred Pi marker only on a materializing pass", async () => {
@@ -5620,6 +5622,158 @@ describe("registerPiContextHandler", () => {
 			}
 		});
 
+		it("M4: preserves a newer published range through CAS loss and warm replay, then presents and drains it once", async () => {
+			const db = createTestDb();
+			const sessionId = "gw-marker-newer-range";
+			const blobY = {
+				firstKeptEntryId: "entry-4",
+				endMessageId: "entry-3",
+				ordinal: 3,
+				tokensBefore: 20,
+				summary: "Newer range summary",
+				publishedAt: 2,
+			};
+			try {
+				seedCompartment(db, sessionId);
+				setPendingPiCompactionMarkerState(db, sessionId, {
+					...blobY,
+					firstKeptEntryId: "entry-3",
+					endMessageId: "entry-2",
+					ordinal: 2,
+					summary: "Older range summary",
+					publishedAt: 1,
+				});
+				signalPiDeferredHistoryRefresh(sessionId);
+				signalPiDeferredMaterialization(sessionId);
+				signalPiPendingMaterialization(sessionId);
+				const appendCompaction = mock(() => {
+					if (appendCompaction.mock.calls.length === 1) {
+						appendCompartments(db, sessionId, [
+							{
+								sequence: 1,
+								startMessage: 3,
+								endMessage: 3,
+								startMessageId: "entry-3",
+								endMessageId: "entry-3",
+								title: "GW newer range",
+								content: "Newly covered third message.",
+							},
+						]);
+						setPendingPiCompactionMarkerState(db, sessionId, blobY);
+						signalPiDeferredHistoryRefresh(sessionId);
+						signalPiDeferredMaterialization(sessionId);
+					}
+					return `gw-compact-${appendCompaction.mock.calls.length}`;
+				});
+				const pass = () =>
+					runDrainPass({
+						db,
+						sessionId,
+						appendCompaction,
+						extraTail: true,
+						contextPercent: 0,
+					});
+				const first = await pass();
+				expect(first.messages.map(textOf).join("\n")).not.toContain(
+					"GW newer range",
+				);
+				expect(first.messages.map(textOf).slice(-2)).toEqual([
+					expect.stringContaining("third"),
+					expect.stringContaining("fourth"),
+				]);
+				expect(getPendingPiCompactionMarkerState(db, sessionId)).toEqual(blobY);
+				expect(contextHandlerInternals.recoveryState(sessionId)).toMatchObject({
+					history: true,
+					materialization: true,
+					hard: false,
+				});
+				updateSessionMeta(db, sessionId, {
+					cacheTtl: "never",
+					lastResponseTime: Date.now(),
+				});
+				expect(JSON.stringify((await pass()).messages)).toBe(
+					JSON.stringify(first.messages),
+				);
+				expect(getPendingPiCompactionMarkerState(db, sessionId)).toEqual(blobY);
+				expect(appendCompaction).toHaveBeenCalledTimes(1);
+				signalPiHistoryRefresh(sessionId);
+				signalPiPendingMaterialization(sessionId);
+				const adopted = await pass();
+				expect(adopted.messages.map(textOf).join("\n")).toContain(
+					"GW newer range",
+				);
+				expect(adopted.messages.map(textOf).slice(2)).toEqual([
+					expect.stringContaining("fourth"),
+				]);
+				expect(appendCompaction).toHaveBeenCalledTimes(2);
+				expect(getPendingPiCompactionMarkerState(db, sessionId)).toBeNull();
+				expect(contextHandlerInternals.recoveryState(sessionId)).toMatchObject({
+					history: false,
+					materialization: false,
+					hard: false,
+				});
+				await pass();
+				expect(appendCompaction).toHaveBeenCalledTimes(2);
+			} finally {
+				clearContextHandlerSession(sessionId);
+				closeQuietly(db);
+			}
+		});
+
+		it("M5: retains the marker and soft work after native append failure, then retries without duplicating history", async () => {
+			const db = createTestDb();
+			const sessionId = "gw-marker-native-failure";
+			const marker = {
+				firstKeptEntryId: "entry-3",
+				endMessageId: "entry-2",
+				ordinal: 2,
+				tokensBefore: 10,
+				summary: "summary",
+				publishedAt: 1,
+			};
+			try {
+				seedCompartment(db, sessionId);
+				setPendingPiCompactionMarkerState(db, sessionId, marker);
+				signalPiDeferredHistoryRefresh(sessionId);
+				signalPiDeferredMaterialization(sessionId);
+				signalPiPendingMaterialization(sessionId);
+				let canAppend = false;
+				const appendCompaction = mock(() =>
+					canAppend ? "gw-retry-compact" : undefined,
+				);
+				const first = await runDrainPass({ db, sessionId, appendCompaction });
+				expect(first.messages.map(textOf).join("\n")).toContain("Compacted");
+				expect(getPendingPiCompactionMarkerState(db, sessionId)).toEqual(
+					marker,
+				);
+				expect(contextHandlerInternals.recoveryState(sessionId)).toMatchObject({
+					history: true,
+					materialization: true,
+					hard: false,
+				});
+				canAppend = true;
+				signalPiHistoryRefresh(sessionId);
+				signalPiPendingMaterialization(sessionId);
+				const retried = await runDrainPass({ db, sessionId, appendCompaction });
+				expect(
+					retried.messages
+						.map(textOf)
+						.join("\n")
+						.match(/Compacted/g),
+				).toHaveLength(1);
+				expect(getPendingPiCompactionMarkerState(db, sessionId)).toBeNull();
+				expect(appendCompaction).toHaveBeenCalledTimes(2);
+				expect(contextHandlerInternals.recoveryState(sessionId)).toMatchObject({
+					history: false,
+					materialization: false,
+					hard: false,
+				});
+			} finally {
+				clearContextHandlerSession(sessionId);
+				closeQuietly(db);
+			}
+		});
+
 		it("drains a manually seeded blob on an explicit flush/materialization pass", async () => {
 			const db = createTestDb();
 			const sessionId = "ses-pi-marker-flush-no-drain";
@@ -5795,9 +5949,23 @@ describe("registerPiContextHandler", () => {
 					summary: "summary",
 					publishedAt: 1,
 				});
-				// Deliberately NO deferred-history / materialization signals and
-				// no pressure: this is a replay pass, not a busting pass.
-
+				// This case needs an actual prepared/warm replay, not first activation
+				// (which now correctly recovers the persisted marker). Establish it
+				// before publishing the marker; no new live signal is sent here.
+				setPendingPiCompactionMarkerState(db, sessionId, null);
+				await runDrainPass({ db, sessionId, appendCompaction });
+				updateSessionMeta(db, sessionId, {
+					lastResponseTime: Date.now(),
+					cacheTtl: "59m",
+				});
+				setPendingPiCompactionMarkerState(db, sessionId, {
+					firstKeptEntryId: "entry-3",
+					endMessageId: "entry-2",
+					ordinal: 2,
+					tokensBefore: 10,
+					summary: "summary",
+					publishedAt: 1,
+				});
 				await runDrainPass({ db, sessionId, appendCompaction });
 
 				expect(appendCompaction).not.toHaveBeenCalled();

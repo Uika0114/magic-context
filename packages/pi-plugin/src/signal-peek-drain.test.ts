@@ -166,7 +166,7 @@ describe("source contract: peek-then-drain in runPipeline (history)", () => {
 		expect(segment).toMatch(/if\s*\(\s*args\.isCacheBusting\s*\)/);
 	});
 
-	test("deferred publication drains only on a bust-opportunity gate", () => {
+	test("deferred admission needs a bust opportunity; history ack needs its served projection", () => {
 		// canConsumeDeferredLate must be computed independently from the scheduler
 		// decision and force threshold, not derived from shouldRunHeuristics. The
 		// old inverted form let raw deferred-set membership authorize its own bust.
@@ -182,7 +182,9 @@ describe("source contract: peek-then-drain in runPipeline (history)", () => {
 			"args.contextUsage.percentage >= forceMaterializationPercentage",
 		);
 		expect(code).toContain("const deferredMaterialize =");
-		expect(code).toContain("const deferredHistoryRefresh =");
+		expect(code).toContain("const deferredHistoryDrainEligible =");
+		expect(code).toMatch(/historyWasConsumedThisPass\s*&&/);
+		expect(code).toContain("!injectionResult.contentionExhausted");
 		expect(code).toContain(
 			"deferredMaterializationConsumedThisPass = consumeDeferredMaterialization(",
 		);
@@ -249,16 +251,26 @@ describe("source contract: peek-then-drain in runPipeline (pending materializati
 		);
 	});
 
-	test("drain happens AFTER applyPendingOperations succeeds", () => {
-		// Find the gate body. After the applyPendingOperations call there
-		// must be a conditional consumePendingMaterialization drain
-		// guarded by hasPendingMaterializeSignal, all inside the same
-		// `if` block (so a throw from applyPendingOperations skips the drain).
-		const idx = code.indexOf("applyPendingOperations(");
+	test("drain follows a committed batch and every scheduled required heuristic", () => {
+		// A normal false return may be SQLite busy. The existing batch callback,
+		// not lack of a throw, is the receipt. R12–R16 behavior lives in
+		// pending-recovery-ack.test.ts; this only pins the wiring/order.
+		const idx = code.indexOf("pendingOpsDidMutate = applyPendingOperations(");
 		expect(idx).toBeGreaterThan(0);
 		const catchIndex = code.indexOf("} catch", idx);
-		expect(catchIndex).toBeGreaterThan(idx);
-		const segment = code.slice(idx, catchIndex);
+		const batchSegment = code.slice(idx, catchIndex);
+		expect(batchSegment).toMatch(
+			/\(diagnostics\)\s*=>\s*\{\s*pendingBatchCommitted = true/,
+		);
+		expect(batchSegment).not.toContain(
+			"consumePendingMaterialization(args.sessionId)",
+		);
+		const ack = code.indexOf(
+			"if (pendingBatchCommitted && (!shouldRunHeuristics || heuristicsExecuted))",
+		);
+		expect(ack).toBeGreaterThan(catchIndex);
+		expect(ack).toBeGreaterThan(code.indexOf("let heuristicsExecuted = false"));
+		const segment = code.slice(ack, ack + 500);
 		expect(segment).toContain("consumePendingMaterialization(args.sessionId)");
 		expect(segment).toMatch(/if\s*\(\s*hasPendingMaterializeSignal\s*\)/);
 	});

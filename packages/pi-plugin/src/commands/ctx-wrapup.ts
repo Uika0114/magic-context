@@ -526,7 +526,7 @@ export async function runPiWrapup(
 			} catch {
 				// Best-effort: normal historian recovery disarm remains the backstop.
 			}
-			return `## Magic Wrapup\n\nWrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments. The compacted history is queued and materializes on your next message.`;
+			return `## Magic Wrapup\n\nWrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments. The compacted history is queued and materializes on the next model message that busts context. If you want it applied on the very next message, run /ctx-flush first.`;
 		} finally {
 			clearInterval(renewal);
 			deps.shutdownSignal?.removeEventListener("abort", stopRenewal);

@@ -4,6 +4,8 @@
 >
 > 源码基线：MC `0.44.3` 的 Pi 发布支线，commit `92964a1d8f111af00f59bedbd25cfdcf2e0da71f`。本机 `@uika0114/pi-magic-context@0.44.3-uika.3` 基于该提交构建；本文不记录其安装状态。
 >
+> 2026-10-06 D2 增量注记：本文正文仍为 `92964a1d` 基线；D2（当前 develop 工作树）改变其待办恢复与阶段 ack 语义，GW 轮并对齐 `/ctx-wrapup` 成功提示文案（已收口，源码级）；当前实现差异见 [PATCH.md](../PATCH.md) 的 MC-04／MC-05／MC-11，合同与证据见 [spec](specs/pi-pending-recovery-cache-safety.md) 与 [D2 执行文档](execution/D2-Pi待办恢复与缓存安全.md)。
+>
 > 范围：Pi 主会话、MC 的 Pi 适配层与相关共享核心；宿主消息结构和 hook 语义按 Pi `1.0.0` 的公开 Extension API 对照。其他宿主、其他版本以及可选功能的实际启用情况不能直接套用。所在工作树若仍在旧维护线，应按上述 Git 对象读源码，而不是拿当前文件行号对照。
 
 ## 1. 先建立正确的整体模型

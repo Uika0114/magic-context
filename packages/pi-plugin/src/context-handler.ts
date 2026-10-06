@@ -391,6 +391,14 @@ function logPiLkgRecovery(sessionId: string, message: string): void {
 }
 
 export const __test = {
+	recoveryState(sessionId: string) {
+		return {
+			prepared: ordinaryRecoveryPreparedBySession.has(sessionId),
+			materialization: deferredMaterializationSessions.has(sessionId),
+			history: deferredHistoryRefreshSessions.has(sessionId),
+			hard: pendingMaterializationSessions.has(sessionId),
+		};
+	},
 	updateSessionProjectTracking,
 	isPiHardCacheExpired,
 	adoptPiFallbackTags,
@@ -560,6 +568,9 @@ const systemPromptRefreshSessions = new Set<string>();
 const pendingMaterializationSessions = new Set<string>();
 const deferredHistoryRefreshSessions = new Set<string>();
 const deferredMaterializationSessions = new Set<string>();
+// A check belongs to the same volatile lifetime as the deferred signals, not
+// the factory: resource-only loads must not restore or reset any session.
+const ordinaryRecoveryPreparedBySession = new Set<string>();
 const sessionsByProject = new Map<string, Set<string>>();
 const lastSeenProjectIdentityBySession = new Map<string, string>();
 const persistedProjectIdentityBySession = new Map<string, string>();
@@ -871,6 +882,43 @@ export function signalPiDeferredHistoryRefresh(sessionId: string): void {
 
 export function signalPiDeferredMaterialization(sessionId: string): void {
 	deferredMaterializationSessions.add(sessionId);
+}
+
+export function invalidatePiOrdinaryRecovery(sessionId: string): void {
+	ordinaryRecoveryPreparedBySession.delete(sessionId);
+}
+
+function recoverOrdinaryPiWork(
+	db: ContextDatabase,
+	sessionId: string,
+	projectIdentity: string,
+): void {
+	if (ordinaryRecoveryPreparedBySession.has(sessionId)) return;
+	const source = "source=ordinary-session-recovery mode=deferred";
+	const depth = getPendingOpsCount(db, sessionId);
+	if (depth === null) {
+		sessionLog(sessionId, `${source} status=retry pendingDepth=unknown`);
+		return;
+	}
+	let marker: ReturnType<typeof getPendingPiCompactionMarkerState>;
+	try {
+		marker = getPendingPiCompactionMarkerState(db, sessionId);
+	} catch (error) {
+		sessionLog(
+			sessionId,
+			`${source} status=retry pendingDepth=${depth} marker=unknown error=${summarizeTransformError(error)}`,
+		);
+		return;
+	}
+	if (depth > 0 || marker) signalPiDeferredMaterialization(sessionId);
+	if (marker) signalPiDeferredHistoryRefresh(sessionId);
+	// Also track sessions outside a project so this Set shares the existing LRU.
+	trackSessionForProject(projectIdentity, sessionId);
+	ordinaryRecoveryPreparedBySession.add(sessionId);
+	sessionLog(
+		sessionId,
+		`${source} status=prepared pendingDepth=${depth} marker=${marker !== null}`,
+	);
 }
 
 export function consumeDeferredHistoryRefresh(sessionId: string): boolean {
@@ -2765,6 +2813,12 @@ export function registerPiContextHandler(
 						compactionTransition.recordToWrite,
 					);
 				}
+			}
+			// Restore only the current session's soft work after mode reconciliation.
+			// An off pass never prepares recovery; the existing off cleanup invalidates
+			// the prior check along with its signals. No recovery grants a bust ride.
+			if (!options.compactionOff) {
+				recoverOrdinaryPiWork(options.db, sessionId, projectIdentity);
 			}
 			// Model change invalidates the safe-token baseline + alert state too
 			// (new model, new limits), so it clears all four pressure fields.
@@ -5215,8 +5269,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		escalationBands(65).forceMaterializationPercentage;
 	let executedWorkThisPass = false;
 	let historyWasConsumedThisPass = false;
-	let materializationSatisfiedThisPass = false;
-	let pendingOpsAppliedThisPass = false;
+	let pendingBatchCommitted = false;
+	let pendingBatchTotal = 0;
 	let pendingOpsDidMutate = false;
 	let heuristicOrReasoningDidMutate = false;
 	let didMutateFromFlushedStatuses = false;
@@ -5748,7 +5802,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const deferredMaterializationWasPending = deferredMaterializationSessions.has(
 		args.sessionId,
 	);
-	const deferredHistoryRefreshWasPending = deferredHistoryWasPendingAtPassStart;
 	// Defer passes replay persisted tag statuses below; they never apply newly
 	// queued operations. Avoid reading pending_ops unless this pass can consume
 	// them, matching OpenCode's cache-stable per-pass gate.
@@ -5786,8 +5839,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			: [];
 	const deferredMaterialize =
 		canConsumeDeferredLate && deferredMaterializationWasPending;
-	const deferredHistoryRefresh =
-		canConsumeDeferredLate && deferredHistoryRefreshWasPending;
 	const shouldApplyPendingOps = publishedWorkDrainAllowed;
 	mutationGateObserverForTests?.({
 		foldDue: foldDueDecision.value,
@@ -5827,6 +5878,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				[],
 				new Set(),
 				(reduction) => droppedTokenReductions.push(reduction),
+				(diagnostics) => {
+					pendingBatchCommitted = true;
+					pendingBatchTotal = diagnostics.total;
+				},
 			);
 			if (pendingOpsDidMutate) {
 				droppedCount += pendingOps.length;
@@ -5835,27 +5890,11 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				args.sessionId,
 				"applyPendingOperations",
 				tApplyPending,
+				`committed=${pendingBatchCommitted} didMutate=${pendingOpsDidMutate} total=${pendingBatchTotal}`,
 			);
-			executedWorkThisPass ||= isCacheBustingPass;
-			// materializationSatisfiedThisPass enables the deferred-HISTORY drain
-			// below. OpenCode drains deferred-history on history-consumption alone
-			// (not heuristics success), so setting this right after pending-ops
-			// success matches OpenCode for the history drain.
-			materializationSatisfiedThisPass = true;
-			pendingOpsAppliedThisPass = true;
-			if (hasPendingMaterializeSignal) {
-				if (args.heuristics === undefined) {
-					consumePendingMaterialization(args.sessionId);
-				}
-			}
-			// NOTE: do NOT consume deferredMaterialization here. OpenCode only
-			// marks deferredMaterializedSuccessfully AFTER the heuristics phase
-			// also completes (its pending-ops + heuristics share one try block, and
-			// the success flag is set at the end). If heuristics throws, OpenCode
-			// leaves deferred-materialization UNdrained so the next pass retries the
-			// full publication-driven materialization + heuristics. Pi's heuristics
-			// run in a separate try below, so we defer this consume to after that
-			// block, gated on heuristics success (or heuristics being disabled).
+			executedWorkThisPass ||= pendingBatchCommitted;
+			// A normal false return can mean writer admission was busy or a committed
+			// no-op. Only onBatchComplete acknowledges the pending stage.
 		} catch (err) {
 			sessionLog(
 				args.sessionId,
@@ -6183,9 +6222,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			if (heuristicMutationCount > 0) heuristicOrReasoningDidMutate = true;
 			heuristicsExecuted = true;
 			executedWorkThisPass = true;
-			if (hasPendingMaterializeSignal) {
-				consumePendingMaterialization(args.sessionId);
-			}
 			if (currentTurnId !== null) {
 				lastHeuristicsTurnIdBySession.set(args.sessionId, currentTurnId);
 			}
@@ -6203,20 +6239,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 	}
 
-	// Consume deferred-materialization ONLY after the full pass (pending ops +
-	// heuristics) succeeded — matching OpenCode, which sets
-	// deferredMaterializedSuccessfully after its shared pending-ops+heuristics
-	// try block completes. If heuristics was SUPPOSED to run this pass
-	// (shouldRunHeuristics) but threw (heuristicsExecuted stays false), we leave
-	// the signal armed so the next pass retries the publication-driven
-	// materialization + heuristics. When heuristics weren't scheduled this pass
-	// (!shouldRunHeuristics — e.g. heuristics disabled), pending-ops success is
-	// sufficient. Whenever deferredMaterialize is true, shouldRunHeuristics is
-	// also true (deferredMaterializeEligible feeds it), so the common path waits
-	// on heuristics exactly like OpenCode.
-	if (deferredMaterialize && pendingOpsAppliedThisPass) {
-		const fullPassSucceeded = shouldRunHeuristics ? heuristicsExecuted : true;
-		if (fullPassSucceeded) {
+	// Ack is not admission: a prefix-only ride may finish soft work even while
+	// canConsumeDeferredLate is false. Both hard and deferred materialization
+	// require a committed batch and every heuristic stage scheduled for this pass.
+	if (pendingBatchCommitted && (!shouldRunHeuristics || heuristicsExecuted)) {
+		if (hasPendingMaterializeSignal)
+			consumePendingMaterialization(args.sessionId);
+		if (deferredMaterializationWasPending) {
 			deferredMaterializationConsumedThisPass = consumeDeferredMaterialization(
 				args.sessionId,
 			);
@@ -6693,18 +6722,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					stripPiLeadingTemporalMarker(message);
 				}
 			}
-			// PEEK-then-drain-on-success (Oracle audit Round 8 #6):
-			// only drain `historyRefreshSessions` if the rebuild
-			// succeeded AND this pass was busting the cache. If
-			// injection throws, the flag survives so the next pass
-			// retries the rebuild. Deferred-history is NOT drained
-			// here; Pi-native compaction marker application happens at
-			// the end of runPipeline after materializing work succeeds.
-			if (args.isCacheBusting) {
-				historyRefreshSessions.delete(args.sessionId);
-				historyWasConsumedThisPass = true;
-			}
-			if (deferredHistoryRefresh) {
+			// History has its own receipt: the served pair, not pending-op or optional
+			// reasoning success. A contention fallback is not a refreshed projection.
+			if (isCacheBustingPass && !injectionResult.contentionExhausted) {
+				if (args.isCacheBusting) historyRefreshSessions.delete(args.sessionId);
 				historyWasConsumedThisPass = true;
 			}
 			logTransformTiming(
@@ -6752,43 +6773,25 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		tDroppedPlaceholders,
 	);
 
-	// Drain predicate intentionally has two Pi-specific terms beyond OpenCode's
-	// `historyWasConsumedThisPass && deferredHistoryWasPendingAtPassStart &&
-	// !suppress`:
-	//   • `materializationSatisfiedThisPass` — Pi's m[0]/m[1] materialization is
-	//     a separate signal from history consumption; the deferred-history
-	//     one-shot must not drain until materialization actually landed this pass,
-	//     or the next pass would rebuild against a half-applied snapshot.
-	//   • `|| hasPendingMaterializeSignal` — Pi rebuilds a fresh AgentMessage[]
-	//     per `context` event (no persistent transform array), so a pending
-	//     materialize signal that arrived mid-pass is an equally valid drain
-	//     trigger as a pass-start-pending refresh.
-	// Net effect is signal-equivalent to OpenCode's model for the same
-	// scheduler/materialization input (Oracle Round 8 peek-then-drain).
+	// A served history projection can be acknowledged independently of a busy
+	// pending batch. Native marker completion still requires coverage, journal
+	// equivalence and a CAS against that exact publication below.
 	const deferredHistoryDrainEligible =
 		historyWasConsumedThisPass &&
-		materializationSatisfiedThisPass &&
 		(deferredHistoryWasPendingAtPassStart || hasPendingMaterializeSignal) &&
 		!suppressDeferredHistoryDrain &&
 		!casLost;
-	let preserveDeferredMaterializationForMarkerDrain = false;
+	let preserveDeferredMaterializationForMarkerDrain =
+		injectionResult?.contentionExhausted === true;
 	if (deferredHistoryDrainEligible) {
 		try {
 			const pending = getPendingPiCompactionMarkerState(
 				args.db,
 				args.sessionId,
 			);
+			preserveDeferredMaterializationForMarkerDrain = pending !== null;
 			if (!pending) {
-				if (injectionResult?.contentionExhausted === true) {
-					suppressDeferredHistoryDrain = true;
-					preserveDeferredMaterializationForMarkerDrain = true;
-					sessionLog(
-						args.sessionId,
-						"Pi deferred-history drain skipped: m[0]/m[1] used a contention fallback; preserving deferred signals",
-					);
-				} else {
-					consumeDeferredHistoryRefresh(args.sessionId);
-				}
+				consumeDeferredHistoryRefresh(args.sessionId);
 			} else if (
 				!pendingPiMarkerCoveredByRenderedBoundary(pending, injectionResult)
 			) {
@@ -6886,6 +6889,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						pending,
 					)
 				) {
+					preserveDeferredMaterializationForMarkerDrain = false;
 					consumeDeferredHistoryRefresh(args.sessionId);
 				} else if (markerEquivalent) {
 					casLost = true;
@@ -6896,6 +6900,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				}
 			}
 		} catch (err) {
+			preserveDeferredMaterializationForMarkerDrain = true;
 			sessionLog(
 				args.sessionId,
 				`Pi compaction-marker drain failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
@@ -7521,6 +7526,7 @@ function clearPiCompactionOffInMemoryState(sessionId: string): void {
 	deferredHistoryRefreshSessions.delete(sessionId);
 	pendingMaterializationSessions.delete(sessionId);
 	deferredMaterializationSessions.delete(sessionId);
+	invalidatePiOrdinaryRecovery(sessionId);
 	clearPiChannel1State(sessionId);
 }
 
@@ -7571,6 +7577,7 @@ export function clearContextHandlerSession(sessionId: string): void {
 	systemPromptRefreshSessions.delete(sessionId);
 	deferredHistoryRefreshSessions.delete(sessionId);
 	deferredMaterializationSessions.delete(sessionId);
+	invalidatePiOrdinaryRecovery(sessionId);
 	firstContextPassSeenBySession.delete(sessionId);
 	historianRecoveryPendingBySession.delete(sessionId);
 	commitSeenLastPass.delete(sessionId);

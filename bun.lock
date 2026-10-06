@@ -74,7 +74,7 @@
     },
     "packages/pi-plugin": {
       "name": "@uika0114/pi-magic-context",
-      "version": "0.44.3-uika.2",
+      "version": "0.44.3-uika.4",
       "dependencies": {
         "@cortexkit/subc-client": "0.11.1",
         "@jitl/quickjs-singlefile-cjs-release-asyncify": "0.32.0",

@@ -12,6 +12,7 @@ import {
     queuePendingOp,
 } from "../../features/magic-context/storage";
 import { createTagger } from "../../features/magic-context/tagger";
+import { Database } from "../../shared/sqlite";
 import { applyPendingOperations } from "./apply-operations";
 import { type MessageLike, tagMessages } from "./tag-messages";
 
@@ -130,6 +131,48 @@ describe("applyPendingOperations with protection window set form", () => {
             persistedWithoutMutation: 0,
             reasons: { protected: 1 },
         });
+    });
+
+    it("acknowledges committed empty batches but not real SQLite writer-admission busy", () => {
+        useTempDataHome("apply-batch-receipt-");
+        const db = openDatabase()!;
+        const databasePath = (
+            db.prepare("PRAGMA database_list").all() as Array<{ name: string; file: string }>
+        ).find((row) => row.name === "main")!.file;
+        const blocker = new Database(databasePath);
+        let committed = 0;
+        const apply = () =>
+            applyPendingOperations(
+                SES,
+                db,
+                new Map(),
+                new Set(),
+                undefined,
+                undefined,
+                [],
+                new Set(),
+                undefined,
+                () => {
+                    committed++;
+                },
+            );
+        let locked = false;
+        try {
+            db.exec("PRAGMA busy_timeout = 0");
+            expect(apply()).toBe(false);
+            expect(committed).toBe(1);
+            blocker.exec("BEGIN IMMEDIATE");
+            locked = true;
+            expect(apply()).toBe(false);
+            expect(committed).toBe(1);
+            blocker.exec("ROLLBACK");
+            locked = false;
+            expect(apply()).toBe(false);
+            expect(committed).toBe(2);
+        } finally {
+            if (locked) blocker.exec("ROLLBACK");
+            blocker.close();
+        }
     });
 
     it("declares and enforces empty-window behavior: empty set protects zero tool tags, but non-tool tags are never automatic reclaim targets", () => {
