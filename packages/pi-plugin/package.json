@@ -1,6 +1,6 @@
 {
 	"name": "@uika0114/pi-magic-context",
-	"version": "0.44.3-uika.5",
+	"version": "0.44.3-uika.6",
 	"private": true,
 	"type": "module",
 	"description": "Pi and OMP coding agent extension for Magic Context — cross-session memory and context management",
@@ -54,7 +54,7 @@
 	},
 	"optionalDependencies": {
 		"onnxruntime-node": "1.30.0",
-		"sharp": "0.35.4"
+		"sharp": "0.35.5"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.5.1",

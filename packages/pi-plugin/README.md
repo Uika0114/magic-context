@@ -1,6 +1,6 @@
 # Magic Context — private Pi candidate
 
-`@uika0114/pi-magic-context@0.44.3-uika.5` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. Earlier `.1`/`.2`/`.3`/`.4` candidates remain frozen history, not substitutes for this target's validation.
+`@uika0114/pi-magic-context@0.44.3-uika.6` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. Earlier `.1`/`.2`/`.3`/`.4`/`.5` candidates remain frozen history, not substitutes for this target's validation.
 
 This fork preserves embedded-host CLI resolution, terminal failure diagnostics, manual two-pass propagation, current-session pending-op soft recovery with batch completion receipts, failure cooldown and recovery admission, bounded tokenization, redaction performance, and opt-in process-local maintenance cooperation. It retains one shared core source for the Pi adapter and future cross-harness work. It does not introduce a Hermes adapter or restore upstream's retired `/ctx-session-upgrade` flow.
 
@@ -85,7 +85,7 @@ All commands trigger `triggerTurn: false` (never sent to the LLM):
 
 ### Historian export (Pi-only)
 
-`/ctx-export` takes no arguments and uses the calling Pi session and the already-open MC database. It is included in the private `.5` candidate, not the earlier `.4` artifact; build, packaging, installation and runtime acceptance remain separate gates. It is registered for Pi, not as a new OMP command.
+`/ctx-export` takes no arguments and uses the calling Pi session and the already-open MC database. It is included in private `.5` and later candidates, not the earlier `.4` artifact; build, packaging, installation and runtime acceptance remain separate gates. It is registered for Pi, not as a new OMP command.
 
 Each invocation creates:
 

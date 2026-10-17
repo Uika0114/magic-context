@@ -1,6 +1,6 @@
 # Private Pi compatibility fork
 
-This repository preserves the upstream Magic Context product while maintaining the private Pi candidate **`@uika0114/pi-magic-context@0.44.3-uika.5`** for Pi `1.0.0`. It is not the public npm release line; read [FORK.md](FORK.md) for purpose, [PATCH.md](PATCH.md) for net implementation differences, and the [private Pi README](packages/pi-plugin/README.md) for exact host/build and delivery boundaries.
+This repository preserves the upstream Magic Context product while maintaining the private Pi candidate **`@uika0114/pi-magic-context@0.44.3-uika.6`** for Pi `1.0.0`. It is not the public npm release line; read [FORK.md](FORK.md) for purpose, [PATCH.md](PATCH.md) for net implementation differences, and the [private Pi README](packages/pi-plugin/README.md) for exact host/build and delivery boundaries.
 
 The setup/`@latest`/installer examples below are retained **upstream documentation**, not commands for installing this private candidate. Do not run them to deploy this fork, link source into a live profile, enable background tasks, or migrate a live store. Candidate delivery requires a clean source commit and an actual archive-built tarball with its dependency/SDK evidence; activation is a separate gate. Independent review is waived by the owner for this Pi 1.0.0 G1 only, not recorded as PASS; automated checks and artifact provenance remain required.
 
