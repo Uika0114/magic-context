@@ -130,6 +130,7 @@ import {
 	maybeAutoEmbedPiSession,
 	registerCtxEmbedCommand,
 } from "./commands/ctx-embed";
+import { registerCtxExportCommand } from "./commands/ctx-export";
 import { registerCtxFlushCommand } from "./commands/ctx-flush";
 import { registerCtxRecompCommand } from "./commands/ctx-recomp";
 import { registerCtxStatusCommand } from "./commands/ctx-status";
@@ -1862,6 +1863,10 @@ async function startPiMagicContextRuntime(
 		},
 	});
 	info("registered /ctx-status");
+	if (PI_HARNESS_KIND === "pi") {
+		registerCtxExportCommand(pi, { db });
+		info("registered /ctx-export");
+	}
 	registerStatusLine(pi, { db, projectIdentity });
 	info("registered magic-context status line");
 

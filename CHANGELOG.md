@@ -25,6 +25,7 @@ The prompt surface is now split cleanly between desk-oriented system guidance an
 
 ### Private Pi compatibility candidate (not released)
 
+- Add Pi-only `/ctx-export` for the current session: read a committed Historian snapshot into a reading-only Markdown file and complete JSON summary/run records with stored diagnostics, use latest exact-file session-name metadata, and create a new cwd-local timestamp directory without model calls, database writes, Git configuration changes or Web/Core modifications. New in the private `.5` candidate, not the earlier `.4` artifact; this note does not claim installed-runtime acceptance.
 - Resolve an embedded Pi/OMP host from its physical module search paths without requiring an exported `package.json` subpath; retain declared CLI bin containment and the existing direct-host resolution.
 - Classify terminal `error`, `aborted`, and `length` before empty-text or tool-only completion. Preserve the provider diagnostic, genuine empty-answer handling, and successful tool-only Dreamer behavior.
 - Make the Pi runner's test fixtures portable to Windows while retaining assertions: native path expectations, explicit platform/environment cases, directory-junction canonicalization, and the existing registered temporary-directory cleanup.

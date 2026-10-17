@@ -123,6 +123,7 @@ describe("Pi full extension subagent env guard", () => {
 		expect(registrations.events).toContain("before_agent_start");
 		expect(registrations.tools).toContain("ctx_search");
 		expect(registrations.commands).toContain("ctx-status");
+		expect(registrations.commands).toContain("ctx-export");
 		// This path initializes and migrates a fresh SQLite database before registering
 		// the complete extension. In a 2-CPU Bun 1.3.14 Linux container it took
 		// 0.49-2.59s (0.38-0.74s for SQLite alone), while a loaded 2-core release runner

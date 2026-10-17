@@ -1,6 +1,6 @@
 # Magic Context — private Pi candidate
 
-`@uika0114/pi-magic-context@0.44.3-uika.4` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. Earlier `.1`/`.2`/`.3` candidates remain frozen history, not substitutes for this target's validation.
+`@uika0114/pi-magic-context@0.44.3-uika.5` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. Earlier `.1`/`.2`/`.3`/`.4` candidates remain frozen history, not substitutes for this target's validation.
 
 This fork preserves embedded-host CLI resolution, terminal failure diagnostics, manual two-pass propagation, current-session pending-op soft recovery with batch completion receipts, failure cooldown and recovery admission, bounded tokenization, redaction performance, and opt-in process-local maintenance cooperation. It retains one shared core source for the Pi adapter and future cross-harness work. It does not introduce a Hermes adapter or restore upstream's retired `/ctx-session-upgrade` flow.
 
@@ -77,10 +77,37 @@ All commands trigger `triggerTurn: false` (never sent to the LLM):
 | Command | What it does |
 |---|---|
 | `/ctx-status` | Live token breakdown + queued ops + cache state |
+| `/ctx-export` | Export the current Pi session's saved Historian summaries and run records |
 | `/ctx-flush` | Force-process pending ops queue |
 | `/ctx-recomp` | Rebuild compartments from raw history (heavy operation) |
 | `/ctx-wrapup [messages_to_keep]` | Compact older live history while keeping the newest N messages raw |
 | `/ctx-dream` | Trigger a dream run on demand |
+
+### Historian export (Pi-only)
+
+`/ctx-export` takes no arguments and uses the calling Pi session and the already-open MC database. It is included in the private `.5` candidate, not the earlier `.4` artifact; build, packaging, installation and runtime acceptance remain separate gates. It is registered for Pi, not as a new OMP command.
+
+Each invocation creates:
+
+```text
+<session cwd>/.pi/historian/<Name>_<SessionID>/<local export timestamp>/
+  history.md
+  history.json
+```
+
+- `history.md` contains the session title, summary titles and complete P1 (or legacy flat) bodies. No export metadata, range notices or generated commentary is added; original summary formatting is preserved.
+- `history.json` contains all saved summary tiers, Historian attempts and relevant child-invocation records, including stored errors and task descriptions. It has no list-page or context-budget truncation.
+- The name comes from the latest `session_info` in the exact current session file, so a sidebar rename need not update the running instance first. Unpersisted/in-memory sessions use their in-memory name; an absent name becomes `未命名` in the directory/title, while JSON retains null. Filenames receive only necessary filesystem conversions. Old export directories are not renamed or deleted.
+- The command takes a committed read-only data snapshot. It does not flush, run/wait for Historian, recompact, call a model, migrate the database, export the raw conversation or collect provider-response archives. Previously replaced summary versions cannot be recovered by this command. Existing diagnostic text is preserved, not reconstructed.
+- Empty history still produces both files; Markdown then contains only the session title. File failures report their cause and may leave partial files in the new directory. Existing exports are never overwritten.
+
+The normal non-model status receipt shows the directory and counts, not exported content. In Pi-Web, use the existing file tree to preview/download the files; there is no automatic download or application launch. The normal status receipt may append a non-model session entry; reading the name itself never changes the source session file.
+
+Exports contain private summaries and diagnostics, not a sanitized report. The command does not edit Git configuration. When the cwd is tracked, add the matching ignore rule yourself, for example in that cwd's `.gitignore`:
+
+```gitignore
+/.pi/historian/
+```
 
 ---
 
@@ -148,7 +175,7 @@ This package is part of the [magic-context monorepo](https://github.com/cortexki
 | `context-handler.ts` | Pi `pi.on("context", ...)` adapter — tags, drops, runs nudges and auto-search |
 | `subagent-runner.ts` | Re-invokes the current Pi/OMP host with `--print --mode json --no-session`; resolves relative allowlisted extensions from plain Pi's `~/.pi/agent` or an identified OMP host's active agent directory; and applies per-agent tool isolation |
 | `tools/` | Pi `pi.registerTool` wrappers around the shared tool implementations |
-| `commands/` | Pi `pi.registerCommand` wrappers for the five `/ctx-*` slash commands |
+| `commands/` | Pi `pi.registerCommand` wrappers for the `/ctx-*` slash commands |
 | `dreamer/` | Pi-side adapter for the shared dreamer scheduler |
 | `system-prompt.ts` | Pi `before_agent_start` injector for `<session-history>`, `<project-memory>`, `<project-docs>` |
 | `config/` | Shared CortexKit config loader with legacy Pi migration fallback |
