@@ -2,15 +2,17 @@
 
 2026-10-06。本页是 D2 实施与验证状态的唯一入口：授权事实、R01–R22 结果映射与 G 系列状态在此维护。设计条款、不变量与情景定义以[设计稿](../specs/pi-pending-recovery-cache-safety.md)为准，不在此复制。代码与测试实现由主 Agent 负责；本页维护方（general-purpose）只做文档、状态与证据维护，不修改产品代码／测试／依赖。
 
-**当前状态（2026-10-06）：G1／GW 源码与 G2 制品准入均已通过；候选 `@uika0114/pi-magic-context@0.44.3-uika.4` 固定源 `9983e4ab`，详细身份／证据／局限性见「G2 执行记录」节（Run 回执 `g2-final-receipt.json`）。G3／G4 未授权未执行：未装现役、未 push／tag／部署、无真实模型请求，不签现役成功。**
+**当前状态（2026-10-07 09:13 UTC）：G3 Magic Profile MC `.3→.4` 已完成切换，实际加载路径／入口hash、MC boot `.4`、固定C1 SDK `1.0.0+uika.1`、Web `0.9.3-uika.3`、既有storage与代表会话客户端协议恢复均已核实；启动静默期与后台首次tick已观察，无扩展／启动错误标记，待办／记忆／向量聚合及Session文件数保留。管理员启动解除权限阻塞，普通停止仍失败，身份复核后的精确 `/T /F` exit0；626与5632未动。按用户要求未备份；复用G1／GW／G2／限定条件G3.1，未重跑整套离线测试、未做G4或主动真实模型请求，不commit／push／tag。G3＝部署与无模型启动验收通过；真实缓存、全部浏览器交互与长期稳定性不据此签通过。详见「管理员接续部署结果」。**
 
 ## 授权事实与分工
 
+- **最新覆盖授权（2026-10-07 接手 Prompt）**：仅 magic Profile 的 MC `.3→.4`；允许部署、正常停启，普通停止失败时仅可强制结束经当场身份复核的 Magic Web 树；用户明确**不做备份**，覆盖本页原备份步骤，不再申请备份许可。Web `0.9.3-uika.3`／SDK `1.0.0+uika.1` 与日常626不变；保留数据库、Session、pending与旧安装，不 commit／push／tag，不做 G4 或主动真实模型探针。验收失败可切回 `.3` 引用并恢复服务，禁止旧库覆盖当前数据。以下早期授权／计划按历史时点理解，冲突处以本条为准。
 - 2026-10-06 用户授权实施 D2 部件：设计稿 §5（工厂撤除广域恢复、当前 Session `context` 路径软恢复、`ordinaryRecoveryPreparedBySession` prepared 生命周期含 off 失效与 clone 目标失效）与 §6.2–6.3（Pi 调用点接入既有 `onBatchComplete` 局部 ack，按义务区分消费）。
 - 手动命令契约已按上游既定分工核定，U1–U4 结论见[设计稿 §7](../specs/pi-pending-recovery-cache-safety.md)（合同正文唯一处）；静态核对轮已完成。GW 实施授权见下条；不实施 W1、不新增 schema、不部署。
 - 2026-10-06（同日稍后）用户授权 GW 按上游契约收口实施（主 Agent）：修正 `commands/ctx-wrapup.ts` 成功提示条件（仅文案，不改发布／信号接线）并补真实命令 callback→暖 context→flush／自然 bust 行为回归；explore 同步只读映射既有恢复／竞争／branch／clone 测试，结果用于 M 系列核对。不新增阻断或持久强制状态；不开新分支，不 commit／tag／push／部署，不造候选制品。新增证据以 `gw-` 前缀记录于同一运行目录，旧 final 系列不覆盖；验证数据与收口结果见「GW 轮验证记录」节。
 - 分工：主 Agent＝全部产品代码与测试实现；general-purpose＝文档、R 映射与证据维护，另按下方 G2 委派承担既定构建验收与产物核查（验收方案与代码／测试实现仍归主 Agent）。general-purpose 可独立只读核验代码或执行授权范围内的离线验收，但先与主 Agent 协调，不与其正运行的测试重复。
 - G2 委派与执行授权（2026-10-06）：用户将 G2 候选制品构建与验收交 general-purpose，入口核对已完成（见「G2 准入核对与验收准备」节）；随后用户明确**允许本地提交本次任务相关变更并继续 G2**（不 push／tag／部署／真实 Provider）。候选版本定为 `0.44.3-uika.4`；主 Agent 完成 manifest＋lock 同步与新 Run `D:/Pi/Package-Lab/runs/mc-g2-0.44.3-uika.4-20261006-1843` 前置验证后按授权执行 freeze 本地提交（9983e4ab，24 路径）并委派正式执行；包级行为/native 夹具（verify-packed.mjs／verify-native.mjs）与 bundle 清单采集脚本（collect-bundle-inventory.mjs／audit-bundled.mjs）由主 Agent 实现，general-purpose 负责 hash 核对、双位置正式执行与回执。全链已收口（固定 commit/tgz hash/Run 回执见「G2 执行记录」节），G2 已过；freeze 前文档轮未 build/pack/装配、未改 manifest/lock/Gate 的边界同样保留。
+- G3 计划优先级（2026-10-07）：用户明确 G3 默认**优先热重载**（Pi-Web 进程保持运行，相关 MC 会话短暂协调静默后逐会话 reload；正常重启仅备选）。本次仅批准修计划与优先级：G3／G4 与离线跨版本验证均未授权未执行，未新增任何 PASS。详见「G3 现役部署执行计划」节。
 - 实施基线（D2 初始阶段口径）：`develop` HEAD `f1bd6f8e0c3085bb774b48a9ccf92e0278dd0bb1` 工作树（当时未提交；其后按授权 freeze 为本地提交 `9983e4ab`）；未建分支，不 commit／tag／push；不运行现役实例或真实 Provider。源码检查边界沿用 [PATCH.md](../../PATCH.md) 的 G1 口径：固定 Bun `1.4.2`、Pi peer `1.0.0`、固定 C1 SDK `1.0.0+uika.1`；测试用隔离状态与合成数据。
 - 本轮改动面（主 Agent，D2 初始阶段时点，当时未提交）：7 个 tracked 文件修改＋3 个新测试文件；**产品代码仅 `packages/pi-plugin/src/index.ts` 与 `context-handler.ts` 两个文件，共享生产函数／manifest／lock 均无修改**。
 - GW 轮改动面（主 Agent，2026-10-06 已收口；完整性回执见「GW 轮验证记录」）：产品代码在 D2 两文件外仅新增 `packages/pi-plugin/src/commands/ctx-wrapup.ts` 成功提示文案改动（此前“仅两产品文件”口径自本轮起按此扩展），新提示为 “queued and materializes on the next model message that busts context. If you want it applied on the very next message, run /ctx-flush first.”，未改发布／信号接线（对 HEAD 除该提示替换外完全相同）；测试新增 `packages/pi-plugin/src/commands/ctx-wrapup-context.test.ts`（5 条：4 条命令→context 契约＋M6 分支导航）与 `context-handler.test.ts` 的 M4／M5 两条，并扩展 `packages/pi-plugin/src/pending-recovery-fixture.test.ts`（暴露 context helper 与可选合成尾部，原 fixture 调用不变）。共享生产函数／manifest／lock 仍无修改；最终改动面以 `git status` 为准。
@@ -153,10 +155,125 @@ smoke 证据定位：`smoke-a-02`／`smoke-b-01` 仅作 packed ESM import＋defa
 | G1 D2 源码／mock | **已通过（2026-10-06 按 final 系列收口）** | 分层证据（final）：① 源码完成并经只读核对（含终检删不可达 contention 分支）。② mock：final-pi-full 全量 1508 pass／3 既有辅助 skip／0 fail（135 文件，含 recovery／ack／factory／context／signal-peek 全部专项）；final-shared-callback 4/0。③ 公开 SDK `1.0.0`：source-typecheck-01／capsule-typecheck-01 过；lint 仅 LF 归一化胶囊内过（final-lint exit 0，14 warning／1 info；工作树 lint-01／capsule-lint-01 因基线 CRLF 失败，非本轮引入）；覆盖哈希 source-check-final-manifest.json。④ 固定 C1 SDK `1.0.0+uika.1`（Node 24.16.0）：final-c1-typecheck 过（隔离 LF 副本 `tsconfig.c1.json` 映射公开宿主 Pi/TUI 到固定 C1 包）；真实 SDK 行为验证 sdk-bundle-04＋sdk-c1-behavior-05 PASS（6 factories／5 合成请求／0 network，proof.json），scope 明示 "source fixture, fixed C1 real SDK/public lifecycle, offline synthetic Provider; not a release product or live install"。 |
 | GW 手动合同收口 | **已通过（2026-10-06 按 gw- 系列收口，源码级）** | U1 按上游契约核定（deferred 采纳＋/ctx-flush 分工，不实施 W1）；U2／U3／U4 均已定。命令提示已修正（仅文案，未改发布／信号接线，无 W1／schema／新阻断／持久强制）；M1–M7 映射＋最终回执见「GW 轮验证记录」（gw-manual-07 5/0、gw-marker-03 2/0、gw-pi-full-04 1515/3/0、gw-lint-03、gw-c1-typecheck-03、gw-format-03、gw-source-integrity PASS）。**源码级收口不等于候选 ready／可部署**：G2 制品准入已于同日稍后通过（见下行 G2 行）。 |
 | G2 隔离 SDK／候选制品 | **已通过（2026-10-06）** | 制品准入按「G2 执行记录」节与 Run `mc-g2-0.44.3-uika.4-20261006-1843` 的 `g2-final-receipt.json` 收口（固定 `9983e4ab`／`.4` 实际 tgz、双位置装配／包级行为／native／两层 audit；详细身份、口径与局限性见该节）。D2 源码隔离部分历史证据见上行。**G2 过不授权 G3**：未装现役、未 reload／重启、未 push／tag／部署、无真实模型请求。 |
-| G3 现役部署 | 未授权 | 须汇合 G1＋GW＋G2 后另获独立授权。 |
-| G4 真实缓存 | 未授权 | 出站数据、费用与观测范围另行裁决。 |
+| G3 现役部署 | **已部署；无模型启动验收通过（2026-10-07 09:13 UTC）** | 管理员接续后精确树强制停止exit0，两处引用改`.4`并用既有入口启动；PID210360实际MC入口／hash及boot`.4`、固定C1／Web身份、db/WAL/SHM owner、代表既有会话get_commands/get_state＋SSE connected通过。首次后台tick／git sweep为0新增／更新／淘汰／embedding／drain，关键聚合与Session文件数保留。未备份、未真实模型／G4，626／5632与旧安装保留；浏览器视觉与长期稳定性未验。 |
+| G4 真实缓存 | 未授权 | 出站数据、费用与观测范围另行裁决；先决条件与最小序列见「G4 真实缓存验证执行计划」节。 |
 
 分层口径：**源码完成 ≠ mock 通过 ≠ 公开 SDK 类型/lint 通过 ≠ C1 源码隔离通过 ≠ 候选制品就绪**；各层证据分别记录，不得互相冒充。
+
+## G3 现役部署执行计划（本轮已授权停启路线；早期热重载计划保留作历史依据）
+
+G1／GW／G2与限定条件G3.1沿用既有通过，本轮不重跑全套。最新部署授权与不备份要求见「授权事实与分工」首条；管理员启动及继续执行指令后，获准停启路线已完成部署与无模型启动验收。下方G3.0／G3.1、早期计划及08:48权限受阻记录保留历史依据，不覆盖后续部署结果。
+
+### 管理员接续部署结果（2026-10-07 09:13 UTC）
+
+- 用户以管理员重启维护端；09:05只读OpenProcess(PROCESS_TERMINATE)验证原树身份与终止权限，随后用户要求continue。09:08刷新busy=[]、storage只有191156持有、无新增任务子进程；候选hash／24文件再次匹配，空task schedules与无memory／commit向量backlog，未用旧快照签静默。
+- 09:08:38普通`/PID104112 /T`仍exit128；重核后`/T /F` exit0。104112／191156及父启动器253916退出，loopback214释放，Windows资源占用db/WAL/SHM owners=[]。5632（LAN214／626）与112852（日常loopback626）保留。未备份、未拷库／清WAL／删数据。
+- 仅更新`agent/settings.json`与`Start-PiMagic.ps1`的`$magicPackageRoot`至独立`.4`目录；既有Start-PiMagicWeb入口09:09:21启动，树71724→174688→210360，127.0.0.1:214归210360。Owner派生settings未覆回`.3`；旧`.3`目录保留。
+- 实际Node load观测：PID210360加载新目录`dist/index.js`，MC=`0.44.3-uika.4`，入口SHA256=`07eebf65b19fe3306d6ce26a4caabce0daade39271d662d77d6547e1a67c27d6`与tgz安装字节吻合；MC boot日志09:10:38明确`.4`及原storage。Web仍`0.9.3-uika.3`，实际SDK两个物理root均固定C1`1.0.0+uika.1`（不宣称运行对象单实例），未升级Web／SDK。仅本次进程启用只读Node加载路径观测，永久启动脚本未加入观测参数，下次标准启动不带。
+- 认证／running／sessions接口200、busy=[]、140条Session摘要可列；代表既有会话经公开`get_commands`被恢复，6个MC命令已注册但**未执行**，get_state=running true／isStreaming false／isCompacting false／pendingMessageCount0；被动SSE observe=200、connected同sid／非流式。没有prompt、get_messages、真实模型请求或flush／wrapup／recomp探针，不保存正文／systemPrompt／凭据。只签代表客户端协议恢复，不冒充全部浏览器视觉／全部历史会话均加载。
+- 09:12:37首个startup tick（120s静默后），09:12:42实际git sweep scanned1、inserted／updated／evicted／embedded／drained／backlogDrained均0。整段无启动／扩展错误标记，stderr0字节；后台功能未禁用。schema91、db文件ID、147个Session文件、pending17157、memory／memory_vectors3276均保留；实际db/WAL/SHM最终仅210360持有。宽口径90天git查询的30个未索引旧提交并非本次增量工作，按真实indexer水位复核候选1且缺失0；不虚报整机／全网络请求计数。
+- **G3部署与无模型启动验收通过；G4未授权未执行**。本轮复用已过离线证据，无整套重跑、无commit／push／tag；真实缓存、全部浏览器交互及长期稳定性未验。无需回退；必要时仅切回保留`.3`的两处引用并恢复服务，不能旧库覆盖当前数据。
+- 本机报告：`D:/Pi/Package-Lab/runs/mc-g3-live-deploy-20261007/resume-0907/2026-10-07-Record-Magic-Context-MagicProfile-uika4部署与启动验收.md`；同目录`preflight.json`、`stop-receipt.json`、`start-receipt.json`、`loaded-modules.jsonl`、`final-metadata.json`、`client-restore-091038.json`、`client-stream.json`、`git-incremental-readiness.json`；上层`storage-owners-resume-{pre,stopped,loaded,final}.json`。Operations只同步运行入口／聚合指针，未新增服务。
+
+### 首次部署接手结果（2026-10-07 08:48 UTC，历史受阻；后续成功见上节）
+
+- **结果：G3 BLOCKED（Windows终止权限）；未切换，現役仍`.3`。** `.4`已正常装配到 `C:/Users/admin/.pi/profiles/magic/packages/mc-0.44.3-uika.4-pi1-20261007/install`；原`.3`保留。MC 24/24文件等于已验tgz，SHA256=`e5121e8c7db8464c3142faf87189f0bb971c98f527f73865fdc99d717a496005`，recipe／锁逐字节复用G2 install-b，固定C1=`1.0.0+uika.1`。首轮默认npm缓存ENOTCACHED失败；复用G2现成缓存 `npm ci --ignore-scripts --no-audit --no-fund --offline`后exit0（非源码安装）。
+- 当场重核专属记录、父子／创建时间、loopback214与MC boot PID：253916→104112→191156，实际MC日志`.3`；实际storage=`magic/data/cortexkit/magic-context/context.db`。Windows Restart Manager只读资源查询：db/WAL/SHM仅191156持有。08:47:07认证/running=200、busy=[]；无新增任务子进程；只读DB活跃compartment lease=0、dream queue/runs/ledger=0、非空task schedule=0、按现役registration计算缺memory/commit向量=0。此为现场快照，不冒充全部内存后台原子静默或未来零出站。
+- 08:47:10普通`taskkill /PID 104112 /T` exit128；身份及子树再次复核后`/T /F`仍exit128，两个目标均**拒绝访问**。没有提权、绕过权限或扩大杀进程范围。08:47:19目标树与loopback214仍在；5632及日常626／112852保留。08:48:11再次认证/running=200、busy=[]。因此未改`agent/settings.json`及`Start-PiMagic.ps1`引用，未启动`.4`、未执行回退。
+- **按最新用户要求未做备份**；不裸拷库、不清理WAL、不删数据库／Session／pending／旧安装；没有主动真实模型请求、G4、flush／wrapup／recomp探针、commit／push／tag，后台配置未临时或永久禁用。
+- `.4`实际加载路径、runtime、SDK实际解析、启动后storage/扩展错误/客户端恢复均**未验**；磁盘装配与旧服务HTTP200不是新版本部署成功。接续须先具备目标终止权限，重新做现场核对；无需重做已过离线全套或再问已授权事项。
+- 本机报告与证据：`D:/Pi/Package-Lab/runs/mc-g3-live-deploy-20261007/2026-10-07-Record-Magic-Context-MagicProfile部署受阻与候选装配.md`；同Run `candidate-identity.json`、`assembly-02.json`、`storage-owners-pre.json`、`db-metadata-pre.json`、`outbound-pre.json`、`data-before.json`、`idle-before-stop.json`、`stop-receipt.json`、`http-after-stop-denied.json`。报告另注明非中央旧配置的遗留embedding凭据回显风险，不保存值。
+
+### G3.0 准入（只读核对，无需授权，无副作用）
+
+| 核对项 | 要点 |
+|---|---|
+| 目标宿主／客户端与 Profile | 精确候选 Pi 实例、启动入口与父进程方式、受影响范围；`C:/Users/admin/.pi/agent` 仅是维护入口线索，不作已选目标 |
+| 目录与版本事实 | 真实 AgentDir／SessionDir、MC 解析位置与当前版本、宿主 SDK 及启动入口（[README Installation](../../packages/pi-plugin/README.md)：不走 setup wizard／unpinned `@latest`） |
+| 共享 storage 写者 | 同一 `context.db` 的全部读写者／后台任务（Pi／OMP／opencode 跨 harness 共库；XDG 隔离时 `MAGIC_CONTEXT_STORAGE_DIR` 必须单值传播；mixed-version 会阻塞迁移） |
+| 历史口径隔离 | 旧 Record 与 `.2`／`.3` 制品不作现役事实或已核验回滚点；目标 SDK 与已验 C1 不同时不得套用 G2 通过、不擅自升级 |
+| 回退可用性 | 是否存在可核验旧制品＋必要配置回退路径（仅“旧版本曾能启动”不充分） |
+
+### G3.1 离线跨版本验证（**限定条件通过，2026-10-07**；热重载切换前置）
+
+**验证通过且现场与验证条件一致才进入热重载；失败／证据不足先回报原因——正常重启仍是可另选、需覆盖相应停机影响的授权备选，跨版 reload 必须成功不构成所有 G3 路线的门槛。**
+
+- 方法：按 G3.0 现场核对的旧版（预期 `.3`，以现场核对为准，旧 Record 不当现役事实）与 G2 `.4` 实际 tgz（身份见「G2 执行记录」），各自独立版本目录正常装配、匹配目标 SDK；单进程、多会话同项目；隔离 AgentDir／SessionDir／storage＋合成数据／mock Provider，禁止真实网络与凭据。
+- 验证内容：旧→新逐会话 reload 后**真实加载身份**（非仅 import 成功／Reload 成功提示／插件页 Loaded）、D2 新行为、共享后台任务与 owner 交接、旧版回退可行性。**G2 只有同版 reload 证据，不能代替本项**（跨版本加载与共享后台交接未验收）。
+- 已静态确认的依据①——SDK 会话 reload：固定 C1 `AgentSession.reload()` 依次 `session_shutdown`→invalidate 旧 runner→重读 settings／resources→新 runner→`session_start`，本身不 waitForIdle、不 abort 当前 run（`…/sdk-c1/install/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js:2902–2930`）；Web `/reload` 只作用当前 sid、不停 Web 进程（Web `hooks/useAgentSession.ts`→`lib/rpc-manager.ts` reload 分支）。
+- 已静态确认的依据②——MC 共享 owner／后台收束：`.4@9983e4ab` 的 `packages/pi-plugin/src/dreamer/index.ts:191–219,250–270,475–510` 与 `packages/plugin/src/features/magic-context/pi-maintenance.ts` 用不带版本的进程级 globals，新旧 owner 可共享 timer／runManual 闭包（实现与 `.3@92964a1d` blob 相同，旧闭包存在本身非已证缺陷——验收看实际新行为与所有权交接，不要求旧函数必须消失）；`session_shutdown`（`packages/pi-plugin/src/index.ts:2735–2791`）为有限时后台 drain，SDK idle 或 reload 返回不单独证明后台交接完成。
+- 证据生成时放独立 Run，不覆盖 G2；不借此新增真实 historian 子进程正例，也不给 G4 真实缓存加默认强制门槛。
+
+#### 2026-10-07 现役继续核对（条件部署授权，尚未切换）
+
+用户随后明确要求「继续核实，核实完可行则部署」，因此 MC `.3→.4` 现役切换已有条件授权。2026-10-07 08:21 UTC，用户对「在部署过程中正常停止并重启 magic Profile；网页短暂断开；停止前复查，若有新任务则暂停」明确回复「允许」。该授权包含正常停启，不含强杀、强行中断运行任务、Pi-Web／SDK 升级或 G4 真实 Provider 测试。
+
+已按 local-secrets 的既定 `Invoke-WithEnv.ps1` 仅按名消费 `pi-web.env` 的 `PI_WEB_PASSWORD`，本机 214 的认证与 running 接口均 200；值、Authorization 派生值与 cookie 未输出或保存。08:00 UTC running 接口返回 9 个忙碌会话；其语义为运行／settled barrier／streaming／compacting／bash，并不覆盖 MC 独立后台。旧版没有无正文 all-loaded 列表、外部 maintenance 协议入口或原子 no-create reload；不将受支持的内部 pi.events 当成外部已发布 API。未经协调不能把轮询到零当作所有后台静默。
+
+08:21:01.879409 UTC 同一只读 probe 实测认证／running 均 HTTP 200，`runningSessionIds=[]`，sessionListVersion=3030，exit 0。前台闲置不扩写为全部 MC 后台静默。当前已获正常重启许可；未改现役配置、未停止任务、未部署。
+
+停机前只读核对发现：`Stop-PiMagicWeb.ps1` 按214端口及命令行身份准入后调用 taskkill /T；正常退出失败或默认8秒后仍存活时自动 /F，无仅正常退出开关。已交付 Web .3 的进程生命周期也有5秒强制终止回退。当前 DS 对目标命令行／可执行路径的查询不可读，且214另有第二监听进程，原停止脚本身份检查无法通过。没有跳过准入、扩大端口杀进程范围或运行强杀。认证与正常重启许可均已不再是阻塞；正在收束可用正常停止路径及剩余 G3.0 证据。
+
+#### 2026-10-07 本轮执行记录
+
+用户在读取本计划后要求开始执行，本轮范围为 G3.0 只读核对＋G3.1 离线跨版本验证，不含现役切换、真实 Provider、G4、commit／push／tag。独立 Run：`D:/Pi/Package-Lab/runs/mc-g3-cross-version-20261007-0707/`；完整报告 `Magic-Context-G3跨版本热重载与现场核对-2026-10-07.md`，G3.0／制品身份 JSON 与 proof 同目录。
+
+- G3.0＝PARTIAL：已区分 magic Profile（214）、普通 Profile（626）及旧 Lab 实例；DS 进程树独立。配置指向的旧 `.3` 安装与 tgz 24/24 文件一致。内存实际装载身份、实际 storage override、全部共享库写者和后台静默仍未证，不签现役准入。
+- G3.1＝PASS（固定 C1、合成数据、后台静默）：复用旧 `.3`／新 `.4` 独立正常 npm 安装，两边与各自 tgz 24/24 字节一致。公开 settings＋session.reload 完成同一进程多会话旧→新混驻→全新→回退旧版，loader 入口/hash、D2 暖前缀与待办保留、显式 flush 兑现均核实。
+- `cross-version-behavior-02.proof.json`：Dreamer 关闭，完整往返；`cross-version-owner-final-01.proof.json`：Dreamer 注册开启、所有 task schedule 为空，真实 timer/owner/generation 交接，真实启动静默期，活跃阶段公开 probe blockers=[]，最终卸空后 registry/inFlight/ledger active/loader 扩展数均为 0，事件监听正常退订。两组各 9 次合成请求、0 网络尝试、0 扩展错误、exit 0；不证明有在途 Dreamer 子任务的 drain/cancel 或服务端缓存命中。
+- 中间 owner-01/02 quiet 等待不足、owner-03 缺 UI context、owner-04 卸空后错误要求 responder 均为夹具问题，失败与超时保留；临时分面测试取消，不计通过。最终保持 DS 300 秒上限并完成同进程完整往返，未改产品计时器或借重启绕过。
+- 只新增隔离 Run 脚本/证据并更新本 execution，产品代码、现役配置与 G2 制品未改变。G3.2 仍须明确现场范围；G4 仍独立待授权。
+
+### G3.2 授权（一次范围明确的确认，缺项不开始）
+
+目标对象与影响面、可接受静默窗口长度（会话级协调静默，不预设关宿主）、切换方式（**默认逐会话热重载；正常重启为可另选备选，重启范围／停机影响须明确纳入本次授权——原授权未含才补充确认**）、执行者（须在受影响实例之外）、已核验回退方案（一次 G3 授权可包含已核验的条件回退，不要求已有授权再逐步审批）、必要验收项、出站边界（见 G3.3），形成一次确认后按既定流程连续执行。用户询问窗口≠同意停机；窗口／方式／实例／Profile 是本核对与授权的输入，不预填。
+
+### G3.3 窗口前准备（含出站前置确认）
+
+- 在独立版本目录按 owner 流程正常装配候选（不源码链接、不覆盖旧版本、不原位覆盖正在使用的包），核 G2 身份（引用「G2 执行记录」）；按 G3.1 结论核定获准维护入口与逐会话 reload 的范围／顺序；涉及现役安装／配置的动作必须已在 G3 授权内。
+- **出站前置**（必须在任何 reload／启动之前完成，不作为切换后步骤）：G3 不含真实 Provider 探针（含自动 historian／dreamer／embedding 可能的请求）——reload／启动若会触发未授权出站，先纳入精确授权，或确认既有可用关闭方式并明确临时验收边界与恢复条件；不能一边任其请求一边写 G3 零请求。不新增通用门禁、budget 框架或永久禁用后台功能。
+- **本轮不做备份**（最新用户明确要求覆盖原步骤）：不裸拷库、不清理 WAL、不删数据，不再请求备份许可；候选身份与只读聚合证据进入 Run，真实数据库／Session／凭据不复制进证据目录。
+
+### G3.4 本轮切换（已授权停止／重启路线；跳过备份）
+
+当场复核前台任务、实际 storage 与相关写者、后台出站条件、进程身份和创建时间 → 正常停止确认过的 Magic Web 树；仍失败时可按最新授权仅强制结束该树 → 确认目标退出、loopback214释放及写者收束 → **不做备份** → 仅更新 `agent/settings.json` 的 MC 引用与 `scripts/Start-PiMagic.ps1` 的 `$magicPackageRoot`（后者会重新生成派生 settings，只改前者会被覆回）→ 用既有 `Start-PiMagicWeb.ps1 --port 214 --hostname 127.0.0.1 --no-open` 启动并按 G3.5 核实际加载。保留 `.3` 安装；Web／SDK 不变，不按全部214监听、node／pwsh名称批量杀进程，保留5632、626及其他实例。出现未知共享写者、权限、身份或跨代迁移风险即报告；已授权动作不重复确认。
+
+### G3.5 验收
+
+逐会话确认**实际加载的新版本制品**（非仅磁盘包存在）与共享资源状态（后台任务所有权／交接、drain 实际收束——非仅 reload 返回）、宿主／扩展错误与资源状态、状态路径与既有数据保留、Web 仍在线、受影响客户端恢复；确认满足恢复条件后才恢复受影响入口正常接单。后台功能若因无请求授权而临时关闭，状态必须明示“**部分启用／待恢复**”，不声称完整现役启用。功能证据若仅隔离级则标注层级；无请求授权不在真实旧 Session 执行 `/ctx-wrapup`、`/ctx-flush`、`/ctx-recomp` 试功能；无法验证项标待验，不虚签 G3。
+
+### G3.R 条件回退（非正常流程必执行项）
+
+仅在验收失败或触发约定止损条件时执行：切回保留 `.3` 的 settings 与启动脚本引用，按本轮已授权停启范围恢复 Magic 服务；不删 pending、不以旧 DB 覆盖当前记忆／Session，不承诺反向 reload 自动清除所有 globals。无法安全回退则保留现场报告，不扩大停机或杀陌生进程；回退会恢复旧缺陷。G3 与 G4 分开记录。本次停机权限失败发生在引用切换之前，未执行回退。
+
+## G4 真实缓存验证执行计划（未授权；独立授权，不并入 G3）
+
+前置：G3 已完成且验证对象为 G3 部署的同一实际制品；G2 行为证据为隔离级，不冒充生产效果。**场景定位：优先独立合成 AgentDir／SessionDir／MC storage 加载 G3 同一实际制品——这是获准宿主上的合成场景，不证明既有生产会话命中；不得为隔离临时改写共用现役配置。**
+
+### 授权输入（一次确认，缺项不开始）
+
+实际 Provider／model／目标宿主；仅合成输入／新测试会话；允许出站与必要 usage 元数据范围；请求总量；时长／输出／费用上限及币种；自动重试／子进程／回退模型如何计入；停止条件。不自造小额金额或次数，不按 case／重启重置预算；凭据只经 local-secrets 既定入口引用，不读值。步骤数不冒充 API 调用配额：实际调用数须在基线、验证、再暖与已知重试全部计入后单独核定。
+
+### 先决核查与最小序列
+
+先核选定 Provider 的 cache eligibility、最小前缀、TTL 与 cache-read／write usage 字段语义；不支持或不暴露则记不可判定，不把缺失值当 0 或 PASS。序列串行执行，控制条件固定（同模型／工具 schema／系统提示／TTL）；切换或 flush 本身的预期缓存失效不记成 D2 缺陷。序列前提：低压力、TTL 未到、无 system／tool／model 等独立 bust；待办选择保护窗外可合法回收的旧合成项并留足新尾部——**受保护 no-op 是合法结果，不能写成 flush 即必须回收**：
+
+| 步 | 动作 | 判定 |
+|---|---|---|
+| 1 | A 会话建立可缓存稳定前缀并建立暖基线 | 按已确认 Provider 字段语义观察到受测前缀的实际 cache-read；未建立暖基线则停止比较、记不可判定，不补发到绿 |
+| 2 | 对 A 登记普通待办（仅合成数据、正常公开路径） | 待办登记成功且响应正常 |
+| 3 | 同宿主 B 初始化／资源加载或获准 reload 后 A 继续 | 受测原**已服务前缀**的缓存读表现与基线可比；A 前缀未因普通恢复变动 |
+| 4 | 观察待办仍 deferred 且响应正常 | 无伪采纳／无越级；缓存读出现 0／下降但证据不足时不直接归因 D2，也不能仅 hash 不变就 PASS |
+| 5 | 仅在测试 A 会话内执行获准 `/ctx-flush`，随后实际发下一条合成请求 | 验证合法物化、待办兑现（恰一次），并按既定预算观测再暖恢复 |
+
+故障注入／失败重试覆盖引用 G2 隔离证据，本轮不在现役造故障或演练锁争用；不得人为锁现役库或造生产故障。
+
+### 判定、记账与边界
+
+- 本地前缀 hash≠服务端命中：须以选定 Provider 实际 usage 元数据判定，不能凭延迟／费用下降证明；必要条件扰动或模型切换则结果不可比，保留不确定性，不无限补发直到绿。
+- 历史子进程限制原样保留（见「G2 执行记录」局限性）：真实 `/ctx-wrapup`／historian 子进程不默认纳入核心缓存试验；若要补，另列授权项并把 two-pass／重试／回退费用纳入，否则不得宣称已验证；也不把它暗中设为新的 G3／G4 门槛。
+- 每步按既定序列串行、累计总账；错误／超时／取消／消费或结果未知时停止新增探针（部署／探针操作边界，非产品请求阻断），先核已有结果，不自动重试未知付费请求；中断由窗口外执行者按既有操作 ID 对账。
+- 记录仅版本／hash、合成 case／session 标识、步骤／时间／必要 usage 数字、可知费用与未知项及局部结论；禁止保存真实请求／响应正文、凭据或旧 Session 内容。状态可标通过／失败／待授权／不可判定；新证据用独立 Run 保存，不覆盖 G2。
 
 ## 运行环境与过程修正
 
@@ -193,6 +310,6 @@ smoke 证据定位：`smoke-a-02`／`smoke-b-01` 仅作 packed ESM import＋defa
 
 ## 维护约定与剩余项
 
-- 剩余：① GW——已收口（源码级，2026-10-06）；② G2 候选制品——**已收口（2026-10-06，固定 `9983e4ab`／`.4`／tgz `e5121e8c…`，Run 回执 `g2-final-receipt.json`，见「G2 执行记录」节）**；③ G3 现役启用、G4 真实缓存——均需另行授权（未授权未执行，不签现役成功）；④ freeze 本地提交已完成（`9983e4ab`，不 push／tag／部署）。
-- 本页＋本轮机器日志即本阶段证据载体，不另建 Record 或 Validation 索引。
+- 剩余：G1／GW／G2与限定条件G3.1已收口；G3现役`.4`部署及无模型启动验收已通过（见管理员接续结果），未做备份；G4真实缓存仍未授权未执行，全部浏览器交互和长期稳定性未验。无commit／push／tag，数据库／Session／pending／旧安装保留。
+- 本页＋本轮机器日志维护实际状态；本次按用户要求另存带 Magic-Context／主题／日期的本机报告（见接手结果），不新增 Validation 索引。
 - 不以导入成功、AST 断言或旧 PASS 代替行为回归；未运行或未通过的检查如实记录，不杜撰 PASS。
