@@ -10,6 +10,7 @@ type Reply = {
 	paused: boolean;
 	blockers: string[];
 	closed: boolean;
+	activityRevision: number;
 };
 const EVENT = "pi-web:maintenance:v1";
 const OWNER = "offline-owner";
@@ -98,6 +99,7 @@ describe("Pi maintenance event adapter", () => {
 		expect(reply.instanceId).toMatch(/^[a-f0-9-]+$/);
 		expect(reply.paused).toBe(false);
 		expect(reply.blockers).toEqual([]);
+		expect(reply.activityRevision).toBe(f.state.getActivityRevision());
 	});
 
 	test("invalid public messages cannot change the fence", () => {

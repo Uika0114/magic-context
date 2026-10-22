@@ -25,6 +25,7 @@ The prompt surface is now split cleanly between desk-oriented system guidance an
 
 ### Private Pi compatibility candidate (not released)
 
+- Candidate `0.44.3-uika.7` adds optional `activityRevision` to the existing process-local maintenance reply. Actual job entry/completion and scheduled work outcomes update the scalar; empty scheduled checks keep the close fence without resetting automatic-idle history. Reuse the original ledger and public event, with no new timer, model request, database or live configuration.
 - Pin optional `sharp` to exact `0.35.5` in private candidate `0.44.3-uika.6` to address GHSA-wq5f-xc86-pv6w in the external production graph. Keep the `.5` artifact frozen; no exporter behavior, SVG capability, host SDK or unrelated direct dependency changes.
 - Add Pi-only `/ctx-export` for the current session: read a committed Historian snapshot into a reading-only Markdown file and complete JSON summary/run records with stored diagnostics, use latest exact-file session-name metadata, and create a new cwd-local timestamp directory without model calls, database writes, Git configuration changes or Web/Core modifications. New in the private `.5` candidate, not the earlier `.4` artifact; this note does not claim installed-runtime acceptance.
 - Resolve an embedded Pi/OMP host from its physical module search paths without requiring an exported `package.json` subpath; retain declared CLI bin containment and the existing direct-host resolution.

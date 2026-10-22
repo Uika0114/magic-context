@@ -1,6 +1,6 @@
 {
 	"name": "@uika0114/pi-magic-context",
-	"version": "0.44.3-uika.6",
+	"version": "0.44.3-uika.7",
 	"private": true,
 	"type": "module",
 	"description": "Pi and OMP coding agent extension for Magic Context — cross-session memory and context management",

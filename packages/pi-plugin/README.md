@@ -1,10 +1,12 @@
 # Magic Context — private Pi candidate
 
-`@uika0114/pi-magic-context@0.44.3-uika.6` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. Earlier `.1`/`.2`/`.3`/`.4`/`.5` candidates remain frozen history, not substitutes for this target's validation.
+`@uika0114/pi-magic-context@0.44.3-uika.7` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. Earlier `.1`/`.2`/`.3`/`.4`/`.5`/`.6` candidates remain frozen history, not substitutes for this target's validation.
 
 This fork preserves embedded-host CLI resolution, terminal failure diagnostics, manual two-pass propagation, current-session pending-op soft recovery with batch completion receipts, failure cooldown and recovery admission, bounded tokenization, redaction performance, and opt-in process-local maintenance cooperation. It retains one shared core source for the Pi adapter and future cross-harness work. It does not introduce a Hermes adapter or restore upstream's retired `/ctx-session-upgrade` flow.
 
 Local source reviews and fixture checks are not installed-runtime, real-provider, migration, OMP, or Hermes compatibility evidence. OMP code paths and bundled TypeBox behavior remain present, but this candidate does not claim OMP `>=17.1.7` compatibility.
+
+The `.7` increment adds optional `activityRevision` to existing `pi-web:maintenance:v1` public replies, distinguishing actual activity between probes from empty periodic checks. The prior `.6` artifact does not contain this increment; it does not enable Web restart, change scheduling, add a new ledger or call models. See [maintenance public boundary](../../PATCH.md#maintenance-public-boundary).
 
 ---
 
@@ -190,7 +192,7 @@ For deeper architectural detail, see the main repo's [ARCHITECTURE.md](https://g
 
 Use the repository-pinned Bun `1.4.2` and `bun install --frozen-lockfile --ignore-scripts`; changing a manifest requires an explicit same-version lock refresh followed by a fresh frozen install. The old `0.86`/`0.87` SDK aliases are retained upstream test fixtures, not the runtime or validation target.
 
-From this package, `bun run typecheck`, `bun run lint`, and `bun run build` are the source checks. Ensure nested bare `bun` calls resolve to the same pinned version; choosing an absolute outer executable alone does not establish that. Run tests directly with the existing test preload in an isolated home/storage environment; do not use wrappers that run an unguarded install. Tests and builds must not read live sessions/credentials, download embedding models, or call providers.
+From this package, `bun run typecheck`, `bun run lint`, and `bun run build` are the source checks. Ensure nested bare `bun` calls resolve to the same pinned version; choosing an absolute outer executable alone does not establish that. Run tests directly with `NODE_ENV=test` and the existing test preload in an isolated home/storage environment; inheriting `production` changes synthetic boundary and timer behavior. Do not use wrappers that run an unguarded install. Clear test flags before build/pack as described below. Tests and builds must not read live sessions/credentials, download embedding models, or call providers.
 
 Both full Pi/shared lint scripts run directly on this candidate's source. The prior blanket claim that upstream Git objects inherently contain CRLF is corrected by a raw Git-object/literal-archive comparison; older Windows raw-red/canonical-LF records remain historical evidence, not this candidate's results. Preserve failures and fix only task-owned errors, without disabling rules or blanket-formatting unrelated source. The repository-root `PATCH.md` documents this source-check boundary and the remaining artifact checks; it is not an additional file shipped in the Pi package.
 

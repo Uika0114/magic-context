@@ -19,7 +19,7 @@ const sdkNames = [
 describe("private Pi candidate metadata", () => {
 	it("keeps the private artifact and extension entry identities explicit", () => {
 		expect(manifest.name).toBe("@uika0114/pi-magic-context");
-		expect(manifest.version).toBe("0.44.3-uika.6");
+		expect(manifest.version).toBe("0.44.3-uika.7");
 		expect(manifest.private).toBe(true);
 		expect(manifest.repository.url).toBe(
 			"https://github.com/Uika0114/magic-context",

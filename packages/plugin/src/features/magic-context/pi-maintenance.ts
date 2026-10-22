@@ -6,6 +6,16 @@ export class PiMaintenance {
     private expiresAt = 0;
     private sealed = false;
     private readonly active = new Map<string, number>();
+    private activityRevision = 0;
+
+    /** Policy activity is separate from the close fence: empty scheduler checks still drain. */
+    noteActivity(): void {
+        this.activityRevision += 1;
+    }
+
+    getActivityRevision(): number {
+        return this.activityRevision;
+    }
     private readonly scope = new AsyncLocalStorage<{ active: boolean }>();
     private readonly now: () => number;
 
@@ -26,10 +36,13 @@ export class PiMaintenance {
     runValue<T>(kind: string, work: () => T, shutdown = false): T {
         if (!shutdown && this.isPaused())
             throw new Error("Magic Context is paused for maintenance");
+        const resetsIdle = kind !== "scheduled_maintenance" && kind !== "project_maintenance";
+        if (resetsIdle) this.noteActivity();
         this.active.set(kind, (this.active.get(kind) ?? 0) + 1);
         const scope = { active: true };
         const finish = () => {
             scope.active = false;
+            if (resetsIdle) this.noteActivity();
             const count = this.active.get(kind)! - 1;
             if (count === 0) this.active.delete(kind);
             else this.active.set(kind, count);

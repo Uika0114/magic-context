@@ -163,4 +163,18 @@ describe("Pi process maintenance", () => {
             });
         }
     });
+    test("policy activity survives empty probes without treating scheduler checks as tasks", async () => {
+        const state = new PiMaintenance();
+        const initial = state.getActivityRevision();
+        await state.run("scheduled_maintenance", () => state.run("project_maintenance", () => {}));
+        expect(state.getActivityRevision()).toBe(initial);
+        const pending = deferred();
+        const job = state.run("historian", () => pending.promise);
+        expect(state.getActivityRevision()).toBe(initial + 1);
+        pending.resolve();
+        await job;
+        expect(state.getActivityRevision()).toBe(initial + 2);
+        state.control("probe", owner, 0);
+        expect(state.getActivityRevision()).toBe(initial + 2);
+    });
 });

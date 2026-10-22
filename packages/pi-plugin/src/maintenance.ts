@@ -42,6 +42,7 @@ function registerResponder(
 			participant: "magic-context",
 			instanceId,
 			...result,
+			activityRevision: state.getActivityRevision(),
 			closed: status.retired && result.blockers.length === 0,
 		});
 	});

@@ -52,6 +52,7 @@ import { isUsableProjectIdentity } from "../features/magic-context/memory/projec
 import { sweepOrphanedOpenCodeMessageIndexes } from "../features/magic-context/message-index";
 import {
     isPiMaintenancePaused,
+    piMaintenance,
     withPiMaintenanceWork,
 } from "../features/magic-context/pi-maintenance";
 import {
@@ -433,6 +434,7 @@ async function runMessageHistoryMaintenance(db: Database): Promise<void> {
     }
     const cleanup = retryPendingSessionCleanups(db);
     if (cleanup.cleared > 0 || cleanup.failedSessionIds.length > 0) {
+        piMaintenance.noteActivity();
         log(
             `[message-index] pending session cleanup: cleared=${cleanup.cleared} failed=${cleanup.failedSessionIds.length}`,
         );
@@ -453,6 +455,7 @@ async function runMessageHistoryMaintenance(db: Database): Promise<void> {
             },
         );
         if (rustCleanup.cleared > 0 || rustCleanup.failedSessionIds.length > 0) {
+            piMaintenance.noteActivity();
             log(
                 `[message-index] pending Rust session cleanup: cleared=${rustCleanup.cleared} failed=${rustCleanup.failedSessionIds.length}`,
             );
@@ -461,6 +464,7 @@ async function runMessageHistoryMaintenance(db: Database): Promise<void> {
 
     const sweep = sweepOrphanedOpenCodeMessageIndexes(db, openOpenCodeDb);
     if (sweep.deleted > 0) {
+        piMaintenance.noteActivity();
         log(
             `[message-index] orphan sweep: scanned=${sweep.scanned} deleted=${sweep.deleted} cursor=${sweep.cursor || "<complete>"}`,
         );
@@ -515,6 +519,7 @@ async function runProjectMaintenanceImpl(
     if (memorySnapshot?.enabled) {
         const embeddedCount = await embedUnembeddedMemoriesForProject(db, reg.projectIdentity);
         if (embeddedCount > 0) {
+            piMaintenance.noteActivity();
             log(
                 `[magic-context] proactively embedded ${embeddedCount} ${embeddedCount === 1 ? "memory" : "memories"} for project ${reg.projectIdentity}`,
             );
@@ -555,6 +560,7 @@ async function sweepProject(
             try {
                 const removed = deleteTaskScheduleRowsForProject(db, reg.projectIdentity);
                 if (removed > 0) {
+                    piMaintenance.noteActivity();
                     log(
                         `[dreamer] GC'd ${removed} orphaned schedule row(s) for ${reg.projectIdentity}`,
                     );
@@ -581,6 +587,7 @@ async function sweepProject(
     const gc = sweepStaleEmbeddingIdentitiesForProject(db, reg.projectIdentity);
     const gcDeleted = gc.memoryRowsDeleted + gc.commitRowsDeleted + gc.chunkRowsDeleted;
     if (gcDeleted > 0) {
+        piMaintenance.noteActivity();
         log(
             `[magic-context] GC'd ${gcDeleted} stale embedding row(s) for ${reg.projectIdentity} ` +
                 `(memory=${gc.memoryRowsDeleted} commit=${gc.commitRowsDeleted} chunk=${gc.chunkRowsDeleted})`,
@@ -632,7 +639,7 @@ async function sweepProject(
         // runs due tasks grouped by conflict-domain under keyed leases. The
         // executor runs in THIS registration's own checkout (not a sibling
         // worktree the shared git:<sha> identity might resolve to).
-        const executor = createDreamTaskExecutor({
+        const runTask = createDreamTaskExecutor({
             client: reg.client,
             sessionDirectory: reg.directory,
             openOpenCodeDb,
@@ -657,6 +664,8 @@ async function sweepProject(
             onProgress: (progress, completedTask) =>
                 reg.onDreamerProgress?.(progress, completedTask),
         });
+        const executor: typeof runTask = (...args) =>
+            withPiMaintenanceWork("dreamer", () => runTask(...args));
         const ran = await runDueTasksForProject({
             db,
             projectIdentity: reg.projectIdentity,
@@ -664,6 +673,7 @@ async function sweepProject(
             executor,
         });
         if (ran > 0) {
+            piMaintenance.noteActivity();
             log(`[dreamer] timer tick (${origin}) ${reg.projectIdentity} — ran ${ran} task(s)`);
         }
     } catch (error) {
@@ -736,6 +746,7 @@ async function runCompiledSmartNoteSweep(reg: ProjectRegistration, db: Database)
             retinaHandoff: reg.retinaHandoff,
         });
         if (result.ran > 0) {
+            piMaintenance.noteActivity();
             log(
                 `[dreamer] compiled smart-note sweep ${reg.projectIdentity}: ran=${result.ran} surfaced=${result.surfaced} logic_failed=${result.failed} network_failed=${result.networkFailed}`,
             );
@@ -800,6 +811,8 @@ async function sweepGitCommits(args: {
             sinceDays: gitCommitIndexing.since_days,
             maxCommits: gitCommitIndexing.max_commits,
         });
+        if (result.inserted || result.updated || result.evicted || result.embedded)
+            piMaintenance.noteActivity();
         if (result.nonIndexable) {
             // Not a repo / repo with no commits: park on the long re-probe
             // cooldown so the timer doesn't retry (and log) every tick.
@@ -837,6 +850,7 @@ async function sweepGitCommits(args: {
             }
         }
 
+        if (drainedEmbeddings || backlogDrained) piMaintenance.noteActivity();
         const elapsedMs = Date.now() - startedAt;
         log(
             `[git-commits] sweep finished for ${projectIdentity} in ${elapsedMs}ms: scanned=${result.scanned} inserted=${result.inserted} updated=${result.updated} evicted=${result.evicted} embedded=${result.embedded} drained=${drainedEmbeddings} backlogDrained=${backlogDrained}`,
