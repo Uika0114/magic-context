@@ -63,10 +63,9 @@ type TodowriteParamsT = Static<typeof TodowriteParams>;
 const PROMPT_SNIPPET = "Manage a task list to track multi-step progress";
 
 const PROMPT_GUIDELINES = [
-	"Use `todowrite` for non-trivial work spanning 3+ steps, when the user gives you multiple tasks, or when you need to track progress across a verify/fix loop. Skip it for single-shot answers or trivial one-step work.",
-	"Pass the COMPLETE updated todo list every time. This tool replaces the prior list rather than appending to it, so include pending, in_progress, completed, and cancelled tasks that should remain visible.",
-	"When starting a task, mark exactly one todo `in_progress` before doing the work. Mark items `completed` immediately when done; use `cancelled` only for work that is no longer needed.",
-	"Never mark a todo completed if verification is failing, implementation is partial, or an unresolved blocker remains. Keep it `in_progress` and add or update a todo for the blocker instead.",
+	"Use `todowrite` only when the user gives multiple distinct deliverables, when coordinating a multi-phase change across subsystems, or when tracking an extended investigation/fix loop where remaining items could be lost. Skip it for Q&A and routine single-goal work, including linear read-edit-verify-commit workflows, regardless of tool-call count.",
+	"Batch `todowrite` with independent work tool calls instead of spending standalone turns just to flip statuses; keep at most one item `in_progress` and update at meaningful phase transitions.",
+	"Pass the COMPLETE todo list every time (it overwrites prior state). Mark an item `completed` only when its work is finished, any required verification has passed, and its blockers are resolved. Use `cancelled` only for work that is no longer needed.",
 ];
 
 export function createTodowriteTool(): ToolDefinition<typeof TodowriteParams> {
