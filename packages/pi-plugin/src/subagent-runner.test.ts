@@ -1671,8 +1671,9 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			process.env.XDG_DATA_HOME = testDataDir;
 			closeDatabase();
 			try {
-				const model = "unknown-provider/model-not-installed";
-				const suggestion = "unknown-provider/model-available";
+				const providerId = "test-vendor-q7v8";
+				const model = `${providerId}/model-not-installed`;
+				const suggestion = `${providerId}/model-available`;
 				const resultPromise = runner.run({
 					...baseOptions,
 					model,
@@ -1704,7 +1705,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 				);
 				expect(row).toMatchObject({
 					harness: targetHarness,
-					providerId: "unknown-provider",
+					providerId,
 					modelId: "model-not-installed",
 					status: "failed",
 				});

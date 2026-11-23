@@ -1182,7 +1182,8 @@ describe("issue 904: a recorded subagent gets no primary-only lanes", () => {
 			event: { messages: PiMessage[] },
 			ctx: never,
 		) => Promise<{ messages: PiMessage[] } | undefined>;
-		return { db, sessionId, handler };
+		const messageEnd = fake.handlers.get("message_end")!;
+		return { db, sessionId, handler, messageEnd };
 	};
 
 	for (const subagent of [false, true]) {
@@ -1204,9 +1205,13 @@ describe("issue 904: a recorded subagent gets no primary-only lanes", () => {
 					historianChunkTokens: 20_000,
 				},
 			});
-			// A failed run on record: a primary session starts a recovery run on
-			// its next pass.
+			// Compare the two lanes after the same persisted failure cooldown expires.
 			incrementHistorianFailure(s.db, s.sessionId, "previous failure");
+			s.db
+				.prepare(
+					"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+				)
+				.run(Date.now() - 60_001, s.sessionId);
 			const messages = Array.from({ length: 12 }, (_, index) =>
 				index % 2 === 0
 					? userMessage(`user ${index}`, index + 1)
@@ -1291,15 +1296,22 @@ describe("issue 904: a recorded subagent gets no primary-only lanes", () => {
 					},
 				});
 				const prompt = userMessage("explain the search wiring", 1);
-				const result = await s.handler(
-					{ messages: [prompt] },
-					fakeContext(
-						s.sessionId,
-						process.cwd(),
-						["entry-1"],
-						[prompt],
-					) as never,
+				const base = fakeContext(
+					s.sessionId,
+					process.cwd(),
+					["entry-1"],
+					[prompt],
 				);
+				const branch = base.sessionManager.getBranch();
+				const ctx = {
+					...base,
+					sessionManager: {
+						...base.sessionManager,
+						getEntry: (id: string) => branch.find((entry) => entry.id === id),
+					},
+				};
+				await s.messageEnd({ message: prompt } as never, ctx as never);
+				const result = await s.handler({ messages: [prompt] }, ctx as never);
 				expect(search).toHaveBeenCalledTimes(subagent ? 0 : 1);
 				expect(textOf(result?.messages[0]).includes("<ctx-search-hint>")).toBe(
 					!subagent,

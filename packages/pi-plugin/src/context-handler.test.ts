@@ -3368,6 +3368,7 @@ describe("registerPiContextHandler", () => {
 
 	it("appends an auto-search hint to the latest user message when the threshold is met", async () => {
 		const db = createTestDb();
+		const sessionId = "ses-context-auto-search-hint";
 		const snapshot = spyOn(
 			embeddingModule,
 			"getProjectEmbeddingSnapshot",
@@ -3404,9 +3405,22 @@ describe("registerPiContextHandler", () => {
 			) => Promise<{ messages: never[] }>;
 
 			const msg = userMessage("explain pi search wiring", 1);
+			const base = fakeContext(sessionId, process.cwd(), ["entry-1"], [msg]);
+			const branch = base.sessionManager.getBranch();
+			const ctx = {
+				...base,
+				sessionManager: {
+					...base.sessionManager,
+					getEntry: (id: string) => branch.find((entry) => entry.id === id),
+				},
+			};
+			await fake.handlers.get("message_end")!(
+				{ message: msg } as never,
+				ctx as never,
+			);
 			const result = await handler(
 				{ messages: [msg] as never[] },
-				fakeContext("ses-context", process.cwd(), ["entry-1"], [msg]) as never,
+				ctx as never,
 			);
 
 			expect(spy).toHaveBeenCalledTimes(1);
@@ -3414,6 +3428,7 @@ describe("registerPiContextHandler", () => {
 				"<ctx-search-hint>",
 			);
 		} finally {
+			clearContextHandlerSession(sessionId);
 			snapshot.mockRestore();
 			spy.mockRestore();
 			closeQuietly(db);
@@ -3422,6 +3437,7 @@ describe("registerPiContextHandler", () => {
 
 	it("clearContextHandlerSession preserves persisted auto-search decisions", async () => {
 		const db = createTestDb();
+		const sessionId = "ses-context-auto-search-replayed";
 		const snapshot = spyOn(
 			embeddingModule,
 			"getProjectEmbeddingSnapshot",
@@ -3447,23 +3463,37 @@ describe("registerPiContextHandler", () => {
 				ctx: never,
 			) => Promise<{ messages: never[] }>;
 
-			const msg = userMessage("explain pi search wiring", 1);
-			await handler(
-				{ messages: [msg] as never[] },
-				fakeContext("ses-context", process.cwd(), ["entry-1"], [msg]) as never,
-			);
-			await handler(
-				{ messages: [msg] as never[] },
-				fakeContext("ses-context", process.cwd(), ["entry-1"], [msg]) as never,
-			);
-			clearContextHandlerSession("ses-context");
-			await handler(
-				{ messages: [msg] as never[] },
-				fakeContext("ses-context", process.cwd(), ["entry-1"], [msg]) as never,
-			);
+			const pass = async (fresh = false) => {
+				const msg = userMessage("explain pi search wiring", 1);
+				const base = fakeContext(sessionId, process.cwd(), ["entry-1"], [msg]);
+				const branch = base.sessionManager.getBranch();
+				const ctx = {
+					...base,
+					sessionManager: {
+						...base.sessionManager,
+						getEntry: (id: string) => branch.find((entry) => entry.id === id),
+					},
+				};
+				if (fresh)
+					await fake.handlers.get("message_end")!(
+						{ message: msg } as never,
+						ctx as never,
+					);
+				return handler({ messages: [msg] as never[] }, ctx as never);
+			};
+			await pass(true);
+			await pass();
+			const persisted = getAutoSearchHintDecisions(db, sessionId);
+			expect(persisted).toEqual([
+				{ messageId: "entry-1", decision: "no-hint", reason: "empty" },
+			]);
+			clearContextHandlerSession(sessionId);
+			await pass();
+			expect(getAutoSearchHintDecisions(db, sessionId)).toEqual(persisted);
 
 			expect(spy).toHaveBeenCalledTimes(1);
 		} finally {
+			clearContextHandlerSession(sessionId);
 			snapshot.mockRestore();
 			spy.mockRestore();
 			closeQuietly(db);
