@@ -83,7 +83,7 @@ beforeEach(async () => {
 afterEach(clearProducerModelObservations);
 
 describe("GW registered wrapup → context contract", () => {
-	for (const adoption of ["flush", "ttl", "reload-then-flush"] as const) {
+	for (const adoption of ["flush", "ttl-then-flush", "reload-then-flush"] as const) {
 		it(`keeps a published wrapup soft on warm calls, then adopts via ${adoption}`, async () => {
 			const f = recoveryFixture(`gw-wrapup-${adoption}`, ":memory:", 4);
 			try {
@@ -135,15 +135,21 @@ describe("GW registered wrapup → context contract", () => {
 					hard: false,
 				});
 
-				if (adoption === "ttl") {
+				if (adoption === "ttl-then-flush") {
 					updateSessionMeta(f.db, f.sessionId, {
 						cacheTtl: "1s",
 						lastResponseTime: Date.now() - 5_000,
 					});
-				} else {
-					await commands.invoke("ctx-flush");
-					expect(contextTest.recoveryState(f.sessionId).hard).toBe(true);
+					// Expiry changes accounting, not the bytes already supplied to the model.
+					expect(JSON.stringify(await f.pass())).toBe(baseline);
+					expect(f.durablePrefix()).toEqual(prefix);
+					expect(getPendingPiCompactionMarkerState(f.db, f.sessionId)).toEqual(
+						pendingMarker,
+					);
+					expect(getPendingOps(f.db, f.sessionId).length).toBeGreaterThan(0);
 				}
+				await commands.invoke("ctx-flush");
+				expect(contextTest.recoveryState(f.sessionId).hard).toBe(true);
 				const adopted = JSON.stringify(await f.pass());
 				expect(adopted).toContain("GW synthetic wrapup summary.");
 				expect(adopted).not.toBe(baseline);
@@ -172,6 +178,7 @@ describe("GW registered wrapup → context contract", () => {
 				id: string;
 				message?: PiMessage;
 				firstKeptEntryId?: unknown;
+				details?: unknown;
 			};
 			const branchA: Entry[] = f.context().sessionManager.getBranch();
 			// Branches share the published range and the first kept entry, and
@@ -204,12 +211,22 @@ describe("GW registered wrapup → context contract", () => {
 							sessionManager: {
 								...ctx.sessionManager,
 								getBranch: () => branch,
+								getEntry: (id: string) =>
+									branch.find((entry) => entry.id === id),
 								appendCompaction: (
 									_summary: string,
 									firstKeptEntryId: string,
+									_tokensBefore: number,
+									details: unknown,
+									_fromHook: boolean,
 								) => {
 									const id = append();
-									branch.push({ type: "compaction", id, firstKeptEntryId });
+									branch.push({
+										type: "compaction",
+										id,
+										firstKeptEntryId,
+										details,
+									});
 									return id;
 								},
 							},

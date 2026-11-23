@@ -12028,7 +12028,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// canConsumeDeferredLate is false. Both hard and deferred materialization
 	// require a committed batch and every heuristic stage scheduled for this pass.
 	if (pendingBatchCommitted && (!shouldRunHeuristics || heuristicsExecuted)) {
-		if (hasPendingMaterializeSignal)
+		if (
+			hasPendingMaterializeSignal &&
+			!pendingOps.some((op) => newTargets.get(op.tagId)?.thinkingDropProtected)
+		)
 			consumePendingMaterialization(args.sessionId);
 		if (deferredMaterializationWasPending) {
 			deferredMaterializationConsumedThisPass = consumeDeferredMaterialization(
@@ -12697,12 +12700,23 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		!prefixPreflightContended &&
 		!suppressDeferredHistoryDrain &&
 		!casLost;
+	// A successful execute preflight can satisfy a redundant history refresh
+	// without rewriting the served bytes or admitting a pending-drop batch.
+	const historyRenderSatisfied =
+		historyWasConsumedThisPass ||
+		(canConsumeDeferredLate &&
+			!heldHeadReleasedForSystemChange &&
+			preFoldInjectionResult !== null &&
+			preFoldInjectionResult.contentionExhausted !== true);
+	let publicationHistoryAcknowledged = false;
 	const consumePublicationRender = () => {
 		// A marker-only retry must not consume a publication that arrived after
 		// this pass captured its rendering inputs.
-		if (!deferredHistoryWasPendingAtPassStart || !historyWasConsumedThisPass)
+		if (!deferredHistoryWasPendingAtPassStart || !historyRenderSatisfied)
 			return;
-		consumeDeferredHistoryRefresh(args.sessionId);
+		publicationHistoryAcknowledged =
+			consumeDeferredHistoryRefresh(args.sessionId) ||
+			publicationHistoryAcknowledged;
 		if (
 			(!publishedWorkDrainAllowed &&
 				getPendingOpsCount(args.db, args.sessionId) === 0) ||
@@ -12783,7 +12797,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				!args.readBranchEntries ||
 				!foldingSystemState
 			) {
-				if (!retainExplicitMarkerWork) consumePublicationRender();
+				consumePublicationRender();
 				suppressDeferredHistoryDrain = true;
 				if (!args.appendCompaction)
 					logPiCompactionMarkerDrainGateOnce(
@@ -12804,10 +12818,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						"folding-system-state-unavailable",
 					);
 			} else {
-				// A soft marker-only retry may acknowledge independently rendered
-				// history. A requested materialization keeps its soft retry work
-				// until this marker is reconciled against the journal.
-				if (!retainExplicitMarkerWork) consumePublicationRender();
+				// Acknowledge the old rendered publication before append can publish
+				// a replacement. Never clear a signal raised inside that callback.
+				consumePublicationRender();
 				args.assertCurrentPass?.();
 				const outcome = applyDeferredPiCompactionMarker(
 					{
@@ -12893,7 +12906,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					)
 				) {
 					preserveMarkerWork = false;
-					consumePublicationRender();
 				} else if (markerEquivalent) {
 					casLost = true;
 					logPiCompactionMarkerDrainGateOnce(
@@ -12915,8 +12927,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				);
 		}
 	}
+	const retryExplicitMarker =
+		preserveMarkerWork && retainExplicitMarkerWork && !casLost;
+	if (retryExplicitMarker && publicationHistoryAcknowledged)
+		signalPiDeferredHistoryRefresh(args.sessionId);
 	if (
-		((preserveMarkerWork && retainExplicitMarkerWork) ||
+		(retryExplicitMarker ||
 			prefixPreflightContended ||
 			injectionResult?.contentionExhausted === true) &&
 		deferredMaterializationConsumedThisPass

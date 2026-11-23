@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	getPendingOps,
@@ -240,10 +241,10 @@ export function rideHarness(inject = true, scenario?: "floor" | "small") {
 			return structuredClone(
 				convertMessages(
 					model as never,
-					{
+					normalizeContext({
 						systemPrompt,
-						messages: result.messages,
-					} as never,
+						messages: result.messages as never,
+					}),
 					{ supportsDeveloperRole: false } as never,
 				),
 			);
@@ -326,8 +327,14 @@ async function differential(kind: Kind, queue: boolean) {
 		const warm = await h.pass();
 		const markerPending =
 			getPendingPiCompactionMarkerState(h.db, h.id) !== null;
-		const historyPending = consumeDeferredHistoryRefresh(h.id);
-		const materializationPending = consumeDeferredMaterialization(h.id);
+		const { history: historyPending, materialization: materializationPending } =
+			__test.recoveryState(h.id);
+		let pendingAfterFlush: number | undefined;
+		if (queue && (kind === "noop" || kind === "marker-retry")) {
+			signalPiPendingMaterialization(h.id);
+			await h.pass();
+			pendingAfterFlush = getPendingOps(h.db, h.id).length;
+		}
 		return {
 			previous,
 			next,
@@ -336,6 +343,7 @@ async function differential(kind: Kind, queue: boolean) {
 			markerPending,
 			historyPending,
 			materializationPending,
+			pendingAfterFlush,
 		};
 	} finally {
 		h.close();
@@ -361,7 +369,9 @@ test("no-op deferred flags withhold the drop and preserve the exact served reque
 	expect(result.next).toEqual(result.previous);
 	expect(result.warm).toEqual(result.previous);
 	expect(result.pending).toBe(1);
-	expect(result.historyPending || result.materializationPending).toBe(false);
+	expect(result.historyPending).toBe(false);
+	expect(result.materializationPending).toBe(true);
+	expect(result.pendingAfterFlush).toBe(0);
 });
 
 test("rehydrated marker retry withholds drops without stranding the durable marker", async () => {
@@ -370,7 +380,9 @@ test("rehydrated marker retry withholds drops without stranding the durable mark
 	expect(result.warm).toEqual(result.previous);
 	expect(result.pending).toBe(1);
 	expect(result.markerPending).toBe(true);
-	expect(result.historyPending || result.materializationPending).toBe(false);
+	expect(result.historyPending).toBe(false);
+	expect(result.materializationPending).toBe(true);
+	expect(result.pendingAfterFlush).toBe(0);
 });
 
 test("a marker-only retry does not consume publication flags raised after preflight", async () => {

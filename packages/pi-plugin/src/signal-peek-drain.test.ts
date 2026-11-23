@@ -284,7 +284,9 @@ describe("source contract: peek-then-drain in runPipeline (pending materializati
 		expect(ack).toBeGreaterThan(code.indexOf("let heuristicsExecuted = false"));
 		const segment = code.slice(ack, ack + 500);
 		expect(segment).toContain("consumePendingMaterialization(args.sessionId)");
-		expect(segment).toMatch(/if\s*\(\s*hasPendingMaterializeSignal\s*\)/);
+		expect(segment).toMatch(
+			/if\s*\(\s*hasPendingMaterializeSignal\s*&&\s*!pendingOps\.some\(\(op\)\s*=>\s*newTargets\.get\(op\.tagId\)\?\.thinkingDropProtected\)\s*\)/,
+		);
 	});
 });
 

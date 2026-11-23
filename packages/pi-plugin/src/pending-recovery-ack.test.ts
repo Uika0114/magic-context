@@ -5,6 +5,7 @@ import * as storage from "@magic-context/core/features/magic-context/storage";
 import {
 	getPendingOps,
 	getTagsBySession,
+	queuePendingOp,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
 import { Database } from "@magic-context/core/shared/sqlite";
@@ -402,5 +403,114 @@ describe("D2 completion receipts", () => {
 				f.close();
 			}
 		});
+	}
+});
+
+// Late execute admits a reclaim batch after computing active-thinking target
+// protections. Keep hard intent for the vetoed target, not all no-ops.
+it("keeps hard materialization pending when a committed late batch vetoes active thinking", async () => {
+	const f = recoveryFixture("d2-signed-hard-veto");
+	const samples: PiTransformTimingSample[] = [];
+	const restore = setPiTransformTimingObserver((sample) =>
+		samples.push(sample),
+	);
+	try {
+		const model = {
+			id: "claude-fable-5-2",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			contextWindow: 100_000,
+		};
+		const messagesFor = (close: boolean) => [
+			userMessage("Open thinking turn", 1),
+			assistantMessage("Active assistant text.", 2, {
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+			}),
+			assistantMessage("", 3, {
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [
+					{
+						type: "thinking",
+						thinking: "Active reasoning",
+						thinkingSignature: "fixture-signature",
+					},
+					{
+						type: "text",
+						text: "A larger attachment payload kept for reclaim. ".repeat(1800),
+					},
+				],
+			}),
+			...(close ? [userMessage("Close prior thinking turn", 4)] : []),
+		];
+		async function pass(close = false, percent = 1, includeThinking = true) {
+			const messages = messagesFor(close);
+			if (!includeThinking) messages.pop();
+			const ctx = fakeContext(
+				f.sessionId,
+				f.cwd,
+				["user-1", "assistant-1", "assistant-2", "user-2"].slice(
+					0,
+					messages.length,
+				),
+				messages,
+			);
+			return (
+				await f.handler(
+					{ messages },
+					{
+						...ctx,
+						model,
+						getContextUsage: () => ({
+							tokens: percent * 1000,
+							percent,
+							contextWindow: 100_000,
+						}),
+					},
+				)
+			).messages;
+		}
+		f.warm();
+		await pass(false, 1, false);
+		const initialThinking = await pass();
+		expect(JSON.stringify(initialThinking)).toContain("fixture-signature");
+		const tag = getTagsBySession(f.db, f.sessionId).find(
+			(row) =>
+				row.type === "message" && row.messageId.startsWith("assistant-1:"),
+		);
+		const driver = getTagsBySession(f.db, f.sessionId).find(
+			(row) =>
+				row.type === "message" && row.messageId.startsWith("assistant-2:"),
+		);
+		if (!tag || !driver) throw new Error("No assistant tag");
+		queuePendingOp(f.db, f.sessionId, tag.tagNumber, "drop");
+		queuePendingOp(f.db, f.sessionId, driver.tagNumber, "drop");
+		signalPiPendingMaterialization(f.sessionId, "system_hash");
+		updateSessionMeta(f.db, f.sessionId, {
+			lastContextPercentage: 70,
+			lastInputTokens: 70_000,
+		});
+		samples.length = 0;
+		const held = await pass(false, 70);
+		expect(
+			samples.find((s) => s.stage === "applyPendingOperations")?.extra,
+		).toContain("committed=true didMutate=true total=2");
+		expect(JSON.stringify(held)).toContain("Active assistant text.");
+		expect(getPendingOps(f.db, f.sessionId)).toHaveLength(1);
+		expect(state(f.sessionId).hard).toBe(true);
+		updateSessionMeta(f.db, f.sessionId, {
+			lastContextPercentage: 94,
+			lastInputTokens: 94_000,
+		});
+		const resolved = await pass(true, 94);
+		expect(JSON.stringify(resolved)).not.toContain("Active assistant text.");
+		expect(getPendingOps(f.db, f.sessionId)).toHaveLength(0);
+		expect(state(f.sessionId).hard).toBe(false);
+	} finally {
+		restore();
+		f.close();
 	}
 });

@@ -113,12 +113,18 @@ async function fixture() {
 			forceDrainQuota: manual,
 		});
 	};
-	return { db, sessionId, messages, run, pass };
+	// Advance only the durable time fence while leaving the no-progress window intact.
+	const expireCooldown = () => {
+		db.prepare(
+			"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+		).run(Date.now() - 16 * 60_000, sessionId);
+	};
+	return { db, sessionId, messages, run, pass, expireCooldown };
 }
 
 describe("Pi historian no-progress history wait", () => {
 	it("makes one model call across unchanged trigger passes, then retries after a new message", async () => {
-		const { db, sessionId, messages, run, pass } = await fixture();
+		const { db, sessionId, messages, run, pass, expireCooldown } = await fixture();
 		await pass();
 		expect(getHistorianFailureState(db, sessionId).lastError).toContain(
 			"did not advance",
@@ -128,24 +134,35 @@ describe("Pi historian no-progress history wait", () => {
 		expect(getHistorianFailureState(db, sessionId).failureCount).toBe(1);
 		messages.push(message(25));
 		await pass();
+		expect(run).toHaveBeenCalledTimes(1);
+		expireCooldown();
+		await pass();
 		expect(run).toHaveBeenCalledTimes(2);
 	});
 
 	it("allows the force band once on an unchanged failed window", async () => {
-		const { run, pass } = await fixture();
+		const { run, pass, expireCooldown } = await fixture();
 		await pass();
 		await pass(85);
+		expect(run).toHaveBeenCalledTimes(1);
+		expireCooldown();
+		await pass(85);
 		expect(run).toHaveBeenCalledTimes(2);
+		expireCooldown();
 		await pass(85);
 		await pass(95, false, undefined, true);
 		expect(run).toHaveBeenCalledTimes(2);
 	});
 
 	it("allows an emergency start once even when it bypasses the trigger", async () => {
-		const { run, pass } = await fixture();
+		const { run, pass, expireCooldown } = await fixture();
 		await pass();
 		await pass(95, false, undefined, true);
+		expect(run).toHaveBeenCalledTimes(1);
+		expireCooldown();
+		await pass(95, false, undefined, true);
 		expect(run).toHaveBeenCalledTimes(2);
+		expireCooldown();
 		await pass(95, false, undefined, true);
 		expect(run).toHaveBeenCalledTimes(2);
 	});

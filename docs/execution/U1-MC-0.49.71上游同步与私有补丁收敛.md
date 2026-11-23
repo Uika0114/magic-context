@@ -28,7 +28,7 @@
 | **MC-04** | `packages/pi-plugin/src/commands/ctx-wrapup.ts`、`src/index.ts`：手动 wrapup 透传实时 `twoPass` 及条件化成功提示文案 | **核对保留**：保持 `twoPass` 透传与 GW 契约文案 |
 | **MC-05** | `packages/pi-plugin/src/index.ts`、`src/context-handler.ts`、`packages/plugin/src/features/magic-context/storage-ops.ts`：撤除启动期跨会话广域恢复，仅在当前会话首个获准 context pass 执行 `recoverOrdinaryPiWork` 软恢复 | **对齐保留**：上游 `0.49.71` 拆分了 `pending-materialization.ts` 与 `lkg-recovery-*`，需在合并后确保工厂启动不触发全表跨会话重挂且当前会话软恢复与 clone 失效语义完好 |
 | **MC-06** | `packages/pi-plugin/src/pi-historian-runner.ts`、`src/context-handler.ts`：持久化 `model_cooldown` 与恢复准入门禁 | **对照收敛**：上游新增 `shared/hidden-model-cooldown.ts` 与 `historian-failure-reason.ts`，核对持久冷却与临时门禁不吞恢复意图两条边界，删除被上游等价覆盖的重复代码 |
-| **MC-07** | `packages/plugin/src/hooks/magic-context/read-session-formatting.ts`：4096 UTF-16 分块有界分词 | **核对保留**：上游未做有界分块则原样保留 |
+| **MC-07** | `packages/plugin/src/hooks/magic-context/read-session-formatting.ts`：旧私有 4096 UTF-16 分块 | **全量复核后退役**：保留分块回归导致整串 BPE 压力估算偏移（候选 2554 / 固定上游 2550），影响准入。恢复 `db30d54a` 整串 BPE，以跨边界文本、有效代理对及特殊 token 回归固定精确值；不承诺长输入的整次调用时延上限。 |
 | **MC-08** | `packages/plugin/src/shared/redaction.ts`：线性化脱敏扫描 | **核对保留**：比对上游 `redaction.ts`，未覆盖则保留 |
 | **MC-09** | Pi 维护事件与 `activityRevision`；计数须覆盖 indexing、startup、Historian、recomp（`pi-recomp-runner.ts`）、嵌入（`commands/ctx-embed.ts`）等现有接线 | **按真实生命周期接线**：用原 ledger，不能以调用方 Promise 返回代替 Worker 排空。跟踪 auto-search deadline detach/独立 backfill、chunk embedding 写入、warmup、marker 和迁移的真实派发与收尾；只计承接的实际工作，不把空闲 Worker 常驻计为忙。验收见下。 |
 | **MC-11** | `packages/pi-plugin/src/context-handler.ts`：基于 `onBatchComplete` 批次完成回执确认待办阶段 | **对齐保留**：在 `0.49.71` 的 `execute-reclaim.ts` / `pending-materialization.ts` 管线中保留 `pendingBatchCommitted` 与必选启发式完成门禁 |

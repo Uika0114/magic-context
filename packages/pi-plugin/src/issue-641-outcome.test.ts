@@ -99,6 +99,10 @@ test("deferred historian startup respects the originating pass optional cutoff",
 	const start = spyOn(historian, "runPiHistorian").mockResolvedValue(undefined);
 	try {
 		incrementHistorianFailure(db, sessionId, "retry prior history summary");
+		// The test controls the pass clock, not the durable automatic cooldown.
+		db.prepare(
+			"UPDATE session_meta SET historian_last_failure_at = ? WHERE session_id = ?",
+		).run(Date.now() - 61_000, sessionId);
 		const fake = createFakePi();
 		registerPiContextHandler(fake.pi as never, {
 			db,

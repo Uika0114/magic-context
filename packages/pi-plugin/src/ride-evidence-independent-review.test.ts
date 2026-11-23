@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import {
 	getPendingOps,
 	getTagsBySession,
@@ -170,10 +171,10 @@ function harness(laterOverride: boolean) {
 			return structuredClone(
 				convertMessages(
 					model as never,
-					{
+					normalizeContext({
 						systemPrompt: ctx.getSystemPrompt(),
-						messages: result.messages,
-					} as never,
+						messages: result.messages as never,
+					}),
 					{ supportsDeveloperRole: false } as never,
 				),
 			);

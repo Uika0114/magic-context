@@ -416,10 +416,6 @@ function estimateTokensHeuristically(text: string): number {
     return Math.ceil(text.length / 3.5);
 }
 
-// Bound each synchronous BPE input, not the source text. Long input counts are
-// deterministic chunked estimates and need not equal a whole-string encoding.
-const MAX_TOKENIZER_CHUNK_CHARS = 4_096;
-
 // Mixed prose, code, numbers, non-ASCII text and a special-token literal, so a
 // tokenizer whose vocabulary counts differently is likely to give another count.
 const TOKEN_ESTIMATOR_SAMPLE =
@@ -443,10 +439,10 @@ export function getTokenEstimatorFingerprint(): string {
     if (estimatorFingerprintTokenizer === activeTokenizer) return estimatorFingerprint;
     let fingerprint: string;
     try {
-        fingerprint = `tokenizer:bounded-${MAX_TOKENIZER_CHUNK_CHARS}:${activeTokenizer.encode(TOKEN_ESTIMATOR_SAMPLE, "all").length}`;
+        fingerprint = `tokenizer:${activeTokenizer.encode(TOKEN_ESTIMATOR_SAMPLE, "all").length}`;
     } catch {
         // Still an exact identity: the same tokenizer fails on the sample the same way.
-        fingerprint = `tokenizer:bounded-${MAX_TOKENIZER_CHUNK_CHARS}:sample-unencodable`;
+        fingerprint = "tokenizer:sample-unencodable";
     }
     estimatorFingerprintTokenizer = activeTokenizer;
     estimatorFingerprint = fingerprint;
@@ -459,7 +455,7 @@ export function hasTokenizerForFit(): boolean {
 }
 
 /** Size check that keeps refusal-only estimates from expensive tokenization;
- * shared estimates still tokenize every chunk. */
+ * shared estimates still tokenize whole texts. */
 export function tokenCountUsesByteBound(text: string): boolean {
     return text.length > 1024 * 1024 || /[\p{L}\p{N}]{16385}/u.test(text);
 }
@@ -469,17 +465,11 @@ export function estimateTokens(text: string): number {
     const activeTokenizer = getTokenizer();
     if (!activeTokenizer) return estimateTokensHeuristically(text);
     try {
-        // Use the upstream exact BPE counter for each bounded piece.
-        let tokens = 0;
-        for (let start = 0; start < text.length; ) {
-            let end = Math.min(start + MAX_TOKENIZER_CHUNK_CHARS, text.length);
-            // Do not split a UTF-16 surrogate pair at a chunk boundary.
-            const lastCodeUnit = text.charCodeAt(end - 1);
-            if (end < text.length && lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) end--;
-            tokens += countTokensExactly(activeTokenizer, text.slice(start, end));
-            start = end;
-        }
-        return tokens;
+        // Encode with allowedSpecial="all" so literal special-token strings (e.g.
+        // `<EOT>` in tool output) are counted as text instead of throwing. The
+        // count is the library's, but long unbroken runs are merged without its
+        // quadratic loop (see token-count-exact.ts).
+        return countTokensExactly(activeTokenizer, text);
     } catch (error) {
         // Estimation must not fail a prompt. Latch the deterministic fallback for
         // the rest of this process so identical text does not alternate between
