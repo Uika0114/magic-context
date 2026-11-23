@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { mkdir, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
@@ -14,6 +15,8 @@ import {
 } from "./provider";
 
 const execFileAsync = promisify(execFile);
+const isWindows = process.platform === "win32";
+const directoryLinkType = isWindows ? "junction" : "dir";
 const temporaryDirectories: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
 
@@ -390,11 +393,12 @@ describe("path fence", () => {
 
     test("refuses a symlink swap after canonicalization", async () => {
         const home = await temporaryDirectory("retina-local-fs-home-");
-        const path = join(home, "watched.txt");
-        const original = join(home, "watched-original.txt");
-        const sensitive = join(home, ".local", "share", "cortexkit", "run", "subc-connection.json");
+        const name = "subc-connection.json";
+        const path = join(home, "watched", name);
+        const sensitive = join(home, ".local", "share", "cortexkit", "run", name);
+        await mkdir(dirname(path));
         await writeFile(path, "safe");
-        await mkdir(join(sensitive, ".."), { recursive: true });
+        await mkdir(dirname(sensitive), { recursive: true });
         await writeFile(sensitive, JSON.stringify({ key: "secret" }));
         await expect(
             runProvider(
@@ -406,8 +410,11 @@ describe("path fence", () => {
                     homeDirectory: home,
                     dataDirectory: join(home, ".local", "share"),
                     beforePathUseForTests: async () => {
-                        await rename(path, original);
-                        await symlink(sensitive, path);
+                        // Windows junctions do not need the privilege required for file symlinks.
+                        const link = isWindows ? dirname(path) : path;
+                        const target = isWindows ? dirname(sensitive) : sensitive;
+                        await rename(link, `${link}-original`);
+                        await symlink(target, link, isWindows ? "junction" : "file");
                     },
                 },
             ),
@@ -432,9 +439,12 @@ describe("path fence", () => {
         const link = join(home, "innocent-link");
         await mkdir(join(target, ".."), { recursive: true });
         await writeFile(target, "secret");
-        await symlink(target, link);
+        const watched = isWindows ? join(link, basename(target)) : link;
+        await symlink(isWindows ? dirname(target) : target, link, isWindows ? "junction" : "file");
 
-        await expect(poll({ kind: "path_exists", path: link }, null, home)).rejects.toMatchObject({
+        await expect(
+            poll({ kind: "path_exists", path: watched }, null, home),
+        ).rejects.toMatchObject({
             code: "fenced_path",
         });
 
@@ -448,7 +458,7 @@ describe("path fence", () => {
         );
         const danglingLink = join(home, "dangling-link");
         await mkdir(join(missingTarget, ".."), { recursive: true });
-        await symlink(missingTarget, danglingLink);
+        await symlink(missingTarget, danglingLink, directoryLinkType);
         // Reject dangling links as unreadable before checking whether their targets are fenced.
         await expect(
             poll({ kind: "path_exists", path: danglingLink, gone: true }, null, home),
@@ -499,7 +509,7 @@ describe("path fence", () => {
         const realCortexkit = join(elsewhere, "real", "cortexkit");
         await mkdir(join(home, ".local", "share"), { recursive: true });
         await mkdir(realCortexkit, { recursive: true });
-        await symlink(realCortexkit, join(home, ".local", "share", "cortexkit"));
+        await symlink(realCortexkit, join(home, ".local", "share", "cortexkit"), directoryLinkType);
         for (const relativePath of [
             ["plexus", "store.db"],
             ["claustrum", "secret.txt"],
@@ -533,7 +543,11 @@ describe("path fence", () => {
         await mkdir(realPlexus, { recursive: true });
         await writeFile(join(realPlexus, "store.db"), "events");
         await mkdir(join(home, ".local", "share", "cortexkit"), { recursive: true });
-        await symlink(realPlexus, join(home, ".local", "share", "cortexkit", "plexus"));
+        await symlink(
+            realPlexus,
+            join(home, ".local", "share", "cortexkit", "plexus"),
+            directoryLinkType,
+        );
 
         await expect(
             poll({ kind: "path_exists", path: join(realPlexus, "store.db") }, null, home),
@@ -543,9 +557,9 @@ describe("path fence", () => {
 
 describe("CLI exit discipline", () => {
     async function invoke(input: unknown, home: string) {
-        const cli = new URL("./cli.ts", import.meta.url).pathname;
+        const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
         const child = Bun.spawn({
-            cmd: ["bun", cli],
+            cmd: [process.execPath, cli],
             cwd: import.meta.dir,
             env: {
                 ...process.env,

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import { resolveAndFenceProviderPath } from "./path-fence";
 
+const directoryLinkType = process.platform === "win32" ? "junction" : "dir";
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
@@ -59,7 +60,7 @@ describe("path fence containment and canonicalization", () => {
         const { homeDirectory, cortexkit, options } = await fixture();
         await mkdir(join(cortexkit, "plexus"));
         const escapeLink = join(homeDirectory, "escape");
-        await symlink(join(cortexkit, "plexus"), escapeLink);
+        await symlink(join(cortexkit, "plexus"), escapeLink, directoryLinkType);
         const missing = join(escapeLink, "missing", "leaf");
 
         await expect(resolveAndFenceProviderPath(missing, options)).rejects.toMatchObject({
@@ -69,7 +70,7 @@ describe("path fence containment and canonicalization", () => {
 
     test("fences a ..foo descendant of a symlinked private root", async () => {
         const { cortexkit, backing, options } = await fixture();
-        await symlink(backing, join(cortexkit, "plexus"));
+        await symlink(backing, join(cortexkit, "plexus"), directoryLinkType);
         const child = join(backing, "..foo");
         await writeFile(child, "private data");
 
@@ -83,7 +84,7 @@ describe("path fence containment and canonicalization", () => {
         const ordinary = join(base, "ordinary");
         await mkdir(ordinary);
         const alias = join(homeDirectory, "ordinary-alias");
-        await symlink(ordinary, alias);
+        await symlink(ordinary, alias, directoryLinkType);
         const suffix = ["missing", "leaf"];
 
         expect(await resolveAndFenceProviderPath(join(alias, ...suffix), options)).toBe(
@@ -94,7 +95,7 @@ describe("path fence containment and canonicalization", () => {
     test("refuses a dangling symlink even when missing paths are allowed", async () => {
         const { base, homeDirectory, options } = await fixture();
         const dangling = join(homeDirectory, "dangling");
-        await symlink(join(base, "absent"), dangling);
+        await symlink(join(base, "absent"), dangling, directoryLinkType);
 
         await expect(resolveAndFenceProviderPath(dangling, options)).rejects.toMatchObject({
             code: "unreadable_path",
@@ -104,7 +105,7 @@ describe("path fence containment and canonicalization", () => {
     test("refuses a missing leaf under a dangling symlink", async () => {
         const { base, homeDirectory, options } = await fixture();
         const dangling = join(homeDirectory, "dangling");
-        await symlink(join(base, "absent"), dangling);
+        await symlink(join(base, "absent"), dangling, directoryLinkType);
 
         await expect(
             resolveAndFenceProviderPath(join(dangling, "missing", "leaf"), options),

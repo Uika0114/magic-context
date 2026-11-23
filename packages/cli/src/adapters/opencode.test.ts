@@ -11,16 +11,17 @@ import { OpenCodeAdapter } from "./opencode";
 describe("OpenCodeAdapter registration keys across host generations", () => {
     let root: string;
     let configPath: string;
-    const originalConfigHome = process.env.XDG_CONFIG_HOME;
+    const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
 
     beforeEach(() => {
         root = createTestTempDirFromPath(join(tmpdir(), "mc-oc-adapter-"));
-        process.env.XDG_CONFIG_HOME = root;
-        configPath = join(root, "opencode", "opencode.json");
+        const configDir = join(root, "opencode");
+        process.env.OPENCODE_CONFIG_DIR = configDir;
+        configPath = join(configDir, "opencode.json");
     });
     afterEach(() => {
-        if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
-        else process.env.XDG_CONFIG_HOME = originalConfigHome;
+        if (originalConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+        else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
         rmSync(root, { recursive: true, force: true });
     });
 
@@ -155,7 +156,7 @@ describe("OpenCodeAdapter plugin cache readers across cache layouts", () => {
         process.env.XDG_CONFIG_HOME = join(root, "config");
         process.env.XDG_DATA_HOME = join(root, "data");
         process.env.OPENCODE_DB = join(root, "data", "opencode", "opencode.db");
-        delete process.env.OPENCODE_CONFIG_DIR;
+        process.env.OPENCODE_CONFIG_DIR = join(root, "config", "opencode");
         delete process.env.OPENCODE_CHANNEL;
     });
     afterEach(() => {
