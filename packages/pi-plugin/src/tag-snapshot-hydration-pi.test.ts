@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
@@ -261,20 +262,19 @@ it("candidate matches the independent synchronous process oracle including fallb
 		seed(db);
 		// The oracle imports no candidate code and opens its own connection. Its
 		// fallback SQL intentionally has no ORDER BY, just like the baseline.
-		const core = new URL("../../plugin/src/", import.meta.url).pathname;
+		const core = fileURLToPath(new URL("../../plugin/src/", import.meta.url));
 		const script = `
-			import { Database } from ${JSON.stringify(`${core}shared/sqlite.ts`)};
-			import { getTagsBySession } from ${JSON.stringify(`${core}features/magic-context/storage-tags.ts`)};
+			import { Database } from ${JSON.stringify(join(core, "shared", "sqlite.ts"))};
+			import { getTagsBySession } from ${JSON.stringify(join(core, "features", "magic-context", "storage-tags.ts"))};
 			const db = new Database(process.argv[1], { readonly: true });
 			const tags = getTagsBySession(db, 's');
 			const fallback = db.prepare("SELECT id, tag_number, type, message_id, tool_owner_message_id, entry_fingerprint FROM tags WHERE session_id = 's' AND ((type = 'message' AND message_id LIKE 'pi-msg-%') OR (type = 'tool' AND tool_owner_message_id LIKE 'pi-msg-%'))").all();
 			console.log(JSON.stringify({ tags, active: tags.filter(t => t.status === 'active'), fallback }));
 			db.close();`;
-		const oracle = Bun.spawn([process.execPath, "--eval", script, path], {
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: true,
-		});
+		const oracle = Bun.spawn(
+			[process.execPath, "--no-install", "--eval", script, path],
+			{ stdout: "pipe", stderr: "pipe", windowsHide: true },
+		);
 		const [output, error, exit] = await Promise.all([
 			new Response(oracle.stdout).text(),
 			new Response(oracle.stderr).text(),

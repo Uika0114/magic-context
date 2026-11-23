@@ -13,13 +13,12 @@ for (const runtime of ["Node", "Bun"] as const) {
 			await symlink(
 				join(import.meta.dir, "../node_modules"),
 				join(directory, "node_modules"),
-				"dir",
+				process.platform === "win32" ? "junction" : "dir",
 			);
 			const entry = join(directory, "runner.mjs");
 			const build = await Bun.build({
 				entrypoints: [
-					new URL("__tests__/issue-707-liveness-runner.mjs", import.meta.url)
-						.pathname,
+					join(import.meta.dir, "__tests__", "issue-707-liveness-runner.mjs"),
 				],
 				target: "node",
 				format: "esm",
@@ -51,7 +50,7 @@ for (const runtime of ["Node", "Bun"] as const) {
 								},
 							);
 							build.onLoad(
-								{ filter: /shared\/sqlite\.ts$/ },
+								{ filter: /shared[/\\]sqlite\.ts$/ },
 								async ({ path }) => ({
 									loader: "ts",
 									contents: `${await readFile(path, "utf8")}\nglobalThis.__readLease = () => transformPassScope.getStore();`,
@@ -72,7 +71,7 @@ parentPort.on('message', ({id}) => parentPort.postMessage({id, loaded:true, vect
 				[
 					...(runtime === "Node"
 						? ["node", "--expose-gc"]
-						: [process.execPath]),
+						: [process.execPath, "--no-install"]),
 					entry,
 				],
 				{
