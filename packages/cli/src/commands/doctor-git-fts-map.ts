@@ -7,7 +7,7 @@ import {
 } from "@magic-context/core/features/magic-context/migration-v95-perf-indexes";
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
-import type { Database } from "@magic-context/core/shared/sqlite";
+import { Database } from "@magic-context/core/shared/sqlite";
 import {
     ensureStorageDirectorySync,
     writeStorageFileSync,
@@ -59,7 +59,10 @@ interface Options {
 }
 interface Dependencies {
     storageDir: string;
-    inspectHolders: typeof defaultInspectHolders;
+    inspectHolders: (
+        storageDir: string,
+        options?: { windowsWriteLocksHeld: true },
+    ) => ReturnType<typeof defaultInspectHolders>;
     print: (line: string) => void;
     /** Testable verification boundary; production always runs both anti-joins. */
     verify: (db: Database) => void;
@@ -71,15 +74,16 @@ function verifyInventory(db: Database): void {
 }
 
 function snapshot(source: string, destination: string): void {
-    const reader = openExistingDatabase(source, { readonly: true });
-    if (!reader) throw new Error(`Backup source disappeared: ${source}`);
+    // Use a real SQLite reader to include committed WAL. The generic opener can
+    // probe for an exclusive lock before choosing immutable mode, but this command
+    // already holds the writer lock on both sources.
+    const reader = new Database(source, { readonly: true });
     try {
         reader.prepare("VACUUM INTO ?").run(destination);
     } finally {
         reader.close();
     }
-    const backup = openExistingDatabase(destination, { readonly: true });
-    if (!backup) throw new Error(`Backup disappeared: ${destination}`);
+    const backup = new Database(destination, { readonly: true });
     try {
         const rows = backup.prepare("PRAGMA quick_check").all() as Array<{ quick_check: string }>;
         if (rows.length !== 1 || rows[0]?.quick_check !== "ok")
@@ -148,6 +152,19 @@ export function runDoctorGitFtsMap(
         db = openExistingDatabase(context, { readonly: false });
         storeDb = openExistingDatabase(store, { readonly: false });
         if (!db || !storeDb) throw new Error("A database disappeared before repair");
+        db.exec("PRAGMA busy_timeout=5000");
+        db.exec("BEGIN IMMEDIATE");
+        contextLocked = true;
+        storeDb.exec("PRAGMA busy_timeout=5000");
+        storeDb.exec("BEGIN IMMEDIATE");
+        storeLocked = true;
+        // Lock both files before snapshots so a new writer cannot split the backup
+        // consistency unit. Separate read-only connections see committed data.
+        const stillFree = deps.inspectHolders(deps.storageDir, { windowsWriteLocksHeld: true });
+        if (!stillFree.safe)
+            throw new Error(
+                `A host appeared before backup: ${[...stillFree.blockers, stillFree.uncertainty].filter(Boolean).join("; ")}`,
+            );
         const version = getPersistedSchemaVersion(db);
         if (version < 94 || version > LATEST_SUPPORTED_VERSION)
             throw new Error(
@@ -162,19 +179,6 @@ export function runDoctorGitFtsMap(
         if (shape && shape.sql !== GIT_COMMIT_FTS_ROWID_MAP_DDL)
             throw new Error(
                 "Unexpected map schema; update the plugin/CLI before repairing, without converting or retokenizing FTS",
-            );
-        db.exec("PRAGMA busy_timeout=5000");
-        db.exec("BEGIN IMMEDIATE");
-        contextLocked = true;
-        storeDb.exec("PRAGMA busy_timeout=5000");
-        storeDb.exec("BEGIN IMMEDIATE");
-        storeLocked = true;
-        // Lock both files before snapshots so a new writer cannot split the backup
-        // consistency unit. Separate read-only connections see committed data.
-        const stillFree = deps.inspectHolders(deps.storageDir);
-        if (!stillFree.safe)
-            throw new Error(
-                `A host appeared before backup: ${[...stillFree.blockers, stillFree.uncertainty].filter(Boolean).join("; ")}`,
             );
         const backupRoot = resolve(options.backupRoot ?? join(deps.storageDir, "backups"));
         ensureStorageDirectorySync(backupRoot, true);

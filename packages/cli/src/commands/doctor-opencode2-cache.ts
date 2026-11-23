@@ -54,6 +54,8 @@ export interface HostUseProbeTargets {
     files: string[];
     /** Directories whose open files mean an install or load is in progress. */
     directories: string[];
+    /** Caller already holds a SQLite write transaction on every target DB. */
+    windowsWriteLocksHeld?: true;
 }
 
 type SpawnLike = (
@@ -85,7 +87,9 @@ export function probeHostProcessesUsing(
     if (process.platform === "win32") {
         try {
             assertWindowsStoresClosed(
-                targets.files.filter((path) => !/-(?:wal|shm)$/.test(path)),
+                targets.windowsWriteLocksHeld
+                    ? []
+                    : targets.files.filter((path) => !/-(?:wal|shm)$/.test(path)),
                 inspectWindowsProcessesSync(),
             );
             if (targets.directories.some(existsSync))

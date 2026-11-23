@@ -85,6 +85,8 @@ interface HolderInspectionDeps {
     inspectPi: typeof inspectLivePiProcesses;
     probeFiles: typeof probeHostProcessesUsing;
     processReferences: typeof processReferencesStorage;
+    /** Continue probing holders without competing for the caller\'s Windows write locks. */
+    windowsWriteLocksHeld?: true;
 }
 
 export function defaultInspectHolders(
@@ -133,6 +135,7 @@ export function defaultInspectHolders(
                 DATABASE_SUFFIXES.map((suffix) => join(storageDir, `${name}${suffix}`)),
             ),
             directories: [],
+            ...(deps.windowsWriteLocksHeld ? { windowsWriteLocksHeld: true } : {}),
         });
         if (holders.status === "unknown") {
             return { safe: false, blockers, uncertainty: holders.reason };

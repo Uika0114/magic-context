@@ -1,17 +1,35 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { upsertCommits } from "@magic-context/core/features/magic-context/git-commits/storage-git-commits";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
+import {
+    __resetRpcIdentityTestHooks,
+    __setRpcIdentityTestHooks,
+} from "@magic-context/core/shared/rpc-utils";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDir } from "../../../plugin/src/shared/test-temp-dir";
 import { inspectGitFtsMap, runDoctorGitFtsMap, runDoctorGitFtsMapCli } from "./doctor-git-fts-map";
+import { defaultInspectHolders } from "./doctor-repair-db";
 
-let root: string, data: string, lines: string[];
+let data: string, lines: string[], cleanup: () => void;
+function setWindowsProcessFixture(hostAppeared = false): void {
+    const processes = [
+        { ProcessId: process.pid, Name: "bun.exe", CommandLine: "bun test" },
+        ...(hostAppeared ? [{ ProcessId: 7_990_001, Name: "opencode.exe" }] : []),
+    ];
+    __setRpcIdentityTestHooks({
+        platform: "win32",
+        processListExecFileSync: (() => JSON.stringify(processes)) as typeof execFileSync,
+    });
+}
 beforeEach(() => {
-    root = createTestTempDir("git-fts-map-doctor-").dir;
-    data = join(root, "data");
+    if (process.platform === "win32") setWindowsProcessFixture();
+    const fixture = createTestTempDir("git-fts-map-doctor-");
+    cleanup = fixture.cleanup;
+    data = join(fixture.dir, "data");
     mkdirSync(data);
     const db = new Database(join(data, "context.db"));
     initializeDatabase(db);
@@ -28,7 +46,10 @@ beforeEach(() => {
     store.close();
     lines = [];
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => {
+    __resetRpcIdentityTestHooks();
+    cleanup();
+});
 const deps = () => ({
     storageDir: data,
     inspectHolders: () => ({ safe: true, blockers: [] }),
@@ -136,6 +157,70 @@ test("offline repair verifies a paired backup before replacing only map inventor
     } finally {
         after.close();
     }
+});
+
+test.skipIf(process.platform !== "win32")(
+    "Windows repair uses the real holder probe without contending with its own locks",
+    () => {
+        mutate("PRAGMA journal_mode=DELETE; DELETE FROM git_commit_fts_rowid_map");
+        const result = runDoctorGitFtsMap(
+            { repair: true },
+            { storageDir: data, print: deps().print },
+        );
+        expect(result, lines.join("\n")).toBe(0);
+        expect(lines.join("\n")).toContain("Paired backup verified:");
+    },
+);
+
+test.skipIf(process.platform !== "win32")(
+    "Windows process recheck still refuses a host appearing after the write locks",
+    () => {
+        mutate("DELETE FROM git_commit_fts_rowid_map");
+        expect(
+            runDoctorGitFtsMap(
+                { repair: true },
+                {
+                    ...deps(),
+                    inspectHolders: (directory, options) => {
+                        if (options?.windowsWriteLocksHeld) setWindowsProcessFixture(true);
+                        return defaultInspectHolders(directory, options);
+                    },
+                },
+            ),
+        ).toBe(2);
+        expect(lines.join("\n")).toContain("A host appeared before backup:");
+        expect(lines.join("\n")).toContain("PID 7990001");
+        expect(readdirSync(data)).not.toContain("backups");
+    },
+);
+
+test("both write locks exclude external writers until the paired backup is verified", () => {
+    mutate("DELETE FROM git_commit_fts_rowid_map");
+    let checked = false;
+    expect(
+        runDoctorGitFtsMap(
+            { repair: true },
+            {
+                ...deps(),
+                print: (line) => {
+                    if (!line.startsWith("Paired backup verified:")) return;
+                    for (const name of ["context.db", "store.db"]) {
+                        const writer = new Database(join(data, name));
+                        try {
+                            writer.exec("PRAGMA busy_timeout=0");
+                            expect(() => writer.exec("BEGIN IMMEDIATE")).toThrow(
+                                /database is locked/i,
+                            );
+                        } finally {
+                            writer.close();
+                        }
+                    }
+                    checked = true;
+                },
+            },
+        ),
+    ).toBe(0);
+    expect(checked).toBe(true);
 });
 
 test("repair refuses a live or uncertain holder before creating backups or mutating", () => {
