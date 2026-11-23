@@ -28,6 +28,16 @@ describe("storage-scoped maintenance holders", () => {
         expect(result.safe).toBe(false);
         expect(result.blockers).toContain("Pi/OMP harness (PID 4242)");
     });
+    test("known live RPC refuses a non-default target before any file lock probe", () => {
+        const result = defaultInspectHolders(target, {
+            ...options,
+            inspectRpc: () => ({ state: "live", serverPids: [1234], staleFiles: [] }),
+            probeFiles: () => {
+                throw new Error("must not open a known live store to probe locks");
+            },
+        });
+        expect(result).toEqual({ safe: false, blockers: ["OpenCode server (PID 1234)"] });
+    });
     test("non-default target refuses an lsof failure", () => {
         expect(
             defaultInspectHolders(target, {

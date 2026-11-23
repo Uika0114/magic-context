@@ -118,14 +118,20 @@ export function defaultInspectHolders(
         };
     }
 
-    const blockers =
-        rpc.state === "live" ? rpc.serverPids.map((pid) => `OpenCode server (PID ${pid})`) : [];
+    // Windows probes open SQLite read-write and can checkpoint a WAL on close.
+    // A confirmed RPC holder already requires refusal without touching the store.
+    if (rpc.state === "live")
+        return {
+            safe: false,
+            blockers: rpc.serverPids.map((pid) => `OpenCode server (PID ${pid})`),
+        };
     if (rpc.state === "inconclusive")
         return {
             safe: false,
             blockers: [],
             uncertainty: `RPC process liveness could not be determined (PID ${(rpc.inconclusivePids ?? []).join(", ")}). If none of these is a running host, review and remove their discovery records with \`${PRUNE_DISCOVERY_COMMAND}\`.`,
         };
+    const blockers: string[] = [];
     const pi = overrides.inspectPi ? deps.inspectPi() : (processes?.pi ?? deps.inspectPi());
     if (canonicalStoragePath(storageDir) !== canonicalStoragePath(deps.defaultStorageDir)) {
         // Non-default stores require an explicit host path. A process named Pi
