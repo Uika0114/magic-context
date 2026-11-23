@@ -11,7 +11,8 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 async function doctor(name: string, config: string) {
     const home = join(root, name);
     const bin = join(home, "bin");
-    const configDir = join(home, "config");
+    // Windows uses the home config; use the same fixture layout on POSIX.
+    const configDir = join(home, ".config");
     // Doctor reads historian dumps and plugin logs under the temp directory.
     // A temp directory inside this test's root keeps it away from files other
     // tests or earlier runs left in the machine's temp directory.
@@ -21,17 +22,29 @@ async function doctor(name: string, config: string) {
     mkdirSync(join(configDir, "opencode"), { recursive: true });
     writeFileSync(join(configDir, "opencode", "opencode.json"), config);
     // Only installation discovery needs this executable; no host or provider starts.
-    writeFileSync(join(bin, "opencode"), "#!/bin/sh\necho 1.18.31\n", { mode: 0o755 });
+    if (process.platform === "win32") {
+        writeFileSync(join(bin, "opencode.cmd"), "@echo off\r\necho 1.18.31\r\n");
+    } else {
+        writeFileSync(join(bin, "opencode"), "#!/bin/sh\necho 1.18.31\n", { mode: 0o755 });
+    }
     const child = Bun.spawn([process.execPath, cli, "doctor", "--harness", "opencode", "--force"], {
         windowsHide: true,
         env: {
-            PATH: `${bin}:${process.env.PATH}`,
+            NODE_ENV: "test",
+            BUN_OPTIONS: process.env.BUN_OPTIONS,
+            ComSpec: process.env.ComSpec ?? process.env.COMSPEC,
+            SystemRoot: process.env.SystemRoot,
+            PATH: bin,
             HOME: home,
+            USERPROFILE: home,
+            APPDATA: join(home, "appdata"),
+            LOCALAPPDATA: join(home, "localappdata"),
             XDG_CONFIG_HOME: configDir,
             XDG_DATA_HOME: join(home, "data"),
             XDG_STATE_HOME: join(home, "state"),
             XDG_RUNTIME_DIR: join(home, "runtime"),
             XDG_CACHE_HOME: join(home, "cache"),
+            MAGIC_CONTEXT_TEST_DATA_DIR: join(home, "mc"),
             MAGIC_CONTEXT_STORAGE_DIR: join(home, "mc"),
             TMPDIR: tempDir,
             TMP: tempDir,
