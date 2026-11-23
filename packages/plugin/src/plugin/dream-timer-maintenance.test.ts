@@ -56,6 +56,7 @@ function fixture() {
         },
     };
     const sandbox = {
+        tickInFlight: false,
         Error,
         isPiMaintenancePaused,
         withPiMaintenanceWork,
