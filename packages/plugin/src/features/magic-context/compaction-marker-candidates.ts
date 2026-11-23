@@ -5,6 +5,7 @@ import { registerExitAbort } from "../../shared/exit-abort-registry";
 import { log } from "../../shared/logger";
 import { reuseWorker } from "../../shared/reusable-worker";
 import { type Database, getSqliteDatabasePath } from "../../shared/sqlite";
+import { isKnownAutocommit } from "../../shared/sqlite-helpers";
 import { createWorkerShutdown } from "../../shared/worker-shutdown";
 import { startPiWorker } from "./pi-worker-maintenance";
 
@@ -167,7 +168,7 @@ export function prepareMarkerCandidateBasis(
 ): Promise<boolean> {
     if (readMarkerCandidateBasis(db, sessionId)) return Promise.resolve(true);
     const path = getSqliteDatabasePath(db);
-    if (!path || db.inTransaction) return Promise.resolve(false);
+    if (!path || !isKnownAutocommit(db)) return Promise.resolve(false);
     const active = pending.get(db) ?? new Map<string, Promise<boolean>>();
     const existing = active.get(sessionId);
     if (existing) return existing;
@@ -317,7 +318,7 @@ function runCandidateWorker(
  * Do not filter by creation time: imported or rewritten legacy summaries can
  * precede their parent even though the original writer used later timestamps. */
 export function scanMarkerSummaryCandidates(db: Database, sessionId: string): string[] {
-    const ownsSnapshot = !db.inTransaction;
+    const ownsSnapshot = isKnownAutocommit(db);
     if (ownsSnapshot) db.exec("BEGIN");
     try {
         return (
@@ -342,7 +343,7 @@ export function scanMarkerCandidateSnapshot(
     sessionId: string,
     references = true,
 ): MarkerCandidateSnapshot {
-    const ownsSnapshot = !db.inTransaction;
+    const ownsSnapshot = isKnownAutocommit(db);
     if (ownsSnapshot) db.exec("BEGIN");
     try {
         const ids = scanMarkerSummaryCandidates(db, sessionId);
