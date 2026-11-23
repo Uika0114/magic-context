@@ -2,12 +2,14 @@
 
 将私有 Fork `@uika0114/pi-magic-context` 从上游基线 `0.44.3`（`8aa0c7bf`，当前私有候选 `0.44.3-uika.7`）同步至上游 `0.49.71`（Schema `v95`），生成候选 `0.49.71-uika.1`。
 
-本轮目标仅限 **Pi 侧候选源码同步、私有补丁按退役原则收敛、纳入本轮确认的 5 项运行调优（MC-13）、共享核心 Dreamer 调度器批次取消信号（MC-14）及离线构建/测试验收**。因 Pi 与各 Hermes 实例（Mortis / sakiko / uika）已完成 `context.db` 物理拆库，Hermes 侧固定包 `0.44.3-uika.4`（Schema `v91`）与现役 Pi Web 部署切换不在本执行单内自动触发。
+目标是 **Pi 侧离线候选**：同步上游、逐项复核私有补丁、按裁决纳入 MC-13、实现共享 Dreamer 批次取消（MC-14），并完成候选的离线验收。Pi 与 Hermes 各实例物理拆库；本单不触及现役 Pi Web、Hermes 固定包 `0.44.3-uika.4`（v91）、共享配置、现役库或部署。
+
+**当前停点：**仅修订执行单并完成[隔离实测 Record](../research/2026-11-23-Record-MC-U1上游同步前隔离实测.md)；等待审读与裁决，未获继续指令前不拉取到工作仓、不合线、不构建正式候选。
 
 ## 基线与边界
 
-- **工作仓**：`D:/Pi/Extensions/magic-context`（分支 `develop`，当前 HEAD `68e5dac5`）。
-- **上游目标**：`@cortexkit/pi-magic-context@0.49.71`（`upstream` 远端对应 tag / commit，Schema `LATEST_SUPPORTED_VERSION = 95`）。
+- **工作仓**：`D:/Pi/Extensions/magic-context`，`develop@81dea01de321becd223b1b89aaee670c5f8f0b6e` 为审查时文档 HEAD；`68e5dac5a9bdf5acb40c1eb038d112805b0f94bc`（`68e5dac5`）为固定私有代码基线，后续文档提交不改变该基线。开工前重核工作区与新增提交归属。
+- **上游目标**：[v0.49.71](https://github.com/cortexkit/magic-context/releases/tag/v0.49.71) 必须解引用至 `db30d54adb5075bceb948125b8214ca083046a31`（`db30d54a`），Schema `LATEST_SUPPORTED_VERSION = 95`。仅以该 Git 提交为来源；npm 包只可作为制品对照。
 - **宿主契约**：保持 [FORK.md](../../FORK.md) 与 [PATCH.md](../../PATCH.md) 的 G1 口径——目标宿主 `@earendil-works/pi-coding-agent@1.0.0`（及固定 C1 SDK `1.0.0+uika.1`）、Bun `1.4.2`、可选依赖 `sharp@0.35.5`。
 - **核心上游收益**：
   1. 后台 Worker 线程化（`auto-search-worker.ts`、`chunk-embedding-write-worker.ts`、`raw-ordinal-warmup-worker.ts`、`compaction-marker-candidates-worker.ts`、`migration-worker.ts`）与主线程卡顿采样（`host-stall-profiler.ts`），解除 SQLite / 向量 / 历史预热对 Node 主事件循环的同步阻塞；
@@ -16,64 +18,45 @@
 
 ## MC-01 ~ MC-12 私有补丁核对与收敛清单
 
-按 [FORK.md](../../FORK.md)「上游同步与补丁退役」原则逐项核对 `8aa0c7bf..68e5dac5` 的 22 个非测试生产文件：
+按 [FORK.md](../../FORK.md) 的退役原则，以 `8aa0c7bf..68e5dac5` 的完整净差异逐项核对。表内文件是入口，需沿实际调用链覆盖同一补丁涉及的生产路径；编号沿用 [PATCH.md](../../PATCH.md)，不补造 MC-10。
 
 | 编号 | 所在文件与职责 | 0.49.71 合线动作 |
 |---|---|---|
-| **MC-01** | `packages/pi-plugin/package.json`、`scripts/clean-dist.mjs`、`scripts/check-bun.mjs`：私有包名 `@uika0114/pi-magic-context`、Pi `1.0.0` 锁、Bun `1.4.2`、`sharp: 0.35.5` | **保留并合入上游新增依赖**（如 `onnxruntime-web`、`@cortexkit/subc-client@0.11.1` 等），重生成冻结锁文件 |
+| **MC-01** | Pi 私有包身份、Bun、固定宿主与构建清理 | **按行为保留**：保留私有身份、精确锁与必要清理边界，保留上游新增 Worker/外置依赖及资产构建；在干净输出验证，不整段盖回旧脚本。用冻结安装重现依赖闭包，含当前已存在的 `onnxruntime-web`、`@cortexkit/subc-client@0.11.1`。 |
 | **MC-02** | `packages/pi-plugin/src/subagent-runner.ts`：`createRequire().resolve.paths()` 按宿主顺序解析嵌入式 Pi CLI | **核对保留**：若上游 `0.49.71` 未包含宿主顺序 `resolve.paths` 回退则保留 |
-| **MC-03** | `packages/pi-plugin/src/subagent-runner.ts`：终态 `error/aborted/length` 优先于空文本或纯工具成功 | **核对退役或保留**：比对 `0.49.71` `subagent-runner.ts` 终态判定顺序，上游已等价覆盖则退役，否则保留 |
+| **MC-03** | `packages/pi-plugin/src/subagent-runner.ts`：终态 `error/aborted/length` 优先于空文本或纯工具成功 | **保留**：目标提交仍先处理空文本/工具-only，再判终态错误。保留三种错误、健康空答/工具回合的对照。 |
 | **MC-04** | `packages/pi-plugin/src/commands/ctx-wrapup.ts`、`src/index.ts`：手动 wrapup 透传实时 `twoPass` 及条件化成功提示文案 | **核对保留**：保持 `twoPass` 透传与 GW 契约文案 |
 | **MC-05** | `packages/pi-plugin/src/index.ts`、`src/context-handler.ts`、`packages/plugin/src/features/magic-context/storage-ops.ts`：撤除启动期跨会话广域恢复，仅在当前会话首个获准 context pass 执行 `recoverOrdinaryPiWork` 软恢复 | **对齐保留**：上游 `0.49.71` 拆分了 `pending-materialization.ts` 与 `lkg-recovery-*`，需在合并后确保工厂启动不触发全表跨会话重挂且当前会话软恢复与 clone 失效语义完好 |
 | **MC-06** | `packages/pi-plugin/src/pi-historian-runner.ts`、`src/context-handler.ts`：持久化 `model_cooldown` 与恢复准入门禁 | **对照收敛**：上游新增 `shared/hidden-model-cooldown.ts` 与 `historian-failure-reason.ts`，核对持久冷却与临时门禁不吞恢复意图两条边界，删除被上游等价覆盖的重复代码 |
 | **MC-07** | `packages/plugin/src/hooks/magic-context/read-session-formatting.ts`：4096 UTF-16 分块有界分词 | **核对保留**：上游未做有界分块则原样保留 |
 | **MC-08** | `packages/plugin/src/shared/redaction.ts`：线性化脱敏扫描 | **核对保留**：比对上游 `redaction.ts`，未覆盖则保留 |
-| **MC-09** | `packages/plugin/src/features/magic-context/pi-maintenance.ts`、`packages/pi-plugin/src/maintenance.ts` 及 `message-index-async.ts`、`dreamer/index.ts`、`dream-timer.ts`、`index.ts` 接线：`pi-web:maintenance:v1` 排空协议与 `activityRevision` | **完整保留并适配 Worker 入口**：新增的 Worker 客户端触发点（如 `auto-search-worker-client`、`chunk-embedding-writer`、`migration-worker-client`）需纳入 `withPiMaintenanceWork` 计数或确认其在既有 hook/后台作用域内受控 |
+| **MC-09** | Pi 维护事件与 `activityRevision`；计数须覆盖 indexing、startup、Historian、recomp（`pi-recomp-runner.ts`）、嵌入（`commands/ctx-embed.ts`）等现有接线 | **按真实生命周期接线**：用原 ledger，不能以调用方 Promise 返回代替 Worker 排空。跟踪 auto-search deadline detach/独立 backfill、chunk embedding 写入、warmup、marker 和迁移的真实派发与收尾；只计承接的实际工作，不把空闲 Worker 常驻计为忙。验收见下。 |
 | **MC-11** | `packages/pi-plugin/src/context-handler.ts`：基于 `onBatchComplete` 批次完成回执确认待办阶段 | **对齐保留**：在 `0.49.71` 的 `execute-reclaim.ts` / `pending-materialization.ts` 管线中保留 `pendingBatchCommitted` 与必选启发式完成门禁 |
-| **MC-12** | `packages/pi-plugin/src/commands/ctx-export.ts`、`src/commands/historian-export.ts`、`packages/plugin/src/shared/todowrite.ts`（`68e5dac5`）：`/ctx-export` 命令与 `todowrite` 提示词收窄 | **完整保留**：零冲突独立文件直接保留并在 `src/index.ts` 注册 |
+| **MC-12** | Pi adapter `src/commands/ctx-export.ts`、`src/commands/historian-export.ts` 与 `src/tools/todowrite.ts` | **保留净行为**：在适用入口保留当前 Session 的只读导出及窄化的待办提示词；核对命令注册、类型与原提示词测试，不假设必然零冲突。 |
 
-## 新增固化项 MC-13（由运行态热修转入源码）
+## MC-13：运行调优候选与裁决门槛
 
-将 2026-11-21/22 在现役 `0.44.3-uika.7` `dist/` 上验证通过的 4 项调优及 1 项环境变量修复正式写入 TypeScript 源码并登记为 `MC-13`：
+先看[隔离实测 Record](../research/2026-11-23-Record-MC-U1上游同步前隔离实测.md)。旧版热修证据不能代替目标提交与固定宿主的证据。以下歧义在合线前裁决；不把测量建议写成已批准默认值。
 
-1. **Primer 聚类与跨度阈值调优**：
-   - `packages/plugin/src/features/magic-context/primer-clustering.ts`：`PRIMER_CLUSTER_THRESHOLD = 0.815`（原 `0.85`）；
-   - `packages/plugin/src/features/magic-context/dreamer/promote-primers.ts`：`PRIMER_MIN_SPAN_DAYS = 1`（原 `7`，保留 `distinctDays >= 2` 自然日门槛）。
-2. **`ctx_search` 显式检索返回 Primer 完整答案**：
-   - `packages/plugin/src/features/magic-context/search.ts`：`searchPrimers` 接收 `explicitSearch?: boolean`（由 `unifiedSearch` 透传 `options.explicitSearch`），当 `args.explicitSearch === true` 时返回未截断的 `primerText(primer)`，非显式调用（如 `auto_search`）仍返回 `previewText(primerText(primer))`。
-3. **Pi `auto_search` 检索源纳入 `"primer"`**：
-   - `packages/pi-plugin/src/auto-search-pi.ts`（及 `0.49.71` 对应的 `auto-search-worker.ts` / `auto-search-worker-client.ts`）：默认检索 `sources` 由 `["memory", "message", "git_commit"]` 扩充为 `["memory", "message", "git_commit", "primer"]`。
-4. **`<user-profile>` 默认 0 注入预算与 SQLite 页缓存/内存映射默认值**：
-   - `packages/plugin/src/hooks/magic-context/inject-compartments.ts`：`DEFAULT_USER_PROFILE_BUDGET_TOKENS = 0`（原 `4_000`）；
-   - `packages/pi-plugin/src/inject-compartments-pi.ts`（及 `0.49.71` `user-profile-render.ts`）：`renderM1Pi` 移除 `Math.max(1, ...)` 最小 1 token 保底，改为 `Math.floor(profileBudget * 0.25)`；
-   - `packages/plugin/src/config/schema.ts` 与 `packages/plugin/src/features/magic-context/storage-db.ts`：`sqlite.cache_size_mb` 默认值设为 `256`（原 `64`），`sqlite.mmap_size_mb` 默认值设为 `2048`（原 `0`）。
-5. **Pi Dreamer 会话目录支持 `PI_CODING_AGENT_SESSION_DIR`**：
-   - `packages/pi-plugin/src/dreamer/retrospective-raw-provider-pi.ts`（第 49–59 行）与 `packages/pi-plugin/src/dreamer/primer-raw-provider-pi.ts`（第 116–126 行）：当未显式传入 `deps.sessionDir` 时，优先读取 `process.env.PI_CODING_AGENT_SESSION_DIR?.trim()`（存在时仍以 `nested = true` 扫描项目子目录），未设置环境变量时再回退至 `join(mod.getAgentDir(), "sessions")`。
+1. **Primer 聚类 / 晋升**：共享 `primer-clustering.ts` 的 `PRIMER_CLUSTER_THRESHOLD = 0.815`、`PRIMER_MIN_SPAN_DAYS = 1`，仍要求至少两个不同 UTC 日期，且最早、最晚支持样本相差满 24 小时；跨 UTC 午夜不等于满一天。验阈值两侧、同日、跨 UTC 午夜但不足 24 小时及恰满 24 小时。
+2. **显式 `ctx_search`**：仅显式调用给模型的最终工具结果返回完整 Primer 答案。核对 `search.ts::searchPrimers` 普通、FTS、向量及 rerank 结果路径，长答案尾哨兵真能送达，非显式继续限长。
+3. **自动检索纳入 Primer，待裁决**：`packages/pi-plugin/src/auto-search-pi.ts` 故意排除 Primer 保护历史缓存前缀。分别验证首次命中、Primer 更新、旧消息同进程/冷重放、后续新消息及 legacy/fallback 历史。旧回合的前缀按序列化字节比较；不可拿新回合命中代替。证据不足时沿用上游排除行为。
+4. **用户画像与 SQLite 分开**：画像预算默认 0 需在共享和 Pi 的实际预算分配点保证 m[0]/m[1] 零注入，并验证显式正预算仍生效；不承诺零读取/分词。SQLite `256 MiB / 2 GiB` 须依据多进程/后台 Worker 的实际连接、内存和读写结果裁决；无裁决前保留上游 `64 MiB / 0`。正式接线时核对 `config/schema/magic-context.ts` 内外层默认、`storage-db.ts` 连接默认以及实际 Worker 所用连接，不以进程虚拟地址空间判断物理内存。
+5. **会话根目录，待裁决**：以固定公开 Pi 1.0.0 与 C1 的实际写入路径确定 `PI_CODING_AGENT_SESSION_DIR`、显式宿主路径、默认目录的优先级和布局。对 `retrospective-raw-provider-pi.ts` / `primer-raw-provider-pi.ts` 保留项目/会话边界，不默认递归扫 env 指定目录；只为实证布局保留所需逻辑。
 
 ## 新增共享核心项 MC-14（Dreamer 分组调度器批次取消信号，承接 HMC-14）
 
-先核对上游 `0.49.71` 的 `packages/plugin/src/features/magic-context/dreamer/task-scheduler.ts` 是否已提供等价批次取消机制；若仍未提供，作为共享核心向后兼容可选扩展落地并登记为 `MC-14`（未传 `signal` 的 Pi / OpenCode / OMP 默认路径行为完全不变）：
+目标提交的共享 `task-scheduler.ts` 未提供等价取消。拟在 `RunDueTasksDeps` 增加可选 `signal?: AbortSignal`，手动和自动共用；未传信号的 Pi / OpenCode / OMP 路径保持原行为。
 
-1. **可选取消信号契约**：
-   - `packages/plugin/src/features/magic-context/dreamer/task-scheduler.ts`：`RunDueTasksDeps` 新增可选 `signal?: AbortSignal`（`runDueTasksForProject` 与通过 `Omit<RunDueTasksDeps, "now">` 派生的 `runManualDream` 均自动接收并透传至 `runDomainGroup`）。
-2. **抢锁、子任务边界与取消记账规则**：
-   - 抢占 domain lease 前及手动运行等锁轮询（`LEASE_WAIT_POLL_MS`）中若 `deps.signal?.aborted` 为真，立即停止等待并返回，不记 `deferredBusy`、不改写 `dream_task_state`；
-   - `runDomainGroup` 的同组任务循环头（在 `reacquireOwnedLease` 续租与 `evaluateTaskGate` 重检之前）检查 `deps.signal?.aborted`：若已取消则直接 `break` 跳过后续未启动任务（不调用 `executor`、不写 `advanceAfterRun` 或 `recordTransientFailure`，保留原 `next_due_at` 与 `retry_count`），由外层 `finally` 正常执行 `releaseLease`；
-   - 当前已启动任务在执行期被取消（`deps.signal?.aborted` 为真且 `outcome.status !== "completed"`，含 `executor` 因 abort 抛错）时，不在调度器层调用 `recordTransientFailure` 扣减重试额度或推进 `next_due_at`，直接 `break` 并释放租约。
-3. **下游衔接边界**：
-   - 本仓仅交付并验证 `MC-14` 调度器契约；待后续 HMC 升级固定 MC 包至 `0.49.71-uika.1`（或后续版本）时，由 HMC `bridge/runtime.mjs` 在 `dreamerRunDue` / `dreamerRunManual` 透传 `signal: execution.controller.signal` 正式消项 `HMC-14`。
+1. 两入口在首次持久化操作前短路预取消：自动早于 `planDueTasks`（含 prune/reconcile/seed）与 gate 失败推进；手动早于补种、重检和状态推进。已在取消发生前完成的提交不逆写。
+2. 抢锁前检查；手动等锁必须可被 signal 立即唤醒，并在唤醒后、每次重抢前复查。取消退出不报 `deferredBusy`、不调用未启动的 executor、不修改这些任务的 retry/due，不释放别人的锁。取得自有租约后，由原 `finally` 释放；每个同域任务进入续租和 gate 前再次检查。
+3. 正在执行的任务走调用方已有取消语义；只抑制**由取消造成**的失败/跳过记账，已完成或已持久结算的任务和独立真实失败照常结算。不要用“已 abort 且非 completed”一刀切吞掉真实错误。等当前执行清理完成再释放租约，保留原有完成回执和任务顺序。
+4. 本仓仅交付共享调度器契约。HMC 固定包变更另行立项，覆盖实际装载/export、`dreamerRunDue` / `dreamerRunManual` 透传和跨仓离线联验，不能以 U1 通过消项 HMC-14。
 
 ## 实施与验证步骤
 
-1. **拉取上游基线并建立候选分支**：
-   - 在 `D:/Pi/Extensions/magic-context` 获取上游 `0.49.71` 提交（或导入 `@cortexkit/pi-magic-context@0.49.71` 源码快照），基于 `develop`（`68e5dac5`）合并。
-2. **逐项合入 `MC-01 ~ MC-12`、`MC-13` 与 `MC-14`**：
-   - 解决 `index.ts`、`context-handler.ts`、`dreamer/index.ts`、`message-index-async.ts`、`package.json` 五处冲突；
-   - 落地 `MC-13` 五处源码修改与 `MC-14` Dreamer 调度器可选 `signal` 取消边界，补充对应单元测试（Primer 显式/非显式检索长度、`auto_search` 含 `primer` 源、`DEFAULT_USER_PROFILE_BUDGET_TOKENS = 0` 时 `m[0]/m[1]` 零注入、`PI_CODING_AGENT_SESSION_DIR` 目录解析、`task-scheduler.test.ts` 同域多任务中途 abort 未启动任务零调用且不扣重试并释放租约 / 手动等锁期 abort 立即退出）。
-3. **离线测试、类型检查与 Schema 迁移演练（G1/G2 范围）**：
-   - 运行 `bun run typecheck` 及 `MC-01 ~ MC-14` 关联回归测试套件；
-   - 执行 `bun run --cwd packages/pi-plugin build` 与 `npm pack --ignore-scripts` 产出 `@uika0114/pi-magic-context@0.49.71-uika.1` tarball；
-   - **隔离副本迁移验证**：复制现役 Pi `context.db`（`v91`，约 `1.80 GB`）到临时隔离目录，用新包执行 `v91 → v95` 迁移，核验 `lkg_slot_chunks` / `temporal_decisions` 拆表耗时、索引清理及 `Primer #1` / 记忆检索完整性（严禁直接拿现役库做未验迁移）。
-4. **文档同步与本地提交**：
-   - 更新 `PATCH.md`（记录 `0.49.71-uika.1` 基线、已退役补丁与新增 `MC-13`、`MC-14`）；
-   - 按 `D:/Pi/Extensions/AGENTS.md` 定点暂存并完成本地提交。现役 Pi Web 安装切换待离线构建与副本迁移验收通过后另行确认执行。
+1. **裁决后才合线。** 核对 `develop`、固定基线和 upstream tag→commit；保持工作区现有主树，若需新分支/工作树按规则单独说明并获准。按行为合入 MC-01～MC-12、获准的 MC-13 和 MC-14；只有复验等价才退役私有补丁。
+2. **源码与排空门禁。** 运行仓库适用的类型、锁、lint、Pi 和受影响共享回归；保留固定 C1 对照。用受控 Worker 验证：pause 后拒绝新根任务；caller 已返回而 detached/回填/写入仍在处理时 probe 不能报空闲、seal 不能成功；资源清理后可 seal，空闲池不永久算忙；保留 `activityRevision` 的原语义。取消回归包含预取消不写、外部持锁及取消撞释放（零 executor、不改锁代次/retry/due、不假报 busy）、同域后继未启动、已完成仍结算、独立失败和无 signal 对照。
+3. **G1 真实制品装配。** 沿用[此前 G1 的证据分层](G1-Pi-1.0.0候选.md)：公开开发图、固定 C1 SDK 和正常安装图分别验证。用 Bun 1.4.2 冻结安装，默认禁用 lifecycle scripts；从干净输出执行 Pi 包构建，在 Pi 包目录 `npm pack --ignore-scripts`。核源码、锁、SDK、tarball 指纹，解包核对 worker/chunk/exports/native/外置 SDK（含 `pi-ai`）与依赖来源。在隔离正常装配的 Pi 1.0.0 / C1、目标 Node 上验证包能装载/执行适用 Worker 和子代理路径，仅导入成功不算兼容；不接入真实 Provider。
+4. **G2 合成库迁移演练。** 由固定 v91 源码或可追溯等价 schema 创建临时库和合成记录；启动新包在该副本实走 v91→v95、再打开一次。验证完整性、索引、热 LKG 拆出/过期 LKG 按上游规则处置、回放和 temporal 决策、Primer/记忆检索、失败后的事务与可重试边界、耗时及磁盘增长。以独立 v91 合成备份演练回退；旧包应拒开 v95，绝不通过跳过 schema fence 回退。禁止读取、裸拷贝或改动现役库；若将来确需生产尺寸样本，另行取得权限，采用 SQLite 一致快照，仍只在隔离副本演练。
+5. **候选收口仅在后续实施授权内。** 记录每项保留/退役及证据，同步所属文档、定点提交。源码、制品、迁移和现役验收分别记账；现役切换与发布不在本单。
