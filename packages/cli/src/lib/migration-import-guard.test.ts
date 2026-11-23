@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 
 const REPOSITORY_ROOT = resolve(import.meta.dir, "../../../..");
 const SOURCE_ROOTS = ["packages/cli/src", "packages/plugin/src", "packages/pi-plugin/src"];
@@ -42,7 +42,7 @@ describe("schema migration import boundary", () => {
         const offenders: string[] = [];
         for (const root of SOURCE_ROOTS) {
             for (const path of sourceFiles(resolve(REPOSITORY_ROOT, root))) {
-                const relativePath = relative(REPOSITORY_ROOT, path);
+                const relativePath = relative(REPOSITORY_ROOT, path).replaceAll(sep, "/");
                 if (hasRunMigrationsImport(readFileSync(path, "utf8"))) {
                     if (!ALLOWED_RUN_MIGRATIONS_IMPORTS.has(relativePath)) {
                         offenders.push(relativePath);

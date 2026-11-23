@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectDirectoryKey } from "@magic-context/core/shared/project-directory-key";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import { findIdentitySplits, formatIdentitySplits } from "./doctor-identity-splits";
@@ -137,7 +138,7 @@ test("reports directory data after the first commit before a git session binding
         const splits = findIdentitySplits(db, host);
         expect(splits).toEqual([
             {
-                directory,
+                directory: projectDirectoryKey(directory),
                 identities: [
                     { identity, sessions: 1, memories: 1, notes: 0, dreamer: 0 },
                     { identity: `git:${root}`, sessions: 0, memories: 0, notes: 0, dreamer: 0 },

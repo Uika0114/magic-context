@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
@@ -108,8 +109,8 @@ test("store command rejects unknown operations", () => {
     expect(existsSync(join(data, "context.db"))).toBe(false);
 });
 
-async function setupCli(dryRun: boolean): Promise<number> {
-    const entry = new URL("../index.ts", import.meta.url).pathname;
+async function setupCli(dryRun: boolean) {
+    const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
     const child = Bun.spawn(
         [
             process.execPath,
@@ -124,19 +125,28 @@ async function setupCli(dryRun: boolean): Promise<number> {
             windowsHide: true,
             env: { ...process.env, PATH: root },
             cwd: root,
-            stdout: "ignore",
-            stderr: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
         },
     );
-    return child.exited;
+    const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+    ]);
+    return { exitCode, output: stdout + stderr };
 }
 
 test("setup provisions context.db even when no Pi host is installed", async () => {
-    expect(await setupCli(false)).toBe(1);
+    const result = await setupCli(false);
+    expect(result.output).toContain("Pi not found");
+    expect(result.exitCode).toBe(1);
     expect(existsSync(join(data, "context.db"))).toBe(true);
 });
 
 test("setup dry run does not provision context.db", async () => {
-    expect(await setupCli(true)).toBe(1);
+    const result = await setupCli(true);
+    expect(result.output).toContain("Pi not found");
+    expect(result.exitCode).toBe(1);
     expect(existsSync(join(data, "context.db"))).toBe(false);
 });

@@ -310,7 +310,7 @@ describe("doctor merge-identities stale source sidecars", () => {
 
         expect(runMergeIdentityCli(args, noHolderDeps)).toBe(0);
         expect(output()).toContain(
-            `Sidecar for ${source.directory}: overwrite with ${target.identity} (live root now resolves to ${target.identity}; sidecar will be rewritten)`,
+            `Sidecar for ${projectDirectoryKey(source.directory)}: overwrite with ${target.identity} (live root now resolves to ${target.identity}; sidecar will be rewritten)`,
         );
         expect(fileHash(store.dbPath)).toBe(beforeDb);
         expect(fileHash(sidecarPath(store, source.directory))).toBe(beforeSidecar);
@@ -347,7 +347,7 @@ describe("doctor merge-identities stale source sidecars", () => {
             ),
         ).toBe(0);
         expect(output()).toContain(
-            `Sidecar for ${source.directory}: overwrite with ${target.identity} (live root now resolves to ${target.identity}; sidecar will be rewritten)`,
+            `Sidecar for ${projectDirectoryKey(source.directory)}: overwrite with ${target.identity} (live root now resolves to ${target.identity}; sidecar will be rewritten)`,
         );
         expect(output()).toContain(
             `1 source-only folders no longer exist: allowed (1 orphaned sidecar(s) will be rewritten to ${target.identity})`,
@@ -380,13 +380,13 @@ describe("doctor merge-identities stale source sidecars", () => {
         expect(output()).toContain(
             `1 source-only folders no longer exist: allowed (1 orphaned sidecar(s) will be rewritten to ${target.identity})`,
         );
-        expect(output()).not.toContain(directory);
+        expect(output()).not.toContain(projectDirectoryKey(directory));
         expect(fileHash(store.dbPath)).toBe(beforeDb);
         expect(fileHash(sidecarPath(store, directory))).toBe(beforeSidecar);
         const verboseOutput = captureLog();
         expect(runMergeIdentityCli([...args, "--verbose"], noHolderDeps)).toBe(0);
         expect(verboseOutput()).toContain(
-            `Sidecar for ${directory}: overwrite with ${target.identity} (orphaned; sidecar will be rewritten)`,
+            `Sidecar for ${projectDirectoryKey(directory)}: overwrite with ${target.identity} (orphaned; sidecar will be rewritten)`,
         );
         expect(runMergeIdentityCli([...args, "--apply"], noHolderDeps)).toBe(0);
         expect(JSON.parse(readFileSync(sidecarPath(store, directory), "utf8"))).toEqual({
@@ -473,7 +473,7 @@ describe("doctor merge-identities stale source sidecars", () => {
         expect(output().split(summary)).toHaveLength(2);
         expect(output()).toContain("Identity merge preview:");
         for (const directory of directories) {
-            expect(output()).not.toContain(directory);
+            expect(output()).not.toContain(projectDirectoryKey(directory));
             expect(existsSync(sidecarPath(store, directory))).toBe(false);
         }
         expect(fileHash(store.dbPath)).toBe(before);
@@ -481,7 +481,9 @@ describe("doctor merge-identities stale source sidecars", () => {
         const verboseOutput = captureLog();
         expect(runMergeIdentityCli([...args, "--verbose"], noHolderDeps)).toBe(0);
         for (const directory of directories)
-            expect(verboseOutput()).toContain(`${directory} (orphaned; no persisted sidecar)`);
+            expect(verboseOutput()).toContain(
+                `${projectDirectoryKey(directory)} (orphaned; no persisted sidecar)`,
+            );
         expect(verboseOutput()).not.toContain("Use --verbose");
         expect(fileHash(store.dbPath)).toBe(before);
         expect(runMergeIdentityCli([...args, "--apply"], noHolderDeps)).toBe(0);
@@ -604,7 +606,7 @@ describe("doctor merge-identities on a removed worktree's leftover folder", () =
 
         const output = captureLog();
         expect(runMergeIdentityCli(["--db", store.dbPath])).toBe(0);
-        expect(output()).toContain(`Orphaned project path: ${worktree}`);
+        expect(output()).toContain(`Orphaned project path: ${projectDirectoryKey(worktree)}`);
         expect(output()).toContain(`Identity the plugin persisted for this path: ${repository}`);
         expect(proposalLines(output())).toEqual([]);
 
@@ -695,7 +697,9 @@ describe("doctor merge-identities safety rules", () => {
         closeStore(store);
         const output = captureLog();
         expect(runMergeIdentityCli(["--db", store.dbPath])).toBe(0);
-        expect(output()).toContain(`Target ${md5Identity(directory)} owns no rows`);
+        expect(output()).toContain(
+            `Target ${md5Identity(projectDirectoryKey(directory))} owns no rows`,
+        );
         expect(proposalLines(output())).toEqual([]);
     }, 30_000);
 
@@ -760,10 +764,10 @@ describe("doctor merge-identities safety rules", () => {
         const output = captureLog();
         expect(runMergeIdentityCli(["--db", store.dbPath])).toBe(0);
         expect(output()).toContain(
-            `Orphaned project path: ${empty} (directory is empty and has no git metadata)`,
+            `Orphaned project path: ${projectDirectoryKey(empty)} (directory is empty and has no git metadata)`,
         );
         expect(output()).toContain(
-            `Orphaned project path: ${missing} (directory no longer exists)`,
+            `Orphaned project path: ${projectDirectoryKey(missing)} (directory no longer exists)`,
         );
         expect(proposalLines(output())).toEqual([]);
         expect(formatIdentitySplits([{ directory: missing, identities: [] }]).join("\n")).toContain(

@@ -399,8 +399,8 @@ it("ordinary native defer does not clone the full input or enter the final fit b
 		const statements = spyOn(db, "prepare").mockImplementation(
 			(sql: string) => {
 				const statement = prepareStatement(sql);
-				if (!new Error().stack?.includes("/pi-fit-reclaim.ts:"))
-					return statement;
+				const stack = new Error().stack?.replaceAll("\\", "/");
+				if (!stack?.includes("/pi-fit-reclaim.ts:")) return statement;
 				return new Proxy(statement, {
 					get(target, property) {
 						const value = Reflect.get(target, property, target);

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createTestTempDir } from "../../../plugin/src/shared/test-temp-dir";
 import { ISSUE_LOG_TEMPLATES } from "./issue-log-templates.generated";
 import { IssuePrivacy } from "./issue-privacy";
@@ -13,7 +14,7 @@ test("captured transform passes and historian success/failure retain wording wit
             [
                 process.execPath,
                 "run",
-                new URL("./issue-log-capture.fixture.ts", import.meta.url).pathname,
+                fileURLToPath(new URL("./issue-log-capture.fixture.ts", import.meta.url)),
             ],
             {
                 cwd: root,
