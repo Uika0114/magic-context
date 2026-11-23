@@ -4,6 +4,10 @@ import {
     DreamerProviderOutputFailureError,
     providerOutputFailureFromInvalidManifest,
 } from "./provider-output-failure";
+import {
+    RECORDED_GEMINI_QUOTA_NOTICE,
+    recordedGeminiQuotaMessages,
+} from "./provider-output-failure.test-support";
 
 function assistantCompletion(args: {
     created: number;
@@ -25,6 +29,36 @@ function assistantCompletion(args: {
 }
 
 describe("providerOutputFailureFromInvalidManifest", () => {
+    it("classifies the old account-pool notice as an outage without inferring a reset time", () => {
+        const failure = providerOutputFailureFromInvalidManifest(
+            recordedGeminiQuotaMessages(),
+            RECORDED_GEMINI_QUOTA_NOTICE,
+        );
+        expect(failure).toBeInstanceOf(DreamerProviderOutputFailureError);
+        expect(failure?.outputTokens).toBe(33);
+        expect(failure?.message).toContain("provider-outage completion");
+        expect(failure?.message).not.toContain("quota exhausted until");
+    });
+
+    it("does not classify quoted, incomplete, or reasoning-bearing quota notices", () => {
+        for (const text of [
+            `<verify><skip id="1" reason="${RECORDED_GEMINI_QUOTA_NOTICE}"/></verify>`,
+            `The provider said: ${RECORDED_GEMINI_QUOTA_NOTICE}`,
+            RECORDED_GEMINI_QUOTA_NOTICE.slice(0, -1),
+            RECORDED_GEMINI_QUOTA_NOTICE.replace("1h 35m", "unknown"),
+        ]) {
+            expect(
+                providerOutputFailureFromInvalidManifest(recordedGeminiQuotaMessages(), text),
+            ).toBeNull();
+        }
+        expect(
+            providerOutputFailureFromInvalidManifest(
+                [assistantCompletion({ created: 1, output: 33, reasoning: 1 })],
+                RECORDED_GEMINI_QUOTA_NOTICE,
+            ),
+        ).toBeNull();
+    });
+
     it("classifies the latest near-zero no-reasoning completion as a transient provider failure", () => {
         const messages = [
             assistantCompletion({ created: 1, output: 8, reasoning: 0 }),

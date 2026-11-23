@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
     cleanupTestTempDir,
     createTestTempDir,
+    createTestTempDirFromPath,
     sweepStaleTestTempDirs,
     withTestTempDir,
 } from "./test-temp-dir";
@@ -21,26 +22,32 @@ function createFixtureRoot(): string {
 }
 
 describe("test temp directories", () => {
-    it.each([
-        "pi-write-admission-",
-        "pi-marker-contention-",
-        "pi-node-admission-",
-        "mc-strip-gate-",
-        "pi-lkg-",
-        "pi-native-episode-",
-        "mc-gate-",
-        "mc-pi-fallback-race-",
-        "mc-pi-stale-limit-",
-        "pi-dropped-tokens-",
-        "pi-const-mutation-test-",
-    ] as const)("owns and cleans the %s fixture root", (prefix) => {
-        const { dir, cleanup } = createTestTempDir(prefix);
-        tempDirs.push(dir);
-        expect(existsSync(dir)).toBe(true);
-        cleanup();
-        expect(existsSync(dir)).toBe(false);
+    it("rejects labels that could escape the system temp directory", () => {
+        for (const label of [
+            "",
+            ".",
+            "..",
+            "../outside-",
+            "nested/path-",
+            "nested\\path-",
+            "nul\0-",
+        ]) {
+            expect(() => createTestTempDir(label)).toThrow("single path segments");
+        }
     });
-
+    it("cleans and sweeps previously unknown labels", () => {
+        const root = createFixtureRoot();
+        const dir = createTestTempDirFromPath(join(root, "previously-unlisted-"));
+        expect(existsSync(dir)).toBe(true);
+        const old = new Date(Date.now() - 7_200_000);
+        utimesSync(dir, old, old);
+        expect(sweepStaleTestTempDirs({ tempDir: root })).toContain(dir);
+        expect(existsSync(dir)).toBe(false);
+        cleanupTestTempDir(dir);
+        const fixture = createTestTempDir("another-unlisted-");
+        fixture.cleanup();
+        expect(existsSync(fixture.dir)).toBe(false);
+    });
     it("removes a root when its fixture callback throws", () => {
         let directory = "";
 

@@ -4,19 +4,17 @@
  */
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, createWriteStream, mkdirSync, rmSync } from "node:fs";
+import { closeSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { COMPACTION_ENABLED_PATH, isCompactionEnabled } from "../config/agent-disable";
 import { currentPluginConfigReader, historianRunConfig } from "../config/live-run-config";
 import type { MagicContextConfig } from "../config/schema/magic-context";
-import {
-    getAuthorityManagedMarker,
-    getMemoryMirrorStatus,
-} from "../features/magic-context/context-authority";
+
 import {
     getFailingDreamTasks,
     getMostRecentTaskRunAt,
+    getSkippedDreamTasks,
 } from "../features/magic-context/dreamer/storage-task-schedule";
 import { getDreamTaskBacklogs } from "../features/magic-context/dreamer/task-gates";
 import {
@@ -37,6 +35,7 @@ import {
 import {
     ProjectIdentityError,
     resolveProjectIdentity,
+    resolveProjectIdentityForSession,
     shouldSkipHomeProjectMemory,
 } from "../features/magic-context/memory/project-identity";
 import { getMessageIndexQueueHeapStats } from "../features/magic-context/message-index-async";
@@ -48,11 +47,11 @@ import { readSessionCacheTtl } from "../features/magic-context/session-cache-ttl
 import { getQuickJsNativeMemoryStats } from "../features/magic-context/smart-notes/sandbox-runner";
 import {
     type ContextDatabase as Database,
-    openDatabase,
-    setSessionWorkMetrics,
+    openCurrentDatabase as openDatabase,
 } from "../features/magic-context/storage";
 import {
     getPersistedSchemaVersion,
+    getUnconfirmedMigrationHolders,
     LATEST_SUPPORTED_VERSION,
 } from "../features/magic-context/storage-db";
 import {
@@ -63,8 +62,11 @@ import { getMeasuredToolDefinitionTokens } from "../features/magic-context/tool-
 import {
     computeOpenCodeWorkMetricsIncremental,
     emptyWorkMetricsCarry,
-    type WorkMetricsCarry,
 } from "../features/magic-context/work-metrics";
+import {
+    readSessionWorkMetricsCarry,
+    setSessionWorkMetricsCarry,
+} from "../features/magic-context/work-metrics-carry-storage";
 import type { HiddenCompletionExecutor } from "../hooks/magic-context/compartment-runner-types";
 import {
     type EmbedHistoryDeps,
@@ -84,7 +86,7 @@ import { getLiveNotificationParams } from "../hooks/magic-context/hook-handlers"
 import type { LiveSessionState } from "../hooks/magic-context/live-session-state";
 import { getLkgSlotHeapStats } from "../hooks/magic-context/lkg-slot";
 import { computeM0BlockTokens } from "../hooks/magic-context/m0-token-breakdown";
-import { getCompartmentMirrorHeapStats } from "../hooks/magic-context/module-state-sync";
+
 import {
     findLastAssistantModelFromOpenCodeDb,
     openCodeDbExists,
@@ -107,9 +109,14 @@ import {
 import { resolveCacheTtlDisplay } from "../shared/cache-ttl-display";
 import type { ConfigParseFailure } from "../shared/config-diagnostics";
 import { getMagicContextStorageDir } from "../shared/data-path";
+import { getHarness } from "../shared/harness";
+import { hiddenModelCooldowns } from "../shared/hidden-model-cooldown";
 import { listHiddenVariantWarnings } from "../shared/hidden-variant-warnings";
 import { activeHostLimitations } from "../shared/host-limitations";
 import { getLoggerDiagnostics, log } from "../shared/logger";
+import { resolveOpenCodeDbPath } from "../shared/opencode-db-path";
+import { pluginPackageVersion } from "../shared/plugin-package-version";
+import { canonicalProjectDirectory } from "../shared/project-directory-key";
 import { pushNotification } from "../shared/rpc-notifications";
 import type { MagicContextRpcServer } from "../shared/rpc-server";
 import type {
@@ -122,7 +129,13 @@ import type {
     StatusDetail,
 } from "../shared/rpc-types";
 import { getSqliteMemoryStats } from "../shared/sqlite";
-import { shouldEnforcePrivateStoragePermissions } from "../shared/storage-permissions";
+import { importPluginModule } from "../shared/stale-plugin-build";
+import {
+    createStorageWriteStream,
+    ensureStorageDirectorySync,
+    shouldEnforcePrivateStoragePermissions,
+    writeStorageFileAsync,
+} from "../shared/storage-permissions";
 import {
     resolveTailHygieneStatus,
     type WireTailHygieneBaseline,
@@ -130,12 +143,6 @@ import {
 import { renderCapabilityRefusal } from "../shared/user-facing-codes";
 import { applyStickySnapshotCache } from "./sidebar-snapshot-cache";
 
-// Per-process incremental work-metrics state, keyed by session. The RPC server
-// is long-lived, so the carry survives across polls and each poll folds only
-// assistant rows newer than its watermark (≈0 when idle). Lost on restart —
-// the next poll cold-starts from the persisted session_meta value's session by
-// re-folding once, which is the acceptable one-time cost design A accepts.
-const workMetricsCarryBySession = new Map<string, WorkMetricsCarry>();
 export async function executeRustRecompRpc(
     moduleClient: RustModeModuleClient | undefined,
     sessionId: string,
@@ -229,20 +236,27 @@ function resolveSidebarWorkMetrics(
     persistedNewWork: number,
     persistedTotalInput: number,
 ): { newWorkTokens: number; totalInputTokens: number } {
-    if (!openCodeDbExists()) {
+    // Migrated stores retain both schemas; only the running host identifies
+    // which table receives this session's messages.
+    const generation = getHarness() === "opencode2" ? "v2" : "v1";
+    if (!openCodeDbExists(generation)) {
         return { newWorkTokens: persistedNewWork, totalInputTokens: persistedTotalInput };
     }
     try {
-        const carry = workMetricsCarryBySession.get(sessionId) ?? emptyWorkMetricsCarry();
-        const { carry: nextCarry, metrics } = withReadOnlySessionDb((openCodeDb) =>
-            computeOpenCodeWorkMetricsIncremental(openCodeDb, sessionId, carry),
+        // Loading the small per-agent carry on every poll survives module
+        // recreation without relying on a process-local cache.
+        const source = `${generation}:${resolveOpenCodeDbPath(generation).path}`;
+        const carry = readSessionWorkMetricsCarry(db, sessionId, source) ?? emptyWorkMetricsCarry();
+        const { carry: nextCarry, metrics } = withReadOnlySessionDb(
+            (openCodeDb) =>
+                computeOpenCodeWorkMetricsIncremental(openCodeDb, sessionId, carry, generation),
+            generation,
         );
-        workMetricsCarryBySession.set(sessionId, nextCarry);
-        // Write-through so the value warm-starts the sidebar after a restart.
+        // Persist the watermark with the totals, not the provisional streaming row.
         try {
-            setSessionWorkMetrics(db, sessionId, metrics.newWorkTokens, metrics.totalInputTokens);
+            setSessionWorkMetricsCarry(db, sessionId, source, nextCarry, metrics);
         } catch {
-            // Non-fatal: the in-memory value is still returned below.
+            // Non-fatal: the freshly computed value is still returned below.
         }
         return metrics;
     } catch {
@@ -350,8 +364,16 @@ export function buildSidebarSnapshot(
     moduleStatus?: RustSessionStatus,
     compactionEnabled = true,
 ): SidebarSnapshot {
+    const smartNotesEnabled =
+        (config?.smart_notes as { enabled?: boolean } | undefined)?.enabled !== false;
     try {
-        const projectIdentity = resolveProjectIdentity(directory);
+        const projectIdentity = resolveProjectIdentityForSession(directory);
+        if (projectIdentity === undefined)
+            throw new ProjectIdentityError(
+                "git_identity_unavailable",
+                directory,
+                "Memory features paused while project identity is unavailable",
+            );
 
         const meta = db
             .prepare<[string], Record<string, unknown>>(
@@ -491,12 +513,20 @@ export function buildSidebarSnapshot(
         let lastDreamerRunAt: number | null = null;
         let dreamerBacklog: DreamTaskBacklogMap | undefined;
         let dreamerFailures: DreamTaskFailureState[] | undefined;
+        let dreamerSkipped: string[] | undefined;
         const dreamerProgress = projectIdentity
             ? (liveSessionState?.dreamerProgressByProject?.get(projectIdentity) ?? null)
             : null;
         if (projectIdentity) {
             try {
-                dreamerBacklog = getDreamTaskBacklogs(db, projectIdentity, CANONICAL_DREAM_TASKS);
+                dreamerBacklog = getDreamTaskBacklogs(
+                    db,
+                    projectIdentity,
+                    CANONICAL_DREAM_TASKS.filter(
+                        (task) => smartNotesEnabled || task !== "evaluate-smart-notes",
+                    ),
+                    { display: true },
+                );
             } catch {
                 // A pre-Dreamer-V2 database may not have all task tables yet.
             }
@@ -509,7 +539,12 @@ export function buildSidebarSnapshot(
                 lastDreamerRunAt = getMostRecentTaskRunAt(db, projectIdentity);
                 // A scheduled task can fail on every slot for weeks. Without this the
                 // only in-session trace is a backlog count that never falls.
-                dreamerFailures = getFailingDreamTasks(db, projectIdentity);
+                dreamerFailures = getFailingDreamTasks(db, projectIdentity).filter(
+                    (state) => smartNotesEnabled || state.task !== "evaluate-smart-notes",
+                );
+                dreamerSkipped = getSkippedDreamTasks(db, projectIdentity).filter(
+                    (task) => smartNotesEnabled || task !== "evaluate-smart-notes",
+                );
             } catch {
                 // task_schedule_state may not exist on a pre-V2 DB
             }
@@ -569,7 +604,12 @@ export function buildSidebarSnapshot(
                 activeProviderID = model.providerID;
                 activeModelID = model.modelID;
                 measuredToolDefTokens =
-                    getMeasuredToolDefinitionTokens(model.providerID, model.modelID, agent) ?? 0;
+                    getMeasuredToolDefinitionTokens(
+                        model.providerID,
+                        model.modelID,
+                        agent,
+                        sessionId,
+                    ) ?? 0;
             }
         }
 
@@ -674,6 +714,13 @@ export function buildSidebarSnapshot(
             dreamerBacklog,
             dreamerProgress,
             ...(dreamerFailures === undefined ? {} : { dreamerFailures }),
+            hiddenModelSkips: hiddenModelCooldowns
+                .live()
+                .map(
+                    (entry) =>
+                        `${entry.model} until ${new Date(entry.until).toISOString()}: ${entry.reason}`,
+                ),
+            ...(dreamerSkipped === undefined ? {} : { dreamerSkipped }),
             compartmentTokens: calibrated.compartmentTokens,
             factTokens: calibrated.factTokens,
             memoryTokens: calibrated.memoryTokens,
@@ -711,8 +758,7 @@ export function buildSidebarSnapshot(
         // last good breakdown instead of letting the bar flicker.
         return applyStickySnapshotCache(sessionId, fresh);
     } catch (err) {
-        if (!(err instanceof ProjectIdentityError && err.errorClass === "home_project_disabled"))
-            log("[rpc] sidebar-snapshot error:", err);
+        if (!(err instanceof ProjectIdentityError)) log("[rpc] sidebar-snapshot error:", err);
         throw err;
     }
 }
@@ -730,6 +776,8 @@ export function buildSidebarSnapshotRpcResponse(
     compactionEnabled = true,
 ): Record<string, unknown> {
     if (shouldSkipHomeProjectMemory(directory)) return { sessionId, disabled: true };
+    if (resolveProjectIdentityForSession(directory) === undefined)
+        return { sessionId, disabled: true, paused: true };
     try {
         return buildSidebarSnapshot(
             db,
@@ -777,13 +825,9 @@ export function buildStatusDetail(
         compactionEnabled,
     );
     const rustMode = config?.transform_mode === "rust";
-    const projectIdentity =
-        rustMode && !shouldSkipHomeProjectMemory(directory)
-            ? resolveProjectIdentity(directory)
-            : null;
     const moduleMemoryAuthority = moduleStatus?.authority?.memories;
-    const moduleMemoryState = moduleMemoryAuthority?.state;
-    const moduleFeedHead = moduleStatus?.memory_mirror?.feed_head;
+    const _moduleMemoryState = moduleMemoryAuthority?.state;
+    const _moduleFeedHead = moduleStatus?.memory_mirror?.feed_head;
     const moduleHistorian = moduleStatus?.historian;
     const historianRefusalDetail =
         moduleHistorian?.last_failure ?? moduleHistorian?.last_no_fire ?? null;
@@ -796,6 +840,7 @@ export function buildStatusDetail(
               }
             : undefined;
     const liveConfig = currentPluginConfigReader(directory);
+    const liveTtlConfig = liveConfig?.poll().effective;
     const liveFailure = liveConfig?.lastFailure();
     const detail: StatusDetail = {
         ...base,
@@ -811,14 +856,7 @@ export function buildStatusDetail(
         dreamerTickFailure: safeTickFailure(db),
         hiddenVariantWarnings: listHiddenVariantWarnings(),
         hostBackendsModuleSide: rustMode,
-        memoryMirror: rustMode ? getMemoryMirrorStatus(db, moduleFeedHead) : undefined,
         compactionMarker: getCompactionMarkerHealth(db, sessionId),
-        memoryAuthorityMismatch:
-            rustMode &&
-            moduleStatus?.authority !== undefined &&
-            projectIdentity !== null &&
-            getAuthorityManagedMarker(db, projectIdentity) !== null &&
-            (moduleMemoryState === "TS" || moduleMemoryAuthority === null),
         activeProfile: typeof config?.profile === "string" ? config.profile : null,
         tagCounter: 0,
         activeTags: 0,
@@ -963,6 +1001,7 @@ export function buildStatusDetail(
             // pending_ops may not exist
         }
 
+        modelKey ??= persistedModelKey ?? undefined;
         const modelSlash = modelKey?.indexOf("/") ?? -1;
         if (modelKey && modelSlash > 0) {
             detail.windowGeometry = resolveContextWindowGeometry(
@@ -1006,8 +1045,11 @@ export function buildStatusDetail(
 
             const ttlDisplay = resolveCacheTtlDisplay({
                 frozen: readSessionCacheTtl(db, sessionId),
-                configured: (config.cache_ttl ?? "5m") as MagicContextConfig["cache_ttl"],
-                configuredExplicitly: config.cacheTtlConfigured === true,
+                configured: (liveTtlConfig?.cache_ttl ??
+                    config.cache_ttl ??
+                    "5m") as MagicContextConfig["cache_ttl"],
+                configuredExplicitly:
+                    (liveTtlConfig?.cacheTtlConfigured ?? config.cacheTtlConfigured) === true,
                 modelKey,
                 sessionValue: persistedCacheTtl,
                 sessionModelKey: persistedModelKey,
@@ -1177,6 +1219,11 @@ interface RuntimeDebugMemoryHolders {
             estimatedBytes: number;
         }>;
     };
+    /** OpenCode 2's copies of each session's last served request, kept for side questions. */
+    generateReplay?: {
+        totalBytes: number;
+        sessions: Array<{ sessionId: string; bytes: number }>;
+    };
 }
 
 const EMPTY_TAGGER_HEAP_STATS = {
@@ -1208,7 +1255,8 @@ export function buildDebugMemoryUsage(
     const lkg = getLkgSlotHeapStats();
     const tagger = runtimeHolders.taggerCache ?? EMPTY_TAGGER_HEAP_STATS;
     const wire = runtimeHolders.wireCache ?? EMPTY_WIRE_HEAP_STATS;
-    const mirrors = getCompartmentMirrorHeapStats();
+    const replay = runtimeHolders.generateReplay ?? { totalBytes: 0, sessions: [] };
+
     const messageIndexQueue = getMessageIndexQueueHeapStats();
     const sessions = new Map<string, DebugMemoryHolders["sessions"][number]>();
     const session = (sessionId: string) => {
@@ -1223,6 +1271,7 @@ export function buildDebugMemoryUsage(
                 wireMessages: 0,
                 wireContentSnapshots: 0,
                 wireEstimatedBytes: 0,
+                generateReplayBytes: 0,
             };
             sessions.set(sessionId, current);
         }
@@ -1241,6 +1290,8 @@ export function buildDebugMemoryUsage(
         target.wireContentSnapshots += entry.rawContentSnapshots;
         target.wireEstimatedBytes += entry.estimatedBytes;
     }
+    for (const entry of replay.sessions)
+        session(entry.sessionId).generateReplayBytes += entry.bytes;
 
     return {
         pid: process.pid,
@@ -1274,7 +1325,11 @@ export function buildDebugMemoryUsage(
                 rawContentSnapshots: wire.rawContentSnapshots,
                 estimatedBytes: wire.estimatedBytes,
             },
-            compartmentMirrors: { entries: mirrors.entries },
+            compartmentMirrors: { entries: 0 },
+            generateReplay: {
+                sessionCount: replay.sessions.length,
+                estimatedBytes: replay.totalBytes,
+            },
             messageIndexQueue,
             sessions: [...sessions.values()].sort((a, b) => a.sessionId.localeCompare(b.sessionId)),
         },
@@ -1286,7 +1341,7 @@ async function writeSnapshotJson(
     snapshot: Record<string, unknown>,
     enforcePrivatePermissions: boolean,
 ): Promise<void> {
-    const writer = createWriteStream(path, enforcePrivatePermissions ? { mode: 0o600 } : undefined);
+    const writer = createStorageWriteStream(path, enforcePrivatePermissions);
     const writeChunk = async (chunk: string): Promise<void> => {
         if (!writer.write(chunk)) await once(writer, "drain");
     };
@@ -1359,10 +1414,7 @@ async function generateDebugHeapSnapshot(
 
     const directory = join(storageDir, "heap-snapshots");
     const enforcePrivatePermissions = shouldEnforcePrivateStoragePermissions();
-    mkdirSync(
-        directory,
-        enforcePrivatePermissions ? { recursive: true, mode: 0o700 } : { recursive: true },
-    );
+    ensureStorageDirectorySync(directory);
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
     const path = join(directory, `${timestamp}-${process.pid}.heapsnapshot`);
 
@@ -1384,7 +1436,7 @@ async function generateDebugHeapSnapshot(
     }
 
     if (typeof snapshot === "string") {
-        await Bun.write(path, snapshot);
+        await writeStorageFileAsync(path, snapshot, enforcePrivatePermissions);
     } else {
         await writeSnapshotJson(
             path,
@@ -1398,14 +1450,38 @@ async function generateDebugHeapSnapshot(
             enforcePrivatePermissions,
         );
     }
-    if (enforcePrivatePermissions) {
-        try {
-            chmodSync(path, 0o600);
-        } catch {
-            // A tightening failure does not invalidate the completed diagnostic capture.
-        }
-    }
     return { ...memory, path, format, snapshotVersion };
+}
+
+/**
+ * The session's directory from the host's own session record, or null when the
+ * host client has no session API or the lookup fails.
+ */
+async function readHostSessionDirectory(
+    client: unknown,
+    sessionId: string,
+): Promise<string | null> {
+    if (typeof client !== "object" || client === null || !("session" in client)) return null;
+    const session = client.session;
+    if (typeof session !== "object" || session === null || !("get" in session)) return null;
+    const get = session.get;
+    if (typeof get !== "function") return null;
+    try {
+        const response: unknown = await get.call(session, { path: { id: sessionId } });
+        const data =
+            typeof response === "object" && response !== null && "data" in response
+                ? response.data
+                : null;
+        const sessionDirectory =
+            typeof data === "object" && data !== null && "directory" in data
+                ? data.directory
+                : null;
+        return typeof sessionDirectory === "string" && sessionDirectory.length > 0
+            ? sessionDirectory
+            : null;
+    } catch {
+        return null;
+    }
 }
 
 /**
@@ -1420,6 +1496,11 @@ export function registerRpcHandlers(
         liveSessionState: LiveSessionState;
         rustModeModuleClient?: RustModeModuleClient;
         hiddenCompletionExecutor?: HiddenCompletionExecutor;
+        compactionMarkerStrategy?: ManagedRecompContext["compactionMarkerStrategy"];
+        /** Install the host's history source even before a reopened session's first pass. */
+        prepareHistorySession?: (sessionId: string) => void;
+        /** Read the session's current host directory, not the plugin's pre-move cached directory. */
+        readSessionDirectory?: (sessionId: string) => Promise<string | null>;
         storageDir?: string;
         getDebugMemoryHolders?: () => RuntimeDebugMemoryHolders | undefined;
         getDatabase?: () => Database | null;
@@ -1482,13 +1563,37 @@ export function registerRpcHandlers(
         );
     });
 
+    // A TUI whose session directory matched no discovery directory asks every
+    // local server whether it owns the session. The host's own session record
+    // decides, compared in the canonical spelling this server's discovery file
+    // is filed under.
+    rpcServer.handle("session-owner", async (params) => {
+        const sessionId = String(params.sessionId ?? "");
+        if (!sessionId) return { owner: false };
+        const sessionDirectory = args.readSessionDirectory
+            ? await args.readSessionDirectory(sessionId)
+            : ((await readHostSessionDirectory(args.client, sessionId)) ??
+              liveSessionState.sessionDirectoryBySession.get(sessionId));
+        if (!sessionDirectory) return { owner: false };
+        return {
+            owner:
+                canonicalProjectDirectory(sessionDirectory) ===
+                canonicalProjectDirectory(directory),
+        };
+    });
+
     rpcServer.handle("status-detail", async (params) => {
         const sessionId = String(params.sessionId ?? "");
         const dir = String(params.directory ?? directory);
-        if (shouldSkipHomeProjectMemory(dir)) return { sessionId, disabled: true };
+        // Every reply names this server's version so the TUI can tell the user
+        // when it is talking to a server from a different release.
+        const pluginVersion = pluginPackageVersion() ?? undefined;
+        if (shouldSkipHomeProjectMemory(dir)) return { sessionId, disabled: true, pluginVersion };
+        if (resolveProjectIdentityForSession(dir) === undefined)
+            return { sessionId, disabled: true, paused: true, pluginVersion };
         const modelKey = params.modelKey ? String(params.modelKey) : undefined;
         const db = readDatabase();
-        if (!db || !sessionId) return { error: "unavailable" };
+        if (!db || !sessionId) return { error: "unavailable", pluginVersion };
         const rustMode = config.transform_mode === "rust";
         const moduleStatus = rustMode
             ? await loadRustSessionStatus(rustModeModuleClient, sessionId, dir)
@@ -1496,6 +1601,7 @@ export function registerRpcHandlers(
         if (rustMode && !moduleStatus) {
             return {
                 error: "Rust module status unavailable; canonical session state was not read",
+                pluginVersion,
             };
         }
         const detail = buildStatusDetail(
@@ -1516,6 +1622,9 @@ export function registerRpcHandlers(
         if (args.hiddenCompletionExecutor?.capabilities.tools === false) {
             detail.dreamerUnsupportedTasks = toolLoopDreamTasks();
         }
+        detail.pluginVersion = pluginVersion;
+        const unconfirmedHolders = getUnconfirmedMigrationHolders();
+        if (unconfirmedHolders) detail.unconfirmedMigrationHolders = unconfirmedHolders;
         return detail as unknown as Record<string, unknown>;
     });
 
@@ -1523,6 +1632,8 @@ export function registerRpcHandlers(
         const sessionId = String(params.sessionId ?? "");
         const dir = String(params.directory ?? directory);
         if (shouldSkipHomeProjectMemory(dir)) return { sessionId, disabled: true };
+        if (resolveProjectIdentityForSession(dir) === undefined)
+            return { sessionId, disabled: true, paused: true };
         const db = readDatabase();
         if (!db || !sessionId) return { error: "unavailable" };
         try {
@@ -1560,13 +1671,13 @@ export function registerRpcHandlers(
     const buildManagedCtx = async (
         db: NonNullable<ReturnType<typeof getDb>>,
     ): Promise<ManagedRecompContext> => {
-        const { deriveHistorianChunkTokens, resolveHistorianContextLimit } = await import(
-            "../hooks/magic-context/derive-budgets"
+        const { deriveHistorianChunkTokens, resolveHistorianContextLimit } =
+            await importPluginModule(() => import("../hooks/magic-context/derive-budgets"));
+        const { resolveHistorianModel } = await importPluginModule(
+            () => import("../shared/model-resolution"),
         );
-        const { resolveHistorianModel } = await import("../shared/model-resolution");
-        const { userMemoryCollectionEnabled } = await import(
-            "../features/magic-context/dreamer/task-config"
-        );
+        const { userObservationCollectionEnabled, userObservationsRequested } =
+            await importPluginModule(() => import("../features/magic-context/dreamer/task-config"));
         const DEFAULT_HISTORIAN_TIMEOUT_MS = 10 * 60 * 1000;
         const runConfig = historianRunConfig(
             config,
@@ -1576,6 +1687,7 @@ export function registerRpcHandlers(
         return {
             client: args.client as ManagedRecompContext["client"],
             hiddenCompletionExecutor: args.hiddenCompletionExecutor,
+            compactionMarkerStrategy: args.compactionMarkerStrategy,
             db,
             liveSessionState,
             directory,
@@ -1583,12 +1695,15 @@ export function registerRpcHandlers(
                 resolveHistorianContextLimit(historianModel.primary?.model),
             ),
             historianTimeoutMs: runConfig.historian_timeout_ms ?? DEFAULT_HISTORIAN_TIMEOUT_MS,
+            historianMaxOutputTokens: runConfig.historian?.maxTokens,
             memoryEnabled: config.memory?.enabled ?? true,
             autoPromote: runConfig.memory?.auto_promote ?? true,
             historianModel: historianModel.primary,
             fallbackModels: historianModel.fallbacks,
-            userMemoriesEnabled: userMemoryCollectionEnabled(runConfig.dreamer),
+            userMemoriesEnabled: userObservationCollectionEnabled(runConfig.dreamer),
+            userObservationsRequested: userObservationsRequested(runConfig.dreamer),
             historianTwoPass: runConfig.historian?.two_pass === true,
+            historianExpandTools: runConfig.historian?.expand_tools,
             getNotificationParams: (sessionId) =>
                 getLiveNotificationParams(
                     sessionId,
@@ -1603,6 +1718,19 @@ export function registerRpcHandlers(
     rpcServer.handle("recomp", async (params) => {
         const sessionId = String(params.sessionId ?? "");
         if (!sessionId) return { ok: false, error: "no session" };
+        const readDirectory = args.readSessionDirectory;
+        if (readDirectory) {
+            const { handoffHistoryWork } = await import("../shared/history-owner");
+            const handed = await handoffHistoryWork({
+                storageDir: args.storageDir ?? getMagicContextStorageDir(),
+                directory,
+                sessionId,
+                method: "recomp",
+                params,
+                readDirectory: () => readDirectory(sessionId),
+            });
+            if (handed) return handed;
+        }
         const dir = String(params.directory ?? directory);
         if (config.transform_mode === "rust") {
             return executeRustRecompRpc(rustModeModuleClient, sessionId, dir);
@@ -1610,16 +1738,35 @@ export function registerRpcHandlers(
         const db = readDatabase();
         if (!db) return { ok: false, error: "db unavailable" };
 
-        const { runManagedRecomp } = await import("../hooks/magic-context/recomp-orchestrator");
-        const { sendIgnoredMessage } = await import(
-            "../hooks/magic-context/send-session-notification"
+        const { runManagedRecomp } = await importPluginModule(
+            () => import("../hooks/magic-context/recomp-orchestrator"),
+        );
+        const { sendIgnoredMessage } = await importPluginModule(
+            () => import("../hooks/magic-context/send-session-notification"),
         );
         log(`[rpc] recomp requested for session ${sessionId}`);
+        // The historian needs a way to run hidden completions: OpenCode 1 opens
+        // child sessions through its SDK client, OpenCode 2 through the hidden
+        // completion executor. With neither there is nothing to run it on, and
+        // saying so beats a generic rebuild failure.
+        if (!args.client && !args.hiddenCompletionExecutor) {
+            return {
+                ok: false,
+                error: "History rebuild is unavailable: this host gave Magic Context no way to run the historian.",
+            };
+        }
         const ctx = await buildManagedCtx(db);
-        // Fire-and-forget; outcome is force-persisted so a multi-minute recomp's
-        // result stays visible in scrollback instead of a 5s toast.
+        args.prepareHistorySession?.(sessionId);
+        // Fire-and-forget. OpenCode 1 force-persists the outcome as a chat row so a
+        // multi-minute recomp's result stays in scrollback instead of a 5s toast.
+        // OpenCode 2 has no SDK client to write that row with, so the outcome goes
+        // to the result dialog on the notification channel, as wrapup's does.
         void runManagedRecomp(ctx, sessionId)
             .then((message) => {
+                if (!args.client) {
+                    pushResultDialog(sessionId, "Recomp", message);
+                    return;
+                }
                 void sendIgnoredMessage(
                     args.client,
                     sessionId,
@@ -1632,11 +1779,9 @@ export function registerRpcHandlers(
         return { ok: true };
     });
 
-    // The three handlers below exist for a host whose only command seam is the
-    // TUI (OpenCode 2 registers /ctx-* through its keymap layer, and its lane
-    // never runs the OpenCode 1 `command.execute.before` hook). Each performs the
-    // same server-side work as the matching command branch and returns its text,
-    // so the caller can render it in a dialog or toast instead of a chat row.
+    // OpenCode 2 server command callbacks dispatch to these RPC handlers. The
+    // command API has no response-text channel, so callbacks send handler replies
+    // to a connected TUI as notifications instead of adding them to chat history.
     const compactionOffRefusal = (command: string): string =>
         `Magic Context compaction is disabled (${COMPACTION_ENABLED_PATH}: false) — /${command} manages compacted history and has no effect in this mode.`;
 
@@ -1678,11 +1823,29 @@ export function registerRpcHandlers(
         // pass instead of leaving the flush invisible until one happens anyway.
         liveSessionState.historyRefreshSessions.add(sessionId);
         liveSessionState.systemPromptRefreshSessions.add(sessionId);
-        liveSessionState.pendingMaterializationSessions.add(sessionId);
+        requestPendingMaterialization(
+            liveSessionState.pendingMaterializationSessions,
+            sessionId,
+            "user_flush",
+        );
         return { ok: true, message };
     });
 
     rpcServer.handle("wrapup", async (params) => {
+        const readDirectory = args.readSessionDirectory;
+        if (readDirectory && params.sessionId) {
+            const { handoffHistoryWork } = await import("../shared/history-owner");
+            const sessionId = String(params.sessionId);
+            const handed = await handoffHistoryWork({
+                storageDir: args.storageDir ?? getMagicContextStorageDir(),
+                directory,
+                sessionId,
+                method: "wrapup",
+                params,
+                readDirectory: () => readDirectory(sessionId),
+            });
+            if (handed) return handed;
+        }
         const sessionId = String(params.sessionId ?? "");
         if (!sessionId) return { ok: false, error: "no session" };
         if (!compactionEnabled) return { ok: true, message: compactionOffRefusal("ctx-wrapup") };
@@ -1694,13 +1857,16 @@ export function registerRpcHandlers(
         const db = readDatabase();
         if (!db) return { ok: false, error: "db unavailable" };
 
-        const { runManagedWrapup } = await import("../hooks/magic-context/wrapup-orchestrator");
+        const { runManagedWrapup } = await importPluginModule(
+            () => import("../hooks/magic-context/wrapup-orchestrator"),
+        );
         const model = liveSessionState.liveModelBySession.get(sessionId);
         const contextLimit = model
             ? resolveContextLimit(model.providerID, model.modelID, { db, sessionID: sessionId })
             : 128_000;
         const ctx = {
             ...(await buildManagedCtx(db)),
+            memoryInjectionBudgetTokens: config.memory?.injection_budget_tokens,
             contextLimit,
             executeThresholdPercentage: resolveExecuteThresholdDetail(
                 config.execute_threshold_percentage ?? 65,
@@ -1718,6 +1884,7 @@ export function registerRpcHandlers(
                 liveSessionState.pendingMaterializationSessions.has(sid),
         };
         log(`[rpc] wrapup requested for session ${sessionId} (keep ${messagesToKeep})`);
+        args.prepareHistorySession?.(sessionId);
         // Fire-and-forget: a wrapup runs the historian over the live tail and can
         // take minutes, which is far longer than an RPC caller can wait.
         void runManagedWrapup(ctx, sessionId, { messagesToKeep })
@@ -1808,3 +1975,5 @@ export function registerRpcHandlers(
         return { ok: true } as unknown as Record<string, unknown>;
     });
 }
+
+import { requestPendingMaterialization } from "../hooks/magic-context/pending-materialization";

@@ -59,7 +59,7 @@ function seedConvertedTail(path: string, sessionID: string): void {
     }
 }
 
-async function flush(host: Awaited<ReturnType<typeof spawnOpencode2>>, sessionID: string): Promise<void> {
+async function flush(host: Awaited<ReturnType<typeof spawnOpencode2>>, sessionID: string): Promise<string> {
     const directory = rpcPortDir(join(host.env.XDG_DATA_HOME!, "cortexkit", "magic-context"), host.cwd);
     let discovery: { port: number; token: string } | undefined;
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -80,6 +80,9 @@ async function flush(host: Awaited<ReturnType<typeof spawnOpencode2>>, sessionID
         body: JSON.stringify({ sessionId: sessionID, directory: host.cwd }),
     });
     expect(response.status).toBe(200);
+    const result = await response.json() as { ok?: unknown; message?: unknown };
+    expect(result.ok).toBe(true);
+    return typeof result.message === "string" ? result.message : "";
 }
 
 test("converted 750k session explicit flush exercises reporter emergency drop path", async () => {
@@ -153,23 +156,94 @@ test("converted 750k session explicit flush exercises reporter emergency drop pa
                 VALUES (?, 1, 0, 1, 'msg_absent_fixture_start', 'msg_absent_fixture_boundary', 'fixture', 'fixture', ?, 'opencode2')`)
                 .run(sessionID, Date.now());
         } finally { contextDb.close(); }
+        // The copied tool row retains its original (pre-warmup) completion time.
+        // The stale-reading guard correctly refuses to record its copied 820k
+        // usage again. Check the provider-proven reading saved before the
+        // restart, before the host starts again.
+        const usageDb = new Database(fixture.contextDbPath, { readonly: true });
+        try {
+            const usage = usageDb.prepare(`SELECT last_input_tokens AS inputTokens,
+                last_usage_context_limit AS contextLimit, last_context_percentage AS percentage
+                FROM session_meta WHERE session_id = ?`).get(sessionID) as {
+                inputTokens: number; contextLimit: number; percentage: number;
+            };
+            expect(usage.inputTokens).toBe(820_000);
+            // The configured window reserves the 1024 output tokens; there is
+            // no declared input cap or overflow-learned limit in this fixture.
+            expect(usage.contextLimit).toBe(748_976);
+            expect(usage.percentage).toBeCloseTo(109.48281386853517, 8);
+            console.log("REPORTER_PROVIDER_USAGE", JSON.stringify(usage));
+        } finally { usageDb.close(); }
         v2 = await spawnOpencode2({ existingIsolation: fixture,
             existingMock: { mock, baseURL: provider.baseURL }, magicContextConfig,
             modelContextLimit: CONTEXT_LIMIT, modelOutputLimit: 1_024, compactionAuto: false });
         client2 = OpenCode.make({ baseUrl: v2.url,
             headers: { authorization: `Basic ${btoa(`opencode:${v2.password}`)}` } });
         await waitForPluginActive(client2, fixture.cwd);
-        await flush(v2, sessionID);
+        const usageLogPath = fixture.logPath("v2-reporter");
+        const previousUsageEvents = (existsSync(usageLogPath)
+            ? readFileSync(usageLogPath, "utf8").match(/v2 usage: inputTokens=820000/g) ?? []
+            : []).length;
+        const usageBeforeDb = new Database(fixture.contextDbPath, { readonly: true });
+        let responseTimeBefore: number;
+        try {
+            const row = usageBeforeDb.prepare(
+                "SELECT last_response_time AS responseTime FROM session_meta WHERE session_id = ?",
+            ).get(sessionID) as { responseTime: number | null } | undefined;
+            responseTimeBefore = row?.responseTime ?? 0;
+        } finally { usageBeforeDb.close(); }
+        // The restarted host begins with an empty in-memory usage window. Prime
+        // it again with provider-reported pressure before the reporter pass.
+        mock.setDefault({ text: "re-prime reporter usage", usage: { input_tokens: 820_000, output_tokens: 20 } });
+        await client2.session.prompt({ sessionID, text: "re-establish provider usage" });
+        await client2.session.wait({ sessionID }, { signal: AbortSignal.timeout(30_000) });
+        const usageDeadline = Date.now() + 15_000;
+        let recordedFreshUsage = false;
+        while (!recordedFreshUsage && Date.now() < usageDeadline) {
+            const usageDb = new Database(fixture.contextDbPath, { readonly: true });
+            try {
+                const row = usageDb.prepare(`SELECT last_response_time AS responseTime,
+                    last_input_tokens AS inputTokens, last_context_percentage AS percentage
+                    FROM session_meta WHERE session_id = ?`).get(sessionID) as {
+                    responseTime: number | null; inputTokens: number; percentage: number;
+                } | undefined;
+                recordedFreshUsage = !!row &&
+                    row.responseTime !== null &&
+                    row.responseTime > responseTimeBefore &&
+                    row.inputTokens === 820_000 &&
+                    row.percentage > 100;
+            } finally { usageDb.close(); }
+            if (!recordedFreshUsage) await Bun.sleep(50);
+        }
+        expect(recordedFreshUsage).toBe(true);
+        // Provider usage arrives on a host event after the reply. Wait until it is
+        // logged so the next transform uses the fresh usage, not the prior low value.
+        const usageLogDeadline = Date.now() + 15_000;
+        let loggedFreshUsage = false;
+        while (!loggedFreshUsage && Date.now() < usageLogDeadline) {
+            const currentLog = existsSync(usageLogPath) ? readFileSync(usageLogPath, "utf8") : "";
+            loggedFreshUsage =
+                (currentLog.match(/v2 usage: inputTokens=820000/g) ?? []).length >
+                previousUsageEvents;
+            if (!loggedFreshUsage) await Bun.sleep(50);
+        }
+        expect(loggedFreshUsage).toBe(true);
+        mock.setDefault({ text: "ok", usage: { input_tokens: 1_200, output_tokens: 20 } });
         const pendingDb = new Database(fixture.contextDbPath);
         try {
+            pendingDb.exec("PRAGMA busy_timeout=5000");
             const tag = pendingDb.prepare("SELECT tag_number FROM tags WHERE session_id = ? AND status = 'active' ORDER BY tag_number LIMIT 1")
                 .get(sessionID) as { tag_number: number } | undefined;
             if (!tag) throw new Error("warmup did not create an active tag");
             const queued = pendingDb.prepare("INSERT INTO pending_ops (session_id, tag_id, operation, queued_at, harness) VALUES (?, ?, 'drop', ?, 'opencode2')");
             // Repeated intent tests queue depth without removing extra converted arcs
             // before the emergency selector sees the 155 completed tool calls.
-            for (let i = 0; i < 46; i++) queued.run(sessionID, tag.tag_number, Date.now() + i);
+            pendingDb.transaction(() => {
+                for (let i = 0; i < 46; i++) queued.run(sessionID, tag.tag_number, Date.now() + i);
+            }).immediate();
         } finally { pendingDb.close(); }
+        const flushMessage = await flush(v2, sessionID);
+        expect(flushMessage).toMatch(/^(?:Flushed: \d+ dropped|No pending operations to flush)\./);
         await client2.session.prompt({ sessionID, text: "reporter explicit flush" });
         await client2.session.wait({ sessionID }, { signal: AbortSignal.timeout(120_000) });
         const deadline = Date.now() + 30_000;
@@ -185,18 +259,36 @@ test("converted 750k session explicit flush exercises reporter emergency drop pa
             .split("\n").filter((line) => line.startsWith(`PASS ${sessionID} `));
         expect(schemaPasses.length).toBeGreaterThanOrEqual(2);
         const milestones = log.split("\n").filter((line) => /v2 usage:|emergency tiered drop:|heuristic cleanup:|pending ops WILL APPLY|prefix trim:|rematerialized=true/.test(line));
-        expect(milestones.some((line) => /v2 usage: inputTokens=820000 .*percentage=109\./.test(line))).toBe(true);
-        expect(milestones.some((line) => line.includes("pending ops WILL APPLY — reason=explicit_flush, pendingOps=46"))).toBe(true);
-        // The OpenCode 1 leg omits the agent on chat.message; since 6a7158a407 ("preserve
-        // LKG after host adds empty summaries") the v1 entry still measures the tool
-        // definitions under the "default" agent key. That measured envelope reaches the
-        // OpenCode 2 wire estimate (about 761k tokens, 101.6%, rather than 740k, 98.7%),
-        // which raises the estimated fixed floor, so the planner drops 146 tags, not 143.
+        console.log("REPORTER_V2_USAGE", milestones.filter((line) => line.includes("v2 usage:")).join("\n"));
+        const drained = new Database(fixture.contextDbPath, { readonly: true });
+        try {
+            expect(drained.prepare("SELECT tag_id FROM pending_ops WHERE session_id = ?").all(sessionID)).toHaveLength(0);
+        } finally { drained.close(); }
+        // The reporter pass is the first priced pass after the restart. Its
+        // reading is the provider's own, saved by the re-prime request above
+        // (same model and limit, cache still warm), so that 820k reading, above
+        // the usable window, is what puts the pass in the emergency band. The
+        // pass still counts the converted wire, but only to check whether the
+        // request grew past the saved reading: counted with calibrated ratios
+        // it reads about half the window, so it does not override the reading.
+        // Only the doubled fit envelope, which pressure sizing no longer uses,
+        // priced that wire above the window.
+        const pricedReadings = [...log.matchAll(
+            /using saved provider reading for priced pass inputTokens=(\d+) percentage=([\d.]+)/g,
+        )].map((match) => ({ inputTokens: Number(match[1]), percentage: Number(match[2]) }));
+        expect(Math.max(...pricedReadings.map((reading) => reading.inputTokens))).toBeGreaterThan(CONTEXT_LIMIT - 1_024);
+        expect(Math.max(...pricedReadings.map((reading) => reading.percentage))).toBeGreaterThan(100);
+        // Private paths and tool definitions can move the final selected tag across
+        // the reclaim boundary. Assert the reclaimed budget, not an exact tag count.
         const v1Log = readFileSync(fixture.logPath("v1-reporter"), "utf8");
         expect(v1Log).toMatch(/final-wire telemetry estimate=\d+ .*toolDefinitions=\d+ /);
-        expect(milestones.some((line) => line.includes("emergency tiered drop: tiered drop: 146 tags"))).toBe(true);
+        const emergencyDrop = log.match(/emergency tiered drop: tiered drop: (\d+) tags, reclaim≈(\d+)\/(\d+) tokens/);
+        expect(emergencyDrop).not.toBeNull();
+        expect(Number(emergencyDrop![1])).toBeGreaterThanOrEqual(TOOL_COUNT - 10);
+        expect(Number(emergencyDrop![1])).toBeLessThanOrEqual(TOOL_COUNT);
+        expect(Number(emergencyDrop![2])).toBeGreaterThanOrEqual(Number(emergencyDrop![3]));
         expect(milestones.some((line) => /heuristic cleanup: dropped \d+ tool tags, deduplicated \d+ tool calls, dropped 5 system injections/.test(line))).toBe(true);
-        expect(milestones.some((line) => /prefix trim: boundary .* absent from current messages; pass=priced; no in-pass trim applied/.test(line))).toBe(true);
+        expect(milestones.some((line) => /prefix trim: boundary .*; pass=priced; no in-pass trim applied \(boundary absent from immutable source order\)/.test(line))).toBe(true);
         expect(milestones.some((line) => line.includes("rematerialized=true, reason=render_config"))).toBe(true);
     } finally {
         if (v2) await v2.stopHost();

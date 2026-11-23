@@ -16,7 +16,7 @@ runtimes differ. "Same effective behavior, different mechanism" is the rule.
 
 ---
 
-## 1. Pi has no native subagents → no reduced-mode (`fullFeatureMode`) gate
+## 1. Subagents on Pi and Oh My Pi
 
 **OpenCode:** users spawn native subagents (via `task()`), which share the
 plugin process and reach `experimental.chat.messages.transform`. OpenCode gates
@@ -33,18 +33,30 @@ process. The full extension uses Pi's public child-session lifecycle events plus
 process-shared `AsyncLocalStorage` to suppress only the child while allowing
 unrelated same-process sessions to initialize normally.
 
-**Consequence:** `is_subagent` is **never written `true`** for any Pi session
-that reaches the context-handler pipeline. Separate child processes load the lean
-entry, while in-process child initialization is suppressed before the normal
-context pipeline is registered.
-There is nothing to gate, so Pi does NOT need OpenCode's `fullFeatureMode`
-reduced-mode enforcement in `context-handler.ts`. The vestigial `!isSubagent`
-checks that exist in the Pi context handler are harmless (always take the
-non-subagent branch); they are not the enforcement OpenCode has and adding that
-gate would be dead code.
+**Oh My Pi:** its own spawned sessions (`task` children, eval agents, `/tan`
+clones) run in the parent's process with a new extension instance and reach the
+pipeline. Oh My Pi names them: `ctx.agent.kind` is `"sub"`. At a session's first
+event (`session_start`, or `before_agent_start` when the extension loaded later)
+the plugin records such a session as a subagent (`pi-agent-identity.ts`), and the
+context handler then gives it the subagent column of ARCHITECTURE.md's session
+modes: no history head (`m[0]`/`m[1]`, so no docs, profile or memories), no
+historian, no note nudges or search hints, and every execute pass is a rebuild
+permission. A Pi session is never recorded as a subagent.
 
-> Recurring false positive: blind councils pattern-match OpenCode's subagent
-> gate onto Pi and report "reduced mode not enforced." It does not apply.
+Forks are the exception to the rule that a session whose first event says
+`"sub"` is recorded as a subagent. A `/tan` clone also runs as `"sub"`, but clone
+inheritance at its `session_start` copies its source session's compartments
+into it. A spawned session that has compartments at that point continues its
+source session, so it stays primary and keeps its history head, as a fork does
+on OpenCode. Ordinary task children name their parent in their header too, but
+inherit no compartments, only the parent's session facts. Seance task children
+are forks as well, but Oh My Pi starts them with extension discovery off
+(`task/seance-policy.ts`), so Magic Context never runs in them.
+
+**Tags, guidance and reminders** follow neither flag: they exist while the
+session can call `ctx_reduce`, read from the request's tool list on every pass
+(`ctx-reduce-callable-pi.ts`). A plan-mode `task` child, which Oh My Pi starts
+without extension tools, gets none of them.
 
 ---
 
@@ -682,6 +694,13 @@ executor; Pi routes through `runPiDreamForProject` → the registered project's
 uses. The dashboard cannot trigger a run on either harness (DB-only, no live
 channel) — it reflects `task_schedule_state` read-only.
 
+Interactive Pi runs `/ctx-dream` detached, for the same reason as recomp (§11b):
+the command handler is the user's turn, so awaiting the run froze the REPL for
+its whole length. The handler returns after the start message; the outcome
+arrives as a later `[ctx-status]` message, and the owner-tracked manual run is
+aborted and drained by `session_shutdown`. Without a UI (print mode) the command
+is the whole invocation, so it still waits for the run.
+
 ---
 
 ## 19b. Processed-image stripping uses harness-specific image shapes
@@ -828,13 +847,23 @@ security boundary unaffected by the main-session activation behavior.
 
 ---
 
-## 25. Pi clone/fork inherits session state; OpenCode `/fork` does not yet
+## 25. Pi clone/fork and OpenCode 2 fork inherit session state; OpenCode 1 `/fork` cannot
 
 Pi preserves JSONL entry ids when cloning a branch, so the clone-start hook can
 copy compartments, tags, reductions, and deferred Pi marker state while filtering
-them to the copied prefix. OpenCode re-mints message ids during `/fork`, making
-entry-id-keyed migration unsafe there. OpenCode fork inheritance therefore needs
-a separate future design based on a stable cross-fork identity.
+them to the copied prefix.
+
+OpenCode 2 records the link (`session_v2.fork_session_id`, `fork_boundary`) and
+copies each parent row with its `seq`, type and creation time, re-minting the id
+as `<id from the fork event>_<seq>`. On the first pass for a fork with no state,
+`v2/fork-inheritance.ts` pairs the rows by `seq` and copies the parent's state up
+to the boundary with the same `copySessionStateForClone` (TypeScript mode only).
+
+OpenCode 1 re-mints every id during `/fork` and records no link to the source
+session (`session.parent_id` is subagent parentage), so there is nothing to pair
+the copy with and no inheritance. A fork there starts empty; the transform's
+over-window check (`unmanaged-over-window.ts`) keeps its first request from going
+out over the model's window.
 
 ---
 
@@ -854,6 +883,23 @@ synchronously but defers SHA-256 digests and durable persistence with
 `setImmediate`, with the same synchronous next-pass re-arm after an async
 capture failure. Successful SOFT+ passes refresh the slot even when they did not
 perform a HARD cache bust, preventing a long-lived stale recovery prefix.
+
+---
+
+## 27. Overflow-recovery count: Pi reads the hard limit; OpenCode reads the usable window
+
+A pass that the provider has not measured sizes itself from a local count of
+its request. OpenCode divides that count by the window a provider reading of
+the same request is a share of (the trusted context limit, less any output
+reserve), so an unmeasured count and a provider reading of the same token total
+read the same percentage; this holds for its overflow-recovery count too. Pi's
+overflow-recovery count (`pi-overflow-recovery.ts`, `windowTokens:
+args.usableHardLimit`) still divides by the usable hard limit, which is larger
+wherever the output reserve exceeds the requested output, so the same request
+reads a lower percentage there. The recovery count is only compared with 95%,
+which the overflow-recovery bump already guarantees on both harnesses, so no
+decision differs today. This is a known difference, not an intended one: align
+Pi when its unmeasured priced-pass sizing is next changed.
 
 ---
 
@@ -943,8 +989,10 @@ lookup. Pi does not warm that cache (see §14); when metadata is absent the gate
 never injects the mural image until vision metadata is available; OpenCode warms
 the cache from its SDK at startup.
 
-**Config:** both honor `mural.enabled` (and `mural.model`
-for the compress-cues dreamer task). No intentional per-provider image-part
+**Config:** both honor `mural.enabled`. The compress-cues dreamer task takes its
+model from each harness's own dreamer settings
+(`dreamer.<harness>.tasks.compress-cues.model`, then `dreamer.<harness>.model`);
+the old shared `mural.model` is deprecated and ignored on both. No intentional per-provider image-part
 blacklist today — every Pi serializer path that accepts user image content takes
 raw base64 the same way.
 
@@ -1127,6 +1175,6 @@ Pi storage-error fallback has no complete held system/tool observation at its ad
 
 Historian admission reads primary/fallback windows from the live Pi/OMP model registry first and uses the cached model metadata when unavailable. A missing window sends unguarded with a once-per-model warning rather than permanently refusing; measured over-limit assembled prompts still refuse before transport. The old 1.02× source-clamping fixture intentionally refuses the assembled calibrated prompt and leaves coverage unchanged; a raw source allowance did not include all instructions/system mass. `/ctx-recomp` forwards its configured historian model to shared admission rather than relying on an unobservable agent default. Pi's actual child tool schemas and later host framing remain outside the observed system/user prompt representation; no exact provider-token claim is made for those components.
 
-The full Pi suite initially reported 1,193 pass / 3 skip / 31 fail. The affected 344-test groups subsequently reported 340 pass / 4 fail, and the four remaining nested-historian cases passed after their mock window observations were supplied. The environment-only OMP/home and smart-note checks passed without product changes. Pi typecheck passed. No second full suite was run, as requested. Exact commands and counts are committed under `docs/reports/tokenizer-calibration-gates/`.
+The full Pi suite initially reported 1,193 pass / 3 skip / 31 fail. The affected 344-test groups subsequently reported 340 pass / 4 fail, and the four remaining nested-historian cases passed after their mock window observations were supplied. The environment-only OMP/home and smart-note checks passed without product changes. Pi typecheck passed. No second full suite was run, as requested.
 
 Tail-hygiene parity is active. Persisted `last_nudge_undropped` and `last_nudge_level.postReduceGraceBaselineU` convert once at the stamped bust; `growthThreshold` is derived from calibrated T. No SQL column, migration, sidecar or fence change was added.

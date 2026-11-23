@@ -17,6 +17,8 @@ import { OpenCodeRetrospectiveRawProvider } from "../../features/magic-context/d
 import {
     buildDreamTaskRuntimeConfigs,
     userMemoryCollectionEnabled,
+    userObservationCollectionEnabled,
+    userObservationsRequested,
 } from "../../features/magic-context/dreamer/task-config";
 import { createDreamTaskExecutor } from "../../features/magic-context/dreamer/task-executor";
 import {
@@ -32,15 +34,10 @@ import {
     resolveProjectIdentityForSession,
     takeDubiousOwnershipProjectIdentityWarning,
 } from "../../features/magic-context/memory/project-identity";
-import {
-    getAutoEmbeddingSessionCoverage,
-    getEmbeddingCoverageStatus,
-    getProjectEmbeddingSnapshot,
-} from "../../features/magic-context/project-embedding-registry";
+import { getEmbeddingCoverageStatus } from "../../features/magic-context/project-embedding-registry";
 import type { Scheduler } from "../../features/magic-context/scheduler";
 import {
     getDatabasePersistenceError,
-    getSessionsWithPendingMarker,
     isDatabasePersisted,
     openDatabase,
 } from "../../features/magic-context/storage";
@@ -64,6 +61,8 @@ import { resolveHistorianModel } from "../../shared/model-resolution";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "../../shared/prompt-surface-runtime";
 import type { Database } from "../../shared/sqlite";
+import { maybeAutoEmbedSessionBackfill } from "./auto-embed-session";
+import { cavemanWordRulesForLanguage } from "./caveman";
 import { createMagicContextCommandHandler } from "./command-handler";
 import { clearToolPermissionDenied } from "./ctx-reduce-availability";
 import {
@@ -77,31 +76,27 @@ import {
     pauseEmbedHistoryDrain,
     runEmbedHistoryDrain,
 } from "./embed-history-runner";
-import {
-    autoEmbedAttemptedBySession,
-    autoEmbedIdentityBySession,
-    clearEmbedSessionState,
-    embedPauseBySession,
-    getEmbedDrainUiStatus,
-    invalidateAutoEmbedSession,
-} from "./embed-session-state";
+import { clearEmbedSessionState, getEmbedDrainUiStatus } from "./embed-session-state";
 import { createEventHandler } from "./event-handler";
 import {
     resolveContextLimit,
     resolveExecuteThresholdDetail,
     resolveModelKey,
 } from "./event-resolvers";
+import { collectForeignTextParts } from "./foreign-text-parts";
 import { formatEmbedStatusText } from "./format-embed-status";
 import { clearInjectionCache } from "./inject-compartments";
 import { createDbLkgPersistence } from "./lkg-persist";
 import { dropSlot, registerLkgPersistence } from "./lkg-slot";
 import { createSubcModuleClient } from "./module-client";
 import { createModuleToolBackends } from "./module-tool-backends";
+import { rearmPendingCompactionMarkerSignals } from "./pending-marker-rearm";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
 import type { ManagedRecompContext } from "./recomp-orchestrator";
 import { runManagedRecomp } from "./recomp-orchestrator";
-import type { RustModeModuleClient } from "./rust-mode-transform";
+import { type RustModeModuleClient, rustWrapupHistorianFields } from "./rust-mode-transform";
 import { createRustRefusalRecovery } from "./rust-refusal-recovery";
+import { dropServedRecord } from "./served-check";
 import { createTextCompleteHandler } from "./text-complete";
 import { createTransform } from "./transform";
 import { type ManagedWrapupContext, runManagedWrapup } from "./wrapup-orchestrator";
@@ -117,6 +112,7 @@ import {
     getLiveNotificationParams,
 } from "./hook-handlers";
 import type { LiveSessionState } from "./live-session-state";
+import { createRequestHookOrder } from "./request-hook-order";
 import {
     type NotificationParams,
     sendCommandResult,
@@ -144,9 +140,11 @@ export interface MagicContextDeps {
         /** User-level setting that lets a session started exactly in the canonical home directory use it as the project. */
         allow_home_project?: boolean;
         language?: string;
-        smart_drops?: boolean;
+        smart_drops?: unknown;
+        protected_tools?: Readonly<Record<string, number>>;
         toast_duration_ms?: number;
-        clear_reasoning_age?: number;
+        clear_reasoning_age?: unknown;
+        keep_reasoning_tokens?: number | Record<string, number>;
         execute_threshold_percentage?: number | { default: number; [modelKey: string]: number };
         execute_threshold_tokens?: { default?: number; [modelKey: string]: number | undefined };
         cache_ttl: MagicContextConfig["cache_ttl"];
@@ -174,7 +172,7 @@ export interface MagicContextDeps {
             provider?: "local" | "openai-compatible" | "off" | "synapse";
         };
         dreamer?: DreamerConfig;
-        smart_notes?: { retina_handoff?: boolean };
+        smart_notes?: { enabled?: boolean; retina_handoff?: boolean };
         commit_cluster_trigger?: { enabled: boolean; min_clusters: number };
         /** Issue #53: per-agent system-prompt injection opt-out. Optional in
          *  the inline type so legacy tests/callers don't have to construct it;
@@ -194,7 +192,7 @@ export interface MagicContextDeps {
          *  session-hook construction boundary via isCompactionEnabled; the
          *  resolved boolean is threaded to the transform phases. */
         compaction?: { enabled?: boolean };
-        mural?: { enabled: boolean; model?: string };
+        mural?: { enabled: boolean };
     };
     /** Registration-owned prompt-surface loader shared with the tool registry. */
     promptSurfaceRuntime?: PromptSurfaceRuntime;
@@ -319,8 +317,10 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             timeoutMs: config.historian_timeout_ms ?? DEFAULT_HISTORIAN_TIMEOUT_MS,
             toastDurationMs: config.toast_duration_ms,
             twoPass: config.historian?.two_pass === true,
+            expandTools: config.historian?.expand_tools,
             autoPromote: config.memory?.auto_promote ?? true,
-            userMemoriesEnabled: userMemoryCollectionEnabled(config.dreamer),
+            userMemoriesEnabled: userObservationCollectionEnabled(config.dreamer),
+            userObservationsRequested: userObservationsRequested(config.dreamer),
             commitClusterTrigger: config.commit_cluster_trigger,
             chunkTokens: deriveHistorianChunkTokens(
                 resolveHistorianContextLimit(attempts.primary?.model),
@@ -349,17 +349,24 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         deps.liveSessionState?.deferredMaterializationSessions ?? new Set<string>();
 
     // If the process exits after saving pending_compaction_marker_state, reload
-    // both deferred signal sets from that saved state. The next transform pass can
-    // then apply the pending marker exactly like the live publish path would.
+    // the deferred signal sets from that saved state, so a summary published
+    // just before the exit still reaches the history head. A session whose
+    // cached head already renders it gets neither signal: the transform moves
+    // the pending marker on its next pass with rewrite permission.
     try {
-        const sessionsWithPending = getSessionsWithPendingMarker(db);
-        if (sessionsWithPending.length > 0) {
-            for (const sid of sessionsWithPending) {
-                deferredHistoryRefreshSessions.add(sid);
-                deferredMaterializationSessions.add(sid);
-            }
+        const { historyRearmed, markerOnly } = rearmPendingCompactionMarkerSignals(
+            db,
+            deferredHistoryRefreshSessions,
+            deferredMaterializationSessions,
+        );
+        if (historyRearmed > 0) {
             log(
-                `[magic-context] rehydrated ${sessionsWithPending.length} session(s) with pending compaction-marker drain at hook init`,
+                `[magic-context] rehydrated ${historyRearmed} session(s) with pending compaction-marker drain at hook init`,
+            );
+        }
+        if (markerOnly > 0) {
+            log(
+                `[magic-context] ${markerOnly} session(s) with a pending compaction-marker move already serve its history; the move waits for a pass with rewrite permission`,
             );
         }
     } catch (error) {
@@ -367,6 +374,9 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     }
     const lastHeuristicsTurnId = new Map<string, string>();
     const commitSeenLastPass = new Map<string, boolean>();
+    // Whether this request's messages transform already ran when the system hook
+    // sees it; decides if a system-prompt change can still fold into the request.
+    const requestHookOrder = createRequestHookOrder();
     const variantBySession =
         deps.liveSessionState?.variantBySession ?? new Map<string, string | undefined>();
     const liveModelBySession =
@@ -451,7 +461,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     // builds this so it runs through the exact same runner as the RPC dialog path
     // — identical fallback, progress, and terminal state. `fallbackModelId` is
     // resolved here with the OpenCode-DB recovery (resolveLiveModel) so the
-    // last-resort fallback model is known even when a command is invoked before
+    // unconfigured historian's session model is known even when a command is invoked before
     // the first transform pass populates the map.
     const buildManagedRecompCtx = (sessionId: string): ManagedRecompContext => {
         const historianRun = sampleHistorian();
@@ -492,11 +502,13 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                 return model ? `${model.providerID}/${model.modelID}` : undefined;
             })(),
             historianTwoPass: historianRun.twoPass,
+            historianExpandTools: historianRun.expandTools,
             // Option C privacy gate: behavioral observation candidates are collected
             // during historian runs only when the user has SCHEDULED the
             // review-user-memories task (schedule != ""). Replaces the v1
             // user_memories.enabled flag that gated both collection and review.
             userMemoriesEnabled: historianRun.userMemoriesEnabled,
+            userObservationsRequested: historianRun.userObservationsRequested,
             ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
             getNotificationParams: (sid) =>
                 getLiveNotificationParams(
@@ -510,6 +522,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     };
     const buildManagedWrapupCtx = (sessionId: string): ManagedWrapupContext => ({
         ...buildManagedRecompCtx(sessionId),
+        memoryInjectionBudgetTokens: deps.config.memory?.injection_budget_tokens,
         contextLimit: (() => {
             const model = resolveLiveModel(sessionId);
             return model
@@ -580,93 +593,41 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             directory,
             deps.config.allow_home_project,
         );
-        const snapshot = identity ? getProjectEmbeddingSnapshot(identity) : undefined;
-        const embedIdentity = snapshot
-            ? JSON.stringify([
-                  snapshot.providerIdentity,
-                  snapshot.chunkModelId,
-                  snapshot.runtimeFingerprint,
-              ])
-            : "off";
-        if (autoEmbedIdentityBySession.get(sessionId) !== embedIdentity) {
-            invalidateAutoEmbedSession(sessionId);
-        }
-        if (autoEmbedAttemptedBySession.has(sessionId)) return;
-        if (embedPauseBySession.has(sessionId)) return;
-        // No `memory.enabled` gate: history embedding runs whenever an embedding
-        // provider is configured and not `off` (checked via coverage below).
-        autoEmbedAttemptedBySession.add(sessionId);
-        autoEmbedIdentityBySession.set(sessionId, embedIdentity);
-        void (async () => {
-            // The autoEmbedAttemptedBySession claim is cleared on compartment
-            // writes or embedding-identity changes, not when coverage is already
-            // complete or a scan fails. Rechecking then would scan every turn.
-            try {
-                // Defer off the transform thread BEFORE any DB/config work.
-                // ensureProjectRegisteredFromOpenCodeDirectory is `async` but does
-                // its config load + stale-embedding wipe SYNCHRONOUSLY (no internal
-                // await), so awaiting it as the first statement would run that work
-                // on the transform's return path. A macrotask yield lets the
-                // transform return first, keeping the hot path clean.
-                await new Promise((resolve) => setTimeout(resolve, 0));
-                await ensureProjectRegisteredFromOpenCodeDirectory(directory, db);
-                const sessionProjectIdentity = resolveProjectIdentityForSession(
-                    directory,
-                    deps.config.allow_home_project,
-                );
-                if (!sessionProjectIdentity) {
-                    invalidateAutoEmbedSession(sessionId);
-                    return;
-                }
-                maybeSendProjectIdentitySessionWarning(sessionId, directory);
-                const coverage = await getAutoEmbeddingSessionCoverage(
-                    db,
-                    sessionProjectIdentity,
-                    sessionId,
-                );
-                if (!coverage.enabled) {
-                    invalidateAutoEmbedSession(sessionId);
-                    return;
-                }
-                const remaining = coverage.total - coverage.embedded;
-                if (remaining <= 0) return;
-                // The auto lane is a silent bootstrap trigger: no pre-announce, no
-                // busy/zero-work chatter, and the once-per-process latch never
-                // resets. Announce-then-drain looped every turn on large backlogs —
-                // the project-level passive backfill holds the drain lock for the
-                // whole (bounded, deferred-span) catch-up, so this drain returned
-                // "busy"/zero-work each pass, reset its own latch, and re-announced
-                // the same count forever. Retries belong to the passive backfill;
-                // progress lives in /ctx-embed status and the sidebar.
-                await executeEmbedHistory(sessionId, { silent: true });
-            } catch (error) {
-                log("[magic-context] auto-embed drain failed:", error);
-            }
-        })();
+        if (!identity) return;
+        maybeAutoEmbedSessionBackfill(
+            {
+                db,
+                projectIdentity: identity,
+                ensureRegistered: async () => {
+                    await ensureProjectRegisteredFromOpenCodeDirectory(directory, db, {
+                        preflightLocalPooling: true,
+                    });
+                    maybeSendProjectIdentitySessionWarning(sessionId, directory);
+                },
+            },
+            sessionId,
+        );
     };
 
     const rustMemorySyncRequestedSessions = new Set<string>();
-    // Build the same subc-backed client for the TS recovery arm. Constructing the
-    // transport is inert; it connects only if a marker actually needs draining.
-    const authorityRecoveryModuleClient =
-        deps.rustModeModuleClient ??
-        createSubcModuleClient({
-            ...(deps.config.subc?.connection_file !== undefined
-                ? { connectionFile: deps.config.subc.connection_file }
-                : {}),
-            projectRoot: deps.directory,
-        });
     const rustModeModuleClient =
-        deps.config.transform_mode === "rust" ? authorityRecoveryModuleClient : undefined;
+        deps.config.transform_mode === "rust"
+            ? (deps.rustModeModuleClient ??
+              createSubcModuleClient({
+                  ...(deps.config.subc?.connection_file !== undefined
+                      ? { connectionFile: deps.config.subc.connection_file }
+                      : {}),
+                  projectRoot: deps.directory,
+              }))
+            : undefined;
     const rustRefusalRecovery = rustModeModuleClient
         ? createRustRefusalRecovery({
               moduleClient: rustModeModuleClient,
               client: deps.client,
           })
         : undefined;
-    // The facades that let the host's own tools write through the module are
-    // built in one place both host lanes call, so a facade cannot be present on
-    // one host and silently missing on the other.
+    // Both host lanes share the module backend for drop state; memories and notes
+    // use the host tools against context.db directly.
     const moduleToolBackends = createModuleToolBackends({
         db,
         moduleClient: rustModeModuleClient,
@@ -674,10 +635,6 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         memorySyncRequestedSessions: rustMemorySyncRequestedSessions,
     });
     const rustToolBackends: RustToolBackends | undefined = moduleToolBackends?.backends;
-    const ensureModuleNoteEvaluationBridge = (bridgeProjectPath: string): void => {
-        moduleToolBackends?.ensureNoteEvaluationBridge(bridgeProjectPath);
-    };
-    ensureModuleNoteEvaluationBridge(projectPath);
     const notifyRustModeParked = (sessionId: string, message: string): void => {
         const client = deps.client as {
             tui?: {
@@ -712,8 +669,15 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     registerLkgPersistence(createDbLkgPersistence(db));
 
     const transform = createTransform({
+        onMessagesPassStarted: requestHookOrder.messagesPrepared,
         cacheTtlConfig: deps.config.cache_ttl,
+        cacheTtlConfigured: deps.config.cacheTtlConfigured,
+        sampleCacheTtlConfig: () => deps.sampleHistorianConfig?.() ?? deps.config,
         tagger: deps.tagger,
+        // OpenCode 1 stores every part with an id, so an id-less text part in a
+        // stored message is another plugin's, and Magic Context never tags,
+        // saves or restores it (see foreign-text-parts.ts).
+        collectForeignTextParts,
         scheduler: deps.scheduler,
         contextUsageMap,
         db,
@@ -724,8 +688,8 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         channel2DirectiveTextBySession,
         protectedTokens: deps.config.protected_tokens,
         protectedTokenTierOverrides: deps.config.protectedTokenTierOverrides,
-        smartDrops: deps.config.smart_drops === true,
-        clearReasoningAge: deps.config.clear_reasoning_age ?? 50,
+        protectedTools: deps.config.protected_tools,
+        keepReasoningTokens: deps.config.keep_reasoning_tokens,
         commitClusterTrigger: bootHistorian.commitClusterTrigger,
         historyRefreshSessions,
         deferredHistoryRefreshSessions,
@@ -778,6 +742,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                 model.providerID,
                 model.modelID,
                 agentBySession.get(sessionId),
+                sessionId,
             );
         },
         getFallbackModelId: (sessionId) => {
@@ -787,10 +752,12 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         projectPath,
         historianRunnable,
         compactionOff,
-        experimentalUserMemories: userMemoryCollectionEnabled(dreamerConfig),
+        experimentalUserMemories: userObservationCollectionEnabled(dreamerConfig),
+        userObservationsRequested: userObservationsRequested(dreamerConfig),
         experimentalTemporalAwareness: deps.config.temporal_awareness === true,
         muralEnabled: deps.config.mural?.enabled === true,
         historianTwoPass: deps.config.historian?.two_pass === true,
+        historianExpandTools: deps.config.historian?.expand_tools,
         historianRunner: deps.config.historian?.runner,
         historianHostRunnerEnabled: deps.config.historian?.host_runner?.enabled,
         liveModelBySession,
@@ -803,6 +770,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             minPromptChars: deps.config.memory?.auto_search?.min_prompt_chars ?? 20,
             directory: deps.directory,
             ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
+            wordRules: cavemanWordRulesForLanguage(deps.config.language),
         },
         // Age-tier caveman text compression is an opt-in primary-session pass.
         // Subagents are excluded in transform.ts because their context is curated
@@ -814,6 +782,8 @@ export function createMagicContextHook(deps: MagicContextDeps) {
               ? {
                     enabled: true,
                     minChars: deps.config.caveman_text_compression.min_chars ?? 500,
+                    // `language` is user-level only; a project config cannot set it.
+                    wordRules: cavemanWordRulesForLanguage(deps.config.language),
                 }
               : undefined,
         maybeAutoEmbedSession,
@@ -821,13 +791,14 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         promptSurface: deps.config.prompt_surface,
         promptSurfaceRuntime: deps.promptSurfaceRuntime,
         rustModeModuleClient,
-        tsAuthorityRecoveryModuleClient: authorityRecoveryModuleClient,
+
         rustMemorySyncRequestedSessions,
         onRustModeParked: notifyRustModeParked,
-        onRustModeProjectPrepared: ensureModuleNoteEvaluationBridge,
+
         onRustEngineReconnectRefusal: (args) => rustRefusalRecovery?.arm(args),
     });
     const eventHandler = createEventHandler({
+        sampleCacheTtlConfig: () => deps.sampleHistorianConfig?.() ?? deps.config,
         contextUsageMap,
         compactionHandler: deps.compactionHandler,
         config: deps.config,
@@ -862,10 +833,12 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         onSessionDeleted: async (sessionId: string) => {
             rustRefusalRecovery?.forget(sessionId);
             dropSlot(sessionId, "session-deleted");
+            dropServedRecord(sessionId, "session_deleted");
             try {
                 await transform.clearRustSession(sessionId);
             } finally {
                 systemPromptHash.clearSession(sessionId);
+                requestHookOrder.clearSession(sessionId);
                 // Prune every per-session map this hook closure owns. These maps
                 // otherwise accumulate for the lifetime of a long-running plugin process.
                 lastHeuristicsTurnId.delete(sessionId);
@@ -915,7 +888,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             dreaming,
             "opencode",
             deps.config.language,
-            sampledDream.mural?.model,
+            deps.config.smart_notes?.enabled,
         );
         const executor = createDreamTaskExecutor({
             client: deps.client,
@@ -931,6 +904,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreaming),
             language: deps.config.language,
             retinaHandoff: deps.config.smart_notes?.retina_handoff === true,
+            smartNotesEnabled: deps.config.smart_notes?.enabled,
             transformMode: deps.config.transform_mode,
             // Scheduled/message-triggered runs must share the same direct
             // authority.status transport as the transform path. The
@@ -951,12 +925,15 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             projectIdentity: projectPath,
             tasks: runtimeConfigs,
             executor,
+            projectMemoryEnabled: deps.config.memory?.enabled !== false,
+            smartNotesEnabled: deps.config.smart_notes?.enabled,
         }).catch((error: unknown) => {
             log("[dreamer] scheduled task run failed:", error);
         });
     };
 
     const commandHandler = createMagicContextCommandHandler({
+        smartNotesEnabled: deps.config.smart_notes?.enabled,
         db,
         compactionOff,
         toastDurationMs: deps.config.toast_duration_ms,
@@ -966,6 +943,15 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         historyBudgetPercentage: deps.config.history_budget_percentage,
         transformMode: deps.config.transform_mode,
         rustModeModuleClient,
+        resolveRustWrapupHistorianFields: () => {
+            const run = sampleHistorian();
+            return rustWrapupHistorianFields({
+                historianModel: run.model,
+                fallbackModels: run.fallbackModels,
+                timeoutMs: run.timeoutMs,
+                maxOutputTokens: run.maxOutputTokens,
+            });
+        },
         projectRoot: deps.directory,
         commitClusterTrigger: deps.config.commit_cluster_trigger,
         sampleCommitClusterTrigger: () =>
@@ -1009,7 +995,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         onFlush: (sessionId) => {
             historyRefreshSessions.add(sessionId);
             systemPromptRefreshSessions.add(sessionId);
-            pendingMaterializationSessions.add(sessionId);
+            requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
         },
         // E3 (recomp) runs through the SHARED orchestrator (runManagedRecomp) so
         // the command path gets identical model fallback + live progress +
@@ -1044,6 +1030,10 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             ? {
                   config: dreamerConfig,
                   projectPath,
+                  // `dreamer.disable` is a live key: a dreamer turned off after
+                  // startup refuses /ctx-dream, as the scheduled runs stop.
+                  isDisabled: () =>
+                      (deps.sampleDreamConfig?.() ?? deps.config).dreamer?.disable === true,
                   // Manual /ctx-dream → Dreamer v2 per-task scheduler. Runs in this
                   // hook's own checkout (not a stale sibling worktree from the
                   // shared git:<sha> identity map).
@@ -1053,11 +1043,13 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                       return runManualDream({
                           db,
                           projectIdentity: projectPath,
+                          projectMemoryEnabled: sampledDream.memory?.enabled,
+                          smartNotesEnabled: deps.config.smart_notes?.enabled,
                           tasks: buildDreamTaskRuntimeConfigs(
                               currentDreamer,
                               "opencode",
                               deps.config.language,
-                              sampledDream.mural?.model,
+                              deps.config.smart_notes?.enabled,
                           ),
                           executor: createDreamTaskExecutor({
                               client: deps.client,
@@ -1075,6 +1067,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                               memoryInjectionBudgetTokens:
                                   deps.config.memory?.injection_budget_tokens,
                               retinaHandoff: deps.config.smart_notes?.retina_handoff === true,
+                              smartNotesEnabled: deps.config.smart_notes?.enabled,
                               transformMode: deps.config.transform_mode,
                               // Manual /ctx-dream uses the same live authority
                               // lookup and module transport as scheduled runs.
@@ -1101,6 +1094,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     const systemPromptHash = createSystemPromptHashHandler({
         db,
         dreamerEnabled: dreamerRunnable,
+        smartNotesEnabled: deps.config.smart_notes?.enabled,
         // Gates ctx_memory guidance out of the prompt when memory is off (the
         // ctx_memory TOOL is gated in tool-registry.ts on the same flag).
         memoryEnabled: deps.config.memory?.enabled !== false,
@@ -1130,6 +1124,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         // Mirror the primary-session caveman opt-in so the agent knows older
         // prose may be rewritten even when ctx_reduce is available.
         experimentalCavemanTextCompression: deps.config.caveman_text_compression?.enabled === true,
+        consumeMessagesPrepared: requestHookOrder.consumeMessagesPrepared,
     });
     const systemPromptHashHandler = systemPromptHash.handler;
 
@@ -1155,7 +1150,9 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     const hooks = {
         "experimental.chat.messages.transform": transform,
         "experimental.chat.system.transform": systemPromptHashHandler,
-        "experimental.text.complete": createTextCompleteHandler(),
+        "experimental.text.complete": createTextCompleteHandler(
+            (sessionID) => liveModelBySession.get(sessionID)?.providerID,
+        ),
         "chat.message": createChatMessageHook({
             db,
             liveModelBySession,
@@ -1169,6 +1166,34 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             cacheTtlConfig: deps.config.cache_ttl,
         }),
         event: async (input: { event: { type: string; properties?: unknown } }) => {
+            if (input.event.type === "message.updated") {
+                // A finished assistant reply ends the request the last messages
+                // pass prepared. Record it before awaiting the other handlers so a
+                // following system hook already sees it.
+                const info = (
+                    input.event.properties as
+                        | {
+                              info?: {
+                                  id?: unknown;
+                                  role?: unknown;
+                                  sessionID?: unknown;
+                                  time?: { completed?: unknown };
+                              };
+                          }
+                        | undefined
+                )?.info;
+                if (
+                    info?.role === "assistant" &&
+                    typeof info.sessionID === "string" &&
+                    info.time?.completed !== undefined &&
+                    info.time.completed !== null
+                ) {
+                    requestHookOrder.assistantCompleted(
+                        info.sessionID,
+                        typeof info.id === "string" ? info.id : undefined,
+                    );
+                }
+            }
             await eventHook(input);
             if (input.event.type === "message.updated") {
                 runDreamQueueInBackground();
@@ -1201,6 +1226,8 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     };
     const hooksWithBackends = hooks as typeof hooks & {
         rustToolBackends?: RustToolBackends;
+        disposeRustAdapter?: () => void;
+        getRustReplayParticipant?: () => ReturnType<typeof transform.getRustReplayParticipant>;
         getDebugMemoryHolders?: () => {
             taggerCache: ReturnType<NonNullable<Tagger["getHeapStats"]>>;
             wireCache: ReturnType<typeof transform.getRustWireCacheHeapStats>;
@@ -1209,6 +1236,14 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     Object.defineProperties(hooksWithBackends, {
         rustToolBackends: {
             value: rustToolBackends,
+            enumerable: false,
+        },
+        disposeRustAdapter: {
+            value: () => transform.disposeRust(),
+            enumerable: false,
+        },
+        getRustReplayParticipant: {
+            value: () => transform.getRustReplayParticipant(),
             enumerable: false,
         },
         getDebugMemoryHolders: {
@@ -1255,3 +1290,5 @@ export async function createMagicContextHookAsync(
         openDatabaseForHook: () => database,
     });
 }
+
+import { requestPendingMaterialization } from "./pending-materialization";

@@ -6,12 +6,13 @@ import {
     canonicalizeInMemoryChunkTextForEmbedding,
     chunkCanonicalText,
     chunkEmbeddingWindowsAreCurrent,
+    chunkWindowSourceKey,
     replaceCompartmentChunkEmbeddings,
     type SaveCompartmentChunkEmbeddingInput,
 } from "./compartment-chunk-embedding";
 import {
     contentSha256,
-    embedItemsForProject,
+    embedItemsWindowBounded,
     enqueueShadowEmbeddingItems,
     getProjectChunkEmbeddingModelId,
     getProjectEmbeddingMaxInputTokens,
@@ -88,6 +89,12 @@ export async function embedAndStoreCompartmentChunks(
                 maxInputTokens,
             );
             if (windows.length === 0) continue;
+            const windowSourceKey = chunkWindowSourceKey(
+                canonicalText,
+                compartment.startMessage,
+                compartment.endMessage,
+                maxInputTokens,
+            );
 
             const currentModelId = getProjectChunkEmbeddingModelId(projectPath);
             if (
@@ -103,7 +110,7 @@ export async function embedAndStoreCompartmentChunks(
                 continue;
             }
 
-            const result = await embedItemsForProject(
+            const result = await embedItemsWindowBounded(
                 projectPath,
                 windows.map((window) => ({
                     id: `chunk:${compartment.id}:${window.windowIndex}`,
@@ -113,6 +120,7 @@ export async function embedAndStoreCompartmentChunks(
                 undefined,
                 db,
                 sessionId,
+                { stopOnIncompleteSlice: true },
             );
             if (!result) continue;
             if (
@@ -141,7 +149,7 @@ export async function embedAndStoreCompartmentChunks(
                 });
             }
             if (rows.length === windows.length) {
-                replaceCompartmentChunkEmbeddings(db, rows);
+                replaceCompartmentChunkEmbeddings(db, rows, windowSourceKey);
                 enqueueShadowEmbeddingItems(projectPath, "chunk", [String(compartment.id)]);
             }
         } catch (error) {

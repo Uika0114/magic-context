@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createTestTempDirFromPath } from "../src/shared/test-temp-dir";
 
 import {
     type AnalyzedCacheRequest,
@@ -11,6 +12,8 @@ import {
     type CacheBustDecisionAttribution,
     type CacheBustDivergenceClass,
     classifyCacheBust,
+    createCacheBustDecisionJoiner,
+    DEFAULT_CACHE_TTL_MS,
     isUnaccountedCacheBustClass,
     nearestCacheBustDecision,
 } from "./cache-bust-attribution";
@@ -23,6 +26,8 @@ import {
     CacheBustSentinelInputError,
     type CacheBustSentinelOptions,
     cacheBustWindowId,
+    DEFAULT_MAX_WAKE_AGE_MS,
+    enumerateActiveSessions,
     eventForWindow,
     groupBustWindows,
     loadSentinelState,
@@ -34,11 +39,13 @@ import {
     SubcWakeEventTransport,
 } from "./cache-bust-sentinel";
 import { disruptionLogMarkers } from "./cache-bust-scheduler-log";
+import type { RunnerFeedRow } from "./cache-bust-runner-feed";
+import { parseRunnerDecision } from "./cache-bust-runner-log";
 
 const temporaryDirectories: string[] = [];
 
 function temporaryDirectory(label: string): string {
-    const directory = mkdtempSync(join(tmpdir(), label));
+    const directory = createTestTempDirFromPath(join(tmpdir(), label));
     temporaryDirectories.push(directory);
     return directory;
 }
@@ -53,13 +60,14 @@ function request(
     timestampMs: number,
     verdict: AnalyzedCacheRequest["verdict"] = "BUST",
     divergenceClass = "unaccounted_rewrite",
+    rewrittenTokens = verdict === "BUST" ? 123 : undefined,
 ): AnalyzedCacheRequest {
     return {
         session: "ses_sentinel",
         at: new Date(timestampMs).toISOString(),
         timestampMs,
         verdict,
-        rewrittenTokens: verdict === "BUST" ? 123 : undefined,
+        rewrittenTokens,
         divergenceClass:
             verdict === "BUST" || divergenceClass === "usage_missing"
                 ? (divergenceClass as never)
@@ -80,7 +88,7 @@ function options(stateFile: string): CacheBustSentinelOptions {
         databasePath: join(stateFile, "missing-context.db"),
         rustStorePath: join(stateFile, "missing-store.db"),
         connectionFile: join(stateFile, "missing-subc.json"),
-        wakeModuleId: "prefrontal-core",
+        wakeModuleId: "prefrontal",
         wakeAgentId: "agent_b613e5cf2ee55b8c",
         wakeFromAgent: "mc-cache-bust-sentinel",
     };
@@ -150,6 +158,32 @@ describe("cache-bust attribution contract", () => {
                     ?.accounted,
             );
         }
+    });
+
+    test("accounts a released frozen replay before the defer rule", () => {
+        const classified = classifyCacheBust({
+            divergenceIndex: 2,
+            previousMessageCount: 10,
+            decision: decision({
+                decision: "defer",
+                canonicalDecision: "defer",
+                lkgFrozenReleaseReason: "lkg_unsafe_seam",
+            }),
+        });
+
+        expect(classified).toBe("accounted_lkg_frozen_release");
+        expect(isUnaccountedCacheBustClass(classified)).toBe(false);
+    });
+
+    test("a defer bust without a frozen release remains unaccounted", () => {
+        const classified = classifyCacheBust({
+            divergenceIndex: 2,
+            previousMessageCount: 10,
+            decision: decision({ decision: "defer", canonicalDecision: "defer" }),
+        });
+
+        expect(classified).toBe("unaccounted_defer_pass");
+        expect(isUnaccountedCacheBustClass(classified)).toBe(true);
     });
 
     test("a mural-only epoch is self-inflicted unless an external epoch independently explains it", () => {
@@ -295,14 +329,14 @@ describe("cache-bust attribution contract", () => {
         ).toBe("no_mc_pass_row");
     });
 
-    test("classifies a zero provider read as a full miss but keeps a short read unaccounted", () => {
+    test("classifies a same-scope zero read as a full miss but keeps a short read unaccounted", () => {
         const fullMiss = classifyCacheBust({
             divergenceIndex: 4,
             previousMessageCount: 20,
             providerComparableRead: 0,
             previousTotal: 594_149,
             previousModel: "claude-opus-5",
-            currentModel: "claude-opus-4-8",
+            currentModel: "claude-opus-5",
             decision: decision({ decision: "defer", canonicalDecision: "defer" }),
         });
         expect(fullMiss).toBe("provider_full_miss");
@@ -353,14 +387,14 @@ describe("cache-bust attribution contract", () => {
         const cls = classifyCacheBust({ ...bust, decision: joined });
         expect(cls).toBe("accounted_execute_published_history");
         expect(isUnaccountedCacheBustClass(cls)).toBe(false);
-        // The defer really is the class this request used to get, so the two
-        // candidates are not interchangeable.
+        // A scheduler line does not establish a no-change pass. Only the
+        // execute line with appliedRide="publishedHistory" explains this rewrite.
         expect(classifyCacheBust({ ...bust, decision: nextTurnDefer })).toBe(
-            "unaccounted_defer_pass",
+            "no_mc_pass_row",
         );
     });
 
-    test("still joins a following pass when no pass ran before the request", () => {
+    test("does not join a following pass when no pass ran before the request", () => {
         const requestMs = Date.parse("2026-09-21T12:26:17.760Z");
         const following = decision({
             timestampMs: requestMs + 4_000,
@@ -368,10 +402,45 @@ describe("cache-bust attribution contract", () => {
             canonicalDecision: "defer",
         });
 
-        expect(nearestCacheBustDecision([following], requestMs)).toBe(following);
+        expect(nearestCacheBustDecision([following], requestMs)).toBeUndefined();
         expect(
             nearestCacheBustDecision([decision({ timestampMs: requestMs + 5_001 })], requestMs),
         ).toBeUndefined();
+    });
+
+    test("joins a pressure-refold pass sent 31 seconds after its decision row", () => {
+        const servingPass = decision({
+            timestampMs: Date.parse("2026-10-28T12:56:32Z"),
+            materialized: true,
+            materializeReason: "pressure_refold",
+            droppedCount: 183,
+        });
+        const joined = nearestCacheBustDecision([servingPass], Date.parse("2026-10-28T12:57:03Z"));
+        expect(joined).toBe(servingPass);
+        expect(
+            classifyCacheBust({ divergenceIndex: 2, previousMessageCount: 200, decision: joined }),
+        ).toBe("accounted_hard_pressure_refold");
+    });
+
+    test("consecutive requests each claim their nearest unclaimed preceding pass", () => {
+        const first = decision({ timestampMs: 10_000 });
+        const second = decision({ timestampMs: 50_000 });
+        const join = createCacheBustDecisionJoiner([second, first]);
+
+        expect(join(41_000)).toBe(first);
+        expect(join(81_000)).toBe(second);
+        expect(join(82_000)).toBeUndefined();
+    });
+
+    test("a pass older than one default cache TTL leaves no_mc_pass_row", () => {
+        const stale = decision({ timestampMs: 10_000 });
+        const atBound = nearestCacheBustDecision([stale], 10_000 + DEFAULT_CACHE_TTL_MS);
+        expect(atBound).toBe(stale);
+        const joined = nearestCacheBustDecision([stale], 10_001 + DEFAULT_CACHE_TTL_MS);
+        expect(joined).toBeUndefined();
+        expect(
+            classifyCacheBust({ divergenceIndex: 2, previousMessageCount: 200, decision: joined }),
+        ).toBe("no_mc_pass_row");
     });
 
     test("accounts all ten long-turn post-restart rows by request time", () => {
@@ -492,6 +561,75 @@ describe("cache-bust windows and ids", () => {
         ]);
     });
 
+    test("does not alert on a zero-rewrite tail shrink but still alerts on a 1,000-token tail rewrite", async () => {
+        const directory = temporaryDirectory("cache-bust-tail-shrink-alerts-");
+        const zeroState = join(directory, "zero-state.json");
+        const zeroLogs: string[] = [];
+        const zeroStdout: string[] = [];
+        const zeroCalls: CacheBustEvent[] = [];
+        const zero = await runSentinelOnce(
+            { ...options(zeroState), send: true },
+            {
+                now: () => 2_000,
+                listActiveSessions: () => [{ ...activeSession, activityMs: 2_000 }],
+                analyzeSession: async () => ({
+                    requests: [request(1_800, "BUST", "tail_shrink_no_rewrite", 0)],
+                    highWaterMarkMs: 1_800,
+                    directory: "/tmp/tail-shrink",
+                }),
+                transport: {
+                    async record(event) {
+                        zeroCalls.push(event);
+                        return { disposition: "delivered", committed_order: 1 };
+                    },
+                },
+                stdout: (line) => zeroStdout.push(line),
+                stderr: (line) => zeroLogs.push(line),
+            },
+        );
+
+        expect(zeroCalls).toEqual([]);
+        expect(zeroStdout).toEqual([]);
+        expect(zero).toMatchObject({ accountedWindows: 1, unaccountedWindows: 0 });
+        expect(zeroLogs.map((line) => JSON.parse(line))).toContainEqual(
+            expect.objectContaining({
+                kind: "cache_bust_sentinel_observation",
+                session_id: "ses_sentinel",
+                divergence_class: "tail_shrink_no_rewrite",
+                rewritten_tokens: 0,
+            }),
+        );
+
+        const rewriteState = join(directory, "rewrite-state.json");
+        const rewriteCalls: CacheBustEvent[] = [];
+        const rewrite = await runSentinelOnce(
+            { ...options(rewriteState), send: true },
+            {
+                now: () => 2_000,
+                listActiveSessions: () => [{ ...activeSession, activityMs: 2_000 }],
+                analyzeSession: async () => ({
+                    requests: [request(1_800, "BUST", "unaccounted_tail_rewrite", 1_000)],
+                    highWaterMarkMs: 1_800,
+                    directory: "/tmp/tail-rewrite",
+                }),
+                transport: {
+                    async record(event) {
+                        rewriteCalls.push(event);
+                        return { disposition: "delivered", committed_order: 2 };
+                    },
+                },
+                stdout: () => {},
+                stderr: () => {},
+            },
+        );
+
+        expect(rewriteCalls).toHaveLength(1);
+        expect(rewriteCalls[0]?.payload).toMatchObject({
+            divergence_class: "unaccounted_tail_rewrite",
+            rewritten_tokens: 1_000,
+        });
+        expect(rewrite).toMatchObject({ unaccountedWindows: 1, accepted: 1 });
+    });
     test("does not emit a wake for a provider full miss", async () => {
         const directory = temporaryDirectory("cache-bust-provider-full-miss-");
         const events: string[] = [];
@@ -550,6 +688,55 @@ describe("cache-bust windows and ids", () => {
         );
     });
 
+    test("a provider short read right after a reclaim alerts as provider-side and names its cause", () => {
+        // 2026-10-12 15:28:51Z: the reclaim request carried the refreshed m[1]
+        // and the trim; the next request only appended to it, but openai-codex
+        // still served just the 24,448-token instructions+tools prefix.
+        const state = __test.defaultState();
+        const [window] = groupBustWindows([
+            request(50_000, "BUST", "accounted_execute_published_history"),
+            request(71_000, "BUST", "provider_short_read_identical_bytes"),
+        ]);
+
+        const event = eventForWindow(window!, "/project", state);
+
+        expect(window!.rows.map((row) => row.divergenceClass)).toEqual([
+            "accounted_execute_published_history",
+            "provider_short_read_after_reclaim",
+        ]);
+        expect(event?.payload).toMatchObject({
+            divergence_class: "provider_short_read_after_reclaim",
+            cause: "provider_short_read_identical_bytes",
+            at: new Date(71_000).toISOString(),
+        });
+        expect(agentDeliverRequest(event!, "agent", "from").body.content).toContain(
+            "divergence_class=provider_short_read_after_reclaim; first_divergence=message[4] role=assistant; cause=provider_short_read_identical_bytes",
+        );
+    });
+
+    test("any other accounted bust right after a reclaim alerts as a double bust", () => {
+        const [window] = groupBustWindows([
+            request(50_000, "BUST", "accounted_hard_marker_drain"),
+            request(60_000, "BUST", "accounted_drop_applied"),
+        ]);
+
+        expect(eventForWindow(window!, "/project", __test.defaultState())?.payload).toMatchObject({
+            divergence_class: "double_bust_after_reclaim",
+            cause: "accounted_drop_applied",
+        });
+        // A lone reclaim stays accounted: it is the one bust a crossing may cost.
+        const [single] = groupBustWindows([
+            request(50_000, "BUST", "accounted_hard_marker_drain"),
+        ]);
+        expect(eventForWindow(single!, "/project", __test.defaultState())).toBeNull();
+        // A provider short read after another provider-side miss is not a reclaim pair.
+        const [providerPair] = groupBustWindows([
+            request(50_000, "BUST", "provider_full_miss"),
+            request(60_000, "BUST", "provider_short_read_identical_bytes"),
+        ]);
+        expect(eventForWindow(providerPair!, "/project", __test.defaultState())).toBeNull();
+    });
+
     test("keeps the base id stable and never emits the same window id twice", () => {
         const state = __test.defaultState();
         const [window] = groupBustWindows([request(50_000)]);
@@ -593,7 +780,9 @@ describe("MC decision store joins", () => {
             );
             INSERT INTO transform_decisions VALUES
                 ('ses_sentinel', 'opencode', 'msg-fold', 10000, 'defer', 1,
-                 'system_hash', 0, 0, 4, 100000);
+                 'system_hash', 0, 0, 4, 100000),
+                ('ses_sentinel', 'opencode', 'msg-release', 30000, 'defer', 0,
+                 'lkg_frozen_release:lkg_unsafe_seam', 0, 0, 0, 100000);
         `);
         context.close(false);
         const store = new Database(storePath);
@@ -626,10 +815,87 @@ describe("MC decision store joins", () => {
         });
 
         expect(nearestCacheBustDecision(loaded, 10_100)?.materializeReason).toBe("system_hash");
+        expect(nearestCacheBustDecision(loaded, 30_100)).toMatchObject({
+            decision: "defer",
+            materialized: false,
+            materializeReason: null,
+            lkgFrozenReleaseReason: "lkg_unsafe_seam",
+        });
         expect(nearestCacheBustDecision(loaded, 20_100)).toMatchObject({
             canonicalDecision: "execute",
             droppedCount: 2,
         });
+    });
+
+    // The pass-trace half of store migration 63, exactly as ck-mc runs it.
+    const migration63PassTrace = readFileSync(
+        join(
+            import.meta.dir,
+            "../../../crates/mc-store/src/migrations/store_063_pass_trace_ring.sql",
+        ),
+        "utf8",
+    );
+
+    test("reads rust scheduler history from migration 63 ring rows", () => {
+        const directory = temporaryDirectory("cache-bust-sentinel-ring-");
+        const storePath = join(directory, "store.db");
+        const store = new Database(storePath);
+        store.exec(`
+            CREATE TABLE mc_pass_trace (
+                session_id TEXT PRIMARY KEY,
+                scheduler_history TEXT NOT NULL DEFAULT '[]',
+                scheduler_interesting_history TEXT NOT NULL DEFAULT '[]'
+            );
+        `);
+        store.query("INSERT INTO mc_pass_trace VALUES (?, ?, ?)").run(
+            "ses_sentinel",
+            JSON.stringify([
+                {
+                    timestamp_ms: 20_200,
+                    request_observed_at_ms: 20_100,
+                    scheduler_decision: "Execute",
+                    canonical_decision: "execute",
+                    applied_drop_count: 2,
+                },
+            ]),
+            "[]",
+        );
+        store.exec(migration63PassTrace);
+        const columns = (
+            store.query("PRAGMA table_info(mc_pass_trace)").all() as Array<{ name: string }>
+        ).map((row) => row.name);
+        expect(columns).not.toContain("scheduler_history");
+        store.close(false);
+
+        const loaded = loadSessionDecisions(activeSession, {
+            ...options(join(directory, "state.json")),
+            databasePath: join(directory, "context.db"),
+            rustStorePath: storePath,
+        });
+
+        expect(nearestCacheBustDecision(loaded, 20_100)).toMatchObject({
+            canonicalDecision: "execute",
+            droppedCount: 2,
+        });
+    });
+
+    test("reports an error, not zero rows, for a trace row with no readable history", () => {
+        const directory = temporaryDirectory("cache-bust-sentinel-no-history-");
+        const storePath = join(directory, "store.db");
+        const store = new Database(storePath);
+        store.exec(`
+            CREATE TABLE mc_pass_trace (session_id TEXT PRIMARY KEY, receive_count INTEGER);
+            INSERT INTO mc_pass_trace VALUES ('ses_sentinel', 3);
+        `);
+        store.close(false);
+
+        expect(() =>
+            loadSessionDecisions(activeSession, {
+                ...options(join(directory, "state.json")),
+                databasePath: join(directory, "context.db"),
+                rustStorePath: storePath,
+            }),
+        ).toThrow(CacheBustSentinelInputError);
     });
 });
 
@@ -694,6 +960,7 @@ describe("agent.deliver contract", () => {
                 from_session_id: "health-sentinel-mc" as const,
                 from_harness: "magic-context" as const,
                 content,
+                one_way: true as const,
             },
             urgency: "high" as const,
         };
@@ -706,7 +973,7 @@ describe("agent.deliver contract", () => {
         let closed = false;
         const transport = new SubcWakeEventTransport(
             "fixture-connection.json",
-            "prefrontal-core",
+            "prefrontal",
             "agent_fixture",
             "mc-cache-bust-sentinel",
             async () => ({
@@ -730,6 +997,7 @@ describe("agent.deliver contract", () => {
             "from_session_id",
             "from_harness",
             "content",
+            "one_way",
         ]);
         expect(await transport.record(event)).toEqual({
             result: { disposition: "delivered", committed_order: 41 },
@@ -738,7 +1006,7 @@ describe("agent.deliver contract", () => {
 
         expect(calls).toEqual([
             {
-                moduleId: "prefrontal-core",
+                moduleId: "prefrontal",
                 method: "agent.deliver",
                 params: fixture,
                 options: {
@@ -795,17 +1063,164 @@ describe("agent.deliver contract", () => {
             "agent_override",
             "--wake-from-agent",
             "agent_sender_override",
+            "--wake-module-id",
+            "fixture-module",
         ]);
 
-        expect(defaults.wakeModuleId).toBe("prefrontal-core");
+        // With no module given, delivery defaults to prefrontal.
+        expect(defaults.wakeModuleId).toBeUndefined();
         expect(defaults.wakeAgentId).toBe("agent_b613e5cf2ee55b8c");
         expect(defaults.wakeFromAgent).toBe("mc-cache-bust-sentinel");
+        expect(override.wakeModuleId).toBe("fixture-module");
         expect(override.wakeAgentId).toBe("agent_override");
         expect(override.wakeFromAgent).toBe("agent_sender_override");
     });
 });
 
 describe("cache-bust sentinel runs", () => {
+    test.each([undefined, 10 * 60_000])("enumeration applies the wake horizon %p and clears an expired session's cursor once", async (maxWakeAgeMs) => {
+        const directory = temporaryDirectory("cache-bust-sentinel-enumeration-");
+        const runOptions = { ...options(join(directory, "state.json")),
+            databasePath: join(directory, "context.db"), maxWakeAgeMs };
+        const now = 10 * 24 * 60 * 60_000;
+        const horizon = maxWakeAgeMs ?? DEFAULT_MAX_WAKE_AGE_MS;
+        const rows = [
+            { sessionId: "ses_old", harness: "opencode", activityMs: now - horizon - 1 },
+            { sessionId: "ses_recent", harness: "pi", activityMs: now - horizon + 1 },
+            { sessionId: "ses_boundary", harness: "opencode", activityMs: now - horizon },
+            { sessionId: "ses_cursor", harness: "pi", activityMs: now - horizon - 1 },
+            { sessionId: "ses_analyzed", harness: "opencode", activityMs: now - 1 },
+            { sessionId: "ses_new", harness: "opencode", activityMs: now - 1 },
+        ];
+        const db = new Database(runOptions.databasePath);
+        try {
+            db.run("CREATE TABLE session_projects (session_id TEXT, harness TEXT, project_path TEXT, updated_at INTEGER)");
+            db.run("CREATE TABLE session_meta (session_id TEXT, harness TEXT, last_response_time INTEGER)");
+            for (const row of rows) {
+                db.run("INSERT INTO session_projects VALUES (?, ?, ?, ?)",
+                    [row.sessionId, row.harness, "dir:fixture", row.harness === "pi" ? 0 : row.activityMs]);
+                db.run("INSERT INTO session_meta VALUES (?, ?, ?)",
+                    [row.sessionId, row.harness, row.harness === "pi" ? row.activityMs : 0]);
+            }
+        } finally { db.close(false); }
+        const state = __test.defaultState();
+        for (const row of rows.filter((row) => row.sessionId !== "ses_new")) {
+            state.sessions[row.sessionId] = { lastAnalyzedRequestTimestampMs: row.activityMs - 1 };
+        }
+        state.sessions.ses_analyzed.lastAnalyzedRequestTimestampMs = now - 1;
+        state.sessions.ses_analyzed.lastScannedAtMs = now - 1;
+        state.sessions.ses_cursor.scanCursor = "expired-backlog";
+        saveSentinelState(runOptions.stateFile, state);
+        expect(enumerateActiveSessions(state, now, runOptions).map((row) => row.sessionId).sort())
+            .toEqual(["ses_cursor", "ses_new", "ses_recent"]);
+
+        const scanned: string[] = [];
+        const deps = {
+            now: () => now, loadDecisions: () => [],
+            analyzeSession: async (session: ActiveCacheBustSession) => {
+                scanned.push(session.sessionId);
+                return { requests: [], highWaterMarkMs: null };
+            }, stdout: () => {}, stderr: () => {},
+        };
+        await runSentinelOnce(runOptions, deps);
+        expect(scanned.sort()).toEqual(["ses_cursor", "ses_new", "ses_recent"]);
+        const saved = loadSentinelState(runOptions.stateFile);
+        expect(saved.sessions.ses_cursor.scanCursor).toBeUndefined();
+        expect(enumerateActiveSessions(saved, now, runOptions).map((row) => row.sessionId).sort())
+            .toEqual(["ses_new", "ses_recent"]);
+        await runSentinelOnce(runOptions, deps);
+        expect(scanned.filter((sessionId) => sessionId === "ses_cursor")).toHaveLength(1);
+    });
+
+    test("prunes only old idle session entries while retaining wake and lag deduplication state", async () => {
+        const directory = temporaryDirectory("cache-bust-sentinel-prune-");
+        const runOptions = options(join(directory, "state.json"));
+        const day = 24 * 60 * 60_000;
+        const now = 3 * day;
+        const old = { lastAnalyzedRequestTimestampMs: 1, lastScannedAtMs: now - day - 1 };
+        const window = { startMs: 1, lastBustMs: 2 };
+        const state = __test.defaultState();
+        state.sessions = {
+            ses_idle: { ...old },
+            ses_legacy: { lastAnalyzedRequestTimestampMs: 1 },
+            ses_zero_pending: { ...old, pendingFiles: 0 },
+            ses_cursor: { ...old, scanCursor: "unfinished" },
+            ses_pending: { ...old, pendingFiles: 3, oldestPendingTimestampMs: now - 20 * 60_000 },
+            ses_open: { ...old, openWindow: window },
+            ses_backfill: { ...old, backfillWindow: window },
+            ses_recent: { ...old, lastScannedAtMs: now - 1 },
+            ses_boundary: { ...old, lastScannedAtMs: now - day },
+        };
+        const eventId = cacheBustWindowId("ses_idle", 1);
+        state.windows["ses_idle:1"] = { divergenceClass: "unaccounted_rewrite", lastEventId: eventId, eventIds: [eventId] };
+        state.deliveries[eventId] = { disposition: "delivered", committedOrder: 42 };
+        state.suppressedWindows["ses_idle:2"] = { divergenceClass: "no_mc_pass_row", rewrittenTokens: 80_000,
+            windowStartMs: 2, reason: "stale" };
+        state.lag = { startedAtMs: now - day, consecutiveRuns: 3, notified: true, lagMs: 20 * 60_000, pendingFiles: 3 };
+        saveSentinelState(runOptions.stateFile, state);
+        const output: string[] = [];
+        let clock = now;
+        await runSentinelOnce(runOptions, {
+            now: () => clock, listActiveSessions: () => { clock += 1; return []; },
+            stdout: (line) => output.push(line), stderr: () => {},
+        });
+        const saved = loadSentinelState(runOptions.stateFile);
+        expect(Object.keys(saved.sessions).sort()).toEqual([
+            "ses_backfill", "ses_boundary", "ses_cursor", "ses_open", "ses_pending", "ses_recent",
+        ]);
+        expect(saved.sessions.ses_boundary.lastScannedAtMs).toBe(now - day);
+        expect(saved.windows).toEqual(state.windows);
+        expect(saved.deliveries).toEqual(state.deliveries);
+        expect(saved.suppressedWindows).toEqual(state.suppressedWindows);
+        expect(saved.lag).toEqual({ ...state.lag, consecutiveRuns: 4, lagMs: 20 * 60_000 + 1 });
+        expect(output).toEqual([]);
+
+        let resumedSince: number | undefined;
+        await runSentinelOnce(runOptions, {
+            now: () => clock, listActiveSessions: () => [{ ...activeSession, sessionId: "ses_idle", activityMs: clock }],
+            loadDecisions: () => [], analyzeSession: async (_, since) => {
+                resumedSince = since;
+                return { requests: [], highWaterMarkMs: null };
+            }, stdout: () => {}, stderr: () => {},
+        });
+        expect(resumedSince).toBe(clock - runOptions.lookbackMs);
+        expect(loadSentinelState(runOptions.stateFile).windows).toEqual(state.windows);
+    });
+
+    test("saves its state once per run, and keeps a failed run's progress", async () => {
+        // The state file covers every session ever seen and a run walks thousands
+        // of them, so saving after each session rewrote gigabytes an hour.
+        const directory = temporaryDirectory("cache-bust-sentinel-save-once-");
+        const stateFile = join(directory, "state.json");
+        const sessions = ["ses_a", "ses_b", "ses_c"].map((sessionId) => ({ ...activeSession, sessionId }));
+        const seenDuringRun: string[][] = [];
+        let failOn: string | undefined;
+        const deps = {
+            now: () => 1_000,
+            listActiveSessions: () => sessions,
+            loadDecisions: () => [],
+            analyzeSession: async (session: ActiveCacheBustSession) => {
+                seenDuringRun.push(
+                    existsSync(stateFile) ? Object.keys(loadSentinelState(stateFile).sessions).sort() : [],
+                );
+                if (session.sessionId === failOn) throw new Error("analysis failed");
+                return { requests: [], highWaterMarkMs: 900 };
+            },
+            stdout: () => {},
+            stderr: () => {},
+        };
+
+        await runSentinelOnce(options(stateFile), deps);
+        expect(seenDuringRun).toEqual([[], [], []]);
+        expect(Object.keys(loadSentinelState(stateFile).sessions).sort()).toEqual(["ses_a", "ses_b", "ses_c"]);
+
+        rmSync(stateFile);
+        seenDuringRun.length = 0;
+        failOn = "ses_c";
+        await expect(runSentinelOnce(options(stateFile), deps)).rejects.toThrow("analysis failed");
+        expect(seenDuringRun).toEqual([[], [], []]);
+        expect(Object.keys(loadSentinelState(stateFile).sessions).sort()).toEqual(["ses_a", "ses_b"]);
+    });
     test("resumes a timed-out pass and emits every window", async () => {
         const directory = temporaryDirectory("cache-bust-sentinel-resume-");
         const stateFile = join(directory, "state.json");
@@ -827,9 +1242,92 @@ describe("cache-bust sentinel runs", () => {
         const runOptions = { ...options(stateFile), maxRunMs: 10 };
         expect((await runSentinelOnce(runOptions, deps)).bounded).toBe(true);
         expect(sent).toEqual(["ses_one"]);
-        expect((await runSentinelOnce(runOptions, deps)).bounded).toBe(true);
+        expect((await runSentinelOnce(runOptions, deps)).bounded).toBe(false);
         expect(sent).toEqual(["ses_one", "ses_two"]);
     });
+    test("alerts on a second bust that a later run sees after the reclaim it follows", async () => {
+        // The run that analyzed the reclaim ended before the next request was
+        // metered. The next run sees only the second bust, so the reclaim's class
+        // must carry over in the open window.
+        const directory = temporaryDirectory("cache-bust-sentinel-reclaim-carry-");
+        const stateFile = join(directory, "state.json");
+        const events: CacheBustEvent[] = [];
+        let time = 60_000;
+        const deps = {
+            now: () => time,
+            listActiveSessions: () => [{ ...activeSession, activityMs: time }],
+            loadDecisions: () => [],
+            analyzeSession: async (_session: ActiveCacheBustSession, sinceExclusiveMs: number) => {
+                const requests = [
+                    request(50_000, "BUST", "accounted_execute_published_history"),
+                    request(71_000, "BUST", "provider_short_read_identical_bytes"),
+                ].filter((row) => row.timestampMs > sinceExclusiveMs && row.timestampMs <= time);
+                return {
+                    requests,
+                    highWaterMarkMs: requests.at(-1)?.timestampMs ?? null,
+                    directory: "/tmp/sentinel-project",
+                };
+            },
+            stdout: (line: string) => events.push(JSON.parse(line)),
+            stderr: () => {},
+        };
+        const runOptions = { ...options(stateFile), lookbackMs: 50_000 };
+
+        await runSentinelOnce(runOptions, deps);
+        expect(events).toEqual([]);
+        expect(loadSentinelState(stateFile).sessions.ses_sentinel?.openWindow).toEqual({
+            startMs: 50_000,
+            lastBustMs: 50_000,
+            lastBustClass: "accounted_execute_published_history",
+            threadRewrittenTokens: 0,
+        });
+
+        time = 120_000;
+        await runSentinelOnce(runOptions, deps);
+        expect(events.map((event) => event.payload)).toEqual([
+            expect.objectContaining({
+                divergence_class: "provider_short_read_after_reclaim",
+                cause: "provider_short_read_identical_bytes",
+            }),
+        ]);
+    });
+
+    test("rotates sessions across bounded runs instead of starving the one listed last", async () => {
+        // Each Pi analysis can exhaust a run's budget. The store lists sessions in a
+        // fixed order, so the second session used to wait forever behind the first.
+        const directory = temporaryDirectory("cache-bust-sentinel-rotation-");
+        const stateFile = join(directory, "state.json");
+        const analyzed: string[][] = [];
+        let time = 10_000;
+        const sessions = ["ses_listed_first", "ses_listed_second"];
+        const deps = {
+            now: () => time,
+            listActiveSessions: () =>
+                sessions.map((sessionId) => ({ ...activeSession, sessionId, activityMs: time - 1 })),
+            loadDecisions: () => [],
+            analyzeSession: async (session: ActiveCacheBustSession) => {
+                analyzed.at(-1)?.push(session.sessionId);
+                time += 31_000;
+                return { requests: [], highWaterMarkMs: null };
+            },
+            stdout: () => {},
+            stderr: () => {},
+        };
+        const runOptions = { ...options(stateFile), maxRunMs: 30_000 };
+
+        for (let run = 0; run < 3; run += 1) {
+            analyzed.push([]);
+            expect((await runSentinelOnce(runOptions, deps)).bounded).toBe(true);
+            time += 300_000;
+        }
+
+        expect(analyzed).toEqual([
+            ["ses_listed_first"],
+            ["ses_listed_second"],
+            ["ses_listed_first"],
+        ]);
+    });
+
     test("persists and reuses the per-session request high-water mark", async () => {
         const directory = temporaryDirectory("cache-bust-sentinel-watermark-");
         const stateFile = join(directory, "state.json");
@@ -857,6 +1355,7 @@ describe("cache-bust sentinel runs", () => {
         expect(seenSince).toEqual([500, 900]);
         expect(loadSentinelState(stateFile).sessions.ses_sentinel).toEqual({
             lastAnalyzedRequestTimestampMs: 900,
+            lastScannedAtMs: 1_000,
         });
     });
 
@@ -1067,4 +1566,54 @@ describe("cache-bust sentinel runs", () => {
         expect(retry).toMatchObject({ sendRefused: 0, skippedSeen: 2 });
         expect(calls).toHaveLength(2);
     });
+});
+
+
+test("runner double rebuild uses the existing high-urgency wake and saved state survives restart", async () => {
+    const root = temporaryDirectory("sentinel-double-rebuild-");
+    const first = Date.parse("2026-11-11T17:29:24.444Z");
+    const second = Date.parse("2026-11-11T17:29:27.823Z");
+    const rows: RunnerFeedRow[] = [
+        [first - 60_000, 654_946, 0, 654_946],
+        [first, 63_631, 293_685, 654_946],
+        [second, 63_631, 198_750, 357_316],
+    ].map(([at, read, written, prompt]) => ({
+        cursor: `c${at}`, harness: "broca", source: "runner", step_ref: `head/${at}`,
+        session: "head", occurred_at_ms: at!, provider: "anthropic", model: "claude-opus-5-5",
+        cache_read: read, cache_write: written, input: 1, output: 1, prompt: prompt!, verdict: "bust",
+    }));
+    const decisions = [
+        [first - 60_001, "view 4 accepted (400 edits, no cut)"],
+        [first - 1, "view 5 accepted (579 edits, cut through msg_500)"],
+        [second - 1, "view 6 accepted (675 edits, cut through msg_600)"],
+    ].map(([at, body]) => parseRunnerDecision(`${new Date(at!).toISOString()} INFO ck-mc: session head: ${body}`, "head")!);
+    const settings = { ...options(join(root, "state.json")), send: true, runnerDataDir: root };
+    const delivered: CacheBustEvent[] = [];
+    const deps = {
+        now: () => second + 1000,
+        stdout: () => {}, stderr: () => {}, listActiveSessions: () => [],
+        runnerHeads: new Map([["head", { harness: "broca", decisions }]]),
+        runnerSource: { id: "astrocyte", read: async () => ({ rows, next: null, through: "end" }) },
+        transport: { record: async (event: CacheBustEvent) => {
+            const saved = loadSentinelState(settings.stateFile).runner!;
+            expect(saved.sent[event.vendor_event_id]).toBe(second);
+            expect(saved.rebuilds[event.vendor_event_id]!.rewrites).toHaveLength(2);
+            delivered.push(event);
+            return { disposition: "delivered", committed_order: 1 };
+        } },
+    };
+    await runSentinelOnce(settings, deps);
+    const counters = await runSentinelOnce(settings, deps);
+    expect(counters.accepted).toBe(1);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ urgency: "high", payload: { divergence_class: "double_rebuild", rewritten_tokens: 492_435 } });
+    const wake = agentDeliverRequest(delivered[0]!, settings.wakeAgentId, settings.wakeFromAgent);
+    expect(wake.urgency).toBe("high");
+    expect(wake.body.content).toContain("2026-11-11T17:29:24.444Z view 5 wrote 293685 tokens; 2026-11-11T17:29:27.823Z view 6 wrote 198750 tokens; idle before first rewrite=60 seconds");
+    // Every invocation reloads the state file, just as a fresh sentinel process does.
+    await runSentinelOnce(settings, { ...deps });
+    await runSentinelOnce(settings, { ...deps });
+    expect(delivered).toHaveLength(1);
+    const saved = loadSentinelState(settings.stateFile).runner!;
+    expect(saved.rebuilds[delivered[0]!.vendor_event_id]!.rewrites.map((rewrite) => rewrite.viewVersion)).toEqual([5, 6]);
 });

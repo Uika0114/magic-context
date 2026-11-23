@@ -5,6 +5,7 @@ import {
     detectThinkingBindingMismatch,
     extractErrorMessage,
     isPrefixBoundThinkingModel,
+    parseReportedInputTokens,
     parseReportedLimit,
 } from "./overflow-detection";
 
@@ -53,6 +54,12 @@ describe("overflow-detection / detectOverflow", () => {
             "Input token count 1234567 exceeds the maximum number of tokens allowed",
             undefined,
             undefined,
+        ],
+        [
+            "gemini-parenthesized",
+            "The input token count (123456) exceeds the maximum number of tokens allowed (100000).",
+            100000,
+            "prompt_only",
         ],
         [
             "xai",
@@ -129,6 +136,160 @@ describe("overflow-detection / detectOverflow", () => {
         });
     });
 
+    test("extracts the provider plan cap and rejected input from the reported error", () => {
+        const message =
+            "Your plan allows a context of up to 500,000 tokens, this request has an estimated 502,574\n" +
+            "(maximum context length exceeded). Shorten the history or start a new session.";
+        expect(detectOverflow(message)).toMatchObject({
+            isOverflow: true,
+            reportedLimit: 500_000,
+            reportedInputTokens: 502_574,
+        });
+    });
+
+    test("keeps the cap separate when the input estimate comes first", () => {
+        expect(
+            detectOverflow(
+                "Maximum context length exceeded: this request has an estimated 502,574. Up to 500,000 tokens are allowed.",
+            ),
+        ).toMatchObject({ isOverflow: true, reportedLimit: 500_000, reportedInputTokens: 502_574 });
+    });
+
+    test("does not learn a cap from the rejected input estimate alone", () => {
+        expect(
+            detectOverflow(
+                "Maximum context length exceeded: this request has an estimated 502,574",
+            ),
+        ).toMatchObject({
+            isOverflow: true,
+            reportedLimit: undefined,
+            reportedInputTokens: 502_574,
+        });
+        expect(
+            detectOverflow(
+                "Maximum context length exceeded: this request has an estimated up to 502,574 tokens",
+            ),
+        ).toMatchObject({ isOverflow: true, reportedLimit: undefined });
+    });
+
+    test.each([
+        ["1,048,576", "1,260,773", 1_048_576, 1_260_773],
+        ["500_000", "502_574", 500_000, 502_574],
+        ["500 000", "502 574", 500_000, 502_574],
+        ["500\u202f000", "502\u202f574", 500_000, 502_574],
+        ["500.000", "502.574", 500_000, 502_574],
+    ])("parses the grouped limit %s and input %s in explicit token counts", (cap, input, limit, tokens) => {
+        expect(
+            detectOverflow(
+                `Maximum context length is ${cap} tokens. Messages resulted in ${input} tokens.`,
+            ),
+        ).toMatchObject({ isOverflow: true, reportedLimit: limit, reportedInputTokens: tokens });
+    });
+
+    test.each([
+        "1.5",
+        "128000.5",
+        "500,00",
+        "1_048,576",
+        "500,,000",
+        "500  000",
+        "500_000_",
+    ])("rejects malformed counts without reading their prefix: %s", (count) => {
+        expect(parseReportedInputTokens(`prompt is too long: ${count} tokens`)).toBeUndefined();
+        expect(parseReportedLimit(`maximum prompt length is ${count} tokens`)).toBeUndefined();
+    });
+
+    test("does not treat a dot as grouping without an explicit token unit", () => {
+        expect(parseReportedInputTokens("this request has an estimated 500.000")).toBeUndefined();
+        expect(parseReportedLimit("maximum prompt length is 500.000")).toBeUndefined();
+    });
+
+    test("extracts grouped LiteLLM counts without an overflow class name", () => {
+        expect(
+            detectOverflow(
+                "The input (626,827 tokens) is longer than the model's context length (262,144 tokens).",
+            ),
+        ).toMatchObject({ isOverflow: true, reportedLimit: 262_144, reportedInputTokens: 626_827 });
+    });
+
+    test("detects LiteLLM HTTP 400 overflow and separates input from the combined limit", () => {
+        const message =
+            "litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: OpenAIException - The input (626827 tokens) is longer than the model's context length (262144 tokens).\n" +
+            "Set 'context_window_fallback' - https://docs.litellm.ai/docs/routing#fallbacks. Received Model Group=qwen3.8-flash-next\n" +
+            "Available Model Group Fallbacks=None";
+        expect(detectOverflow({ status: 400, message })).toMatchObject({
+            isOverflow: true,
+            reportedInputTokens: 626827,
+            reportedLimit: 262144,
+            reportedLimitProvenance: "combined",
+        });
+    });
+
+    test("detects LiteLLM overflow class and input-length wording independently", () => {
+        expect(
+            detectOverflow("litellm.ContextWindowExceededError: request rejected"),
+        ).toMatchObject({
+            isOverflow: true,
+            reportedInputTokens: undefined,
+            reportedLimit: undefined,
+        });
+        expect(
+            detectOverflow(
+                "The input (626827 tokens) is longer than the model's context length (262144 tokens).",
+            ),
+        ).toMatchObject({
+            isOverflow: true,
+            reportedInputTokens: 626827,
+            reportedLimit: 262144,
+            reportedLimitProvenance: "combined",
+        });
+    });
+
+    test.each([
+        1_260_773, 1_260_808,
+    ])("extracts DeepSeek rejected input %d without counting completion tokens", (input) => {
+        const message =
+            "This model's maximum context length is 1048576 tokens.\n" +
+            `However, you requested ${input + 131072} tokens\n` +
+            `(${input} in the messages, 131072 in the completion).\n` +
+            "Please reduce the length of the messages or completion.";
+        expect(detectOverflow(message)).toMatchObject({
+            isOverflow: true,
+            reportedInputTokens: input,
+            reportedLimit: 1048576,
+            reportedLimitProvenance: "combined",
+        });
+        expect(parseReportedInputTokens(message)).toBe(input);
+    });
+
+    test.each([
+        "litellm.BadRequestError: Invalid API key",
+        "litellm.ContextWindowExceededErrorHandler: failed to configure fallback",
+        "litellm.NotContextWindowExceededError: upstream unavailable",
+        "The input (626827 tokens) could not be sent: connection reset",
+        "Invalid API key; model's context length (262144 tokens)",
+        "The input (626827 tokens) is longer than the configured log limit (262144 tokens)",
+        "BadRequestError: expected an image in the messages, not text in the completion",
+        "BadRequestError: invalid schema (1260773 in the messages, 131072 in the completion)",
+    ])("does not classify ordinary provider errors as overflow: %s", (message) => {
+        expect(detectOverflow({ status: 400, message })).toEqual({ isOverflow: false });
+    });
+
+    test("does not extract LiteLLM counts from ordinary errors or incomplete DeepSeek fields", () => {
+        expect(
+            parseReportedLimit("Invalid API key; model's context length (262144 tokens)"),
+        ).toBeUndefined();
+        expect(
+            parseReportedInputTokens(
+                "The input (626827 tokens) could not be sent: connection reset",
+            ),
+        ).toBeUndefined();
+        expect(parseReportedInputTokens("131072 in the completion")).toBeUndefined();
+        expect(
+            parseReportedInputTokens("1260773 in the messages field is invalid"),
+        ).toBeUndefined();
+    });
+
     test("returns matchedPattern for diagnostics", () => {
         const detection = detectOverflow("prompt is too long: 210000 > 200000");
         expect(detection.isOverflow).toBe(true);
@@ -155,7 +316,7 @@ describe("overflow-detection / detectThinkingBindingMismatch", () => {
     });
 
     // Captured on 2026-09-26; the body was byte-identical for Claude Fable 5.1
-    // and Claude Opus 5.5 (docs/reports/anthropic-thinking-binding.md section 2).
+    // and Claude Opus 5.5.
     // It carries no message id of any kind, only lowered wire-array paths.
     const LIVE_BINDING_400_BODY = {
         type: "error",
@@ -218,33 +379,99 @@ describe("overflow-detection / detectThinkingBindingMismatch", () => {
 });
 
 describe("overflow-detection / isPrefixBoundThinkingModel", () => {
-    test("covers Claude Fable 5.1 and Claude Opus 5.5 on the anthropic provider only", () => {
-        for (const modelID of [
-            "claude-fable-5-1",
-            "fable-5-1-20260831",
-            "claude-opus-5-5",
-            "claude-opus-5.5",
-            "claude-opus-5-5-20260901",
+    test("matches prefix-bound families and route variants independently of provider", () => {
+        for (const providerID of [
+            "anthropic",
+            "ANTHROPIC",
+            "amazon-bedrock",
+            "google-vertex-anthropic",
+            "vertex-eu-anthropic",
+            "custom-route",
+            "openrouter",
+            undefined,
+            null,
+            "",
         ]) {
-            expect(isPrefixBoundThinkingModel("anthropic", modelID)).toBe(true);
+            for (const modelID of [
+                "claude-fable-5-1",
+                "fable-5-1-20260831",
+                "claude-fable-5.1-latest",
+                "claude-opus-5-5",
+                "claude-opus-5.5",
+                "claude-opus-5-5-20260901",
+                "claude-sonnet-5-5",
+                "SONNET_5_5_latest",
+                "claude-sonnet-5.5-20260930",
+                "anthropic.claude-opus-5-5-v1:0",
+                "us.anthropic.claude-sonnet-5-5-v1:0",
+                "anthropic.claude-fable-5-1-v1:0",
+                "claude-sonnet-5-5@20260930",
+                "claude-haiku-5-5",
+                "claude-haiku-5.5-20261001",
+                "us.anthropic.claude-haiku-5-5-v1:0",
+                "claude-haiku-5-5@20261001",
+                // Claude Fable 5.2 and Claude Mythos 5.1/5.2 on the Claude API,
+                // Vertex `@date`, Bedrock and OpenRouter-style ids.
+                "claude-fable-5-2",
+                "claude-fable-5-2@20261109",
+                "anthropic.claude-fable-5-2",
+                "us.anthropic.claude-fable-5-2-v1:0",
+                "anthropic/claude-fable-5.2",
+                "claude-mythos-5-1",
+                "claude-mythos-5-1@20261001",
+                "us.anthropic.claude-mythos-5-1-v1:0",
+                "anthropic/claude-mythos-5.1",
+                "claude-mythos-5-2",
+                "claude-mythos-5-2@20261109",
+                "us.anthropic.claude-mythos-5-2-v1:0",
+                "anthropic/claude-mythos-5.2",
+            ]) {
+                expect(isPrefixBoundThinkingModel(providerID, modelID)).toBe(true);
+            }
+            for (const modelID of [
+                "fable-5-0",
+                "claude-fable-5-5",
+                "claude-fable-5-20",
+                "claude-mythos-5",
+                "claude-mythos-5-0",
+                "claude-mythos-5-21",
+                "notmythos-5-2",
+                "claude-opus-5",
+                "claude-opus-5-4",
+                "claude-opus-4-5",
+                "claude-sonnet-5-4",
+                "claude-sonnet-5-50",
+                "claude-sonnet-15-5",
+                "notsonnet-5-5",
+                "claude-haiku-5",
+                "claude-haiku-4-5",
+                "claude-haiku-5-50",
+                "gpt-6-astra",
+                "",
+                null,
+                undefined,
+            ]) {
+                expect(isPrefixBoundThinkingModel(providerID, modelID)).toBe(false);
+            }
         }
-        for (const modelID of [
-            "fable-5-0",
-            "claude-opus-5",
-            "claude-opus-5-4",
-            "claude-opus-4-5",
-        ]) {
-            expect(isPrefixBoundThinkingModel("anthropic", modelID)).toBe(false);
-        }
-        expect(isPrefixBoundThinkingModel("amazon-bedrock", "claude-opus-5-5")).toBe(false);
-        expect(isPrefixBoundThinkingModel("google-vertex-anthropic", "claude-fable-5-1")).toBe(
-            false,
-        );
     });
 });
 
 describe("overflow-detection / parseReportedLimit", () => {
     test("extracts from 'maximum prompt length' (xAI)", () => {
+        expect(
+            parseReportedLimit(
+                "The input token count (123456) exceeds the maximum number of tokens allowed (100000).",
+            ),
+        ).toEqual({ value: 100000, provenance: "prompt_only" });
+        expect(
+            parseReportedInputTokens(
+                "The input token count (123456) exceeds the maximum number of tokens allowed (100000).",
+            ),
+        ).toBe(123456);
+        expect(parseReportedInputTokens("Input token count 1234567 exceeds the maximum")).toBe(
+            1234567,
+        );
         expect(parseReportedLimit("the maximum prompt length is 256000 tokens")).toEqual({
             value: 256000,
             provenance: "prompt_only",

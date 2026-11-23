@@ -4,6 +4,7 @@ import {
     embedTextForProject,
     getProjectEmbeddingSnapshot,
 } from "../../features/magic-context/memory/embedding";
+import { withQueryEmbeddingDeadline } from "../../features/magic-context/memory/embedding-query-deadline";
 import {
     describeUnresolvedProjectIdentity,
     directoryHasGitMetadata,
@@ -15,6 +16,7 @@ import {
     resolveMemoriesByIdsForSearch,
     unifiedSearch,
 } from "../../features/magic-context/search";
+import { searchMessageHistoryOffThread } from "../../hooks/magic-context/auto-search-worker-client";
 import { getVisibleMemoryIds } from "../../hooks/magic-context/inject-compartments";
 import { unwrapImitatedReducedArgs } from "../unwrap-imitated-reduced-args";
 import {
@@ -79,7 +81,7 @@ const ctxSearchArgsShape = {
     sources: tool.schema
         .array(tool.schema.enum(["memory", "message", "git_commit", "primer", "note"]))
         .optional()
-        .describe("Restrict to these sources; omit for all. [] searches none."),
+        .describe("Restrict to these sources; omitting it or passing [] searches every source."),
 };
 // The tool definition exposes only the documented argument shape to the model
 // provider, but older callers may still send extra arguments. Parse with
@@ -185,6 +187,7 @@ function createCtxSearchTool(deps: CtxSearchToolDeps): ToolDefinition {
                 }
             }
 
+            let rerankSkipped = "";
             const results = await unifiedSearch(
                 deps.db,
                 toolContext.sessionID,
@@ -194,15 +197,12 @@ function createCtxSearchTool(deps: CtxSearchToolDeps): ToolDefinition {
                     limit: normalizeLimit(args.limit),
                     memoryEnabled,
                     embeddingEnabled,
-                    embedQuery: async (text, signal) => {
-                        const result = await embedTextForProject(
-                            projectPath,
-                            text,
+                    embedQuery: (text, signal) =>
+                        withQueryEmbeddingDeadline(
+                            (embeddingSignal) =>
+                                embedTextForProject(projectPath, text, embeddingSignal, "query"),
                             signal,
-                            "query",
-                        );
-                        return result;
-                    },
+                        ),
                     isEmbeddingRuntimeEnabled: () => embeddingEnabled === true,
                     readMessages: deps.readMessages,
                     maxMessageOrdinal: messageOrdinalCutoff,
@@ -218,11 +218,27 @@ function createCtxSearchTool(deps: CtxSearchToolDeps): ToolDefinition {
                     // recall for symbol/command/path lookups. Auto-search hints
                     // (the hot path) leave this off to protect their latency.
                     explicitSearch: true,
+                    rerankConnectionFile: deps.rerankConnectionFile,
+                    rerankConfig: deps.rerankConfig,
+                    onRerankSkipped: (line) => {
+                        rerankSkipped = line;
+                    },
+                    // Probe match counts walk the session's FTS rows; run the
+                    // message lane on a worker so the serving thread stays free.
+                    searchMessageHistory: (request) =>
+                        searchMessageHistoryOffThread(deps.db, request),
+                    // The history-chunk pool is still built on this thread. A
+                    // cancelled call stops building it between batches instead
+                    // of finishing it for nobody.
+                    signal: toolContext.abort,
                     ...dateRange,
                 },
             );
 
-            return formatSearchResults(query, results, toolContext.sessionID, diagnostics);
+            return (
+                formatSearchResults(query, results, toolContext.sessionID, diagnostics) +
+                (rerankSkipped ? `\n${rerankSkipped}` : "")
+            );
         },
     });
 }

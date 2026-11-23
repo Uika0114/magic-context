@@ -1,11 +1,12 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { runMigrations } from "./migrations";
 import { initializeDatabase } from "./storage-db";
 import { clearSession } from "./storage-meta-session";
@@ -40,7 +41,7 @@ afterEach(() => {
 });
 
 function createTempDir(prefix: string): string {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = createTestTempDirFromPath(join(tmpdir(), prefix));
     tempDirs.push(dir);
     return dir;
 }
@@ -180,12 +181,17 @@ describe("runToolOwnerBackfill", () => {
         const mc = createMcDb();
         insertTag(mc, "ses-1", "read:1", "tool", 100, 1);
 
+        const revision = mc.prepare(
+            "SELECT value FROM schema_migrations_meta WHERE key = 'tag_revision:ses-1'",
+        );
+        const before = revision.get();
         const result = runToolOwnerBackfill(mc);
         expect(result.sessionsCompleted).toBe(1);
         expect(result.rowsUpdated).toBe(1);
 
         const tags = getTagsBySession(mc, "ses-1");
         expect(tags[0].toolOwnerMessageId).toBe("msg-old");
+        expect(revision.get()).not.toEqual(before);
 
         closeQuietly(mc);
     });

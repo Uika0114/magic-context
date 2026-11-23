@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordDreamerTickFailure } from "@magic-context/core/features/magic-context/dreamer/tick-failure";
 import { openDatabase } from "@magic-context/core/features/magic-context/storage";
+import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import { inspectMagicContextLogs } from "../lib/log-lines";
 import type { PromptIO, PromptSpinner, SelectOption } from "../lib/prompts";
 import { runDoctor } from "./doctor-omp";
@@ -61,8 +62,12 @@ afterEach(() => {
 });
 
 describe("OMP doctor", () => {
-    it("accepts a healthy OMP installation", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-"));
+    it.each([
+        "without flags",
+        "--fix",
+        "--force",
+    ])("accepts a healthy OMP installation %s", async (mode) => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-"));
         roots.push(root);
         const agentDir = join(root, ".omp", "agent");
         const pluginDir = join(root, "plugin");
@@ -86,6 +91,8 @@ describe("OMP doctor", () => {
         const code = await runDoctor({
             cwd: root,
             prompts,
+            fix: mode === "--fix",
+            force: mode === "--force",
             deps: {
                 detectOmpBinary: () => ({ path: "/fake/omp", source: "path" }),
                 getOmpVersion: () => "17.1.7",
@@ -99,13 +106,114 @@ describe("OMP doctor", () => {
                 ],
                 getOmpSetting: ((_path: string, key: string) =>
                     key === "compaction.enabled" ? false : "off") as never,
-                runOmpCommand: () => ({ ok: true, stdout: `${agentDir}/./`, stderr: "" }),
+                runOmpCommand: (_path, args) => {
+                    expect(args).toEqual(["config", "path"]);
+                    return { ok: true, stdout: `${agentDir}/./`, stderr: "" };
+                },
             },
         });
 
         expect(code).toBe(0);
         expect(prompts.messages.join("\n")).toContain("OMP 17.1.7 detected");
+        expect(prompts.messages.join("\n")).toContain(
+            `warn:WARN Magic Context storage is at ${join(root, ".local", "share", "cortexkit", "magic-context")}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`,
+        );
         expect(prompts.messages.join("\n")).toContain("FAIL 0");
+        const guidance = prompts.messages.find((message) =>
+            message.includes("omp plugin install @cortexkit/pi-magic-context@latest"),
+        );
+        if (mode === "without flags") expect(guidance).toBeUndefined();
+        else expect(guidance).toContain("restart running Oh My Pi sessions");
+        expect(
+            prompts.messages.some((message) => message.includes("config repairs need --force")),
+        ).toBe(mode === "--fix");
+    });
+
+    it("does not fail or run OMP checks when Magic Context is not installed", async () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-uninstalled-"));
+        roots.push(root);
+        const agentDir = join(root, ".omp", "agent");
+        const configDir = join(root, ".config", "cortexkit");
+        mkdirSync(agentDir, { recursive: true });
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, "magic-context.jsonc"), "{}\n");
+        process.env.HOME = root;
+        process.env.PI_CODING_AGENT_DIR = agentDir;
+        process.env.XDG_CONFIG_HOME = join(root, ".config");
+        process.env.XDG_DATA_HOME = join(root, ".local", "share");
+        const prompts = new MockPrompts();
+
+        const code = await runDoctor({
+            cwd: root,
+            prompts,
+            deps: {
+                detectOmpBinary: () => ({ path: "/fake/omp", source: "path" }),
+                getOmpVersion: () => "17.0.0",
+                listOmpPlugins: () => [],
+                getOmpSetting: (() => {
+                    throw new Error("OMP settings should not be checked without the plugin");
+                }) as never,
+                runOmpCommand: () => {
+                    throw new Error("OMP configuration should not be checked without the plugin");
+                },
+            },
+        });
+
+        expect(code).toBe(0);
+        expect(prompts.messages).toContain(
+            "info:INFO Oh My Pi 17.0.0 found; Magic Context is not installed there (run setup to add it)",
+        );
+        expect(
+            prompts.messages.filter((message) => message.startsWith("info:INFO Oh My Pi ")),
+        ).toHaveLength(1);
+        expect(prompts.messages.filter((message) => message.startsWith("error:"))).toHaveLength(0);
+        expect(prompts.messages.join("\n")).toContain("FAIL 0");
+    });
+
+    it("still fails when Magic Context is installed on an old OMP version", async () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-old-version-"));
+        roots.push(root);
+        const agentDir = join(root, ".omp", "agent");
+        const pluginDir = join(root, "plugin");
+        const configDir = join(root, ".config", "cortexkit");
+        mkdirSync(agentDir, { recursive: true });
+        mkdirSync(pluginDir, { recursive: true });
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(
+            join(pluginDir, "package.json"),
+            JSON.stringify({ omp: { extensions: ["./dist/index.js"] } }),
+        );
+        writeFileSync(join(configDir, "magic-context.jsonc"), "{}\n");
+        process.env.HOME = root;
+        process.env.PI_CODING_AGENT_DIR = agentDir;
+        process.env.XDG_CONFIG_HOME = join(root, ".config");
+        process.env.XDG_DATA_HOME = join(root, ".local", "share");
+        const prompts = new MockPrompts();
+
+        const code = await runDoctor({
+            cwd: root,
+            prompts,
+            deps: {
+                detectOmpBinary: () => ({ path: "/fake/omp", source: "path" }),
+                getOmpVersion: () => "17.0.0",
+                listOmpPlugins: () => [
+                    {
+                        name: "@cortexkit/pi-magic-context",
+                        version: "0.33.0",
+                        enabled: true,
+                        path: pluginDir,
+                    },
+                ],
+                getOmpSetting: ((_path: string, key: string) =>
+                    key === "compaction.enabled" ? false : "off") as never,
+                runOmpCommand: () => ({ ok: true, stdout: agentDir, stderr: "" }),
+            },
+        });
+
+        expect(code).toBe(1);
+        expect(prompts.messages.join("\n")).toContain(
+            "OMP 17.0.0 is older than tested minimum 17.1.7",
+        );
     });
 
     /**
@@ -114,7 +222,7 @@ describe("OMP doctor", () => {
      * the background maintenance is not running at all (issue 496).
      */
     it("reports a background maintenance pass that stopped before its work", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-tick-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-tick-"));
         roots.push(root);
         const agentDir = join(root, ".omp", "agent");
         const pluginDir = join(root, "plugin");
@@ -171,7 +279,7 @@ describe("OMP doctor", () => {
     });
 
     it("reports a background maintenance pass that completed", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-tick-ok-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-tick-ok-"));
         roots.push(root);
         const agentDir = join(root, ".omp", "agent");
         const pluginDir = join(root, "plugin");
@@ -222,7 +330,7 @@ describe("OMP doctor", () => {
     });
 
     it("reads the OMP legacy log when no Pi log exists", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-log-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-log-"));
         roots.push(root);
         const agentDir = join(root, ".omp", "agent");
         const pluginDir = join(root, "plugin");
@@ -280,7 +388,7 @@ describe("OMP doctor", () => {
     });
 
     it("repairs a missing config when it is the only health finding", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-config-only-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-config-only-"));
         roots.push(root);
         const agentDir = join(root, ".omp", "agent");
         const pluginDir = join(root, "plugin");
@@ -318,12 +426,21 @@ describe("OMP doctor", () => {
         });
 
         expect(code).toBe(0);
-        expect(existsSync(join(root, ".config", "cortexkit", "magic-context.jsonc"))).toBe(true);
+        // Only $schema is written: explicit copies of every schema default would
+        // pin them, so later default changes would never reach this user.
+        expect(
+            JSON.parse(
+                readFileSync(join(root, ".config", "cortexkit", "magic-context.jsonc"), "utf-8"),
+            ),
+        ).toEqual({
+            $schema:
+                "https://raw.githubusercontent.com/cortexkit/magic-context/master/assets/magic-context.schema.json",
+        });
         expect(prompts.messages.join("\n")).toContain("Wrote default Magic Context config");
     });
 
     it("writes an independent default config even when OMP is missing", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-no-bin-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-no-bin-"));
         roots.push(root);
         process.env.HOME = root;
         process.env.XDG_CONFIG_HOME = join(root, ".config");
@@ -344,7 +461,7 @@ describe("OMP doctor", () => {
     });
 
     it("does not repair global settings through a project config override", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-project-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-project-"));
         roots.push(root);
         const agentDir = join(root, ".omp", "agent");
         const pluginDir = join(root, "plugin");
@@ -393,7 +510,7 @@ describe("OMP doctor", () => {
         expect(prompts.messages.join("\n")).toContain("automatic global repair is disabled");
     });
     it("rejects an array at the Magic Context config root", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-array-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-array-"));
         roots.push(root);
         mkdirSync(join(root, ".config", "cortexkit"), { recursive: true });
         writeFileSync(join(root, ".config", "cortexkit", "magic-context.jsonc"), "[]\n");
@@ -412,8 +529,8 @@ describe("OMP doctor", () => {
     });
 
     it("does not write a default config after a refused legacy migration", async () => {
-        const root = mkdtempSync(join(tmpdir(), "mc-omp-doctor-migration-"));
-        const cwd = mkdtempSync(join(tmpdir(), "mc-omp-doctor-cwd-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-migration-"));
+        const cwd = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-cwd-"));
         roots.push(root, cwd);
         const piAgentDir = join(root, ".pi", "agent");
         const opencodeDir = join(root, ".config", "opencode");
@@ -450,5 +567,113 @@ describe("OMP doctor", () => {
             "Magic Context user config migration refused",
         );
         expect(prompts.messages.join("\n")).not.toContain("Wrote default Magic Context config");
+    });
+});
+
+describe("OMP doctor Hide Secrets check", () => {
+    /**
+     * OMP install with Magic Context installed and enabled, built under
+     * $TMPDIR/magic-context/omp-hide-secrets/ so the real ~/.omp is never read.
+     * `userConfig` is the OMP agent config.yml content; undefined writes no
+     * file, and `{ directory: true }` puts a directory there so reading fails.
+     */
+    async function runWithUserConfig(
+        userConfig: string | undefined | { directory: true },
+    ): Promise<{ code: number; messages: string[] }> {
+        const parent = join(tmpdir(), "magic-context", "omp-hide-secrets");
+        mkdirSync(parent, { recursive: true });
+        const root = createTestTempDirFromPath(join(parent, "doctor-"));
+        roots.push(root);
+        const agentDir = join(root, ".omp", "agent");
+        const pluginDir = join(root, "plugin");
+        const configDir = join(root, ".config", "cortexkit");
+        mkdirSync(agentDir, { recursive: true });
+        mkdirSync(pluginDir, { recursive: true });
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(
+            join(pluginDir, "package.json"),
+            JSON.stringify({ omp: { extensions: ["./dist/index.js"] } }),
+        );
+        writeFileSync(join(configDir, "magic-context.jsonc"), "{}\n");
+        const configPath = join(agentDir, "config.yml");
+        if (typeof userConfig === "string") writeFileSync(configPath, userConfig);
+        else if (userConfig) mkdirSync(configPath);
+        // The secrets list lives in its own file; doctor must never echo it.
+        writeFileSync(
+            join(agentDir, "secrets.yml"),
+            "- type: plain\n  content: sk-fixture-SECRET\n",
+        );
+        process.env.HOME = root;
+        process.env.PI_CODING_AGENT_DIR = agentDir;
+        process.env.XDG_CONFIG_HOME = join(root, ".config");
+        process.env.XDG_DATA_HOME = join(root, ".local", "share");
+        delete process.env.PI_CONFIG_FILES;
+        const prompts = new MockPrompts();
+
+        const code = await runDoctor({
+            cwd: root,
+            prompts,
+            deps: {
+                detectOmpBinary: () => ({ path: "/fake/omp", source: "path" }),
+                getOmpVersion: () => "18.11.3",
+                listOmpPlugins: () => [
+                    {
+                        name: "@cortexkit/pi-magic-context",
+                        version: "0.49.9",
+                        enabled: true,
+                        path: pluginDir,
+                    },
+                ],
+                getOmpSetting: ((_path: string, key: string) =>
+                    key === "compaction.enabled" ? false : "off") as never,
+                runOmpCommand: () => ({ ok: true, stdout: agentDir, stderr: "" }),
+            },
+        });
+        return { code, messages: prompts.messages };
+    }
+
+    const docsLink = "https://docs.cortexkit.io/magic-context/help/compatibility/#omp-hide-secrets";
+
+    it("warns with a docs link when Hide Secrets is on, without failing", async () => {
+        const { code, messages } = await runWithUserConfig(
+            "secrets:\n  enabled: true\ncompaction:\n  enabled: false\n",
+        );
+
+        const warning = messages.find((message) => message.includes("Hide Secrets"));
+        expect(code).toBe(0);
+        expect(warning).toStartWith("warn:WARN OMP Hide Secrets (secrets.enabled) is on");
+        expect(warning).toContain(docsLink);
+        expect(warning).toContain("CLI flags and live settings toggles can't be detected");
+        expect(messages.join("\n")).not.toContain("sk-fixture-SECRET");
+    });
+
+    it("passes when Hide Secrets is off", async () => {
+        const { messages } = await runWithUserConfig("secrets:\n  enabled: false\n");
+
+        expect(messages).toContain(
+            "success:PASS OMP Hide Secrets (secrets.enabled) is off in OMP settings files (CLI flags and live settings toggles can't be detected)",
+        );
+        expect(messages.some((message) => message.startsWith("warn:WARN OMP Hide"))).toBe(false);
+    });
+
+    it("passes when OMP has no settings file", async () => {
+        const { messages } = await runWithUserConfig(undefined);
+
+        expect(
+            messages.some((message) =>
+                message.startsWith(
+                    "success:PASS OMP Hide Secrets (secrets.enabled) is not set in OMP settings files",
+                ),
+            ),
+        ).toBe(true);
+    });
+
+    it("warns when the OMP settings file cannot be read", async () => {
+        const { code, messages } = await runWithUserConfig({ directory: true });
+
+        const warning = messages.find((message) => message.includes("Hide Secrets"));
+        expect(code).toBe(0);
+        expect(warning).toStartWith("warn:WARN Could not check OMP Hide Secrets (secrets.enabled)");
+        expect(warning).toContain(docsLink);
     });
 });

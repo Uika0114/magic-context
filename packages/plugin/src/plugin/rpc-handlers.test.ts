@@ -1,11 +1,18 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, mock, test } from "bun:test";
-
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadPluginConfigDetailed } from "../config";
+import { pluginConfigReader } from "../config/live-run-config";
 import { MagicContextConfigSchema } from "../config/schema/magic-context";
 import { replaceAllCompartmentState } from "../features/magic-context/compartment-storage";
 import { insertMemory } from "../features/magic-context/memory";
 import {
+    __clearProjectIdentityTransientCooldownForTests,
     __resetProjectIdentityForTests,
     __setProjectIdentityTestHooks,
     resolveProjectIdentity,
@@ -22,13 +29,23 @@ import {
     resetEpochFloorRegistryForTest,
     resolveEpochFloorForPass,
 } from "../features/magic-context/storage-meta-persisted";
+import type { HiddenCompletionExecutor } from "../hooks/magic-context/compartment-runner-types";
 import { createLiveSessionState } from "../hooks/magic-context/live-session-state";
+import { setRawMessageProvider } from "../hooks/magic-context/read-session-chunk";
+import { closeReadOnlySessionDb } from "../hooks/magic-context/read-session-db";
 import { estimateTokens } from "../hooks/magic-context/read-session-formatting";
 import type { RustModeModuleClient } from "../hooks/magic-context/rust-mode-transform";
+import { _resetHarnessForTesting, setHarness } from "../shared/harness";
+import * as logger from "../shared/logger";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../shared/models-dev-cache";
-import type { MagicContextRpcServer } from "../shared/rpc-server";
+import { pluginPackageVersion } from "../shared/plugin-package-version";
+import { MagicContextRpcServer } from "../shared/rpc-server";
 import { Database } from "../shared/sqlite";
 import { closeQuietly } from "../shared/sqlite-helpers";
+import { buildStatusViewFor } from "../shared/status-view";
+import { checkStatusDetailPayload } from "../shared/status-view-check";
+import { createTestTempDirFromPath } from "../shared/test-temp-dir";
+import { registerV2Commands } from "../v2/hooks/commands";
 import {
     buildCompartmentCount,
     buildDebugMemoryUsage,
@@ -71,6 +88,203 @@ function registeredRpcMethods(
     return handlers;
 }
 
+function createLiveHistorianConfig(targetMaxTokens: number | undefined) {
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-rpc-historian-cap-"));
+    const previousHome = process.env.HOME;
+    const previousConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.HOME = root;
+    process.env.XDG_CONFIG_HOME = join(root, "config");
+    const directory = join(root, "project");
+    const userConfigDirectory = join(root, "config", "cortexkit");
+    mkdirSync(directory, { recursive: true });
+    mkdirSync(userConfigDirectory, { recursive: true });
+    const configPath = join(userConfigDirectory, "magic-context.jsonc");
+    const writeConfig = (maxTokens: number | undefined): void => {
+        writeFileSync(
+            configPath,
+            JSON.stringify({
+                historian: {
+                    ...(maxTokens === undefined ? {} : { maxTokens }),
+                    opencode: { model: "test/rpc-historian" },
+                },
+            }),
+        );
+    };
+    writeConfig(4096);
+    const bootConfig = loadPluginConfigDetailed(directory, false).config;
+    const reader = pluginConfigReader(directory, bootConfig);
+    writeConfig(targetMaxTokens);
+    const effective = reader.poll().effective;
+    expect(effective.historian?.maxTokens).toBe(targetMaxTokens);
+
+    return {
+        root,
+        directory,
+        bootConfig,
+        restoreEnvironment() {
+            if (previousHome === undefined) delete process.env.HOME;
+            else process.env.HOME = previousHome;
+            if (previousConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+            else process.env.XDG_CONFIG_HOME = previousConfigHome;
+        },
+    };
+}
+
+function terminalAwareLiveSessionState(sessionId: string) {
+    const liveSessionState = createLiveSessionState();
+    let resolveTerminal!: () => void;
+    const terminal = new Promise<void>((resolve) => {
+        resolveTerminal = resolve;
+    });
+    const progress = liveSessionState.recompProgressBySession;
+    liveSessionState.recompProgressBySession = new Proxy(progress, {
+        get(target, property) {
+            if (property === "set") {
+                return (id: string, value: { phase?: string }) => {
+                    const result = target.set(id, value as never);
+                    if (
+                        id === sessionId &&
+                        (value.phase === "done" ||
+                            value.phase === "failed" ||
+                            value.phase === "skipped")
+                    ) {
+                        resolveTerminal();
+                    }
+                    return result;
+                };
+            }
+            const value = Reflect.get(target, property, target) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+        },
+    }) as typeof progress;
+    return { liveSessionState, terminal };
+}
+
+function outputCapExecutor(caps: Array<number | undefined>): HiddenCompletionExecutor {
+    let promptJson = "";
+    let childNumber = 0;
+    return {
+        capabilities: { tools: false, harness: "opencode" },
+        open: async (run) => {
+            caps.push(run.maxOutputTokens);
+            childNumber += 1;
+            return {
+                id: `rpc-cap-child-${childNumber}`,
+                childSessionId: `rpc-cap-child-${childNumber}`,
+            };
+        },
+        attempt: async (_handle, request) => {
+            promptJson = JSON.stringify(request);
+        },
+        collect: async () => {
+            const range = promptJson.match(/Messages (\d+)-(\d+):/);
+            if (!range) throw new Error("historian prompt did not include a message range");
+            return {
+                text: `<output><compartment start="${range[1]}" end="${range[2]}" title="Rebuilt"><p1>Rebuilt ${range[1]}-${range[2]}.</p1></compartment></output>`,
+                reasoning: null,
+                lengthCapped: false,
+                usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            };
+        },
+        close: async () => {},
+    };
+}
+
+async function exerciseManagedOutputCap(args: {
+    surface: "tui-rpc" | "opencode2-command";
+    method: "recomp" | "wrapup";
+    maxTokens: number | undefined;
+}): Promise<void> {
+    const liveConfig = createLiveHistorianConfig(args.maxTokens);
+    const db = createTestDb();
+    const sessionId = `rpc-cap-${args.surface}-${args.method}-${String(args.maxTokens ?? "unset")}`;
+    const rawMessages = Array.from({ length: 8 }, (_, index) => ({
+        ordinal: index + 1,
+        id: `message-${index + 1}`,
+        role: "user",
+        parts: [{ type: "text", text: `message ${index + 1} alpha beta gamma delta` }],
+    }));
+    const unregisterProvider = setRawMessageProvider(sessionId, {
+        readMessages: () => rawMessages,
+        getMessageCount: () => rawMessages.length,
+    });
+    const { liveSessionState, terminal } = terminalAwareLiveSessionState(sessionId);
+    const caps: Array<number | undefined> = [];
+    const rpc = new MagicContextRpcServer(join(liveConfig.root, "storage"), liveConfig.directory);
+    try {
+        setHarness(args.surface === "opencode2-command" ? "opencode2" : "opencode");
+        registerRpcHandlers(rpc, {
+            directory: liveConfig.directory,
+            config: liveConfig.bootConfig,
+            client: undefined,
+            hiddenCompletionExecutor: outputCapExecutor(caps),
+            liveSessionState,
+            getDatabase: () => db,
+        });
+
+        if (args.surface === "tui-rpc") {
+            await rpc.dispatch(
+                args.method,
+                args.method === "recomp" ? { sessionId } : { sessionId, messagesToKeep: 2 },
+            );
+        } else {
+            const registered: Array<{
+                name: string;
+                execute: (input: {
+                    sessionID: string;
+                    prompt: { text: string };
+                    delivery: "steer";
+                }) => Promise<void>;
+            }> = [];
+            const commandDomain = {
+                async transform(callback: (editor: { add: (definition: never) => void }) => void) {
+                    callback({ add: (definition) => registered.push(definition as never) });
+                    return {};
+                },
+                async reload() {},
+            };
+            await registerV2Commands({
+                command: commandDomain as never,
+                rpc,
+                directory: liveConfig.directory,
+                compactionEnabled: true,
+            });
+            const command = registered.find((entry) => entry.name === `ctx-${args.method}`);
+            if (!command) throw new Error(`OpenCode 2 did not register ctx-${args.method}`);
+            await command.execute({
+                sessionID: sessionId,
+                prompt: { text: args.method === "recomp" ? "" : "/ctx-wrapup 2" },
+                delivery: "steer",
+            });
+        }
+
+        await terminal;
+        expect(caps.length, `${args.surface} ${args.method}`).toBeGreaterThan(0);
+        expect(
+            caps.every((cap) => cap === args.maxTokens),
+            `${args.surface} ${args.method}`,
+        ).toBe(true);
+    } finally {
+        unregisterProvider();
+        closeQuietly(db);
+        _resetHarnessForTesting();
+        liveConfig.restoreEnvironment();
+        rmSync(liveConfig.root, { recursive: true, force: true });
+    }
+}
+
+describe("manual historian cap reaches the OpenCode historian executor", () => {
+    for (const surface of ["tui-rpc", "opencode2-command"] as const) {
+        for (const method of ["recomp", "wrapup"] as const) {
+            for (const maxTokens of [65_536, undefined]) {
+                test(`${surface} ${method} passes ${maxTokens ?? "unset"} from live config`, async () => {
+                    await exerciseManagedOutputCap({ surface, method, maxTokens });
+                });
+            }
+        }
+    }
+});
+
 afterEach(() => {
     resetSidebarSnapshotCache();
     clearModelsDevCache();
@@ -97,6 +311,129 @@ describe("home project sidebar", () => {
     });
 });
 
+describe("session-owner", () => {
+    test("moved-session recomp and recovery use fresh host ownership before opening local state", async () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "moved-history-owner-"));
+        const handlers = new Map<string, TestRpcHandler>();
+        const liveSessionState = createLiveSessionState();
+        liveSessionState.sessionDirectoryBySession.set("moved", "/old");
+        try {
+            registerRpcHandlers(
+                {
+                    handle: (method: string, handler: TestRpcHandler) =>
+                        handlers.set(method, handler),
+                } as unknown as MagicContextRpcServer,
+                {
+                    directory: "/old",
+                    config: MagicContextConfigSchema.parse({}),
+                    client: undefined,
+                    liveSessionState,
+                    storageDir: root,
+                    readSessionDirectory: async () => "/new",
+                    getDatabase: () => {
+                        throw new Error("old instance must not open history state");
+                    },
+                },
+            );
+            expect(await handlers.get("session-owner")!({ sessionId: "moved" })).toEqual({
+                owner: false,
+            });
+            for (const method of ["recomp", "wrapup"]) {
+                const reply = await handlers.get(method)!({ sessionId: "moved" });
+                expect(reply.ok).toBe(false);
+                expect(reply.error).toContain("current project directory (/new)");
+            }
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    function ownerHandler(directory: string, sessionDirectories: Record<string, string>) {
+        const handlers = new Map<string, TestRpcHandler>();
+        const rpcServer = {
+            handle(method: string, handler: TestRpcHandler) {
+                handlers.set(method, handler);
+            },
+        } as unknown as MagicContextRpcServer;
+        registerRpcHandlers(rpcServer, {
+            directory,
+            config: MagicContextConfigSchema.parse({}),
+            client: {
+                session: {
+                    get: async ({ path }: { path: { id: string } }) => ({
+                        data: sessionDirectories[path.id]
+                            ? { directory: sessionDirectories[path.id] }
+                            : undefined,
+                    }),
+                },
+            },
+            liveSessionState: createLiveSessionState(),
+        });
+        const handler = handlers.get("session-owner");
+        if (!handler) throw new Error("session-owner is not registered");
+        return handler;
+    }
+
+    test("claims a session whose host directory is this server's directory in another spelling", async () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "session-owner-"));
+        try {
+            const handler = ownerHandler(root, {
+                ses_mine: `${root}/`,
+                ses_other: join(root, "elsewhere"),
+            });
+            expect(await handler({ sessionId: "ses_mine" })).toEqual({ owner: true });
+            expect(await handler({ sessionId: "ses_other" })).toEqual({ owner: false });
+            expect(await handler({ sessionId: "ses_unknown" })).toEqual({ owner: false });
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("status-detail replies the /ctx-status dialog can draw", () => {
+    test("a session with no stored state yet passes the dialog's check and names the server version", async () => {
+        const db = createTestDb();
+        try {
+            const handler = registeredRpcMethods(false, () => db).get("status-detail");
+            if (!handler) throw new Error("status-detail is not registered");
+            const reply = await handler({ sessionId: "ses-never-seen", directory: process.cwd() });
+            const version = pluginPackageVersion();
+            expect(version).toMatch(/^\d+\.\d+\.\d+/);
+            expect(reply.pluginVersion).toBe(version);
+            const check = checkStatusDetailPayload(reply, version ?? "");
+            expect(check.state).toBe("ready");
+            const view = buildStatusViewFor(check, { version: version ?? "" });
+            expect(view.headline.left.text).toBe("0.0% / 65%");
+            expect(view.warnings).toEqual([]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("the home-directory reply carries the server version and draws as unavailable", async () => {
+        const directory = process.cwd();
+        __setProjectIdentityTestHooks({ homeDirectory: () => directory });
+        const db = createTestDb();
+        try {
+            const handler = registeredRpcMethods(false, () => db).get("status-detail");
+            if (!handler) throw new Error("status-detail is not registered");
+            const reply = await handler({ sessionId: "ses_home", directory });
+            expect(reply).toEqual({
+                sessionId: "ses_home",
+                disabled: true,
+                pluginVersion: pluginPackageVersion() ?? undefined,
+            });
+            const check = checkStatusDetailPayload(reply, pluginPackageVersion() ?? "");
+            expect(check.state === "unavailable" && check.reason).toEqual({
+                kind: "not_tracked",
+                cause: "home_directory",
+            });
+        } finally {
+            closeQuietly(db);
+        }
+    });
+});
+
 describe("debug RPC guard", () => {
     test("reports process and readable native allocation counters", () => {
         const memory = buildDebugMemoryUsage();
@@ -115,6 +452,31 @@ describe("debug RPC guard", () => {
         expect(memory.native.quickJs.loaded).toBeTypeOf("boolean");
         expect(memory.holders.lkgSlots.totalBytes).toBeTypeOf("number");
         expect(memory.holders.messageIndexQueue.activeBufferBytes).toBeTypeOf("number");
+        expect(memory.holders.generateReplay).toEqual({ sessionCount: 0, estimatedBytes: 0 });
+    });
+
+    test("reports OpenCode 2's kept side-question requests in total and per session", () => {
+        const memory = buildDebugMemoryUsage({
+            generateReplay: {
+                totalBytes: 300,
+                sessions: [
+                    { sessionId: "ses_b", bytes: 200 },
+                    { sessionId: "ses_a", bytes: 100 },
+                ],
+            },
+        });
+        expect(memory.holders.generateReplay).toEqual({ sessionCount: 2, estimatedBytes: 300 });
+        expect(
+            memory.holders.sessions
+                .filter(({ sessionId }) => sessionId === "ses_a" || sessionId === "ses_b")
+                .map(({ sessionId, generateReplayBytes }) => ({
+                    sessionId,
+                    generateReplayBytes,
+                })),
+        ).toEqual([
+            { sessionId: "ses_a", generateReplayBytes: 100 },
+            { sessionId: "ses_b", generateReplayBytes: 200 },
+        ]);
     });
 
     test("does not register heap diagnostics when the flag is off by default", () => {
@@ -209,6 +571,89 @@ describe("Rust session status reads", () => {
 });
 
 describe("sidebar snapshot RPC failures", () => {
+    test("unborn repo sidebar loads existing directory memories", () => {
+        const directory = createTestTempDirFromPath(join(tmpdir(), "sidebar-unborn-"));
+        const db = createTestDb();
+        try {
+            execFileSync("git", ["init", "-q", directory], { windowsHide: true });
+            const identity = `dir:${createHash("md5").update(directory).digest("hex").slice(0, 12)}`;
+            insertMemory(db, {
+                projectPath: identity,
+                category: "USER_DIRECTIVES",
+                content: "Existing unborn memory",
+            });
+            const snapshot = buildSidebarSnapshotRpcResponse(db, "ses_unborn", directory);
+            expect(snapshot.error).toBeUndefined();
+            expect(snapshot.memoryCount).toBe(1);
+        } finally {
+            closeQuietly(db);
+            rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    test("paused sidebar logs once per directory and reason without stacks", () => {
+        const directory = createTestTempDirFromPath(join(tmpdir(), "sidebar-paused-"));
+        execFileSync("git", ["init", "-q", directory], { windowsHide: true });
+        // A repository with commits: one with none is recognized from its files and gets its
+        // directory identity without asking git, so a failing git could not pause it.
+        execFileSync(
+            "git",
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "first",
+            ],
+            { cwd: directory, windowsHide: true },
+        );
+        const db = createTestDb();
+        const logged = spyOn(logger, "log").mockImplementation(() => {});
+        try {
+            __setProjectIdentityTestHooks({
+                execFileSync: (() => {
+                    throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+                }) as typeof execFileSync,
+            });
+            for (let i = 0; i < 4; i++) {
+                expect(buildSidebarSnapshotRpcResponse(db, "ses_paused", directory)).toEqual({
+                    sessionId: "ses_paused",
+                    disabled: true,
+                    paused: true,
+                });
+            }
+            expect(logged).toHaveBeenCalledTimes(1);
+            expect(logged.mock.calls[0]).toEqual([
+                `[magic-context] memory features paused for ${directory}: git_timeout`,
+            ]);
+            __clearProjectIdentityTransientCooldownForTests(directory);
+            __setProjectIdentityTestHooks({
+                execFileSync: (() => {
+                    throw new Error("other git failure");
+                }) as typeof execFileSync,
+            });
+            buildSidebarSnapshotRpcResponse(db, "ses_paused", directory);
+            expect(logged).toHaveBeenCalledTimes(2);
+            expect(logged.mock.calls[1]).toEqual([
+                `[magic-context] memory features paused for ${directory}: unknown`,
+            ]);
+            __clearProjectIdentityTransientCooldownForTests(directory);
+            __setProjectIdentityTestHooks({
+                execFileSync: (() => {
+                    throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+                }) as typeof execFileSync,
+            });
+            buildSidebarSnapshotRpcResponse(db, "ses_paused", directory);
+            expect(logged).toHaveBeenCalledTimes(2);
+        } finally {
+            logged.mockRestore();
+            closeQuietly(db);
+            rmSync(directory, { recursive: true, force: true });
+        }
+    });
     test("returns an error envelope when snapshot construction hits SQLITE_BUSY", () => {
         const busyDb = {
             prepare() {
@@ -221,6 +666,68 @@ describe("sidebar snapshot RPC failures", () => {
         expect(buildSidebarSnapshotRpcResponse(busyDb, "ses_busy", process.cwd())).toEqual({
             error: "sidebar snapshot unavailable",
         });
+    });
+});
+
+describe("buildStatusDetail — per-model execute threshold", () => {
+    test.each([
+        {
+            name: "persisted model",
+            persisted: "test/model-a",
+            explicit: undefined,
+            threshold: 50,
+            tokens: 250_000,
+        },
+        {
+            name: "explicit model takes precedence",
+            persisted: "test/model-a",
+            explicit: "test/model-b",
+            threshold: 20,
+            tokens: 100_000,
+        },
+        {
+            name: "unknown model keeps the default",
+            persisted: null,
+            explicit: undefined,
+            threshold: 65,
+            tokens: undefined,
+        },
+    ])("$name", ({ persisted, explicit, threshold, tokens }) => {
+        const db = createTestDb();
+        try {
+            const sessionId = "ses-status-threshold";
+            db.prepare(
+                "INSERT INTO session_meta (session_id, last_observed_model_key) VALUES (?, ?)",
+            ).run(sessionId, persisted);
+            const detail = buildStatusDetail(
+                db,
+                sessionId,
+                process.cwd(),
+                explicit,
+                {
+                    execute_threshold_tokens: {
+                        "test/model-a": 250_000,
+                        "test/model-b": 100_000,
+                    },
+                },
+                undefined,
+                undefined,
+                {
+                    usage: {
+                        current_total_input_tokens: 100_000,
+                        context_limit_tokens: 500_000,
+                    },
+                },
+            );
+
+            expect(detail.executeThreshold).toBe(threshold);
+            expect(detail.executeThresholdTokens).toBe(tokens);
+            expect(detail.executeThresholdMode).toBe(
+                tokens === undefined ? "percentage" : "tokens",
+            );
+        } finally {
+            closeQuietly(db);
+        }
     });
 });
 
@@ -444,6 +951,145 @@ describe("buildStatusDetail — storage version probe", () => {
             });
         } finally {
             closeQuietly(db);
+        }
+    });
+});
+
+describe("buildSidebarSnapshot — host work metrics", () => {
+    for (const store of ["migrated", "native"] as const) {
+        test(`OpenCode 2 ${store} store replaces persisted zero with session_message totals`, () => {
+            const root = createTestTempDirFromPath(join(tmpdir(), "sidebar-work-metrics-"));
+            const previousDbPath = process.env.OPENCODE_DB;
+            const previousDataHome = process.env.XDG_DATA_HOME;
+            const previousChannel = process.env.OPENCODE_CHANNEL;
+            mkdirSync(join(root, "opencode"));
+            const hostPath = join(root, "opencode", "opencode.db");
+            const host = new Database(hostPath);
+            const db = createTestDb();
+            const sessionId = `ses-work-metrics-${store}`;
+            try {
+                closeReadOnlySessionDb();
+                _resetHarnessForTesting();
+                process.env.OPENCODE_DB = hostPath;
+                host.exec(`CREATE TABLE session_message (
+                    id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                    seq INTEGER, time_created INTEGER, data TEXT
+                )`);
+                if (store === "migrated") {
+                    host.exec(`
+                        CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                        CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT);
+                        CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+                    `);
+                    // Reproduce the old reader persisting zero from the empty
+                    // v1 table before the same session is opened by OpenCode 2.
+                    expect(
+                        buildSidebarSnapshot(db, sessionId, process.cwd()).totalInputTokens,
+                    ).toBe(0);
+                } else {
+                    // The dev channel uses opencode.db on OpenCode 2, but
+                    // opencode-dev.db on OpenCode 1. Do not read the decoy v1 store.
+                    delete process.env.OPENCODE_DB;
+                    process.env.XDG_DATA_HOME = root;
+                    process.env.OPENCODE_CHANNEL = "dev";
+                    const decoy = new Database(join(root, "opencode", "opencode-dev.db"));
+                    try {
+                        decoy.exec(`
+                            CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                            CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT);
+                        `);
+                    } finally {
+                        closeQuietly(decoy);
+                    }
+                    db.prepare(
+                        "INSERT INTO session_meta (session_id, new_work_tokens, total_input_tokens) VALUES (?, 0, 0)",
+                    ).run(sessionId);
+                }
+                _resetHarnessForTesting();
+                setHarness("opencode2");
+                const insert = host.prepare(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, data) VALUES (?, ?, 'assistant', ?, ?, ?)",
+                );
+                for (const [index, input] of [70, 170, 50, 90].entries()) {
+                    insert.run(
+                        `m${index}`,
+                        sessionId,
+                        index + 1,
+                        index + 1,
+                        JSON.stringify({
+                            agent: "build",
+                            tokens: { input, output: index + 1, cache: { read: 20, write: 10 } },
+                        }),
+                    );
+                }
+
+                for (let poll = 0; poll < 2; poll++) {
+                    const snapshot = buildSidebarSnapshotRpcResponse(db, sessionId, process.cwd());
+                    expect(snapshot).toMatchObject({ newWorkTokens: 244, totalInputTokens: 320 });
+                    expect(
+                        db
+                            .prepare(
+                                "SELECT new_work_tokens, total_input_tokens FROM session_meta WHERE session_id = ?",
+                            )
+                            .get(sessionId),
+                    ).toEqual({ new_work_tokens: 244, total_input_tokens: 320 });
+                }
+            } finally {
+                closeReadOnlySessionDb();
+                _resetHarnessForTesting();
+                if (previousDbPath === undefined) delete process.env.OPENCODE_DB;
+                else process.env.OPENCODE_DB = previousDbPath;
+                if (previousDataHome === undefined) delete process.env.XDG_DATA_HOME;
+                else process.env.XDG_DATA_HOME = previousDataHome;
+                if (previousChannel === undefined) delete process.env.OPENCODE_CHANNEL;
+                else process.env.OPENCODE_CHANNEL = previousChannel;
+                closeQuietly(host);
+                closeQuietly(db);
+                rmSync(root, { recursive: true, force: true });
+            }
+        });
+    }
+
+    test("OpenCode 1 keeps reading message when session_message also exists", () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "sidebar-work-metrics-v1-"));
+        const previousDbPath = process.env.OPENCODE_DB;
+        const host = new Database(join(root, "opencode.db"));
+        const db = createTestDb();
+        const sessionId = "ses-work-metrics-v1";
+        try {
+            closeReadOnlySessionDb();
+            _resetHarnessForTesting();
+            process.env.OPENCODE_DB = join(root, "opencode.db");
+            host.exec(`
+                CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT);
+                CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+            `);
+            host.prepare("INSERT INTO message VALUES ('v1', ?, 1, ?)").run(
+                sessionId,
+                JSON.stringify({
+                    role: "assistant",
+                    agent: "build",
+                    tokens: { input: 100, output: 7, cache: { read: 20, write: 10 } },
+                }),
+            );
+            host.prepare("INSERT INTO session_message VALUES ('v2', ?, 'assistant', 1, ?)").run(
+                sessionId,
+                JSON.stringify({ tokens: { input: 9999, output: 9999 } }),
+            );
+
+            expect(buildSidebarSnapshotRpcResponse(db, sessionId, process.cwd())).toMatchObject({
+                newWorkTokens: 137,
+                totalInputTokens: 130,
+            });
+        } finally {
+            closeReadOnlySessionDb();
+            _resetHarnessForTesting();
+            if (previousDbPath === undefined) delete process.env.OPENCODE_DB;
+            else process.env.OPENCODE_DB = previousDbPath;
+            closeQuietly(host);
+            closeQuietly(db);
+            rmSync(root, { recursive: true, force: true });
         }
     });
 });
@@ -1104,67 +1750,6 @@ describe("buildStatusDetail — cacheNeverExpires with 'never' TTL", () => {
 });
 
 describe("buildStatusDetail — Rust host paths", () => {
-    test("surfaces a frozen non-frontier memory mirror from module and host evidence", () => {
-        const db = createTestDb();
-        try {
-            db.prepare(
-                "INSERT INTO mirror_cursors(domain, cursor, updated_at) VALUES ('memories', 3726, ?)",
-            ).run(Date.now() - 40_001);
-            db.prepare(
-                "INSERT INTO mirror_live_memory_rows(module_project, module_row_id, category, normalized_hash) VALUES ('git:status', 1, 'ARCHITECTURE', 'hash')",
-            ).run();
-
-            const detail = buildStatusDetail(
-                db,
-                "ses-rust-mirror-stall",
-                process.cwd(),
-                undefined,
-                { transform_mode: "rust" },
-                undefined,
-                undefined,
-                { memory_mirror: { feed_head: 4850 } },
-            );
-
-            expect(detail.memoryMirror).toMatchObject({
-                cursor: 3726,
-                feedHead: 4850,
-                liveRows: 1,
-                pendingRows: 1124,
-                stalled: true,
-                code: "MC-M01",
-            });
-        } finally {
-            closeQuietly(db);
-        }
-    });
-
-    test("surfaces a host marker that disagrees with module authority status", () => {
-        const db = createTestDb();
-        try {
-            const directory = process.cwd();
-            const projectIdentity = resolveProjectIdentity(directory);
-            expect(projectIdentity).not.toBeNull();
-            db.prepare(
-                "INSERT INTO authority_managed(project_path, context_store_uuid, marked_at) VALUES (?, 'store', 1)",
-            ).run(projectIdentity);
-
-            const detail = buildStatusDetail(
-                db,
-                "ses-rust-authority-mismatch",
-                directory,
-                undefined,
-                { transform_mode: "rust" },
-                undefined,
-                undefined,
-                { authority: { memories: { project: projectIdentity ?? "", state: "TS" } } },
-            );
-
-            expect(detail.memoryAuthorityMismatch).toBe(true);
-        } finally {
-            closeQuietly(db);
-        }
-    });
-
     test("marks host paths module-side only for Rust mode", () => {
         const db = createTestDb();
         try {

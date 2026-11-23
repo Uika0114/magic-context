@@ -56,9 +56,9 @@ struct HistorianRunnerRefusalCacheState {
     transient: BTreeMap<String, TransientRunnerRefusal>,
 }
 
-/// Runner refusals are shared across sessions. Provider and model catalog failures remain cached
-/// until the model chain changes; credential and other resolution failures use an expiring retry
-/// for each model.
+/// Runner refusals are shared across sessions. Typed permanent failures remain
+/// cached until the model chain changes; other classes use an expiring retry.
+/// Older runners without a class use the provider/model stage as the durable fallback.
 #[derive(Debug, Default)]
 pub struct HistorianRunnerRefusalCache {
     state: Mutex<HistorianRunnerRefusalCacheState>,
@@ -134,7 +134,7 @@ impl HistorianRunnerRefusalCache {
         if state.generation != generation {
             return None;
         }
-        if refusal.stage.is_durable() {
+        if refusal.is_durable() {
             state.durable.insert(model.to_string(), refusal);
             state.transient.remove(model);
             return None;
@@ -213,106 +213,6 @@ fn to_stored_compartment(
 /// Project a validated fact candidate onto the store's promotion input. Historian facts
 /// have no importance or expiry at publish time, but retain the source session so later
 /// maintenance can relate them to the publication that created them.
-/// Project one validated publish onto the shape the single-store writers take.
-///
-/// Built from the rows that are already on their way into the module's own store, so the
-/// two writers are handed the same publish rather than two independently derived ones.
-///
-/// The harness label is the route's own, carried on the request, so a module-written row
-/// and a host-written row for the same session carry the same label.
-fn fold_publish_view(
-    request: &ValidatedPublishRequest<'_>,
-    compartments: &[StoredCompartment],
-    facts: &[FactCandidate],
-    events: &[HistorianEventCandidate],
-    primer_candidates: &[HistorianPrimerCandidate],
-    user_memory_candidates: &[HistorianUserMemoryCandidate],
-) -> crate::host_store::FoldPublish {
-    use crate::host_store as single_store;
-
-    single_store::FoldPublish {
-        session_id: request.session_id.to_string(),
-        project_path: request.project_path.to_string(),
-        harness: request.harness.to_string(),
-        now_ms: request.created_at_ms,
-        compartments: compartments
-            .iter()
-            .map(|compartment| single_store::HostCompartment {
-                sequence: compartment.sequence,
-                start_message: compartment.start_message,
-                end_message: compartment.end_message,
-                start_message_id: compartment.start_message_id.clone(),
-                end_message_id: compartment.end_message_id.clone(),
-                title: compartment.title.clone(),
-                content: compartment.content.clone(),
-                p1: compartment.p1.clone(),
-                p2: compartment.p2.clone(),
-                p3: compartment.p3.clone(),
-                p4: compartment.p4.clone(),
-                importance: Some(i64::from(compartment.importance)),
-                episode_type: compartment.episode_type.clone(),
-                created_at: compartment.created_at,
-            })
-            .collect(),
-        facts: facts
-            .iter()
-            .map(|fact| single_store::HostSessionFact {
-                category: fact.category.clone(),
-                content: fact.content.clone(),
-            })
-            .collect(),
-        events: events
-            .iter()
-            .map(|event| single_store::HostCompartmentEvent {
-                kind: event.kind.clone(),
-                at_compartment: event.at_compartment.map(|value| value as i64),
-                fields_json: event.fields_json.clone(),
-            })
-            .collect(),
-        memories: facts
-            .iter()
-            .map(|fact| single_store::HostMemory {
-                category: fact.category.clone(),
-                content: fact.content.clone(),
-                importance: fact.importance.map(i64::from),
-                source_session_id: fact.source_session_id.clone(),
-                expires_at: fact.expires_at,
-                metadata_json: None,
-            })
-            .collect(),
-        notes: Vec::new(),
-        primer_candidates: primer_candidates
-            .iter()
-            .map(|candidate| single_store::HostPrimerCandidate {
-                question: candidate.question.clone(),
-                source_compartment_start: candidate
-                    .source_compartment_start
-                    .map(|value| value as i64),
-                source_compartment_end: candidate.source_compartment_end.map(|value| value as i64),
-                source_start_message_id: candidate.source_start_message_id.clone(),
-                source_end_message_id: candidate.source_end_message_id.clone(),
-                source_message_time: candidate.source_message_time,
-                created_at: candidate.created_at,
-            })
-            .collect(),
-        user_observations: user_memory_candidates
-            .iter()
-            .map(|candidate| single_store::HostUserObservation {
-                content: candidate.content.clone(),
-                source_compartment_start: candidate
-                    .source_compartment_start
-                    .map(|value| value as i64),
-                source_compartment_end: candidate.source_compartment_end.map(|value| value as i64),
-                created_at: candidate.created_at,
-            })
-            .collect(),
-        user_memories: Vec::new(),
-        // The module has already applied the privacy gate: an empty candidate list means
-        // collection is off, and re-deriving the gate here could disagree with it.
-        user_memory_collection_enabled: !user_memory_candidates.is_empty(),
-    }
-}
-
 fn to_store_fact(
     f: &crate::historian_validate::FactCandidate,
     source_session_id: &str,
@@ -849,13 +749,13 @@ pub fn persist_historian_state(
     session_id: &str,
     next_state: HistorianDurableState,
 ) -> Result<u64, HistorianStateError> {
-    let loaded = store.load(session_id)?;
+    let loaded = store.load_meta(session_id)?;
     let mut meta = loaded.meta.clone();
     meta.historian = next_state;
     if meta == loaded.meta {
         return Ok(loaded.row_version.unwrap_or(0));
     }
-    Ok(store.commit(session_id, loaded.row_version, &loaded.core, &meta)?)
+    Ok(store.commit_meta(session_id, loaded.row_version, &meta)?)
 }
 
 pub trait HistorianPublicationFence: Send + Sync {
@@ -984,6 +884,7 @@ pub fn publish_validated_chunk(
         };
 
     let publish_request = HistorianPublishRequest {
+        harness: Some(request.harness),
         session_id: request.session_id,
         expected_row_version: request.expected_row_version,
         expected_revert_epoch: request.expected_revert_epoch,
@@ -1019,24 +920,6 @@ pub fn publish_validated_chunk(
                     "[magic-context] could not record publish duration for {}: {error}",
                     request.session_id
                 );
-            }
-            // The single-store writers, when configured. Off by default: one atomic load
-            // and nothing else, not even building the view.
-            if crate::host_store::mode() != crate::host_store::SingleStoreMode::Off {
-                if let Some(crate::host_store::ModePublish::Shadow(report)) =
-                    crate::host_store::apply_publish_for_mode(&fold_publish_view(
-                        &request,
-                        &compartments,
-                        &facts,
-                        &events,
-                        &primer_candidates,
-                        &user_memory_candidates,
-                    ))
-                {
-                    if !report.divergences.is_empty() {
-                        eprintln!("[magic-context] {}", report.summary());
-                    }
-                }
             }
             Ok(result)
         }
@@ -1128,7 +1011,7 @@ pub fn handle_restart_load(
     now_ms: i64,
     failure_backoff_at_ms: i64,
 ) -> Result<RestartAction, HistorianStateError> {
-    let loaded = store.load(session_id)?;
+    let loaded = store.load_meta(session_id)?;
     let state = loaded.meta.historian.clone();
     match state.state {
         HistorianPhase::Idle => Ok(RestartAction::Done),
@@ -1277,22 +1160,28 @@ pub trait HistorianProducerDriver: Send {
         prompt: &str,
         model: &str,
     ) -> Result<RunHandle, HistorianProducerError>;
+    /// `variant` is the host-configured variant of `model` (for example an OpenCode
+    /// reasoning variant); a module runner sends it as `model.variant`.
+    #[allow(clippy::too_many_arguments)] // Each value is a distinct field of one send.
     async fn start_with_temperature(
         &mut self,
         session_id: &str,
         system: &str,
         prompt: &str,
         model: &str,
+        _variant: Option<&str>,
         _temperature: Option<f64>,
     ) -> Result<RunHandle, HistorianProducerError> {
         self.start(session_id, system, prompt, model).await
     }
+    #[allow(clippy::too_many_arguments)] // Each value is a distinct field of one send.
     async fn start_with_generation(
         &mut self,
         session_id: &str,
         system: &str,
         prompt: &str,
         model: &str,
+        _variant: Option<&str>,
         _max_output_tokens: u32,
         _temperature: f64,
     ) -> Result<RunHandle, HistorianProducerError> {
@@ -1325,11 +1214,12 @@ pub trait HistorianProducerDriver: Send {
     async fn status(&mut self, run_id: &str) -> Result<RunState, HistorianProducerError>;
     async fn cancel(&mut self, run_id: &str) -> Result<(), HistorianProducerError>;
     async fn close(&mut self);
-    /// Delete the provider session on every terminal path. The default calls close()
-    /// for compatibility with older test producers, while production producers override
-    /// this method to explicitly delete session data before closing.
-    async fn purge_session(&mut self, _session_id: &str) {
+    /// Release the provider session on every terminal path. The default closes
+    /// test/host transports; module runners report unsupported deletion rather
+    /// than claiming that closing routes removed their retained snapshots.
+    async fn purge_session(&mut self, _session_id: &str) -> Result<(), HistorianProducerError> {
         self.close().await;
+        Ok(())
     }
 }
 
@@ -1356,6 +1246,7 @@ impl HistorianProducerDriver for HistorianProducer {
         system: &str,
         prompt: &str,
         model: &str,
+        variant: Option<&str>,
         temperature: Option<f64>,
     ) -> Result<RunHandle, HistorianProducerError> {
         HistorianProducer::start_with_temperature(
@@ -1364,6 +1255,7 @@ impl HistorianProducerDriver for HistorianProducer {
             system,
             prompt,
             model,
+            variant,
             temperature,
         )
         .await
@@ -1375,6 +1267,7 @@ impl HistorianProducerDriver for HistorianProducer {
         system: &str,
         prompt: &str,
         model: &str,
+        variant: Option<&str>,
         max_output_tokens: u32,
         temperature: f64,
     ) -> Result<RunHandle, HistorianProducerError> {
@@ -1384,6 +1277,7 @@ impl HistorianProducerDriver for HistorianProducer {
             system,
             prompt,
             model,
+            variant,
             max_output_tokens,
             Some(temperature),
         )
@@ -1432,13 +1326,8 @@ impl HistorianProducerDriver for HistorianProducer {
         HistorianProducer::close(self).await;
     }
 
-    async fn purge_session(&mut self, session_id: &str) {
-        if HistorianProducer::purge_session(self, session_id)
-            .await
-            .is_err()
-        {
-            HistorianProducer::close(self).await;
-        }
+    async fn purge_session(&mut self, session_id: &str) -> Result<(), HistorianProducerError> {
+        HistorianProducer::purge_session(self, session_id).await
     }
 }
 
@@ -1474,6 +1363,10 @@ pub struct HistorianFireRequest<'a> {
     /// Fallback windows must belong to their own model, never to the primary model.
     pub fallback_context_limits: std::collections::BTreeMap<String, usize>,
     pub model_limits: std::collections::BTreeMap<String, HistorianModelLimits>,
+    /// Host-configured variant per chain model (for example an OpenCode reasoning
+    /// variant), sent to the runner as `model.variant`. A model without an entry sends
+    /// no variant.
+    pub model_variants: std::collections::BTreeMap<String, String>,
     pub max_output_tokens: u32,
     pub from_ordinal: u64,
     pub to_ordinal: u64,
@@ -1969,7 +1862,7 @@ fn persist_idle_runner_refusal_detail(
     chain_exhausted: bool,
 ) -> Result<u64, HistorianStateError> {
     for attempt in 0..3 {
-        let loaded = store.load(session_id)?;
+        let loaded = store.load_meta(session_id)?;
         if loaded.meta.historian.state != HistorianPhase::Idle
             || expected_firing_seq
                 .is_some_and(|expected| loaded.meta.historian.firing_seq != expected)
@@ -1983,7 +1876,7 @@ fn persist_idle_runner_refusal_detail(
         if chain_exhausted {
             record_runner_refusal_outage(&mut meta.historian, retry_at_ms);
         }
-        match store.commit(session_id, loaded.row_version, &loaded.core, &meta) {
+        match store.commit_meta(session_id, loaded.row_version, &meta) {
             Ok(row_version) => return Ok(row_version),
             Err(McStoreError::CasConflict { .. }) if attempt < 2 => continue,
             Err(error) => return Err(HistorianStateError::Store(error)),
@@ -2017,6 +1910,44 @@ pub(crate) fn producer_input_token_limit_with_input(
     (limit > 0).then_some(limit)
 }
 
+/// The input limit the per-attempt admission check measures a historian prompt
+/// against before sending it to `model`, or None when no positive limit can be
+/// derived (an unknown window, or one the output reserve fills) and the prompt
+/// goes out unguarded.
+///
+/// `legacy_window` is the older single-window setting for this chain entry: the
+/// configured historian context limit for the primary, a supplied fallback limit
+/// otherwise. The chunk assembler sizes the chunk with this same function, so a
+/// prompt it builds passes the check for every model it was sized for.
+pub(crate) fn attempt_producer_input_limit(
+    model: &str,
+    model_limits: &std::collections::BTreeMap<String, HistorianModelLimits>,
+    legacy_window: Option<usize>,
+    historian_context_limit_tokens: Option<usize>,
+    max_output_tokens: u32,
+) -> Option<usize> {
+    let resolved = model_limits.get(model);
+    let current_window = resolved
+        .and_then(|limit| limit.context)
+        .or(legacy_window)
+        .or(historian_context_limit_tokens)
+        .map(|window| {
+            if resolved.and_then(|limit| limit.input).is_some() {
+                window
+            } else {
+                historian_context_limit_tokens.map_or(window, |cap| window.min(cap))
+            }
+        });
+    let output = resolved
+        .and_then(|limit| limit.output)
+        .unwrap_or(max_output_tokens);
+    producer_input_token_limit_with_input(
+        current_window,
+        resolved.and_then(|limit| limit.input),
+        output,
+    )
+}
+
 pub(crate) fn producer_window_failure_reason_with_input(
     producer_source_tokens: usize,
     context_limit_tokens: Option<usize>,
@@ -2045,6 +1976,24 @@ pub(crate) fn producer_window_failure_reason_with_input(
     ))
 }
 
+/// Record a prompt refused before any producer run as a failure with the
+/// configured backoff. These refusals return before `fire` touches durable
+/// state, so without this the scheduler saw no failure and re-fired the same
+/// unfit prompt on every turn.
+fn record_admission_refusal(
+    request: &HistorianFireRequest<'_>,
+    reason: &str,
+) -> Result<(), HistorianDriveError> {
+    let loaded = request.store.load_meta(request.session_id)?;
+    let mut meta = loaded.meta.clone();
+    meta.historian.last_failure = Some(reason.to_string());
+    meta.historian.failure_backoff_at_ms = Some(request.failure_backoff_at_ms);
+    request
+        .store
+        .commit_meta(request.session_id, loaded.row_version, &meta)?;
+    Ok(())
+}
+
 pub async fn run_historian_firing<P>(
     producer: &mut P,
     request: HistorianFireRequest<'_>,
@@ -2056,6 +2005,130 @@ where
 }
 
 pub(crate) async fn run_historian_firing_with_model_cache<P>(
+    producer: &mut P,
+    request: HistorianFireRequest<'_>,
+    runner_refusal_cache: Option<&HistorianRunnerRefusalCache>,
+    model_chain_generation: u64,
+) -> Result<HistorianDriveOutcome, HistorianDriveError>
+where
+    P: HistorianProducerDriver + ?Sized,
+{
+    let (store, session_id, harness, started_at, from, to, completed_at) = (
+        request.store,
+        request.session_id,
+        request.harness,
+        request.now_ms,
+        request.from_ordinal,
+        request.to_ordinal,
+        request.completion_now_ms,
+    );
+    let result = drive_historian_with_model_cache(
+        producer,
+        request,
+        runner_refusal_cache,
+        model_chain_generation,
+    )
+    .await;
+    if let Err(error) = &result {
+        record_failed_run(
+            store,
+            session_id,
+            harness,
+            started_at,
+            (Some(from), Some(to)),
+            completed_at(),
+            error,
+        );
+    }
+    result
+}
+
+fn record_failed_run(
+    store: &McStore,
+    session_id: &str,
+    harness: &str,
+    started_at: i64,
+    range: (Option<u64>, Option<u64>),
+    completed_at: i64,
+    error: &impl std::fmt::Display,
+) {
+    store.record_historian_run(
+        session_id,
+        harness,
+        &mc_store::HistorianRunTelemetry {
+            started_at,
+            run_kind: "incremental".into(),
+            status: "failed".into(),
+            failure_reason: Some(error.to_string()),
+            chunk_start_ordinal: range.0,
+            chunk_end_ordinal: range.1,
+            created_at: completed_at,
+            ..Default::default()
+        },
+    );
+}
+
+fn record_producer_attempt(
+    request: &HistorianFireRequest<'_>,
+    model: &str,
+    started_at: i64,
+    output: Option<&ProducerOutput>,
+    error: Option<&HistorianProducerError>,
+    parent_id: &mut Option<i64>,
+) {
+    let attempt = producer_invocation(
+        Some(model),
+        started_at,
+        (request.completion_now_ms)(),
+        output,
+        error,
+    );
+    *parent_id = request.store.record_historian_invocations(
+        request.session_id,
+        request.harness,
+        "historian",
+        &[attempt],
+        *parent_id,
+    );
+}
+
+fn producer_invocation(
+    model: Option<&str>,
+    started_at: i64,
+    ended_at: i64,
+    output: Option<&ProducerOutput>,
+    error: Option<&HistorianProducerError>,
+) -> mc_store::HistorianInvocation {
+    let (provider, model_id) = model
+        .map(|model| {
+            model
+                .split_once('/')
+                .map_or((None, model), |(p, m)| (Some(p), m))
+        })
+        .map_or((None, None), |(provider, model)| (provider, Some(model)));
+    let usage = output.and_then(|output| output.usage).unwrap_or_default();
+    let status = match error {
+        Some(HistorianProducerError::TimedOut) => "timed_out",
+        Some(HistorianProducerError::Subc(body)) if body.code == "aborted" => "aborted",
+        Some(_) => "failed",
+        None if output.is_some_and(|output| output.text.trim().is_empty()) => "empty",
+        None => "completed",
+    };
+    mc_store::HistorianInvocation {
+        provider_id: provider.map(str::to_string),
+        model_id: model_id.map(str::to_string),
+        started_at,
+        ended_at,
+        status: status.into(),
+        input_tokens: usage.input.min(i64::MAX as u64) as i64,
+        output_tokens: usage.output.min(i64::MAX as u64) as i64,
+        cache_read_tokens: usage.cache_read.min(i64::MAX as u64) as i64,
+        cache_write_tokens: usage.cache_write.min(i64::MAX as u64) as i64,
+        error: error.map(ToString::to_string),
+    }
+}
+
+async fn drive_historian_with_model_cache<P>(
     producer: &mut P,
     request: HistorianFireRequest<'_>,
     runner_refusal_cache: Option<&HistorianRunnerRefusalCache>,
@@ -2087,6 +2160,7 @@ where
             "[mc-module][{}] historian oversize admission refused before spawn: {reason}",
             request.session_id
         );
+        record_admission_refusal(&request, &reason)?;
         return Err(HistorianDriveError::Producer(
             HistorianProducerError::context_overflow(reason),
         ));
@@ -2102,6 +2176,7 @@ where
         .max(1);
     let mut runner_refusal_failures = Vec::new();
     let mut prompt = request.prompt.to_string();
+    let mut parent_invocation_id = None;
 
     for (index, model) in request.model_chain.iter().enumerate() {
         if provider_is_auth_blocked(&auth_blocked_providers, model) {
@@ -2126,32 +2201,17 @@ where
             },
             true,
         );
-        let resolved = request.model_limits.get(model);
         let legacy_window = if index == 0 {
             request.historian_context_limit_tokens
         } else {
             request.fallback_context_limits.get(model).copied()
         };
-        let current_window = resolved
-            .and_then(|limit| limit.context)
-            .or(legacy_window)
-            .or(request.historian_context_limit_tokens)
-            .map(|window| {
-                if resolved.and_then(|limit| limit.input).is_some() {
-                    window
-                } else {
-                    request
-                        .historian_context_limit_tokens
-                        .map_or(window, |cap| window.min(cap))
-                }
-            });
-        let output = resolved
-            .and_then(|limit| limit.output)
-            .unwrap_or(request.max_output_tokens);
-        let fit_limit = producer_input_token_limit_with_input(
-            current_window,
-            resolved.and_then(|limit| limit.input),
-            output,
+        let fit_limit = attempt_producer_input_limit(
+            model,
+            &request.model_limits,
+            legacy_window,
+            request.historian_context_limit_tokens,
+            request.max_output_tokens,
         );
         if fit_limit.is_none() {
             static UNKNOWN_WINDOWS: std::sync::OnceLock<
@@ -2169,11 +2229,15 @@ where
         if fit_limit.is_some_and(|limit| {
             !full_tokens.is_finite() || full_tokens <= 0.0 || full_tokens > limit as f64
         }) {
-            return Err(HistorianDriveError::Producer(HistorianProducerError::context_overflow(
-                format!("producer_prompt_fit_refused model={model} calibrated_tokens={full_tokens} limit={fit_limit:?}"),
-            )));
+            let reason = format!(
+                "producer_prompt_fit_refused model={model} calibrated_tokens={full_tokens} limit={fit_limit:?}"
+            );
+            record_admission_refusal(&request, &reason)?;
+            return Err(HistorianDriveError::Producer(
+                HistorianProducerError::context_overflow(reason),
+            ));
         }
-        let loaded = request.store.load(request.session_id)?;
+        let loaded = request.store.load_meta(request.session_id)?;
         let mut recent_decision = request.recent_decision.clone();
         if let Some(decision) = recent_decision.as_mut() {
             decision.producer_model = Some(model.clone());
@@ -2203,12 +2267,14 @@ where
             request.session_id,
             fired.firing_seq,
         );
+        let attempt_started_at = (request.completion_now_ms)();
         let handle = match producer
             .start_with_temperature(
                 &producer_session_id,
                 request.system.as_ref(),
                 &prompt,
                 model,
+                request.model_variants.get(model).map(String::as_str),
                 request.temperature,
             )
             .await
@@ -2220,6 +2286,14 @@ where
                 handle
             }
             Err(err) => {
+                record_producer_attempt(
+                    &request,
+                    model,
+                    attempt_started_at,
+                    None,
+                    Some(&err),
+                    &mut parent_invocation_id,
+                );
                 if let Some(refusal) = err.runner_refusal() {
                     let retry_at_ms = runner_refusal_cache
                         .and_then(|cache| {
@@ -2232,7 +2306,7 @@ where
                             )
                         })
                         .or_else(|| {
-                            (!refusal.stage.is_durable()).then_some(request.failure_backoff_at_ms)
+                            (!refusal.is_durable()).then_some(request.failure_backoff_at_ms)
                         });
                     if let Some(retry_at_ms) = retry_at_ms {
                         earliest_runner_retry_ms = Some(
@@ -2369,6 +2443,14 @@ where
                         } else {
                             &timed_out
                         };
+                        record_producer_attempt(
+                            &request,
+                            model,
+                            attempt_started_at,
+                            None,
+                            Some(deciding_err),
+                            &mut parent_invocation_id,
+                        );
                         let mut decision = decide_producer_failure(
                             deciding_err,
                             model,
@@ -2416,6 +2498,14 @@ where
                 }
             }
             Err(err) => {
+                record_producer_attempt(
+                    &request,
+                    model,
+                    attempt_started_at,
+                    None,
+                    Some(&err),
+                    &mut parent_invocation_id,
+                );
                 let _ = producer.cancel(&handle.run_id).await;
                 let completed_at_ms = (request.completion_now_ms)();
                 let failure_backoff_at_ms = completion_failure_backoff_at_ms(
@@ -2475,6 +2565,14 @@ where
         // Always release both routes, whether publish succeeds or the validate/publish
         // path errors out — an early `?` return here would leak the command + subscribe
         // routes for this firing on the shared consumer connection.
+        record_producer_attempt(
+            &request,
+            model,
+            attempt_started_at,
+            Some(&output),
+            None,
+            &mut parent_invocation_id,
+        );
         let publish_result = publish_output_from_awaiting(PublishOutputRequest {
             store: request.store,
             session_id: request.session_id,
@@ -2582,6 +2680,35 @@ pub async fn run_historian_firing_on_host(
     request: HistorianFireRequest<'_>,
     await_budget: Duration,
 ) -> Result<HistorianDriveOutcome, HistorianDriveError> {
+    let (store, session_id, harness, started_at, from, to, completed_at) = (
+        request.store,
+        request.session_id,
+        request.harness,
+        request.now_ms,
+        request.from_ordinal,
+        request.to_ordinal,
+        request.completion_now_ms,
+    );
+    let result = drive_historian_on_host(ledger, request, await_budget).await;
+    if let Err(error) = &result {
+        record_failed_run(
+            store,
+            session_id,
+            harness,
+            started_at,
+            (Some(from), Some(to)),
+            completed_at(),
+            error,
+        );
+    }
+    result
+}
+
+async fn drive_historian_on_host(
+    ledger: &std::sync::Arc<crate::historian_host::HostRunLedger>,
+    request: HistorianFireRequest<'_>,
+    await_budget: Duration,
+) -> Result<HistorianDriveOutcome, HistorianDriveError> {
     if request.model_chain.is_empty() {
         return Err(HistorianDriveError::NoModels);
     }
@@ -2601,13 +2728,13 @@ pub async fn run_historian_firing_on_host(
         primary_input,
         request.max_output_tokens,
     ) {
-        let loaded = request.store.load(request.session_id)?;
+        let loaded = request.store.load_meta(request.session_id)?;
         let mut meta = loaded.meta.clone();
         meta.historian.last_failure = Some(reason.clone());
         meta.historian.failure_backoff_at_ms = Some(request.failure_backoff_at_ms);
         request
             .store
-            .commit(request.session_id, loaded.row_version, &loaded.core, &meta)?;
+            .commit_meta(request.session_id, loaded.row_version, &meta)?;
         eprintln!(
             "[mc-module][{}] historian oversize admission refused before queueing: {reason}",
             request.session_id
@@ -2621,7 +2748,7 @@ pub async fn run_historian_firing_on_host(
         request.chunk_fingerprint,
         request.observed_chunk_fingerprint,
     )?;
-    let loaded = request.store.load(request.session_id)?;
+    let loaded = request.store.load_meta(request.session_id)?;
     let mut recent_decision = request.recent_decision.clone();
     if let Some(decision) = recent_decision.as_mut() {
         // The claimant picks the model from the chain, so the decision record
@@ -2690,6 +2817,9 @@ pub async fn run_historian_firing_on_host(
         request.failure_backoff_at_ms,
         completed_at_ms,
     );
+    let report = report.map(|report| {
+        report.record_invocations(request.store, request.session_id, request.harness)
+    });
     let output = match report {
         Some(crate::historian_host::HostRunReport::Output(output)) => output,
         Some(crate::historian_host::HostRunReport::Failed { code, message }) => {
@@ -2703,6 +2833,7 @@ pub async fn run_historian_firing_on_host(
                 ProducerErrorBody::untagged(code, message),
             )));
         }
+        Some(crate::historian_host::HostRunReport::WithInvocations { .. }) => unreachable!(),
         None => {
             abandon_current_state_with_detail(
                 request.store,
@@ -2721,7 +2852,7 @@ pub async fn run_historian_firing_on_host(
 
     // Reload rather than reusing `fired`: the claim advanced the phase, the
     // attempt and the token, and the publish predicate CASes on the attempt.
-    let claimed = request.store.load(request.session_id)?.meta.historian;
+    let claimed = request.store.load_meta(request.session_id)?.meta.historian;
     if claimed.state != HistorianPhase::AwaitingProducer
         || claimed.producer_run_id.as_deref() != Some(run_id.as_str())
     {
@@ -2820,14 +2951,27 @@ pub fn adopt_historian_run_on_host(
         return Ok(HostRunAdoption::NotParked);
     };
     let run_id = parked.run_id.clone();
+    let original = request.store.load_meta(request.session_id)?.meta.historian;
     let release = |detail: String| -> Result<(), HistorianDriveError> {
         abandon_current_state_with_detail(
             request.store,
             request.session_id,
             request.failure_backoff_at_ms,
-            Some(detail),
+            Some(detail.clone()),
         )?;
         let _ = request.store.finish_historian_pending_run(&run_id);
+        record_failed_run(
+            request.store,
+            request.session_id,
+            request.harness,
+            original.fired_at_ms.unwrap_or(request.now_ms),
+            (
+                original.chunk_range.as_ref().map(|r| r.from_ordinal),
+                original.chunk_range.as_ref().map(|r| r.to_ordinal),
+            ),
+            (request.completion_now_ms)(),
+            &detail,
+        );
         Ok(())
     };
 
@@ -2869,7 +3013,7 @@ pub fn adopt_historian_run_on_host(
     // queue row stops being claimable the moment a report lands on it, so this is
     // a guard against a state that moved on some other way (a refire, a publish
     // that already happened) rather than against a racing claimant.
-    let awaiting = request.store.load(request.session_id)?.meta.historian;
+    let awaiting = request.store.load_meta(request.session_id)?.meta.historian;
     if awaiting.state != HistorianPhase::AwaitingProducer
         || awaiting.producer_run_id.as_deref() != Some(run_id.as_str())
         || awaiting.producer_attempt != parked.attempt
@@ -2903,6 +3047,20 @@ pub fn adopt_historian_run_on_host(
     // carried has been spent either way, and leaving it would offer the same
     // rejected document to the next pass forever.
     let _ = request.store.finish_historian_pending_run(&run_id);
+    if let Err(error) = &publish_result {
+        record_failed_run(
+            request.store,
+            request.session_id,
+            request.harness,
+            original.fired_at_ms.unwrap_or(request.now_ms),
+            (
+                original.chunk_range.as_ref().map(|r| r.from_ordinal),
+                original.chunk_range.as_ref().map(|r| r.to_ordinal),
+            ),
+            (request.completion_now_ms)(),
+            error,
+        );
+    }
     let row_version = publish_result?;
     Ok(HostRunAdoption::Published(Box::new(HistorianRunSuccess {
         row_version,
@@ -2949,6 +3107,56 @@ pub fn reoffer_parked_historian_run(store: &McStore, run_id: &str, now_ms: i64) 
 }
 
 pub async fn reattach_historian_producer<P>(
+    producer: &mut P,
+    request: HistorianReattachRequest<'_>,
+) -> Result<HistorianReattachOutcome, HistorianDriveError>
+where
+    P: HistorianProducerDriver + ?Sized,
+{
+    let original = request.store.load_meta(request.session_id)?.meta.historian;
+    let (store, session_id, harness, now, completed_at) = (
+        request.store,
+        request.session_id,
+        request.harness,
+        request.now_ms,
+        request.completion_now_ms,
+    );
+    let result = drive_reattached_historian(producer, request).await;
+    if let Err(error) = &result {
+        if let HistorianDriveError::Producer(producer_error) = error {
+            let model = original
+                .recent_decisions
+                .last()
+                .and_then(|d| d.producer_model.as_deref());
+            store.record_missing_historian_invocation(
+                session_id,
+                harness,
+                &producer_invocation(
+                    model,
+                    original.fired_at_ms.unwrap_or(now),
+                    completed_at(),
+                    None,
+                    Some(producer_error),
+                ),
+            );
+        }
+        record_failed_run(
+            store,
+            session_id,
+            harness,
+            original.fired_at_ms.unwrap_or(now),
+            (
+                original.chunk_range.as_ref().map(|r| r.from_ordinal),
+                original.chunk_range.as_ref().map(|r| r.to_ordinal),
+            ),
+            completed_at(),
+            error,
+        );
+    }
+    result
+}
+
+async fn drive_reattached_historian<P>(
     producer: &mut P,
     request: HistorianReattachRequest<'_>,
 ) -> Result<HistorianReattachOutcome, HistorianDriveError>
@@ -3006,13 +3214,25 @@ where
         }
     }
 
-    let loaded = request.store.load(request.session_id)?;
+    let loaded = request.store.load_meta(request.session_id)?;
     let awaiting = loaded.meta.historian.clone();
     let output = match producer
         .await_output_with_timeout(&producer_run_id, request.await_timeout)
         .await
     {
         Ok(output) => output,
+        Err(err) if err.is_expired() => {
+            // Retention expiry means the old transcript is unavailable. Allow a new
+            // attempt instead of recording the read as a model failure.
+            let failure_backoff_at_ms = completion_failure_backoff_at_ms(
+                request.now_ms,
+                request.failure_backoff_at_ms,
+                (request.completion_now_ms)(),
+            );
+            abandon_current_state(request.store, request.session_id, failure_backoff_at_ms)?;
+            producer.close().await;
+            return Ok(HistorianReattachOutcome::RefireEligible { firing_seq });
+        }
         Err(err) => {
             let _ = producer.cancel(&producer_run_id).await;
             let detail_prefix = match err
@@ -3149,6 +3369,25 @@ fn publish_output_from_awaiting(
         tokens = %tokens,
         "historian response received"
     );
+    let model = if awaiting.coordinator_token.is_some() {
+        None
+    } else {
+        awaiting
+            .recent_decisions
+            .last()
+            .and_then(|decision| decision.producer_model.as_deref())
+    };
+    store.record_missing_historian_invocation(
+        session_id,
+        harness,
+        &producer_invocation(
+            model,
+            awaiting.fired_at_ms.unwrap_or(created_at_ms),
+            completion_now_ms(),
+            Some(&output),
+            None,
+        ),
+    );
     let validating = output_received(&awaiting, &output.text)?;
     persist_historian_state(store, session_id, validating.clone())?;
 
@@ -3221,6 +3460,52 @@ fn publish_output_from_awaiting(
             publication_fence,
         },
     )?;
+    let importance: Vec<i64> = validated
+        .compartments
+        .iter()
+        .map(|c| c.importance.unwrap_or(50).min(i64::MAX as u64) as i64)
+        .collect();
+    let mut categories = serde_json::Map::new();
+    for fact in &validated.facts {
+        let count = categories
+            .entry(fact.category.clone())
+            .or_insert(serde_json::json!(0));
+        *count = serde_json::json!(count.as_u64().unwrap_or(0) + 1);
+    }
+    store.record_historian_run(
+        session_id,
+        harness,
+        &mc_store::HistorianRunTelemetry {
+            started_at: awaiting.fired_at_ms.unwrap_or(created_at_ms),
+            run_kind: "incremental".into(),
+            status: if validated.compartments.is_empty() {
+                "noop"
+            } else {
+                "success"
+            }
+            .into(),
+            chunk_start_ordinal: awaiting
+                .chunk_range
+                .as_ref()
+                .map(|range| range.from_ordinal),
+            chunk_end_ordinal: awaiting.chunk_range.as_ref().map(|range| range.to_ordinal),
+            unprocessed_from: Some(validated.unprocessed_from),
+            compartments_produced: validated.compartments.len(),
+            facts_emitted: validated.facts.len(),
+            facts_by_category: serde_json::Value::Object(categories),
+            facts_promoted: published.promoted_refs.len(),
+            events_emitted: validated.events.len(),
+            events_created_at: created_at_ms,
+            importance_min: importance.iter().min().copied(),
+            importance_max: importance.iter().max().copied(),
+            importance_avg: (!importance.is_empty()).then(|| {
+                importance.iter().map(|n| *n as f64).sum::<f64>() / importance.len() as f64
+            }),
+            discarded_last: validated.discarded_last,
+            created_at: completion_now_ms(),
+            ..Default::default()
+        },
+    );
     Ok(published.row_version)
 }
 
@@ -3238,7 +3523,7 @@ fn abandon_current_state_with_detail(
     failure_backoff_at_ms: i64,
     detail: Option<String>,
 ) -> Result<(), HistorianStateError> {
-    let loaded = store.load(session_id)?;
+    let loaded = store.load_meta(session_id)?;
     persist_historian_state(
         store,
         session_id,
@@ -3310,6 +3595,10 @@ fn abandon_matching_run_with_detail(
 }
 
 #[cfg(test)]
+#[path = "../../../packages/dashboard/src-tauri/src/historian_telemetry.rs"]
+mod dashboard_reader;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
@@ -3321,8 +3610,226 @@ mod tests {
     use crate::ck_wire::{self, CkIngressMessage, CkWireMessage};
     use crate::transform::{transform, ProducerContext, TransformRequest};
 
+    #[tokio::test]
+    async fn rust_historian_dashboard_shape_and_status_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        seed_prior_compartment(&store);
+        let chunk = historian_chunk();
+        let prior = prior_ranges();
+        let models = vec!["prov/broken".into(), "other/good".into()];
+        let mut output = producer_output(historian_xml("accounted output").replace("</compartments>",
+            "</compartments><facts><ARCHITECTURE>* [at_compartment=1] Account historian calls.</ARCHITECTURE></facts>\
+             <events><causal_incident at_compartment=\"1\"><summary>accounted event</summary></causal_incident></events>"));
+        output.usage = Some(crate::historian_producer::ProducerUsage {
+            input: 120,
+            output: 40,
+            cache_read: 80,
+            cache_write: 10,
+        });
+        let mut producer = ScriptedProducer::default()
+            .with_start(Err(HistorianProducerError::retryable_model_failure(
+                "provider unavailable",
+            )))
+            .with_start(Ok(run_handle("accounted-run")))
+            .with_output(Ok(output));
+        let mut request = fire_request(&store, "prompt", &models, &chunk, &prior);
+        request.harness = "opencode2";
+        assert!(matches!(
+            run_historian_firing(&mut producer, request).await.unwrap(),
+            HistorianDriveOutcome::Completed(_)
+        ));
+        let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+        let rows = dashboard_reader::get_subagent_invocations(&conn, "ses").unwrap();
+        assert_eq!(rows.len(), 2, "dashboard must see both model attempts");
+        let primary = rows
+            .iter()
+            .find(|row| row.model_id.as_deref() == Some("broken"))
+            .unwrap();
+        let fallback = rows
+            .iter()
+            .find(|row| row.model_id.as_deref() == Some("good"))
+            .unwrap();
+        assert_eq!(primary.status, "failed");
+        assert!(primary
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("provider unavailable"));
+        assert_eq!(fallback.parent_invocation_id, Some(primary.id));
+        assert_eq!(fallback.task.as_deref(), Some("fallback"));
+        assert_eq!(fallback.harness, "opencode2");
+        assert_eq!(fallback.provider_id.as_deref(), Some("other"));
+        assert_eq!(fallback.status, "completed");
+        assert_eq!(
+            (
+                fallback.input_tokens,
+                fallback.output_tokens,
+                fallback.cache_read_tokens,
+                fallback.cache_write_tokens
+            ),
+            (120, 40, 80, 10)
+        );
+        assert_eq!(dashboard_reader::count_historian_runs(&conn, "ses"), 1);
+        assert_eq!(
+            dashboard_reader::count_historian_runs(&conn, "another-session"),
+            0
+        );
+        let run: (i64, String, String, i64, i64, i64, i64, i64, f64) = conn.query_row(
+            "SELECT subagent_invocation_id,run_kind,status,chunk_start_ordinal,chunk_end_ordinal,
+             compartments_produced,importance_min,importance_max,importance_avg FROM historian_runs WHERE session_id='ses'",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)),
+        ).unwrap();
+        assert_eq!(
+            run,
+            (
+                fallback.id,
+                "incremental".into(),
+                "success".into(),
+                2,
+                4,
+                1,
+                60,
+                60,
+                60.0
+            )
+        );
+        let (min, max): (i64, i64) = conn
+            .query_row(
+                "SELECT compartment_id_min,compartment_id_max FROM historian_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(min, max);
+        let (facts, events, categories): (i64, i64, String) = conn
+            .query_row(
+                "SELECT facts_emitted,events_emitted,facts_by_category_json FROM historian_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((facts, events), (1, 1));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&categories).unwrap(),
+            serde_json::json!({"ARCHITECTURE": 1,"facts_promoted": 1,"events_published": 1})
+        );
+        // Export Rust-written rows for rust-historian-telemetry.test.ts, which exercises
+        // the run-count reader used by the session status command (/ctx-status).
+        if let Ok(path) = std::env::var("MC_HISTORIAN_TEST_DB") {
+            conn.execute("VACUUM INTO ?1", [path]).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rust_historian_records_timeout_empty_and_validation_refusal() {
+        for (name, output, status) in [
+            (
+                "timeout",
+                Err(HistorianProducerError::TimedOut),
+                "timed_out",
+            ),
+            ("empty", Ok(producer_output(String::new())), "empty"),
+            (
+                "validation",
+                Ok(producer_output("not a historian document".into())),
+                "completed",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            seed_prior_compartment(&store);
+            let chunk = historian_chunk();
+            let prior = prior_ranges();
+            let models = vec!["prov/model".into()];
+            let mut producer = ScriptedProducer::default()
+                .with_start(Ok(run_handle(name)))
+                .with_output(output)
+                .with_output(Err(HistorianProducerError::UnexpectedStreamEnd));
+            assert!(run_historian_firing(
+                &mut producer,
+                fire_request(&store, "prompt", &models, &chunk, &prior)
+            )
+            .await
+            .is_err());
+            let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+            let rows = dashboard_reader::get_subagent_invocations(&conn, "ses").unwrap();
+            assert_eq!(rows.len(), 1, "{name}");
+            assert_eq!(rows[0].status, status, "{name}");
+            let (id, run_status, reason): (i64, String, String) = conn
+                .query_row(
+                    "SELECT subagent_invocation_id,status,failure_reason FROM historian_runs",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(id, rows[0].id);
+            assert_eq!(run_status, "failed");
+            assert!(!reason.is_empty());
+            assert_eq!(store.load_compartments("ses").unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn rust_historian_publication_survives_missing_telemetry_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        seed_prior_compartment(&store);
+        let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+        conn.execute_batch("DROP TABLE subagent_invocations; DROP TABLE historian_runs;")
+            .unwrap();
+        let chunk = historian_chunk();
+        let prior = prior_ranges();
+        let models = vec!["prov/model".into()];
+        let mut producer = ScriptedProducer::default()
+            .with_start(Ok(run_handle("run")))
+            .with_output(Ok(producer_output(historian_xml(
+                "published despite accounting failure",
+            ))));
+        assert!(matches!(
+            run_historian_firing(
+                &mut producer,
+                fire_request(&store, "prompt", &models, &chunk, &prior)
+            )
+            .await
+            .unwrap(),
+            HistorianDriveOutcome::Completed(_)
+        ));
+        assert_eq!(store.load_compartments("ses").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rust_historian_default_importance_matches_persisted_compartments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        seed_prior_compartment(&store);
+        let chunk = historian_chunk();
+        let prior = prior_ranges();
+        let models = vec!["prov/model".into()];
+        let mut producer = ScriptedProducer::default()
+            .with_start(Ok(run_handle("run")))
+            .with_output(Ok(producer_output(
+                historian_xml("default importance").replace(" importance=\"60\"", ""),
+            )));
+        run_historian_firing(
+            &mut producer,
+            fire_request(&store, "prompt", &models, &chunk, &prior),
+        )
+        .await
+        .unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+        let (min, max, avg, legacy): (i64, i64, f64, i64) = conn
+            .query_row(
+                "SELECT importance_min,importance_max,importance_avg,legacy FROM historian_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((min, max, avg, legacy), (50, 50, 50.0, 0));
+    }
+
     fn store(dir: &std::path::Path) -> McStore {
-        McStore::open(&StorageDescriptor {
+        McStore::open_for_test(&StorageDescriptor {
             module_id: "magic-context-test".to_string(),
             storage_namespace: "mc_cache".to_string(),
             isolation: Isolation::Module,
@@ -3358,6 +3865,8 @@ mod tests {
 
     fn req(messages: Vec<CkIngressMessage>) -> TransformRequest {
         TransformRequest {
+            raw_replay_rebuild: None,
+            served_raw_block_ids: Vec::new(),
             cache_ttl: None,
             effective_execute_threshold: None,
             auto_search_enabled: true,
@@ -3369,11 +3878,13 @@ mod tests {
             session_id: "ses".to_string(),
             render_config: "cfg".to_string(),
             system_prompt_hash: String::new(),
+            adopted_system_prompt_hash: None,
             upgrade_state: String::new(),
             is_subagent: false,
             protected_tags: 20,
             protected_tags_present: false,
             protected_tokens_effective: None,
+            keep_reasoning_tokens_effective: None,
             provider_id: None,
             model_key: None,
             clear_reasoning_age: 50,
@@ -3408,6 +3919,7 @@ mod tests {
             history_budget_tokens: None,
             historian_model_chain: None,
             historian_model_limits: Default::default(),
+            historian_model_variants: Default::default(),
             historian_timeout_ms: None,
             historian_max_output_tokens: None,
             declared_trim: None,
@@ -3424,48 +3936,6 @@ mod tests {
     fn empty_boundary_dates() -> &'static BTreeMap<String, String> {
         static EMPTY: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
         EMPTY.get_or_init(BTreeMap::new)
-    }
-
-    /// The single-store view stamps the route's own harness label, not a module-wide
-    /// one. `harness` is part of `primer_candidates`' upsert key, so any other label makes
-    /// the module add a second candidate row beside the host's instead of updating it.
-    #[test]
-    fn the_single_store_view_carries_the_routes_harness_label() {
-        let predicate = HistorianPublishPredicate {
-            firing_seq: 1,
-            producer_run_id: "run-1".into(),
-            producer_attempt: 0,
-            chunk_fingerprint: "fp".into(),
-            selected_range_identities: Vec::new(),
-            compartment_set_generation: CompartmentSetGeneration {
-                max_sequence: 0,
-                count: 0,
-            },
-        };
-        let validated = ValidatedChunk::default();
-        for harness in ["opencode", "opencode2", "pi"] {
-            let request = ValidatedPublishRequest {
-                session_id: "ses",
-                project_path: "git:proj",
-                harness,
-                expected_row_version: None,
-                expected_revert_epoch: 0,
-                predicate: &predicate,
-                observed_chunk_fingerprint: "fp",
-                validated: &validated,
-                promote_facts: false,
-                collect_user_memory_candidates: false,
-                publication_floor_ordinal: 1,
-                chunk_transcript: "",
-                raw_chunk_messages: "[]",
-                boundary_dates: empty_boundary_dates(),
-                created_at_ms: 1,
-                failure_backoff_at_ms: 0,
-                publication_fence: None,
-            };
-            let view = fold_publish_view(&request, &[], &[], &[], &[], &[]);
-            assert_eq!(view.harness, harness);
-        }
     }
 
     fn pctx<'a>() -> ProducerContext<'a> {
@@ -3485,13 +3955,16 @@ mod tests {
             protected_tokens_provenance: "derived",
             compaction_enabled: true,
             smart_drops: false,
+            protected_tools: crate::selection::default_protected_tools(),
             cache_ttl: "5m".to_string(),
             cache_ttl_provenance: crate::config::CacheTtlProvenance::Default,
+            cache_ttl_policy: None,
             model_key: None,
             observed_last_response_at_ms: None,
             guidance_date: Some("Today's date: Thu Jan 01 1970".to_string()),
             historian_active: false,
             wrapup_active: false,
+            caveman_english_word_rules: true,
             injected_reductions: Vec::new(),
         }
     }
@@ -3592,16 +4065,19 @@ mod tests {
                     ordinal: 2,
                     message_id: "m2#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 3,
                     message_id: "m3#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 4,
                     message_id: "m4#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
             ],
             present_ordinals: vec![1, 2, 3, 4],
@@ -3683,6 +4159,7 @@ mod tests {
         observed_systems: Vec<String>,
         observed_prompts: Vec<String>,
         observed_temperatures: Vec<Option<f64>>,
+        observed_variants: Vec<Option<String>>,
         await_run_ids: Vec<String>,
         observed_await_timeouts: Vec<Duration>,
         cancels: Vec<String>,
@@ -3742,9 +4219,11 @@ mod tests {
             system: &str,
             prompt: &str,
             model: &str,
+            variant: Option<&str>,
             temperature: Option<f64>,
         ) -> Result<RunHandle, HistorianProducerError> {
             self.observed_temperatures.push(temperature);
+            self.observed_variants.push(variant.map(str::to_string));
             self.start(session_id, system, prompt, model).await
         }
 
@@ -3869,6 +4348,7 @@ mod tests {
             producer_source_tokens: 1,
             historian_context_limit_tokens: Some(200_000),
             model_limits: Default::default(),
+            model_variants: Default::default(),
             fallback_context_limits: models
                 .iter()
                 .map(|model| (model.clone(), 200_000))
@@ -3959,9 +4439,19 @@ mod tests {
         let mut request = fire_request(&store, &prompt, &models, &chunk, &prior);
         request.historian_context_limit_tokens = Some(10_000);
         request.max_output_tokens = 1000;
+        let configured_backoff = request.failure_backoff_at_ms;
         let mut producer = ScriptedProducer::default();
         assert!(run_historian_firing(&mut producer, request).await.is_err());
         assert!(producer.observed_starts.is_empty());
+        let refused_state = store.load("ses").unwrap().meta.historian;
+        assert_eq!(
+            refused_state.failure_backoff_at_ms,
+            Some(configured_backoff)
+        );
+        assert!(refused_state
+            .last_failure
+            .as_deref()
+            .is_some_and(|failure| failure.starts_with("producer_prompt_fit_refused")));
         let mut missing = fire_request(&store, "small", &models, &chunk, &prior);
         missing.historian_context_limit_tokens = None;
         let mut missing_producer = ScriptedProducer::default()
@@ -3991,15 +4481,24 @@ mod tests {
         refused_request.producer_source_tokens = 20_000;
         refused_request.historian_context_limit_tokens = Some(11_000);
         refused_request.max_output_tokens = 1_000;
+        let configured_backoff = refused_request.failure_backoff_at_ms;
         let mut refused_producer = ScriptedProducer::default();
 
         assert!(run_historian_firing(&mut refused_producer, refused_request)
             .await
             .is_err());
         assert!(refused_producer.observed_starts.is_empty());
+        // A refused prompt is a failure the scheduler must back off on; without
+        // the durable record it re-fired the same prompt on every turn.
         let refused_state = refused_store.load("ses").unwrap().meta.historian;
-        assert_eq!(refused_state.failure_backoff_at_ms, None);
-        assert_eq!(refused_state.last_failure, None);
+        assert_eq!(
+            refused_state.failure_backoff_at_ms,
+            Some(configured_backoff)
+        );
+        assert!(refused_state
+            .last_failure
+            .as_deref()
+            .is_some_and(|failure| failure.starts_with("producer_source_exceeds_window")));
 
         let admitted_dir = tempfile::tempdir().unwrap();
         let admitted_store = store(admitted_dir.path());
@@ -4705,6 +5204,42 @@ mod tests {
         assert_eq!(recovered.observed_starts.len(), 1);
         assert_eq!(cache.activate_chain(&models), generation);
         assert!(cache.cached_refusal(generation, &models[0], 999).is_none());
+    }
+
+    #[test]
+    fn typed_runner_refusal_class_controls_durable_cache_not_reporting_stage() {
+        let models = vec!["prov/model-a".to_string(), "prov/model-b".to_string()];
+        let cache = HistorianRunnerRefusalCache::default();
+        let generation = cache.activate_chain(&models);
+        let permanent = HistorianProducerError::tagged_subc(
+            "open_failed",
+            "no apikey credential for provider 'prov'",
+            ErrorClass::Permanent,
+            None,
+        )
+        .runner_refusal()
+        .unwrap();
+        let transient = HistorianProducerError::tagged_subc(
+            "open_failed",
+            "unknown model 'model-b'",
+            ErrorClass::Transient,
+            None,
+        )
+        .runner_refusal()
+        .unwrap();
+        assert_eq!(permanent.stage, RunnerRefusalStage::Credential);
+        assert_eq!(transient.stage, RunnerRefusalStage::Model);
+        assert_eq!(
+            cache.record_refusal(generation, &models[0], permanent, 100, 500),
+            None
+        );
+        assert_eq!(
+            cache.record_refusal(generation, &models[1], transient, 100, 500),
+            Some(600)
+        );
+        assert_eq!(cache.cached_durable_refusals(generation, &models).len(), 1);
+        assert!(cache.cached_refusal(generation, &models[0], 601).is_some());
+        assert!(cache.cached_refusal(generation, &models[1], 601).is_none());
     }
 
     #[test]
@@ -5576,6 +6111,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reattach_expired_transcript_refires_without_failure_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let fired = match fire(
+            &HistorianDurableState::default(),
+            2,
+            4,
+            "fp".into(),
+            test_selected_range_identities(),
+            0,
+            CompartmentSetGeneration::default(),
+            1,
+            None,
+        )
+        .unwrap()
+        {
+            FireOutcome::Fired(state) => state,
+            FireOutcome::Busy(_) => unreachable!(),
+        };
+        let awaiting = producer_started(&fired, "producer-session".into(), "run-1".into()).unwrap();
+        store
+            .commit(
+                "ses",
+                None,
+                &CoreState::default(),
+                &test_meta_with_historian(awaiting),
+            )
+            .unwrap();
+        let chunk = historian_chunk();
+        let prior = prior_ranges();
+        let expired = HistorianProducerError::Subc(ProducerErrorBody::untagged(
+            "expired",
+            "session transcript has expired",
+        ));
+        let mut producer = ScriptedProducer::default()
+            .with_status(Ok(RunState::Terminal))
+            .with_output(Err(expired));
+
+        let outcome =
+            reattach_historian_producer(&mut producer, reattach_request(&store, &chunk, &prior))
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome,
+            HistorianReattachOutcome::RefireEligible { firing_seq: 1 }
+        );
+        let state = store.load("ses").unwrap().meta.historian;
+        assert_eq!(state.state, HistorianPhase::Idle);
+        assert_eq!(state.failure_backoff_at_ms, Some(999));
+        assert_eq!(state.last_failure, None);
+        assert_eq!(producer.closes, 1);
+        assert!(producer.cancels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reattach_expired_status_refires_without_failure_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let fired = match fire(
+            &HistorianDurableState::default(),
+            2,
+            4,
+            "fp".into(),
+            test_selected_range_identities(),
+            0,
+            CompartmentSetGeneration::default(),
+            1,
+            None,
+        )
+        .unwrap()
+        {
+            FireOutcome::Fired(state) => state,
+            FireOutcome::Busy(_) => unreachable!(),
+        };
+        let awaiting = producer_started(&fired, "producer-session".into(), "run-1".into()).unwrap();
+        store
+            .commit(
+                "ses",
+                None,
+                &CoreState::default(),
+                &test_meta_with_historian(awaiting),
+            )
+            .unwrap();
+        let chunk = historian_chunk();
+        let prior = prior_ranges();
+        let expired = HistorianProducerError::Subc(ProducerErrorBody::untagged(
+            "expired",
+            "session transcript has expired",
+        ));
+        let mut producer = ScriptedProducer::default().with_status(Err(expired));
+
+        let outcome =
+            reattach_historian_producer(&mut producer, reattach_request(&store, &chunk, &prior))
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome,
+            HistorianReattachOutcome::RefireEligible { firing_seq: 1 }
+        );
+        let state = store.load("ses").unwrap().meta.historian;
+        assert_eq!(state.state, HistorianPhase::Idle);
+        assert_eq!(state.failure_backoff_at_ms, Some(999));
+        assert_eq!(state.last_failure, None);
+        assert_eq!(producer.closes, 1);
+        assert!(producer.await_run_ids.is_empty());
+    }
+
+    #[tokio::test]
     async fn configured_historian_timeout_reaches_producer_await_and_completion_budget() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
@@ -6279,6 +6922,7 @@ mod tests {
                     ordinal,
                     message_id: format!("m{ordinal}#0"),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 })
                 .collect(),
             present_ordinals: (1..=9).collect(),
@@ -6377,16 +7021,19 @@ mod tests {
                     ordinal: 2,
                     message_id: "m2#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 3,
                     message_id: "m3#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 4,
                     message_id: "m4#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
             ],
             present_ordinals: vec![1, 2, 3, 4],
@@ -7031,6 +7678,7 @@ mod tests {
         let predicate = publish_predicate(&loaded.meta.historian).unwrap();
         store
             .publish_historian_chunk(HistorianPublishRequest {
+                harness: None,
                 session_id: "ses",
                 expected_row_version: loaded.row_version,
                 expected_revert_epoch: 0,
@@ -7154,6 +7802,7 @@ mod tests {
         };
         store
             .publish_historian_chunk(HistorianPublishRequest {
+                harness: None,
                 session_id: "ses",
                 expected_row_version: Some(row_version),
                 expected_revert_epoch: 0,
@@ -7428,9 +8077,23 @@ mod tests {
                 ledger
                     .deliver(
                         &claim.run_id,
-                        crate::historian_host::HostRunReport::Output(producer_output(
-                            output.to_string(),
-                        )),
+                        crate::historian_host::HostRunReport::WithInvocations {
+                            report: Box::new(crate::historian_host::HostRunReport::Output(
+                                producer_output(output.to_string()),
+                            )),
+                            invocations: vec![mc_store::HistorianInvocation {
+                                provider_id: Some("prov".into()),
+                                model_id: Some("model-a".into()),
+                                started_at: 123,
+                                ended_at: 124,
+                                status: "completed".into(),
+                                input_tokens: 120,
+                                output_tokens: 40,
+                                cache_read_tokens: 80,
+                                cache_write_tokens: 10,
+                                error: None,
+                            }],
+                        },
                     )
                     .expect("the firing that queued the run is waiting for this");
                 return claim.attempt;
@@ -7493,6 +8156,20 @@ mod tests {
             .list_pending_historian_runs(FIRE_PROJECT, None, 123)
             .unwrap()
             .is_empty());
+        let conn = rusqlite::Connection::open(host_dir.path().join("context.db")).unwrap();
+        let invocations = dashboard_reader::get_subagent_invocations(&conn, "ses").unwrap();
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0].input_tokens, 120);
+        assert_eq!(invocations[0].harness, "opencode");
+        assert_eq!(dashboard_reader::count_historian_runs(&conn, "ses"), 1);
+        let linked: i64 = conn
+            .query_row(
+                "SELECT subagent_invocation_id FROM historian_runs",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, invocations[0].id);
     }
 
     #[tokio::test(flavor = "current_thread")]

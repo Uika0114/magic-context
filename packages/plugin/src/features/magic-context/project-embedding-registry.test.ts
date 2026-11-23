@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import type { EmbeddingConfig } from "../../config/schema/magic-context";
 import { formatEmbedStatusText } from "../../hooks/magic-context/format-embed-status";
+import { getMagicContextStorageDir } from "../../shared/data-path";
+import { setEmbeddingSessionBusy } from "../../shared/embedding-activity";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     chunkCanonicalText,
     loadCompartmentChunkEmbeddingsForSearch,
@@ -19,24 +21,32 @@ import {
 } from "./git-commits/storage-git-commit-embeddings";
 import { upsertCommits } from "./git-commits/storage-git-commits";
 import { acquireGitSweepLease, releaseGitSweepLease } from "./git-commits/sweep-coordinator";
+import { getEmbeddingProviderIdentity } from "./memory/embedding-identity";
 import type { EmbeddingProvider, EmbeddingPurpose } from "./memory/embedding-provider";
 import {
     getSynapseLaneIdentity,
     SynapseEmbeddingProvider,
     type SynapseLaneMetadata,
 } from "./memory/embedding-synapse";
+import {
+    __resetLocalEmbeddingPoolingForTests,
+    __setLocalEmbeddingPoolingForTests,
+    preflightLocalEmbeddingPooling,
+} from "./memory/local-embedding-pooling";
 import { insertMemory } from "./memory/storage-memory";
 import {
     getStoredModelId,
     loadAllEmbeddings,
     saveEmbedding,
 } from "./memory/storage-memory-embeddings";
-import { recordMessageFtsRowid } from "./message-fts-rowid-map";
+import { backfillMessageFtsRowidMapBatch, recordMessageFtsRowid } from "./message-fts-rowid-map";
 import {
     _resetProjectEmbeddingRegistryForTests,
     _setShadowBackfillNowForTests,
     _setTestProviderFactoryForProject,
     drainCommitBacklogForProject,
+    drainProjectEmbeddingIdentityMaintenance,
+    drainStaleEmbeddingIdentitiesForProject,
     embedSessionCompartmentChunks,
     embedTextForProject,
     embedUnembeddedCompartmentChunksForProject,
@@ -256,14 +266,18 @@ describe("project embedding registry", () => {
     const originalHfEndpoint = process.env.HF_ENDPOINT;
 
     function useTempDb() {
-        const dir = mkdtempSync(join(tmpdir(), "project-embedding-registry-"));
+        const dir = createTestTempDirFromPath(join(tmpdir(), "project-embedding-registry-"));
         tempDirs.push(dir);
         process.env.XDG_DATA_HOME = dir;
-        return openDatabase();
+        const db = openDatabase();
+        // These fixtures model upgraded stores; do not depend on startup completing synchronously.
+        if (db) backfillMessageFtsRowidMapBatch(db);
+        return db;
     }
 
     afterEach(() => {
         _resetProjectEmbeddingRegistryForTests();
+        __resetLocalEmbeddingPoolingForTests();
         closeDatabase();
         if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = originalXdgDataHome;
@@ -379,7 +393,7 @@ describe("project embedding registry", () => {
         });
 
         expect(outcome).toMatchObject({ status: "stalled", embedded: 1, failed: 1 });
-        const rows = loadCompartmentChunkEmbeddingsForSearch(
+        const rows = await loadCompartmentChunkEmbeddingsForSearch(
             db,
             sessionId,
             projectIdentity,
@@ -480,6 +494,164 @@ describe("project embedding registry", () => {
             memory: defaultEndpoint.modelId,
             chunk: defaultEndpoint.chunkModelId,
         });
+    });
+
+    it("keeps the legacy local identity active when pooling metadata fetch fails", async () => {
+        const db = useTempDb();
+        const model = "fixture/offline-local-pooling";
+        const projectIdentity = "offline-local-pooling";
+        const modelCacheDir = join(getMagicContextStorageDir(), "models");
+        const config = localConfig(model);
+        const legacyIdentity = getEmbeddingProviderIdentity(config);
+        __setLocalEmbeddingPoolingForTests(model, null);
+
+        const metadata = await preflightLocalEmbeddingPooling(model, {
+            modelCacheDir,
+            fetcher: async () => {
+                throw new Error("network is unavailable");
+            },
+            logger: () => {},
+        });
+        expect(metadata).toMatchObject({
+            status: "unresolved",
+            pooling: "mean",
+            normalize: true,
+        });
+
+        const registered = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(registered.modelId).toBe(legacyIdentity);
+        expect(registered.chunkModelId).not.toBe("off");
+        expect(
+            countRows(
+                db,
+                "SELECT count(*) AS count FROM embedding_identity_active WHERE project_path = ?",
+                projectIdentity,
+            ),
+        ).toBeGreaterThan(0);
+        expect(
+            countRows(
+                db,
+                "SELECT count(*) AS count FROM embedding_registrations WHERE project_path = ?",
+                projectIdentity,
+            ),
+        ).toBeGreaterThan(0);
+    });
+
+    it("keeps a resolved unsupported local pooling declaration inactive", () => {
+        const db = useTempDb();
+        const model = "fixture/unsupported-local-pooling";
+        const projectIdentity = "unsupported-local-pooling";
+        __setLocalEmbeddingPoolingForTests(model, {
+            status: "unsupported",
+            normalize: false,
+            declared: true,
+            reason: "unsupported declared pooling mode pooling_mode_max_tokens",
+        });
+
+        const registered = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig(model),
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(registered.modelId).toBe("off");
+        expect(registered.chunkModelId).toBe("off");
+        expect(
+            countRows(
+                db,
+                "SELECT count(*) AS count FROM embedding_identity_active WHERE project_path = ?",
+                projectIdentity,
+            ),
+        ).toBe(0);
+    });
+
+    it("switches once from the legacy identity after a later CLS metadata fetch", async () => {
+        const db = useTempDb();
+        const model = "fixture/retry-local-pooling";
+        const projectIdentity = "retry-local-pooling";
+        const modelCacheDir = join(getMagicContextStorageDir(), "models");
+        const config = localConfig(model);
+        const legacyIdentity = getEmbeddingProviderIdentity(config);
+        __setLocalEmbeddingPoolingForTests(model, null);
+
+        expect(
+            await preflightLocalEmbeddingPooling(model, {
+                modelCacheDir,
+                fetcher: async () => {
+                    throw new Error("offline once");
+                },
+                logger: () => {},
+            }),
+        ).toMatchObject({ status: "unresolved", pooling: "mean", normalize: true });
+        const legacy = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(legacy.modelId).toBe(legacyIdentity);
+
+        const successfulFetch = async (url: string): Promise<Response> => {
+            if (url.endsWith("/modules.json")) {
+                return Response.json([
+                    {
+                        idx: 0,
+                        name: "pool",
+                        path: "1_Pooling",
+                        type: "sentence_transformers.models.Pooling",
+                    },
+                    {
+                        idx: 1,
+                        name: "normalize",
+                        path: "2_Normalize",
+                        type: "sentence_transformers.models.Normalize",
+                    },
+                ]);
+            }
+            if (url.endsWith("/1_Pooling/config.json")) {
+                return Response.json({
+                    pooling_mode_cls_token: true,
+                    pooling_mode_mean_tokens: false,
+                    pooling_mode_max_tokens: false,
+                    pooling_mode_lasttoken: false,
+                });
+            }
+            return new Response("not found", { status: 404 });
+        };
+        expect(
+            await preflightLocalEmbeddingPooling(model, {
+                modelCacheDir,
+                fetcher: successfulFetch,
+                logger: () => {},
+            }),
+        ).toMatchObject({ status: "ready", pooling: "cls", normalize: true });
+
+        const cls = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        const repeated = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(cls.modelId).not.toBe(legacy.modelId);
+        expect(cls.chunkModelId).not.toBe(legacy.chunkModelId);
+        expect(repeated.modelId).toBe(cls.modelId);
+        expect(repeated.generation).toBe(cls.generation);
     });
 
     it("pins provider and runtime identity goldens", () => {
@@ -842,6 +1014,63 @@ describe("project embedding registry", () => {
         expect(await inFlight).toBeNull();
     });
 
+    it("defers proactive memory and history backfill during a stream but keeps query embedding available", async () => {
+        _setTestProviderFactoryForProject(
+            (config) =>
+                new FakeEmbeddingProvider(config.provider === "local" ? config.model : "off"),
+        );
+        const db = useTempDb();
+        const projectIdentity = "git:streaming-embedding-gate";
+        insertMemory(db, {
+            projectPath: projectIdentity,
+            category: "CONSTRAINTS",
+            content: "Embed after the stream.",
+        });
+        seedCompartmentWithFts(db, "ses-streaming-embedding-gate");
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig("model-a"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/streaming-embedding-gate",
+        );
+        recordSessionProjectIdentity(db, "ses-streaming-embedding-gate", projectIdentity);
+        setEmbeddingSessionBusy("ses-streaming-embedding-gate", true);
+        try {
+            expect(await embedUnembeddedMemoriesForProject(db, projectIdentity)).toBe(0);
+            expect((await sweepAllRegisteredProjects(db)).chunksEmbedded).toBe(0);
+            expect(
+                (
+                    await embedSessionCompartmentChunks(
+                        db,
+                        projectIdentity,
+                        "ses-streaming-embedding-gate",
+                    )
+                ).status,
+            ).toBe("aborted");
+            expect(
+                await embedTextForProject(
+                    projectIdentity,
+                    "search while streaming",
+                    undefined,
+                    "query",
+                ),
+            ).not.toBeNull();
+        } finally {
+            setEmbeddingSessionBusy("ses-streaming-embedding-gate", false);
+        }
+        expect(await embedUnembeddedMemoriesForProject(db, projectIdentity)).toBe(1);
+        expect(
+            (
+                await embedSessionCompartmentChunks(
+                    db,
+                    projectIdentity,
+                    "ses-streaming-embedding-gate",
+                )
+            ).embedded,
+        ).toBe(1);
+    });
+
     it("stores unembedded memory vectors when the memory content stays unchanged", async () => {
         _setTestProviderFactoryForProject(
             (config) =>
@@ -971,7 +1200,7 @@ describe("project embedding registry", () => {
         ).toBe(2);
     });
 
-    it("keeps memory, commit, and chunk embeddings coexisting per model", () => {
+    it("keeps memory, commit, and chunk embeddings coexisting per model", async () => {
         const db = useTempDb();
         const projectIdentity = "git:coexist";
         const memory = insertMemory(db, {
@@ -1047,7 +1276,7 @@ describe("project embedding registry", () => {
             ),
         ).toBe(2);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-coexist",
                 projectIdentity,
@@ -1055,7 +1284,7 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-coexist",
                 projectIdentity,
@@ -1074,7 +1303,7 @@ describe("project embedding registry", () => {
         expect(loadAllEmbeddings(db, projectIdentity, restored.modelId).has(memory.id)).toBe(true);
     });
 
-    it("garbage-collects only stale inactive embedding identities after the grace window", () => {
+    it("garbage-collects only stale inactive embedding identities after the grace window", async () => {
         const db = useTempDb();
         const projectIdentity = "git:gc";
         const memory = insertMemory(db, {
@@ -1146,7 +1375,7 @@ describe("project embedding registry", () => {
         expect(loadAllEmbeddings(db, projectIdentity, second.modelId).size).toBe(1);
         expect(countEmbeddedCommits(db, projectIdentity, second.modelId)).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-gc",
                 projectIdentity,
@@ -1162,6 +1391,106 @@ describe("project embedding registry", () => {
         const withinGrace = sweepStaleEmbeddingIdentitiesForProject(db, projectIdentity, now);
         expect(withinGrace.memoryRowsDeleted).toBe(0);
         expect(loadAllEmbeddings(db, projectIdentity, first.modelId).size).toBe(1);
+    });
+
+    it("discovers legacy models before admission and records at most 25 per scope per registration", () => {
+        const db = useTempDb();
+        const project = "git:legacy-bounded";
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: "Legacy vectors",
+        });
+        for (let i = 0; i < 60; i++)
+            saveEmbedding(db, memory.id, new Float32Array([1, 0]), `legacy-${i}`);
+        const prepare = db.prepare.bind(db);
+        const discoveryInTransaction: boolean[] = [];
+        const spy = spyOn(db, "prepare").mockImplementation((sql: string) => {
+            if (sql.includes("SELECT model_id FROM")) discoveryInTransaction.push(db.inTransaction);
+            return prepare(sql);
+        });
+        try {
+            const register = () =>
+                registerProjectEmbedding(
+                    db,
+                    project,
+                    localConfig("current"),
+                    { memoryEnabled: true, gitCommitEnabled: false },
+                    "/tmp/legacy",
+                );
+            const count = () =>
+                (
+                    db
+                        .prepare(
+                            "SELECT COUNT(*) AS n FROM embedding_identity_active WHERE project_path=? AND model_id LIKE 'legacy-%'",
+                        )
+                        .get(project) as { n: number }
+                ).n;
+            register();
+            expect(count()).toBe(25);
+            register();
+            expect(count()).toBe(50);
+            register();
+            expect(count()).toBe(60);
+            expect(discoveryInTransaction.length).toBeGreaterThan(0);
+            expect(discoveryInTransaction.every((inside) => !inside)).toBe(true);
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    // Registration runs on every OpenCode auto-embed claim and on every
+    // maintenance tick (ensureProjectRegisteredFromOpenCodeDirectory is not
+    // cached). Once every legacy model has a marker and no chunk is mis-scoped,
+    // re-registration should cost a few indexed lookups. The legacy-model query
+    // is a DISTINCT over every memory, commit and chunk vector of the project,
+    // measured at 107-234 ms on a real store, and it runs synchronously on the
+    // host's event loop even though it no longer holds the writer lock.
+    it("does not rescan the project's vector tables for legacy models on a steady-state re-registration", () => {
+        const db = useTempDb();
+        const project = "git:steady-state";
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: "Steady state",
+        });
+        for (let i = 0; i < 3; i++)
+            saveEmbedding(db, memory.id, new Float32Array([1, 0]), `legacy-${i}`);
+        const prepare = db.prepare.bind(db);
+        let counting = false;
+        let legacyScans = 0;
+        const spy = spyOn(db, "prepare").mockImplementation((sql: string) => {
+            const statement = prepare(sql);
+            if (!sql.includes("SELECT DISTINCT e.model_id")) return statement;
+            for (const method of ["all", "run", "get", "iterate"] as const) {
+                const original = (statement as unknown as Record<string, unknown>)[method];
+                if (typeof original !== "function") continue;
+                Object.defineProperty(statement, method, {
+                    configurable: true,
+                    value: (...args: unknown[]) => {
+                        if (counting) legacyScans++;
+                        return (original as (...a: unknown[]) => unknown).apply(statement, args);
+                    },
+                });
+            }
+            return statement;
+        });
+        try {
+            const register = () =>
+                registerProjectEmbedding(
+                    db,
+                    project,
+                    localConfig("current"),
+                    { memoryEnabled: true, gitCommitEnabled: true },
+                    "/tmp/steady-state",
+                );
+            register();
+            counting = true;
+            register();
+            expect(legacyScans).toBe(0);
+        } finally {
+            spy.mockRestore();
+        }
     });
 
     it("deletes stale embedding rows in bounded batches and resumes on the next sweep", () => {
@@ -1220,7 +1549,7 @@ describe("project embedding registry", () => {
         ).run(now - 15 * 24 * 60 * 60 * 1000, projectIdentity, first.chunkModelId);
 
         const firstSweep = sweepStaleEmbeddingIdentitiesForProject(db, projectIdentity, now);
-        expect(firstSweep.chunkRowsDeleted).toBe(250);
+        expect(firstSweep.chunkRowsDeleted).toBe(25);
         expect(firstSweep.trackingRowsDeleted).toBe(0);
         expect(
             db
@@ -1228,11 +1557,59 @@ describe("project embedding registry", () => {
                     "SELECT COUNT(*) AS count FROM compartment_chunk_embeddings WHERE project_path = ? AND model_id = ?",
                 )
                 .get(projectIdentity, first.chunkModelId),
-        ).toEqual({ count: 50 });
+        ).toEqual({ count: 275 });
 
         const secondSweep = sweepStaleEmbeddingIdentitiesForProject(db, projectIdentity, now);
-        expect(secondSweep.chunkRowsDeleted).toBe(50);
-        expect(secondSweep.trackingRowsDeleted).toBe(1);
+        expect(secondSweep.chunkRowsDeleted).toBe(25);
+        expect(secondSweep.trackingRowsDeleted).toBe(0);
+        for (let batch = 0; batch < 9; batch++) {
+            expect(
+                sweepStaleEmbeddingIdentitiesForProject(db, projectIdentity, now).chunkRowsDeleted,
+            ).toBe(25);
+        }
+        const finalSweep = sweepStaleEmbeddingIdentitiesForProject(db, projectIdentity, now);
+        expect(finalSweep.chunkRowsDeleted).toBe(25);
+        expect(finalSweep.trackingRowsDeleted).toBe(1);
+    });
+
+    it("drains many stale GC batches within one maintenance tick", async () => {
+        const db = useTempDb();
+        const project = "git:gc-tick-drain";
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("current"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/gc-tick",
+        );
+        for (let i = 0; i < 100; i++)
+            db.prepare("INSERT INTO embedding_identity_active VALUES (?, 'memory', ?, 0)").run(
+                project,
+                `expired-${i}`,
+            );
+        expect(
+            (await drainStaleEmbeddingIdentitiesForProject(db, project)).trackingRowsDeleted,
+        ).toBe(100);
+    });
+
+    it("bounds stale GC even when expired identities have no vectors", () => {
+        const db = useTempDb();
+        const project = "git:empty-gc-bounded";
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("current"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/empty-gc",
+        );
+        for (let i = 0; i < 60; i++)
+            db.prepare("INSERT INTO embedding_identity_active VALUES (?, 'memory', ?, 0)").run(
+                project,
+                `expired-${i}`,
+            );
+        expect(sweepStaleEmbeddingIdentitiesForProject(db, project).trackingRowsDeleted).toBe(25);
+        expect(sweepStaleEmbeddingIdentitiesForProject(db, project).trackingRowsDeleted).toBe(25);
+        expect(sweepStaleEmbeddingIdentitiesForProject(db, project).trackingRowsDeleted).toBe(10);
     });
 
     it("suppresses GC while a project's last config load was untrusted", () => {
@@ -1318,7 +1695,7 @@ describe("project embedding registry", () => {
         );
 
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-wipe",
                 "git:wipe",
@@ -1326,7 +1703,12 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(db, "ses-wipe", "git:wipe", "stale:model"),
+            await loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-wipe",
+                "git:wipe",
+                "stale:model",
+            ),
         ).toHaveLength(1);
     });
 
@@ -1355,7 +1737,7 @@ describe("project embedding registry", () => {
         const first = await sweepAllRegisteredProjects(db, 5);
         expect(first.chunksEmbedded).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-backfill",
                 "git:backfill",
@@ -1435,7 +1817,7 @@ describe("project embedding registry", () => {
         }
 
         // And the compartment is fully embedded (one row per window, all persisted).
-        const rows = loadCompartmentChunkEmbeddingsForSearch(
+        const rows = await loadCompartmentChunkEmbeddingsForSearch(
             db,
             "ses-huge",
             "git:huge",
@@ -1467,7 +1849,7 @@ describe("project embedding registry", () => {
 
         expect(embedded).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-project-a",
                 "git:project-a",
@@ -1475,7 +1857,7 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-project-b",
                 "git:project-a",
@@ -1483,13 +1865,64 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-project-b",
                 "git:project-b",
                 currentChunkModelId("git:project-a"),
             ),
         ).toHaveLength(0);
+    });
+
+    it("registration scans once per identity and rescans after rebinding or chunk writes", () => {
+        const db = useTempDb();
+        const identity = "git:repair-memo";
+        const config = localConfig("test-model");
+        const features = { memoryEnabled: true, gitCommitEnabled: false };
+        seedCompartmentWithFts(db, "ses-repair-memo");
+        recordSessionProjectIdentity(db, "ses-repair-memo", identity);
+        const prepare = spyOn(db, "prepare");
+        const register = () =>
+            registerProjectEmbedding(db, identity, config, features, "/fixture/repair-memo");
+        try {
+            register();
+            const scans = () =>
+                prepare.mock.calls.filter(
+                    ([sql]) =>
+                        sql.startsWith("SELECT id FROM (") &&
+                        sql.includes(MIS_SCOPED_PROJECT_CHUNK_IDS_SQL),
+                ).length;
+            expect(scans()).toBe(1);
+            for (let poll = 0; poll < 5; poll++) {
+                db.prepare(
+                    "INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('unrelated', ?)",
+                ).run(String(poll));
+                recordSessionProjectIdentity(db, "ses-repair-memo", identity);
+                register();
+            }
+            expect(scans()).toBe(1);
+            db.prepare(
+                "UPDATE session_projects SET project_path = 'git:rebound' WHERE session_id = ?",
+            ).run("ses-repair-memo");
+            register();
+            expect(scans()).toBe(2);
+            const compartmentId = getCompartments(db, "ses-repair-memo")[0].id;
+            replaceCompartmentChunkEmbeddings(db, [
+                {
+                    compartmentId,
+                    sessionId: "ses-repair-memo",
+                    projectPath: identity,
+                    modelId: currentChunkModelId(identity),
+                    vector: new Float32Array([1, 0]),
+                    window: chunkCanonicalText("m[1] U: original", 1, 1, 512)[0],
+                },
+            ]);
+            register();
+            expect(scans()).toBe(3);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, identity)).toBe(false);
+        } finally {
+            prepare.mockRestore();
+        }
     });
 
     it("registers a current identity by reading and probes repairs through project indexes", () => {
@@ -1561,30 +1994,41 @@ describe("project embedding registry", () => {
         recordSessionProjectIdentity(db, "ses-repair", "git:right");
 
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(db, "ses-repair", "git:wrong", "chunk:model"),
+            await loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-repair",
+                "git:wrong",
+                "chunk:model",
+            ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(db, "ses-repair", "git:right", "chunk:model"),
+            await loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-repair",
+                "git:right",
+                "chunk:model",
+            ),
         ).toHaveLength(1);
     });
 
-    it("caps session-scoped chunk repair work per observation", () => {
-        const db = useTempDb();
-        const compartmentId = seedCompartmentWithFts(db, "ses-repair-batched");
-        const windows = chunkCanonicalText("[1] U: hello", 1, 1, 10_000);
-        replaceCompartmentChunkEmbeddings(
-            db,
-            windows.map((window) => ({
-                compartmentId,
-                sessionId: "ses-repair-batched",
-                projectPath: "git:wrong",
-                window,
-                modelId: "chunk:model",
-                vector: new Float32Array([1, 0]),
-            })),
-        );
-        db.prepare(
-            `WITH RECURSIVE seq(n) AS (
+    for (const mode of ["session", "registration"])
+        it(`caps ${mode}-scoped chunk repair work per observation`, async () => {
+            const db = useTempDb();
+            const compartmentId = seedCompartmentWithFts(db, "ses-repair-batched");
+            const windows = chunkCanonicalText("[1] U: hello", 1, 1, 10_000);
+            replaceCompartmentChunkEmbeddings(
+                db,
+                windows.map((window) => ({
+                    compartmentId,
+                    sessionId: "ses-repair-batched",
+                    projectPath: "git:wrong",
+                    window,
+                    modelId: "chunk:model",
+                    vector: new Float32Array([1, 0]),
+                })),
+            );
+            db.prepare(
+                `WITH RECURSIVE seq(n) AS (
                  SELECT 1
                  UNION ALL
                  SELECT n + 1 FROM seq WHERE n < 149
@@ -1599,26 +2043,64 @@ describe("project embedding registry", () => {
              FROM compartment_chunk_embeddings base
              CROSS JOIN seq
              WHERE base.compartment_id = ? AND base.model_id = ? AND base.window_index = 0`,
-        ).run(compartmentId, "chunk:model");
+            ).run(compartmentId, "chunk:model");
 
-        recordSessionProjectIdentity(db, "ses-repair-batched", "git:right");
-        expect(
-            db
-                .prepare(
-                    "SELECT COUNT(*) AS count FROM compartment_chunk_embeddings WHERE session_id = ? AND project_path = ?",
-                )
-                .get("ses-repair-batched", "git:right"),
-        ).toEqual({ count: 100 });
+            if (mode === "session")
+                recordSessionProjectIdentity(db, "ses-repair-batched", "git:right");
+            else {
+                db.prepare(`INSERT OR IGNORE INTO session_projects(session_id, harness, project_path, updated_at)
+                SELECT session_id, harness, 'git:right', 0 FROM compartment_chunk_embeddings WHERE compartment_id=? LIMIT 1`).run(
+                    compartmentId,
+                );
+                registerProjectEmbedding(
+                    db,
+                    "git:right",
+                    localConfig("repair-model"),
+                    { memoryEnabled: true, gitCommitEnabled: false },
+                    "/tmp/repair",
+                );
+            }
+            expect(
+                db
+                    .prepare(
+                        "SELECT COUNT(*) AS count FROM compartment_chunk_embeddings WHERE session_id = ? AND project_path = ?",
+                    )
+                    .get("ses-repair-batched", "git:right"),
+            ).toEqual({ count: mode === "session" ? 100 : 25 });
 
-        recordSessionProjectIdentity(db, "ses-repair-batched", "git:right");
-        expect(
-            db
-                .prepare(
-                    "SELECT COUNT(*) AS count FROM compartment_chunk_embeddings WHERE session_id = ? AND project_path = ?",
-                )
-                .get("ses-repair-batched", "git:right"),
-        ).toEqual({ count: 150 });
-    });
+            if (mode === "session")
+                recordSessionProjectIdentity(db, "ses-repair-batched", "git:right");
+            else {
+                db.prepare(`INSERT OR IGNORE INTO session_projects(session_id, harness, project_path, updated_at)
+                SELECT session_id, harness, 'git:right', 0 FROM compartment_chunk_embeddings WHERE compartment_id=? LIMIT 1`).run(
+                    compartmentId,
+                );
+                registerProjectEmbedding(
+                    db,
+                    "git:right",
+                    localConfig("repair-model"),
+                    { memoryEnabled: true, gitCommitEnabled: false },
+                    "/tmp/repair",
+                );
+            }
+            expect(
+                db
+                    .prepare(
+                        "SELECT COUNT(*) AS count FROM compartment_chunk_embeddings WHERE session_id = ? AND project_path = ?",
+                    )
+                    .get("ses-repair-batched", "git:right"),
+            ).toEqual({ count: mode === "session" ? 150 : 50 });
+            if (mode === "registration") {
+                expect(await drainProjectEmbeddingIdentityMaintenance(db, "git:right")).toBe(4);
+                expect(
+                    db
+                        .prepare(
+                            "SELECT COUNT(*) AS count FROM compartment_chunk_embeddings WHERE session_id = ? AND project_path = ?",
+                        )
+                        .get("ses-repair-batched", "git:right"),
+                ).toEqual({ count: 150 });
+            }
+        });
 
     // Issue 543: history embedding is not a memory feature. With memory off and
     // a provider configured, the passive backfill still embeds compartments,
@@ -1650,7 +2132,7 @@ describe("project embedding registry", () => {
         expect(result.chunksEmbedded).toBe(1);
         expect(result.memoriesEmbedded).toBe(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-memory-off",
                 "git:off",
@@ -1734,7 +2216,7 @@ describe("project embedding registry", () => {
         const first = await embedSessionCompartmentChunks(db, "git:window", "ses-window");
         expect(first.status).toBe("done");
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -1752,7 +2234,7 @@ describe("project embedding registry", () => {
 
         expect(getStoredModelId(db, "git:window")).toBe(firstSnapshot.modelId);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -1760,7 +2242,7 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -1772,7 +2254,7 @@ describe("project embedding registry", () => {
         expect(second.status).toBe("done");
         expect(second.embedded).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -1823,7 +2305,7 @@ describe("project embedding registry", () => {
         expect(await embedUnembeddedCompartmentChunksForProject(db, "git:unmapped")).toBe(0);
         expect(providerCalls).toBe(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-unmapped",
                 "git:unmapped",
@@ -1862,15 +2344,17 @@ describe("project embedding registry", () => {
         // Progress is monotonic and ends at total; the only session embedded is ses-embed.
         expect(progress.at(-1)).toEqual({ embedded: 3, total: 3 });
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
-                db,
-                "ses-embed",
-                "git:embed",
-                currentChunkModelId("git:embed"),
+            (
+                await loadCompartmentChunkEmbeddingsForSearch(
+                    db,
+                    "ses-embed",
+                    "git:embed",
+                    currentChunkModelId("git:embed"),
+                )
             ).length,
         ).toBeGreaterThanOrEqual(3);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-other",
                 "git:embed",

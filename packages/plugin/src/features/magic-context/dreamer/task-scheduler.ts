@@ -7,6 +7,7 @@ import type { ModelInput } from "../../../shared/model-resolution";
 import type { Database } from "../../../shared/sqlite";
 import { isUsableProjectIdentity } from "../memory/project-identity";
 import { nextDueAtMs } from "./cron";
+import { pruneIdleScheduleIdentities } from "./idle-schedule-prune";
 import {
     acquireLeaseWithAcquisition,
     type LeaseAcquisition,
@@ -20,13 +21,14 @@ import {
     seedTaskScheduleState,
     writeTaskScheduleState,
 } from "./storage-task-schedule";
-import { evaluateTaskGate, getDreamTaskBacklogs } from "./task-gates";
+import { evaluateTaskGate, getDreamTaskBacklogs, taskHasSchedulableInput } from "./task-gates";
 import {
     CANONICAL_DREAM_TASKS,
     compareTaskOrder,
     type DreamTaskBacklog,
     type DreamTaskBacklogMap,
     type DreamTaskName,
+    dreamTaskAllowedBySettings,
     leaseKeyFor,
     leaseKindFor,
 } from "./task-registry";
@@ -43,6 +45,8 @@ export interface DreamTaskRuntimeConfig {
     schedule: string;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
+    /** Source of the selected task model, retained for host refusal diagnostics. */
+    modelConfigKey?: string;
     /** Configured Pi chain contained no models in Pi's registry. */
     modelChainUnavailable?: boolean;
     thinkingLevel?: PiThinkingLevel;
@@ -58,7 +62,9 @@ export interface DreamTaskRuntimeConfig {
 }
 
 export interface TaskExecOutcome {
-    status: "completed" | "failed";
+    status: "completed" | "failed" | "skipped";
+    /** A failed/skipped outcome caused by the batch signal, not an independent failure. */
+    cancelled?: true;
     /** A transient failure (provider/network/rate-limit/timeout) hot-retries up to
      *  MAX_TASK_RETRIES; a permanent failure advances to the next cron slot. */
     transient?: boolean;
@@ -66,7 +72,7 @@ export interface TaskExecOutcome {
     /** Structured user-facing diagnostic while `error` remains the legacy value
      *  persisted in task schedule state. */
     failureDetail?: string;
-    /** Successful task detail surfaced by a manual `/ctx-dream` run. */
+    /** Completed task detail or explicit skip reason surfaced by `/ctx-dream`. */
     detail?: string;
     /** Run-local backlog when a task's scope differs from its next scheduled scope. */
     backlog?: DreamTaskBacklog;
@@ -87,6 +93,7 @@ export interface TaskExecutorContext {
     holderId: string;
     leaseKey: string;
     leaseAcquisition?: LeaseAcquisition;
+    signal?: AbortSignal;
 }
 
 export type TaskExecutor = (
@@ -100,12 +107,42 @@ export interface RunDueTasksDeps {
     tasks: readonly DreamTaskRuntimeConfig[];
     executor: TaskExecutor;
     now?: number;
+    /** Cancels the batch; an in-flight executor gets the same signal and may finish cleanup. */
+    signal?: AbortSignal;
+    /**
+     * The host's `memory.enabled` for this project. `false` means this caller
+     * leaves the project-memory tasks alone (their existing rows are kept) and
+     * still runs the tasks that serve other settings; omitted means on.
+     */
+    projectMemoryEnabled?: boolean;
+    /** The host's `smart_notes.enabled`. `false` drops evaluate-smart-notes; omitted means on. */
+    smartNotesEnabled?: boolean;
+}
+
+/**
+ * The caller's tasks that the project's settings allow: projectMemoryEnabled
+ * gates the project-memory tasks and smartNotesEnabled gates
+ * evaluate-smart-notes (see dreamTaskAllowedBySettings). A task left out here
+ * is not seeded, run or advanced, so its schedule rows stay untouched for any
+ * other worktree or host whose caller shares the same project identity.
+ */
+function tasksAllowedBySettings(deps: RunDueTasksDeps): readonly DreamTaskRuntimeConfig[] {
+    return deps.tasks.filter((config) =>
+        dreamTaskAllowedBySettings(config.task, {
+            projectMemoryEnabled: deps.projectMemoryEnabled,
+            smartNotesEnabled: deps.smartNotesEnabled,
+        }),
+    );
 }
 
 /** First-seed a task's schedule row if absent. next_due_at from cron(after now);
  *  last_run_at seeded from the legacy per-project `last_dream_at` so a freshly
  *  upgraded project doesn't treat every task as never-run (full historical pass).
- *  Idempotent — ON CONFLICT DO NOTHING (see storage). */
+ *  Idempotent — ON CONFLICT DO NOTHING (see storage).
+ *
+ *  A task is seeded only once the identity has the input it works on (see
+ *  taskHasSchedulableInput); until then it gets no row, so a directory that
+ *  never produces a memory never carries memory-maintenance schedules. */
 function ensureSeeded(
     db: Database,
     projectIdentity: string,
@@ -113,6 +150,7 @@ function ensureSeeded(
     now: number,
 ): void {
     if (getTaskScheduleState(db, projectIdentity, config.task)) return;
+    if (!taskHasSchedulableInput(config.task, db, projectIdentity, now)) return;
     const legacy = getDreamState(db, `last_dream_at:${projectIdentity}`);
     const legacyLastRun = legacy ? Number(legacy) : null;
     const lastRunAt = legacyLastRun && Number.isFinite(legacyLastRun) ? legacyLastRun : null;
@@ -153,8 +191,10 @@ function reconcileSchedule(
     now: number,
 ): void {
     ensureSeeded(db, projectIdentity, config, now);
-    if (getTaskScheduleState(db, projectIdentity, config.task)?.schedule === config.schedule)
-        return;
+    const current = getTaskScheduleState(db, projectIdentity, config.task);
+    // No row means the task has no input yet: nothing to reconcile, and
+    // reconciling must not create the row seeding just declined to create.
+    if (!current || current.schedule === config.schedule) return;
 
     // Cron search can scan years for an impossible expression. Do it before
     // taking the write lock; only the row-dependent decision belongs inside.
@@ -231,6 +271,14 @@ export function planDueTasks(
     const pruned = pruneNonCanonicalTaskRows(db, projectIdentity, CANONICAL_DREAM_TASKS);
     if (pruned > 0) {
         log(`[dreamer] pruned ${pruned} retired task row(s) for ${projectIdentity}`);
+    }
+    // Identities that can do nothing (no memories, no recent sessions, no task
+    // input) are removed across the whole store, at most once a day. A failure
+    // here must not stop this identity's own tasks.
+    try {
+        pruneIdleScheduleIdentities(db, now);
+    } catch (error) {
+        log("[dreamer] idle schedule pruning failed:", error);
     }
 
     const due: DueTask[] = [];
@@ -352,6 +400,7 @@ interface DomainGroupCallbacks {
      */
     leaseWaitMs?: number;
     onRan?: (task: DreamTaskName, detail?: string, backlog?: DreamTaskBacklog) => void;
+    onSkipped?: (task: DreamTaskName, reason?: string) => void;
     onFailed?: (task: DreamTaskName, error?: string) => void;
     onBusy?: (task: DreamTaskName) => void;
 }
@@ -361,12 +410,29 @@ const LEASE_WAIT_POLL_MS = 2_000;
 /** Lease wait budget for manual /ctx-dream runs. */
 export const MANUAL_RUN_LEASE_WAIT_MS = 60_000;
 
+function waitForLeasePoll(signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+        if (signal?.aborted) {
+            resolve();
+            return;
+        }
+        const done = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", done);
+            resolve();
+        };
+        const timer = setTimeout(done, LEASE_WAIT_POLL_MS);
+        signal?.addEventListener("abort", done, { once: true });
+    });
+}
+
 async function runDomainGroup(
     deps: RunDueTasksDeps,
     group: DueTask[],
     cb?: DomainGroupCallbacks,
 ): Promise<void> {
-    const { db, projectIdentity, executor } = deps;
+    const { db, projectIdentity, executor, signal } = deps;
+    if (signal?.aborted) return;
     // All tasks in a group share a lease domain → one key for the group.
     const leaseKey = leaseKeyFor(group[0].config.task, projectIdentity);
     const holderId = crypto.randomUUID();
@@ -380,7 +446,8 @@ async function runDomainGroup(
         // tick retries anyway.
         const deadline = Date.now() + cb.leaseWaitMs;
         while (!acquisition && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, LEASE_WAIT_POLL_MS));
+            await waitForLeasePoll(signal);
+            if (signal?.aborted) return;
             acquisition = acquireLeaseWithAcquisition(db, holderId, leaseKey);
         }
     }
@@ -397,6 +464,7 @@ async function runDomainGroup(
         for (const due of [...group].sort((a, b) =>
             compareTaskOrder(a.config.task, b.config.task),
         )) {
+            if (signal?.aborted) break;
             // Refresh at each task boundary so setup and gated siblings cannot
             // consume the next task's entire lease before its heartbeat starts.
             if (!reacquireOwnedLease(db, holderId, leaseKey, acquisition.generation)) {
@@ -440,13 +508,35 @@ async function runDomainGroup(
                     holderId,
                     leaseKey,
                     leaseAcquisition: acquisition,
+                    ...(signal ? { signal } : {}),
                 });
             } catch (error) {
+                if (
+                    signal?.aborted &&
+                    (Object.is(error, signal.reason) ||
+                        (error instanceof Error && Object.is(error.cause, signal.reason)))
+                ) {
+                    break;
+                }
                 outcome = { status: "failed", transient: true, error: String(error) };
             }
 
+            // Abort alone cannot tell a completed run or a genuine provider failure from
+            // a cancellation. Only the executor can attribute a returned outcome to it.
+            if (signal?.aborted && outcome.status !== "completed" && outcome.cancelled) break;
+
             const finishedAt = Date.now();
-            if (outcome.status === "completed") {
+            if (outcome.status === "skipped") {
+                advanceAfterRun(
+                    db,
+                    projectIdentity,
+                    due,
+                    finishedAt,
+                    "skipped",
+                    outcome.detail ?? null,
+                );
+                cb?.onSkipped?.(due.config.task, outcome.detail);
+            } else if (outcome.status === "completed") {
                 advanceAfterRun(
                     db,
                     projectIdentity,
@@ -487,10 +577,12 @@ async function runDomainGroup(
 }
 
 export interface ManualRunResult {
-    /** Tasks that actually executed (gate passed, lease acquired). */
+    /** Tasks that completed work (gate passed, lease acquired), excluding unavailable runs. */
     ran: string[];
     /** Tasks that were skipped because their activity gate failed. */
     skippedNoWork: string[];
+    /** Tasks unavailable or disabled, with their explicit skip reasons. */
+    skipped?: string[];
     /** Tasks whose domain lease was busy (another run in progress). */
     deferredBusy: string[];
     /** Tasks that ran but failed. */
@@ -530,17 +622,21 @@ export async function runManualDream(
         backlogAfter: {},
     };
 
-    if (!isUsableProjectIdentity(deps.projectIdentity)) return result;
+    if (deps.signal?.aborted || !isUsableProjectIdentity(deps.projectIdentity)) return result;
+    // The same per-task settings gate as scheduled runs: a forced project-memory
+    // task still honors the project's memory opt-out, while docs, smart-note and
+    // user-memory tasks stay available with memory off.
+    const allowed = tasksAllowedBySettings(deps);
     let selected: readonly DreamTaskRuntimeConfig[];
     let forceGate = false;
     if (deps.task) {
-        const cfg = deps.tasks.find((t) => t.task === deps.task);
+        const cfg = allowed.find((t) => t.task === deps.task);
         if (!cfg) return result;
         selected = [cfg];
         forceGate = true; // explicit single-task run ignores the activity gate
     } else {
         // All enabled tasks (schedule != ""); disabled tasks stay off even manually.
-        selected = deps.tasks.filter((t) => t.schedule.trim() !== "");
+        selected = allowed.filter((t) => t.schedule.trim() !== "");
     }
     if (selected.length === 0) return result;
 
@@ -548,7 +644,9 @@ export async function runManualDream(
     result.backlogBefore = getDreamTaskBacklogs(deps.db, deps.projectIdentity, selectedTaskNames);
     result.backlogAfter = { ...result.backlogBefore };
 
-    // Seed rows so completion advancement has a row to update.
+    // Seed rows for tasks that have input. A forced run of a task without a row
+    // still records its outcome: the completion and failure writes create the
+    // row when it is missing.
     for (const cfg of selected) ensureSeeded(deps.db, deps.projectIdentity, cfg, now);
 
     // Build synthetic DueTasks (scheduledAt = now, since manual ignores schedule).
@@ -607,6 +705,8 @@ export async function runManualDream(
                     if (detail) result.details?.push(detail);
                     if (backlog) runLocalBacklogs[t] = backlog;
                 },
+                onSkipped: (task, reason) =>
+                    (result.skipped ??= []).push(`${task}: ${reason ?? "unavailable"}`),
                 onFailed: (task, error) => {
                     result.failed.push(task);
                     if (error) result.failureDetails?.push(`${task}: ${error}`);
@@ -631,9 +731,18 @@ export async function runManualDream(
 export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<number> {
     // A blank identity is an unresolved directory, not a project; running tasks
     // for it would read and write project-scoped rows under the key "".
-    if (!isUsableProjectIdentity(deps.projectIdentity)) return 0;
+    if (deps.signal?.aborted || !isUsableProjectIdentity(deps.projectIdentity)) return 0;
+    // Each task follows the setting of what it serves. With project memory off
+    // the memory tasks are neither seeded, run nor advanced and their rows are
+    // left alone: a `git:` identity is shared by every worktree and host of the
+    // repository, and one with memory on keeps using those rows and the progress
+    // they record (retrospective watermark, open verify-broad cycle, curate
+    // rotation). An identity with no memories and nothing else to do loses its
+    // rows to the daily idle prune instead.
+    const tasks = tasksAllowedBySettings(deps);
+    if (tasks.length === 0) return 0;
     const now = deps.now ?? Date.now();
-    const due = planDueTasks(deps.db, deps.projectIdentity, deps.tasks, now);
+    const due = planDueTasks(deps.db, deps.projectIdentity, tasks, now);
     if (due.length === 0) return 0;
 
     // Pre-lease gate: cheap filter so we don't even acquire a lease for a task

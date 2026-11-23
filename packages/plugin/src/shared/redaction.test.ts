@@ -188,3 +188,64 @@ describe("redaction — long-input safety", () => {
         });
     });
 });
+
+describe("redaction gaps: unambiguous secret key names and header/URL credentials", () => {
+    test("object keys naming a password, secret, credential or ID token are redacted", () => {
+        for (const key of [
+            "db_password",
+            "id_token",
+            "secret_value",
+            "smtp_password",
+            "aws_credentials",
+        ]) {
+            expect(isSecretKey(key)).toBe(true);
+            expect(sanitizeConfigValue({ [key]: "hunter2-value" })).toEqual({
+                [key]: expect.stringContaining("<REDACTED:"),
+            });
+        }
+    });
+
+    test("ambiguous key/token compounds that are counts or labels stay visible", () => {
+        for (const key of [
+            "max_tokens",
+            "input_tokens",
+            "cache_key",
+            "sort_key",
+            "password_min_length",
+        ]) {
+            expect(isSecretKey(key)).toBe(false);
+        }
+    });
+
+    test("URL userinfo credentials are redacted", () => {
+        const redacted = redactSecretText(
+            "connecting to https://alice:s3cretPass@db.example.com/x",
+        );
+        expect(redacted).not.toContain("s3cretPass");
+        expect(redacted).toContain("db.example.com");
+    });
+
+    test("Basic authorization and API-key headers are redacted", () => {
+        const basic = redactSecretText("Authorization: Basic YWxpY2U6czNjcmV0UGFzcw==");
+        expect(basic).not.toContain("YWxpY2U6czNjcmV0UGFzcw==");
+        const apiKey = redactSecretText("x-api-key: live_9f8e7d6c5b4a3");
+        expect(apiKey).not.toContain("live_9f8e7d6c5b4a3");
+        expect(apiKey).toContain("x-api-key");
+    });
+});
+
+describe("public diagnostic credential shapes", () => {
+    test("redacts unquoted colon credentials without removing scalar diagnostics", () => {
+        expect(redactSecretText("password: colonSecret700 token: anotherSecret700")).toBe(
+            "password: <REDACTED:credential> token: <REDACTED:credential>",
+        );
+        expect(redactSecretText("token: 1234567 secret: false")).toBe(
+            "token: 1234567 secret: false",
+        );
+    });
+    test("redacts hyphenated and underscored GitHub token payloads completely", () => {
+        expect(redactSecretText("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890-extra_payload")).toBe(
+            "<GITHUB_TOKEN_REDACTED>",
+        );
+    });
+});

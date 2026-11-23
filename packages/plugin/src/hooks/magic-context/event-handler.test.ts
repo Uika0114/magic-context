@@ -1,8 +1,10 @@
+import { promptAsyncAndWaitForIdle } from "../../shared/prompt-async-transport";
 import { drainNotifications } from "../../shared/rpc-notifications";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
@@ -11,8 +13,12 @@ import {
     __resetMessageIndexAsyncForTests,
     isSessionReconciled,
 } from "../../features/magic-context/message-index-async";
-import { createScheduler } from "../../features/magic-context/scheduler";
+import { computeHardCacheExpired, createScheduler } from "../../features/magic-context/scheduler";
 import { recordSessionProjectIdentity } from "../../features/magic-context/session-project-storage";
+import {
+    seedRetainedSession,
+    snapshotSessionRows,
+} from "../../features/magic-context/session-retention.fixture";
 import {
     applyStrippedPlaceholderDelta,
     closeDatabase,
@@ -53,11 +59,16 @@ import type { ContextUsage } from "../../features/magic-context/types";
 import { getWindowReportsPath } from "../../features/magic-context/window-report-ledger";
 import { createEventHandler as createPluginEventHandler } from "../../plugin/event";
 import {
+    forgetUnpublishedAutoSearchNoHint,
+    getUnpublishedAutoSearchNoHint,
+    rememberUnpublishedAutoSearchNoHint,
+} from "../../shared/auto-search-lifecycle";
+import {
     clearModelsDevCache,
     refreshModelLimitsFromApi,
     resetAuthRewarmLatchForTest,
 } from "../../shared/models-dev-cache";
-import { clearWindowOverlayCacheForTest, setWindowOverlayPath } from "../../shared/window-geometry";
+import { clearWindowGeometryLogForTest } from "../../shared/window-geometry";
 import { describeContextLimitChange } from "./context-limit-resolution";
 import { createEventHandler } from "./event-handler";
 import { resolveContextLimit as resolveLimitForTest } from "./event-resolvers";
@@ -83,8 +94,7 @@ afterEach(() => {
     transformDecisionLogTest.reset();
     closeDatabase();
     clearModelsDevCache();
-    setWindowOverlayPath(undefined);
-    clearWindowOverlayCacheForTest();
+    clearWindowGeometryLogForTest();
     if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = originalXdgDataHome;
 
@@ -99,7 +109,7 @@ afterEach(() => {
 });
 
 function makeTempDir(prefix: string): string {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = createTestTempDirFromPath(join(tmpdir(), prefix));
     tempDirs.push(dir);
     return dir;
 }
@@ -200,8 +210,57 @@ function providersClient(limit: number, prompt?: ReturnType<typeof mock>) {
     };
 }
 
-// Captured 400 body for Claude Fable 5.1 and Claude Opus 5.5 (identical on both),
-// from docs/reports/anthropic-thinking-binding.md section 2.
+describe("provider-measured proven floor", () => {
+    it("keeps accepted 757872 and 1328370 inputs unscaled and excludes failed usage", async () => {
+        useTempDataHome("context-event-measured-floor-");
+        const deps = createDeps(new Map());
+        const handler = createEventHandler(deps);
+        const sessionID = "ses-measured-floor";
+        for (const [ordinal, input] of [757_872, 1_328_370].entries()) {
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: `measured-${ordinal}`,
+                            role: "assistant",
+                            sessionID,
+                            providerID: "cursor",
+                            modelID: "grok-4.7",
+                            finish: "stop",
+                            tokens: { input, cache: { read: 0, write: 0 } },
+                        },
+                    },
+                },
+            });
+            const meta = getOrCreateSessionMeta(deps.db, sessionID);
+            expect(meta.observedSafeInputTokens).toBe(input);
+            expect(meta.lastUsageContextLimit).toBe(input);
+            expect(meta.lastContextPercentage).toBe(100);
+        }
+        await handler({
+            event: {
+                type: "message.updated",
+                properties: {
+                    info: {
+                        id: "measured-2",
+                        role: "assistant",
+                        sessionID,
+                        providerID: "cursor",
+                        modelID: "grok-4.7",
+                        finish: "error",
+                        error: { message: "quota exhausted" },
+                        tokens: { input: 8_732_692, cache: { read: 0, write: 0 } },
+                    },
+                },
+            },
+        });
+        expect(getOrCreateSessionMeta(deps.db, sessionID).observedSafeInputTokens).toBe(1_328_370);
+    });
+});
+
+// The provider's binding-error body identifies lowered wire-array positions,
+// not host message ids, so recovery cannot infer a single offending host row.
 const LIVE_BINDING_400_BODY = {
     type: "error",
     error: {
@@ -213,6 +272,45 @@ const LIVE_BINDING_400_BODY = {
 };
 
 describe("createEventHandler", () => {
+    for (const [providerID, modelID] of [
+        ["google-vertex-anthropic", "claude-sonnet-5-5@20260930"],
+        ["amazon-bedrock", "anthropic.claude-opus-5-5-v1:0"],
+        ["vertex-eu-anthropic", "claude-fable-5-1"],
+        // Fable 5.2 and Mythos 5.1/5.2 return the same binding 400 as Fable 5.1.
+        ["anthropic", "claude-fable-5-2"],
+        ["amazon-bedrock", "us.anthropic.claude-fable-5-2-v1:0"],
+        ["openrouter", "anthropic/claude-fable-5.2"],
+        ["anthropic", "claude-mythos-5-1"],
+        ["google-vertex-anthropic", "claude-mythos-5-2@20261109"],
+    ]) {
+        it(`arms binding recovery via ${providerID}/${modelID}`, async () => {
+            useTempDataHome("context-event-cloud-binding-");
+            const deps = createDeps(new Map());
+            const handler = createEventHandler(deps);
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: "failed-shell",
+                            role: "assistant",
+                            sessionID: "ses-cloud-binding",
+                            providerID,
+                            modelID,
+                            error: {
+                                status: 400,
+                                data: { message: JSON.stringify(LIVE_BINDING_400_BODY) },
+                            },
+                        },
+                    },
+                },
+            });
+            expect(getThinkingBindingRecoveryTarget(deps.db, "ses-cloud-binding")).toBe(
+                "all_reasoning_bearing_assistants",
+            );
+        });
+    }
+
     it("observes both user and assistant message events without a transform pass", async () => {
         useTempDataHome("context-event-activity-");
         const deps = createDeps(new Map());
@@ -615,7 +713,7 @@ describe("createEventHandler", () => {
     it("binds host-created children without a transform and does not bind directoryless events", async () => {
         useTempDataHome("context-event-binding-");
         const handler = createEventHandler(createDeps(new Map()));
-        const directory = mkdtempSync(join(tmpdir(), "context-child-project-"));
+        const directory = createTestTempDirFromPath(join(tmpdir(), "context-child-project-"));
         tempDirs.push(directory);
         for (const [id, parentID] of [
             ["ses-parent", ""],
@@ -743,34 +841,8 @@ describe("createEventHandler", () => {
         );
     });
 
-    it("treats provider usage above an overlay-backed window as real pressure on every reading", async () => {
+    it("counts provider usage beyond a catalog window as pressure on every reading", async () => {
         useTempDataHome("context-event-above-window-usage-");
-        const overlayPath = join(makeTempDir("context-event-overlay-"), "window-overlay.json");
-        writeFileSync(
-            overlayPath,
-            JSON.stringify({
-                schema: "fusiform-window-overlay/v1",
-                generated_at: "2026-09-11T00:00:00Z",
-                minted_provider_ids: [],
-                cells: [
-                    {
-                        provider_id: "test-provider",
-                        model_id: "test-model",
-                        facts: {
-                            "window.enforced": {
-                                value: { kind: "stated", value: 272_000 },
-                                grade: "measured",
-                                units: "provider",
-                                boundary: "Observed",
-                                source_ref: "session regression fixture",
-                                observed_at: "2026-09-11T00:00:00Z",
-                            },
-                        },
-                    },
-                ],
-            }),
-        );
-        setWindowOverlayPath(overlayPath);
         await refreshModelLimitsFromApi({
             config: {
                 providers: async () => ({
@@ -780,7 +852,7 @@ describe("createEventHandler", () => {
                                 id: "test-provider",
                                 models: {
                                     "test-model": {
-                                        limit: { context: 272_000, output: 128_000 },
+                                        limit: { context: 272_000, output: 32_000 },
                                     },
                                 },
                             },
@@ -813,31 +885,26 @@ describe("createEventHandler", () => {
         recordDetectedContextLimit(deps.db, "ses-impossible-usage", 200_000);
         await reading(291_680, 8_320);
 
-        // The provider accepted a 300K prompt on a model configured at 272K.
-        // It is the real prompt size, measured against the configured usable
-        // limit, so pressure is past the emergency line.
+        // Catalog metadata can be disproved by an accepted request. This 300K
+        // request raises the usable input limit to 300K while its usage is still
+        // counted as pressure, not discarded as impossible.
         let meta = getOrCreateSessionMeta(deps.db, "ses-impossible-usage");
         expect(meta.lastInputTokens).toBe(300_000);
-        expect(meta.lastUsageContextLimit).toBe(240_000);
-        expect(meta.lastContextPercentage).toBeCloseTo((300_000 / 240_000) * 100, 5);
+        expect(meta.lastUsageContextLimit).toBe(300_000);
+        expect(meta.lastContextPercentage).toBe(100);
         expect(contextUsageMap.get("ses-impossible-usage")?.usage.inputTokens).toBe(300_000);
         // The limit learned from an earlier overflow error is disproved by the
         // accepted request and cleared.
         expect(getOverflowState(deps.db, "ses-impossible-usage").detectedContextLimit).toBe(0);
-        // The configured window stays the user's limit: the reading is pressure,
-        // not a proven capacity that would widen the window. (Recording the
-        // learned limit above reset the proven floor to 0.)
-        expect(meta.observedSafeInputTokens).toBe(0);
+        expect(meta.observedSafeInputTokens).toBe(300_000);
 
-        // Staying above the configured window keeps counting on every reading.
+        // After the accepted 300K input raises the usable limit, accepted 310K
+        // input is also counted as pressure.
         await reading(310_000, 0);
         meta = getOrCreateSessionMeta(deps.db, "ses-impossible-usage");
         expect(meta.lastInputTokens).toBe(310_000);
-        expect(meta.lastContextPercentage).toBeCloseTo((310_000 / 240_000) * 100, 5);
-        expect(contextUsageMap.get("ses-impossible-usage")?.usage.percentage).toBeCloseTo(
-            (310_000 / 240_000) * 100,
-            5,
-        );
+        expect(meta.lastContextPercentage).toBe(100);
+        expect(contextUsageMap.get("ses-impossible-usage")?.usage.percentage).toBe(100);
     });
 
     it("clears a stale unkeyed detected limit on the first successful event after restart", async () => {
@@ -1152,6 +1219,82 @@ describe("createEventHandler", () => {
         expect(getOrCreateSessionMeta(openDatabase(), "ses-idle").lastResponseTime).toBe(5_000);
     });
 
+    it("expires once after switching to usage-less completed replies, but not on shells or failures", async () => {
+        useTempDataHome("context-event-no-usage-completion-");
+        const deps = createDeps(new Map());
+        const handler = createEventHandler(deps);
+        const sessionID = "ses-no-usage-switch";
+        const now = Date.now();
+        const previous = now - 2 * 3_600_000;
+        const emit = (info: Record<string, unknown>) =>
+            handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            role: "assistant",
+                            sessionID,
+                            providerID: "test-provider",
+                            modelID: "usage-less",
+                            ...info,
+                        },
+                    },
+                },
+            });
+        await emit({
+            id: "msg_01",
+            modelID: "usage-bearing",
+            finish: "stop",
+            time: { completed: previous },
+            tokens: { input: 1_000 },
+        });
+        // Age the persisted response clock, as a resumed session's idle gap would.
+        updateSessionMeta(deps.db, sessionID, { cacheTtl: "1h", lastResponseTime: previous });
+        deps.contextUsageMap.clear();
+        for (const info of [
+            { id: "msg_02", tokens: { input: 0 }, time: { created: now } },
+            {
+                id: "msg_03",
+                finish: "error",
+                time: { completed: now },
+                error: { name: "APIError" },
+            },
+            {
+                id: "msg_04",
+                finish: "stop",
+                time: { completed: now },
+                error: { name: "MessageAbortedError" },
+            },
+        ])
+            await emit(info);
+        // The idle clock decides whether the provider cache counts as expired.
+        const expired = (at: number) => {
+            const meta = getOrCreateSessionMeta(deps.db, sessionID);
+            return computeHardCacheExpired(meta.cacheTtl, meta.lastResponseTime, at);
+        };
+        expect(getOrCreateSessionMeta(deps.db, sessionID).lastResponseTime).toBe(previous);
+        expect(expired(now)).toBe(true);
+        await emit({ id: "msg_05", finish: "stop", time: { completed: now } });
+        expect(getOrCreateSessionMeta(deps.db, sessionID).lastResponseTime).toBe(now);
+        expect(getOrCreateSessionMeta(deps.db, sessionID).lastInputTokens).toBe(1_000);
+        expect(expired(now + 1_000)).toBe(false);
+        await emit({
+            id: "msg_06",
+            finish: "stop",
+            time: { completed: now + 2_000 },
+            tokens: { input: 0 },
+        });
+        expect(expired(now + 3_000)).toBe(false);
+        await emit({
+            id: "msg_01",
+            modelID: "usage-bearing",
+            finish: "stop",
+            time: { completed: previous },
+            tokens: { input: 1_000 },
+        });
+        expect(getOrCreateSessionMeta(deps.db, sessionID).lastResponseTime).toBe(now + 2_000);
+    });
+
     it("ignores tokenless assistant updates when no prior usage exists", async () => {
         useTempDataHome("context-event-no-finish-");
         const handler = createEventHandler(createDeps(new Map()));
@@ -1324,6 +1467,25 @@ describe("createEventHandler", () => {
         expect(getTagsBySession(openDatabase(), "ses-clean")).toHaveLength(0);
         expect(getMaxCompressionDepth(openDatabase(), "ses-clean")).toBe(0);
         expect(getOrCreateSessionMeta(openDatabase(), "ses-clean").isSubagent).toBe(false);
+    });
+
+    it("session.deleted still removes summaries, raw history and every seeded session row", async () => {
+        useTempDataHome("context-event-explicit-delete-");
+        const deps = createDeps(new Map());
+        const sessionId = "ses-explicit-delete";
+        seedRetainedSession(deps.db, sessionId, Date.now() - 25 * 60 * 60 * 1000);
+        const before = snapshotSessionRows(deps.db, sessionId);
+        expect(before.compartments).toHaveLength(40);
+        expect(before.source_contents).toHaveLength(1);
+        expect(before.message_history_fts).toHaveLength(1);
+
+        await createEventHandler(deps)({
+            event: { type: "session.deleted", properties: { info: { id: sessionId } } },
+        });
+
+        for (const [table, rows] of Object.entries(snapshotSessionRows(deps.db, sessionId))) {
+            expect(rows, `${table} retained deleted session data`).toEqual([]);
+        }
     });
 
     it("retries a failed deleted-session cleanup from its durable marker", async () => {
@@ -1729,6 +1891,8 @@ describe("createEventHandler", () => {
         useTempDataHome("context-event-message-removed-note-");
         const deps = createDeps(new Map());
         const handler = createEventHandler(deps);
+        rememberUnpublishedAutoSearchNoHint("ses-note", "msg-note", "error");
+        rememberUnpublishedAutoSearchNoHint("ses-note", "msg-other", "error");
 
         appendNoteNudgeAnchor(deps.db, "ses-note", "msg-note", "Remember this");
         appendNoteNudgeAnchor(deps.db, "ses-note", "msg-other", "Keep this");
@@ -1753,6 +1917,9 @@ describe("createEventHandler", () => {
         expect(getNoteNudgeAnchors(openDatabase(), "ses-note")).toEqual([
             { messageId: "msg-other", text: "Keep this" },
         ]);
+        expect(getUnpublishedAutoSearchNoHint("ses-note", "msg-note")).toBeUndefined();
+        expect(getUnpublishedAutoSearchNoHint("ses-note", "msg-other")).toBe("error");
+        forgetUnpublishedAutoSearchNoHint("ses-note", "msg-other");
         expect(getAutoSearchHintDecisions(openDatabase(), "ses-note")).toEqual([
             { messageId: "msg-other", decision: "no-hint", reason: "empty" },
         ]);
@@ -2405,4 +2572,39 @@ describe("createEventHandler — usage is recorded before the model-limit refres
         expect(contextUsageMap.get(SESSION)?.usage.inputTokens).toBe(95_000);
         expect(getOrCreateSessionMeta(deps.db, SESSION).lastInputTokens).toBe(95_000);
     });
+});
+
+it("forwards an early dreamer model error into its active asynchronous wait", async () => {
+    useTempDataHome("context-dreamer-provider-error-");
+    const handler = createEventHandler(createDeps(new Map()));
+    const message =
+        "The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed deepseek-v4-flash";
+    const client = {
+        session: {
+            messages: async () => ({ data: [] }),
+            status: async () => ({ data: {} }),
+            promptAsync: async () => {
+                await handler({
+                    event: {
+                        type: "session.error",
+                        properties: {
+                            sessionID: "ses-dreamer-error",
+                            error: { name: "APIError", data: { statusCode: 400, message } },
+                        },
+                    },
+                });
+                return {};
+            },
+        },
+    } as never;
+    await expect(
+        promptAsyncAndWaitForIdle(
+            client,
+            {
+                path: { id: "ses-dreamer-error" },
+                body: { parts: [{ type: "text", text: "map" }] },
+            },
+            { pollIntervalMs: 1, startGraceMs: 20 },
+        ),
+    ).rejects.toThrow(`${message} (status=400)`);
 });

@@ -38,16 +38,12 @@ describe("D2 completion receipts", () => {
 			const samples: PiTransformTimingSample[] = [];
 			let lock = false;
 			let armLock = false;
-			const restore = setPiTransformTimingObserver((sample) => {
-				samples.push(sample);
-				if (armLock && sample.stage === "tagMessages") {
+			const restore = setPiTransformTimingObserver((sample) => samples.push(sample));
+			const restoreGate = internals.setMutationGateObserverForTests((gate) => {
+				if (armLock && gate.shouldApplyPendingOps) {
 					blocker.exec("BEGIN IMMEDIATE");
 					lock = true;
 					armLock = false;
-				}
-				if (lock && sample.stage === "applyPendingOperations") {
-					blocker.exec("ROLLBACK");
-					lock = false;
 				}
 			});
 			try {
@@ -61,15 +57,15 @@ describe("D2 completion receipts", () => {
 				signalPiHistoryRefresh(f.sessionId);
 				samples.length = 0;
 				armLock = true;
-				await f.pass();
+				// The outer native-removal transaction now refuses the turn before the
+				// pending batch can publish a receipt or run required heuristics.
+				await expect(f.pass()).rejects.toThrow("storage is busy");
 				expect(armLock).toBe(false);
-				expect(lock).toBe(false);
-				expect(
-					samples.find((s) => s.stage === "applyPendingOperations")?.extra,
-				).toContain("committed=false didMutate=false");
-				expect(samples.some((s) => s.stage === "applyHeuristicCleanup")).toBe(
-					withHeuristics,
-				);
+				expect(lock).toBe(true);
+				blocker.exec("ROLLBACK");
+				lock = false;
+				expect(samples.some((s) => s.stage === "applyPendingOperations")).toBe(false);
+				expect(samples.some((s) => s.stage === "applyHeuristicCleanup")).toBe(false);
 				expect(getPendingOps(f.db, f.sessionId)).toHaveLength(1);
 				expect(
 					getTagsBySession(f.db, f.sessionId).find((t) => t.tagNumber === tag)
@@ -79,7 +75,7 @@ describe("D2 completion receipts", () => {
 					prepared: true,
 					hard: true,
 					materialization: true,
-					history: false,
+					history: true,
 				});
 				samples.length = 0;
 				await f.pass();
@@ -93,6 +89,7 @@ describe("D2 completion receipts", () => {
 				});
 			} finally {
 				if (lock) blocker.exec("ROLLBACK");
+				restoreGate();
 				restore();
 				closeQuietly(blocker);
 				f.close();
@@ -124,7 +121,7 @@ describe("D2 completion receipts", () => {
 			await f.pass();
 			expect(state(f.sessionId).materialization).toBe(false);
 			f.options.protectedTags = 0;
-			signalPiHistoryRefresh(f.sessionId);
+			signalPiPendingMaterialization(f.sessionId);
 			await f.pass();
 			expect(getPendingOps(f.db, f.sessionId)).toHaveLength(0);
 			// An empty committed batch is also a real receipt, not a failed mutation.
@@ -211,7 +208,7 @@ describe("D2 completion receipts", () => {
 				throw new Error("synthetic required heuristic failure");
 			});
 			try {
-				await f.pass();
+				await expect(f.pass()).rejects.toThrow("synthetic required heuristic failure");
 				expect(fault).toHaveBeenCalled();
 				expect(getPendingOps(f.db, f.sessionId)).toHaveLength(0);
 				expect(state(f.sessionId)).toMatchObject({
@@ -287,7 +284,7 @@ describe("D2 completion receipts", () => {
 				await run();
 				f.warm();
 				await run();
-				f.options.heuristics = { clearReasoningAge: 1 };
+				f.options.heuristics = { keepReasoningTokens: 0 };
 				appendCompartments(f.db, f.sessionId, [
 					{
 						sequence: 0,
@@ -373,6 +370,15 @@ describe("D2 completion receipts", () => {
 				await f.pass(
 					opportunity === "force" ? 94 : opportunity === "execute" ? 70 : 1,
 				);
+				if (opportunity !== "force") {
+					// Neither a cold TTL nor ordinary execute pressure on this small,
+					// signed transcript actually rewrites the prefix.
+					expect(samples.some((s) => s.stage === "applyPendingOperations")).toBe(false);
+					expect(getPendingOps(f.db, f.sessionId)).toHaveLength(1);
+					expect(state(f.sessionId).materialization).toBe(true);
+					signalPiPendingMaterialization(f.sessionId);
+					await f.pass(opportunity === "execute" ? 70 : 1);
+				}
 				expect(
 					samples.find((s) => s.stage === "applyPendingOperations")?.extra,
 				).toContain("committed=true");

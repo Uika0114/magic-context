@@ -10,9 +10,9 @@ import { builtInLightSurface } from "./prompt-surface-measurement";
 import { renderChecklist } from "./render-prompt-surface-checklist";
 
 const rootDir = resolve(import.meta.dir, "../../..");
-const fixturePath = resolve(rootDir, "docs/specs/prompt-surface/budget-fixture.json");
-const checklistPath = resolve(rootDir, "docs/specs/prompt-surface/checklist.json");
-const renderedChecklistPath = resolve(rootDir, "docs/specs/prompt-surface/load-bearing-rules-checklist.md");
+const fixturePath = resolve(rootDir, "packages/plugin/scripts/fixtures/prompt-surface/budget-fixture.json");
+const checklistPath = resolve(rootDir, "packages/plugin/scripts/fixtures/prompt-surface/checklist.json");
+const renderedChecklistPath = resolve(rootDir, "packages/plugin/scripts/fixtures/prompt-surface/load-bearing-rules-checklist.md");
 
 function withTempDir<T>(run: (directory: string) => T): T {
     const directory = mkdtempSync(join("/tmp", "prompt-surface-gate-"));
@@ -48,7 +48,7 @@ describe("prompt-surface CI gates", () => {
             writeFileSync(mutatedPath, JSON.stringify(fixture));
 
             const result = validateBudgetFixture({ fixturePath: mutatedPath });
-            expect(result.errors.some((error) => error.includes("ratified literal 1825"))).toBe(
+            expect(result.errors.some((error) => error.includes("ratified literal 1917"))).toBe(
                 true,
             );
         });
@@ -74,7 +74,7 @@ describe("prompt-surface CI gates", () => {
                 result.errors.some(
                     (error) =>
                         error.includes("light guidance + light descriptions") &&
-                        error.includes("exceeds ceiling 1825"),
+                        error.includes("exceeds ceiling 1917"),
                 ),
             ).toBe(true);
         });
@@ -106,7 +106,7 @@ describe("prompt-surface CI gates", () => {
                 result.errors.some(
                     (error) =>
                         error.includes("Claude Code light guidance") &&
-                        error.includes("exceeds ceiling 1825"),
+                        error.includes("exceeds ceiling 1917"),
                 ),
             ).toBe(true);
         });

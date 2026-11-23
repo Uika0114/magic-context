@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { getStrippedPlaceholderIds } from "@magic-context/core/features/magic-context/storage";
+import {
+	getStrippedPlaceholderIds,
+	setStrippedPlaceholderIds,
+} from "@magic-context/core/features/magic-context/storage";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import markerParity from "../../../testdata/marker-only-parity.json";
 import {
@@ -9,6 +12,71 @@ import {
 import { assistantMessage, createTestDb, userMessage } from "./test-utils.test";
 
 describe("stripPiDroppedPlaceholderMessages", () => {
+	for (const text of [
+		"[dropped ]",
+		"[dropped  ]",
+		"[dropped 42]",
+		"[dropped\t]",
+		"[dropped\n]",
+		"[dropped §§]",
+		"§775§ [dropped ]",
+		"§775§ [dropped ]\n[dropped §12§]",
+	]) {
+		it(`removes a model-written blank or numeric dropped marker: ${JSON.stringify(text)}`, () => {
+			const db = createTestDb();
+			try {
+				const messages = [
+					userMessage("continue", 1),
+					assistantMessage(text, 2),
+				];
+				expect(
+					stripPiDroppedPlaceholderMessages({
+						db,
+						sessionId: "ses-blank-tag",
+						messages,
+						isCacheBusting: true,
+					}),
+				).toEqual({ removed: 1, discovered: 1 });
+				expect(messages).toEqual([userMessage("continue", 1)]);
+				expect(isPiMarkerOnlyText(text)).toBe(true);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+
+	for (const content of [
+		[{ type: "text", text: "Done. [dropped ]" }],
+		[{ type: "text", text: "```\n[dropped ]\n```" }],
+		[
+			{ type: "text", text: "[dropped ]" },
+			{ type: "toolCall", id: "call", name: "run", arguments: {} },
+		],
+		[
+			{ type: "text", text: "[dropped ]" },
+			{ type: "thinking", thinking: "Let me check the source." },
+		],
+	]) {
+		it(`keeps blank dropped markers accompanied by content: ${JSON.stringify(content)}`, () => {
+			const db = createTestDb();
+			try {
+				const messages = [assistantMessage("keep", 2, { content })];
+				const wire = JSON.stringify(messages);
+				expect(
+					stripPiDroppedPlaceholderMessages({
+						db,
+						sessionId: "ses-keep-blank-tag",
+						messages,
+						isCacheBusting: true,
+					}),
+				).toEqual({ removed: 0, discovered: 0 });
+				expect(JSON.stringify(messages)).toBe(wire);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+
 	it("classifies the shared marker-only parity examples", () => {
 		for (const text of markerParity.positive)
 			expect(isPiMarkerOnlyText(text)).toBe(true);
@@ -19,10 +87,10 @@ describe("stripPiDroppedPlaceholderMessages", () => {
 	it("removes shared blank and marker part combinations", () => {
 		const db = createTestDb();
 		try {
-			for (const [
-				index,
-				parts,
-			] of markerParity.positivePartCombinations.entries()) {
+			for (const [index, parts] of [
+				...markerParity.positivePartCombinations,
+				...markerParity.positive.map((text) => [text]),
+			].entries()) {
 				const assistant = assistantMessage("marker", index + 2, {
 					content: parts.map((text) => ({ type: "text", text })),
 				});
@@ -85,7 +153,7 @@ describe("stripPiDroppedPlaceholderMessages", () => {
 		}
 	});
 
-	it("discovers marker-only final replies on a bust and replays only frozen ids on defer", () => {
+	it("defers a new blank-tag marker byte-identically until the next rebuild", () => {
 		const db = createTestDb();
 		try {
 			const first = [
@@ -99,10 +167,12 @@ describe("stripPiDroppedPlaceholderMessages", () => {
 				isCacheBusting: true,
 			});
 			expect(bust).toEqual({ removed: 1, discovered: 1 });
+			const appended = assistantMessage("§775§ [dropped ]", 3);
+			const deferWire = JSON.stringify([...first, appended]);
 			const replay = [
 				userMessage("continue", 1),
 				assistantMessage("§672§ [dropped §672§]", 2),
-				assistantMessage("§655§ [cleared]", 3),
+				structuredClone(appended),
 			];
 			const prefix = JSON.stringify(first);
 			const defer = stripPiDroppedPlaceholderMessages({
@@ -113,7 +183,25 @@ describe("stripPiDroppedPlaceholderMessages", () => {
 			});
 			expect(defer).toEqual({ removed: 1, discovered: 0 });
 			expect(JSON.stringify(replay.slice(0, first.length))).toBe(prefix);
+			expect(JSON.stringify(replay)).toBe(deferWire);
 			expect(replay).toHaveLength(2);
+			expect(getStrippedPlaceholderIds(db, "ses-marker").size).toBe(1);
+
+			const rebuilt = [
+				userMessage("continue", 1),
+				assistantMessage("§672§ [dropped §672§]", 2),
+				structuredClone(appended),
+			];
+			expect(
+				stripPiDroppedPlaceholderMessages({
+					db,
+					sessionId: "ses-marker",
+					messages: rebuilt,
+					isCacheBusting: true,
+				}),
+			).toEqual({ removed: 2, discovered: 1 });
+			expect(rebuilt).toEqual(first);
+			expect(getStrippedPlaceholderIds(db, "ses-marker").size).toBe(2);
 		} finally {
 			closeQuietly(db);
 		}
@@ -376,6 +464,112 @@ describe("stripPiDroppedPlaceholderMessages", () => {
 			expect(r2.removed).toBe(1); // only the placeholder
 			expect(pass2).not.toContain(placeholder);
 			expect(pass2).toContain(syntheticPrepend); // unmapped → never stripped
+		} finally {
+			closeQuietly(db);
+		}
+	});
+});
+
+describe("stripPiDroppedPlaceholderMessages never removes a tool call owner", () => {
+	const owner = (id: string, t: number) =>
+		assistantMessage("", t, {
+			content: [
+				{ type: "thinking", thinking: "" },
+				{ type: "toolCall", id, name: "read", arguments: {} },
+			],
+		});
+	const result = (id: string, t: number) =>
+		({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			content: [{ type: "text", text: `[dropped §${t}§]` }],
+			isError: false,
+			timestamp: t,
+		}) as never;
+	const build = () => {
+		const messages = [
+			userMessage("go", 1),
+			owner("call-a", 2),
+			result("call-a", 3),
+			assistantMessage("", 4, {
+				content: [{ type: "thinking", thinking: "" }],
+			}),
+			userMessage("next", 5),
+		] as object[];
+		const ids = new Map(messages.map((m, i) => [m, `entry-${i}`] as const));
+		return { messages: messages as unknown[], ids };
+	};
+	const idsOf = (built: ReturnType<typeof build>) =>
+		built.messages.map((m) => built.ids.get(m as object));
+
+	it("keeps a frozen message that owns a live tool call on a defer pass and keeps its id", () => {
+		const db = createTestDb();
+		try {
+			// entry-1 was frozen while its call was absent; entry-3 is a real placeholder.
+			setStrippedPlaceholderIds(
+				db,
+				"ses-owner",
+				new Set(["entry-1", "entry-3"]),
+			);
+			const built = build();
+			stripPiDroppedPlaceholderMessages({
+				db,
+				sessionId: "ses-owner",
+				messages: built.messages,
+				isCacheBusting: false,
+				canFirstApply: false,
+				stableIdByRef: built.ids,
+			});
+			expect(idsOf(built)).toEqual([
+				"entry-0",
+				"entry-1",
+				"entry-2",
+				"entry-4",
+			]);
+			expect(getStrippedPlaceholderIds(db, "ses-owner")).toEqual(
+				new Set(["entry-1", "entry-3"]),
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("forgets a poisoned id on a busting pass and keeps replaying the genuine one", () => {
+		const db = createTestDb();
+		try {
+			setStrippedPlaceholderIds(
+				db,
+				"ses-heal",
+				new Set(["entry-1", "entry-3"]),
+			);
+			const busting = build();
+			stripPiDroppedPlaceholderMessages({
+				db,
+				sessionId: "ses-heal",
+				messages: busting.messages,
+				isCacheBusting: false,
+				canFirstApply: true,
+				stableIdByRef: busting.ids,
+			});
+			expect(idsOf(busting)).toEqual([
+				"entry-0",
+				"entry-1",
+				"entry-2",
+				"entry-4",
+			]);
+			expect(getStrippedPlaceholderIds(db, "ses-heal")).toEqual(
+				new Set(["entry-3"]),
+			);
+			const defer = build();
+			stripPiDroppedPlaceholderMessages({
+				db,
+				sessionId: "ses-heal",
+				messages: defer.messages,
+				isCacheBusting: false,
+				stableIdByRef: defer.ids,
+			});
+			expect(idsOf(defer)).toEqual(idsOf(busting));
 		} finally {
 			closeQuietly(db);
 		}

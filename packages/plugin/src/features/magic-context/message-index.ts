@@ -5,18 +5,18 @@ import {
     hasMeaningfulUserText,
 } from "../../hooks/magic-context/read-session-chunk";
 import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
-import { getHarness, type HarnessId } from "../../shared/harness";
+import { getHarness } from "../../shared/harness";
+import { removeTaskNotifications } from "../../shared/search-text";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
-import { closeQuietly } from "../../shared/sqlite-helpers";
 import { removeSystemReminders } from "../../shared/system-directive";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { clearCompressionDepth } from "./compression-depth-storage";
 import {
+    deleteUnmappedMessageFtsRows,
     messageFtsOrdinalRangeIsMapped,
     recordIndexedMessageTime,
     recordMessageFtsRowid,
 } from "./message-fts-rowid-map";
-import { deleteSessionScopedRows, SESSION_SCOPED_TABLES } from "./storage-session-tables";
 
 interface MessageHistoryIndexRow {
     last_indexed_ordinal?: number;
@@ -29,31 +29,6 @@ interface MessageHistorySourceRow {
     normalized_content_hash?: string;
     role?: string;
 }
-
-interface MessageHistoryOrphanSweepRow {
-    cursor_session_id?: string;
-    last_swept_at?: number | null;
-}
-
-export interface MessageHistoryOrphanSweepResult {
-    status: "swept" | "cooldown" | "source_unavailable" | "unavailable";
-    scanned: number;
-    deleted: number;
-    cursor: string;
-}
-
-export interface MessageHistoryOrphanSweepOptions {
-    batchSize?: number;
-    now?: number;
-    safetyAgeMs?: number;
-    cooldownMs?: number;
-    unavailableReprobeMs?: number;
-}
-
-export const MESSAGE_HISTORY_ORPHAN_SWEEP_BATCH_SIZE = 200;
-export const MESSAGE_HISTORY_ORPHAN_SAFETY_AGE_MS = 24 * 60 * 60 * 1000;
-export const MESSAGE_HISTORY_ORPHAN_SWEEP_COOLDOWN_MS = 10 * 60 * 1000;
-export const MESSAGE_HISTORY_ORPHAN_UNAVAILABLE_REPROBE_MS = 24 * 60 * 60 * 1000;
 
 const lastIndexedStatements = new WeakMap<Database, PreparedStatement>();
 const insertMessageStatements = new WeakMap<Database, PreparedStatement>();
@@ -71,6 +46,34 @@ const deleteMessageFtsStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsMapStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsMapRangeStatements = new WeakMap<Database, PreparedStatement>();
 const deleteMessageFtsMapStatements = new WeakMap<Database, PreparedStatement>();
+/** Large documents are source-accounted but omitted from FTS to bound tokenization under the writer. */
+export const MESSAGE_INDEX_MAX_FTS_BYTES = 64 * 1024;
+const skipStatements = new WeakMap<Database, Map<string, PreparedStatement>>();
+function skipStatement(db: Database, sql: string): PreparedStatement {
+    const statements = skipStatements.get(db) ?? new Map<string, PreparedStatement>();
+    skipStatements.set(db, statements);
+    let statement = statements.get(sql);
+    if (!statement) {
+        statement = db.prepare(sql);
+        statements.set(sql, statement);
+    }
+    return statement;
+}
+export const messageIndexSkipKey = (sessionId: string, messageId: string) =>
+    `message_index_skip:${JSON.stringify([sessionId, messageId])}`;
+export function deleteMessageIndexSkips(db: Database, sessionId: string, messageId?: string): void {
+    if (messageId !== undefined) {
+        skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(
+            messageIndexSkipKey(sessionId, messageId),
+        );
+    } else {
+        const prefix = `message_index_skip:${JSON.stringify([sessionId]).slice(0, -1)},`;
+        skipStatement(db, "DELETE FROM schema_migrations_meta WHERE substr(key,1,length(?))=?").run(
+            prefix,
+            prefix,
+        );
+    }
+}
 
 function normalizeIndexText(text: string): string {
     return text.replace(/\s+/g, " ").trim();
@@ -331,6 +334,8 @@ export interface MessageIndexSource {
     sourceVersion: string;
     contentHash: string;
     content: string;
+    /** Original byte mass when a worker deliberately omits an oversized FTS body. */
+    ftsSkippedBytes?: number;
 }
 
 export function toMessageIndexSource(message: RawMessage): MessageIndexSource {
@@ -367,9 +372,17 @@ export function isMessageIndexSourceCurrent(
     message: RawMessage,
 ): boolean {
     const source = getMessageSourceSnapshot(message);
+    return isIndexSourceCurrent(db, sessionId, source);
+}
+
+function isIndexSourceCurrent(
+    db: Database,
+    sessionId: string,
+    source: MessageIndexSource,
+): boolean {
     const row = getMessageSourceStatement(db).get(
         sessionId,
-        message.id,
+        source.id,
     ) as MessageHistorySourceRow | null;
     return (
         row?.message_ordinal === source.ordinal &&
@@ -377,15 +390,6 @@ export function isMessageIndexSourceCurrent(
         row.normalized_content_hash === source.contentHash &&
         row.role === source.role
     );
-}
-
-function setMessageSource(
-    db: Database,
-    sessionId: string,
-    message: RawMessage,
-    now: number,
-): string {
-    return writeMessageSource(db, sessionId, getMessageSourceSnapshot(message), now);
 }
 
 function writeMessageSource(
@@ -403,6 +407,26 @@ function writeMessageSource(
         source.role,
         getHarness(),
         now,
+    );
+    const bytes = Buffer.byteLength(source.content);
+    if (source.ftsSkippedBytes !== undefined || bytes > MESSAGE_INDEX_MAX_FTS_BYTES) {
+        skipStatement(
+            db,
+            "INSERT INTO schema_migrations_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        ).run(
+            messageIndexSkipKey(sessionId, source.id),
+            JSON.stringify({
+                reason: "oversized",
+                bytes: source.ftsSkippedBytes ?? bytes,
+                contentHash: source.contentHash,
+                ordinal: source.ordinal,
+                complete: true,
+            }),
+        );
+        return "";
+    }
+    skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(
+        messageIndexSkipKey(sessionId, source.id),
     );
     return source.content;
 }
@@ -487,6 +511,7 @@ export function isMessageIndexReconciledThrough(
 }
 
 export function deleteIndexedMessage(db: Database, sessionId: string, messageId: string): number {
+    deleteMessageIndexSkips(db, sessionId, messageId);
     const row = getCountIndexedMessageStatement(db).get(sessionId, messageId) as CountRow | null;
     const count = typeof row?.count === "number" ? row.count : 0;
 
@@ -504,7 +529,9 @@ export function deleteIndexedMessage(db: Database, sessionId: string, messageId:
  * transaction; use `clearIndexedMessages` when it does not.
  */
 export function clearIndexedMessagesInTransaction(db: Database, sessionId: string): void {
+    deleteMessageIndexSkips(db, sessionId);
     getDeleteFtsStatement(db).run(sessionId);
+    deleteUnmappedMessageFtsRows(db, [sessionId]);
     getDeleteFtsMapStatement(db).run(sessionId);
     getDeleteMessageSourceStatement(db).run(sessionId);
     getDeleteIndexStatement(db).run(sessionId);
@@ -512,8 +539,9 @@ export function clearIndexedMessagesInTransaction(db: Database, sessionId: strin
 }
 
 export function clearIndexedMessages(db: Database, sessionId: string): void {
-    const transactionStartedAt = performance.now();
+    let transactionStartedAt = 0;
     db.transaction(() => {
+        transactionStartedAt = performance.now();
         clearIndexedMessagesInTransaction(db, sessionId);
     }).immediate();
     logSlowWriteTransaction("message_index_clear", transactionStartedAt);
@@ -526,6 +554,7 @@ export function getIndexableContent(role: string, parts: unknown[]): string {
         }
 
         return extractTexts(parts)
+            .map(removeTaskNotifications)
             .map(cleanUserText)
             .map(normalizeIndexText)
             .filter((text) => text.length > 0)
@@ -534,6 +563,7 @@ export function getIndexableContent(role: string, parts: unknown[]): string {
 
     if (role === "assistant") {
         return extractTexts(parts)
+            .map(removeTaskNotifications)
             .map(removeSystemReminders)
             .map(normalizeIndexText)
             .filter((text) => text.length > 0)
@@ -549,12 +579,13 @@ function indexSingleMessageInTransaction(
     message: RawMessage,
     now: number,
     dirtyFloorBeforeAttempt: number | null,
+    source: MessageIndexSource,
 ): boolean {
     const currentWatermark = getLastIndexedOrdinal(db, sessionId);
     const dirtyFloor = getDirtyIndexFloor(db, sessionId);
 
     if (message.ordinal <= currentWatermark) {
-        if (isMessageIndexSourceCurrent(db, sessionId, message)) {
+        if (isIndexSourceCurrent(db, sessionId, source)) {
             recordIndexedMessageTime(db, sessionId, message.ordinal, message.createdAt);
             return false;
         }
@@ -569,7 +600,7 @@ function indexSingleMessageInTransaction(
         // document without moving the contiguous watermark.
         getDeleteMessageFtsStatement(db).run(sessionId, message.id);
         getDeleteMessageFtsMapStatement(db).run(sessionId, sessionId, message.id);
-        const content = setMessageSource(db, sessionId, message, now);
+        const content = writeMessageSource(db, sessionId, source, now);
         if (content.length > 0 && (message.role === "user" || message.role === "assistant")) {
             insertMessageFtsRow(
                 db,
@@ -601,7 +632,7 @@ function indexSingleMessageInTransaction(
         return false;
     }
 
-    const content = setMessageSource(db, sessionId, message, now);
+    const content = writeMessageSource(db, sessionId, source, now);
     let inserted = false;
     if (
         content.length > 0 &&
@@ -630,12 +661,18 @@ function indexSingleMessageInTransaction(
     return inserted;
 }
 
-export function indexSingleMessage(db: Database, sessionId: string, message: RawMessage): boolean {
+export function indexSingleMessage(
+    db: Database,
+    sessionId: string,
+    message: RawMessage,
+    shouldCommit: () => boolean = () => true,
+    preparedSource?: MessageIndexSource,
+): boolean {
+    if (!shouldCommit()) return false;
+    // Normalization and hashing never belong inside a SQLite write transaction.
+    const source = preparedSource ?? getMessageSourceSnapshot(message);
     const currentWatermark = getLastIndexedOrdinal(db, sessionId);
-    if (
-        message.ordinal <= currentWatermark &&
-        isMessageIndexSourceCurrent(db, sessionId, message)
-    ) {
+    if (message.ordinal <= currentWatermark && isIndexSourceCurrent(db, sessionId, source)) {
         recordIndexedMessageTime(db, sessionId, message.ordinal, message.createdAt);
         return false;
     }
@@ -650,8 +687,8 @@ export function indexSingleMessage(db: Database, sessionId: string, message: Raw
     // plain FTS5 table with NO UNIQUE constraint, and the dedup is checked inside
     // the body. Taking the writer lock up front serializes concurrent terminal
     // updates so the second transaction sees the first transaction's source state.
-    const transactionStartedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
+    const transactionStartedAt = performance.now();
     let committed = false;
     try {
         const result = indexSingleMessageInTransaction(
@@ -660,7 +697,9 @@ export function indexSingleMessage(db: Database, sessionId: string, message: Raw
             message,
             Date.now(),
             dirtyFloorBeforeAttempt,
+            source,
         );
+        if (!shouldCommit()) return false;
         db.exec("COMMIT");
         committed = true;
         logSlowWriteTransaction("message_index_incremental", transactionStartedAt);
@@ -711,12 +750,13 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
 ): number {
     const now = Date.now();
     let inserted = 0;
+    const sources = new Map(items.map((item) => [item.ordinal, toSource(item)]));
 
     // The writer lock protects both duplicate checks and the progress row. Each
     // caller supplies only one bounded source page, so lock hold time is bounded
     // by that page rather than the full session history.
-    const transactionStartedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
+    const transactionStartedAt = performance.now();
     let committed = false;
     try {
         const currentWatermark = getLastIndexedOrdinal(db, sessionId);
@@ -768,7 +808,8 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
             const item = itemsByOrdinal.get(ordinal);
             if (!item) continue;
 
-            const message = toSource(item);
+            const message = sources.get(ordinal);
+            if (!message) continue;
             const content = writeMessageSource(db, sessionId, message, now);
             if (
                 content.length === 0 ||
@@ -840,197 +881,4 @@ export function ensureMessagesIndexed(
     }
 
     indexMessagesAfterOrdinal(db, sessionId, messages, lastIndexedOrdinal, messages.length);
-}
-
-/**
- * True when the running host keeps its sessions in the OpenCode store this
- * sweep reads. Pi and OMP keep theirs elsewhere, so there is nothing here for
- * the sweep to compare against — that is an absent source, not an error, and
- * the caller parks the sweep instead of failing the maintenance pass.
- */
-function harnessSupportsOpenCodeOrphanSweep(
-    harness: HarnessId,
-): harness is "opencode" | "opencode2" {
-    return harness === "opencode" || harness === "opencode2";
-}
-
-function getMessageHistoryOrphanSweepState(
-    db: Database,
-    harness: HarnessId,
-): MessageHistoryOrphanSweepRow {
-    return (
-        (db
-            .prepare(
-                "SELECT cursor_session_id, last_swept_at FROM message_history_orphan_sweep WHERE harness = ?",
-            )
-            .get(harness) as MessageHistoryOrphanSweepRow | null) ?? {}
-    );
-}
-
-function persistMessageHistoryOrphanSweepState(
-    db: Database,
-    cursor: string,
-    lastSweptAt: number | null,
-    harness: HarnessId,
-): void {
-    db.prepare(
-        `INSERT INTO message_history_orphan_sweep (harness, cursor_session_id, last_swept_at)
-          VALUES (?, ?, ?)
-         ON CONFLICT(harness) DO UPDATE SET
-             cursor_session_id = excluded.cursor_session_id,
-             last_swept_at = excluded.last_swept_at`,
-    ).run(harness, cursor, lastSweptAt);
-}
-
-function getOpenCodeSessionScopedCandidateSourceSql(harness: "opencode" | "opencode2"): string {
-    // A table without harness provenance cannot safely nominate a session for an
-    // OpenCode sweep: the same shared row could belong to Pi. Once an
-    // OpenCode-scoped table is listed for deletion, it automatically becomes a
-    // discovery source too; storage-db.test.ts fences that list to the schema.
-    return SESSION_SCOPED_TABLES.filter((definition) => definition.harnessScoped === true)
-        .map((definition) => {
-            const predicates = ["session_id IS NOT NULL", `harness = '${harness}'`];
-            if (definition.extraPredicate) predicates.push(definition.extraPredicate);
-            return `SELECT session_id FROM ${definition.table} WHERE ${predicates.join(" AND ")}`;
-        })
-        .join("\nUNION\n");
-}
-
-/**
- * Delete old OpenCode session state that no longer exists in OpenCode's
- * authoritative session table. One bounded keyset page is processed per call;
- * the cursor survives restarts and only resets after a complete pass. Pi rows
- * need a separate sweep against Pi's session files and are excluded here.
- */
-export function sweepOrphanedOpenCodeMessageIndexes(
-    db: Database,
-    openReadableOpenCodeDb: () => Database | null,
-    options: MessageHistoryOrphanSweepOptions = {},
-): MessageHistoryOrphanSweepResult {
-    const now = options.now ?? Date.now();
-    const batchSize = Math.max(
-        1,
-        Math.floor(options.batchSize ?? MESSAGE_HISTORY_ORPHAN_SWEEP_BATCH_SIZE),
-    );
-    const safetyAgeMs = Math.max(0, options.safetyAgeMs ?? MESSAGE_HISTORY_ORPHAN_SAFETY_AGE_MS);
-    const cooldownMs = Math.max(0, options.cooldownMs ?? MESSAGE_HISTORY_ORPHAN_SWEEP_COOLDOWN_MS);
-    const unavailableReprobeMs = Math.max(
-        cooldownMs,
-        options.unavailableReprobeMs ?? MESSAGE_HISTORY_ORPHAN_UNAVAILABLE_REPROBE_MS,
-    );
-    const harness = getHarness();
-    const state = getMessageHistoryOrphanSweepState(db, harness);
-    const cursor = typeof state.cursor_session_id === "string" ? state.cursor_session_id : "";
-    if (typeof state.last_swept_at === "number" && state.last_swept_at + cooldownMs > now) {
-        return { status: "cooldown", scanned: 0, deleted: 0, cursor };
-    }
-
-    if (!harnessSupportsOpenCodeOrphanSweep(harness)) {
-        // Same class of problem as the unreadable store below: the source this
-        // sweep needs is not here. Park it future-dated so the normal cooldown
-        // arithmetic re-probes after one day, and report it to the caller
-        // instead of throwing — a throw here aborted the whole maintenance tick
-        // on Pi and OMP, which stopped every scheduled task from running
-        // (issue 496).
-        persistMessageHistoryOrphanSweepState(
-            db,
-            cursor,
-            now + unavailableReprobeMs - cooldownMs,
-            harness,
-        );
-        return { status: "unavailable", scanned: 0, deleted: 0, cursor };
-    }
-
-    let openCodeDb: Database | null = null;
-    try {
-        openCodeDb = openReadableOpenCodeDb();
-    } catch {
-        openCodeDb = null;
-    }
-    if (!openCodeDb) {
-        // Mirror the git sweep's non-indexable parking: future-date the last
-        // sweep so the normal cooldown arithmetic re-probes after one day.
-        persistMessageHistoryOrphanSweepState(
-            db,
-            cursor,
-            now + unavailableReprobeMs - cooldownMs,
-            harness,
-        );
-        return { status: "source_unavailable", scanned: 0, deleted: 0, cursor };
-    }
-
-    try {
-        const cutoff = now - safetyAgeMs;
-        const candidateSourceSql = getOpenCodeSessionScopedCandidateSourceSql(harness);
-        const candidates = db
-            .prepare(
-                `SELECT session_id
-                 FROM (${candidateSourceSql}) AS session_candidates
-                 WHERE session_id > ?
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM message_history_index
-                       WHERE message_history_index.session_id = session_candidates.session_id
-                          AND message_history_index.harness = '${harness}'
-                         AND message_history_index.updated_at > ?
-                   )
-                 ORDER BY session_id ASC
-                 LIMIT ?`,
-            )
-            .all(cursor, cutoff, batchSize) as Array<{ session_id: string }>;
-        const sessionExists = openCodeDb.prepare("SELECT 1 FROM session WHERE id = ? LIMIT 1");
-        const missingSessionIds = candidates
-            .filter((candidate) => !sessionExists.get(candidate.session_id))
-            .map((candidate) => candidate.session_id);
-        const nextCursor =
-            candidates.length < batchSize
-                ? ""
-                : (candidates[candidates.length - 1]?.session_id ?? cursor);
-        const completedAt = candidates.length < batchSize ? now : null;
-
-        const transactionStartedAt = performance.now();
-        db.exec("BEGIN IMMEDIATE");
-        let committed = false;
-        let deleted = 0;
-        try {
-            const stillEligible = db.prepare(
-                `SELECT 1
-                 FROM (${candidateSourceSql}) AS session_candidates
-                 WHERE session_id = ?
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM message_history_index
-                       WHERE message_history_index.session_id = session_candidates.session_id
-                          AND message_history_index.harness = '${harness}'
-                         AND message_history_index.updated_at > ?
-                   )
-                 LIMIT 1`,
-            );
-            const eligibleSessionIds = missingSessionIds.filter((sessionId) =>
-                stillEligible.get(sessionId, cutoff),
-            );
-            deleted = deleteSessionScopedRows(db, eligibleSessionIds, harness);
-            persistMessageHistoryOrphanSweepState(db, nextCursor, completedAt, harness);
-            db.exec("COMMIT");
-            committed = true;
-            logSlowWriteTransaction("message_index_orphan_sweep", transactionStartedAt);
-        } finally {
-            if (!committed) {
-                try {
-                    db.exec("ROLLBACK");
-                } catch {
-                    // already rolled back / no active transaction
-                }
-            }
-        }
-
-        return {
-            status: "swept",
-            scanned: candidates.length,
-            deleted,
-            cursor: nextCursor,
-        };
-    } finally {
-        closeQuietly(openCodeDb);
-    }
 }

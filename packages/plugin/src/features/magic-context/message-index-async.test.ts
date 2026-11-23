@@ -1,12 +1,17 @@
 /// <reference types="bun-types" />
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 
 import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
 import { BOOT_QUIET_MS, setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
-import { getDirtyIndexFloor } from "./message-index";
+import {
+    getDirtyIndexFloor,
+    getLastIndexedOrdinal,
+    indexMessagesAfterOrdinal,
+} from "./message-index";
 import {
     __resetMessageIndexAsyncForTests,
     clearSessionTracking,
@@ -403,6 +408,86 @@ describe("message-index-async", () => {
         expect(isSessionReconciled("ses-clear")).toBe(true);
     });
 
+    it("coalesces a removal burst into one authoritative rebuild", async () => {
+        let clears = 0;
+        const prepare = db.prepare.bind(db);
+        db.prepare = ((sql: string) => {
+            const stmt = prepare(sql);
+            if (!sql.startsWith("DELETE FROM message_fts_rowid_map")) return stmt;
+            return new Proxy(stmt, {
+                get(target, property) {
+                    const value = Reflect.get(target, property);
+                    if (property === "run")
+                        return (...args: unknown[]) => {
+                            clears++;
+                            return Reflect.apply(value, target, args);
+                        };
+                    return typeof value === "function" ? value.bind(target) : value;
+                },
+            });
+        }) as typeof db.prepare;
+        const survivors = [message("survivor", 1, "unchanged searchable bytes")];
+        for (let i = 0; i < 8; i++) scheduleClearAndReindex(db, "burst", pagedReader(survivors));
+        await waitForCondition(() => isSessionReconciled("burst"));
+        expect(clears).toBe(1);
+        expect(countMessageRows(db, "burst", "survivor")).toBe(1);
+    });
+
+    it("does not restart an obsolete incremental prepare retry after a rebuild", async () => {
+        const originalTimeout = globalThis.setTimeout;
+        // Shorten only the one-minute preparation retry so the fixture can
+        // exercise its queued callback while leaving other timer delays unchanged.
+        const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+            handler,
+            delay,
+            ...args
+        ) =>
+            originalTimeout(handler, delay === 60_000 ? 30 : delay, ...args)) as typeof setTimeout);
+        const sessionId = "prepare-retry-branch";
+        let prepares = 0;
+        const old = message("abandoned", 2, "abandoned retry bytes");
+        const source = Object.assign(() => old, {
+            prepare: async () => ++prepares > 1,
+        });
+        try {
+            scheduleIncrementalIndex(db, sessionId, old.id, source);
+            await waitUntil(() => prepares === 1);
+            scheduleClearAndReindex(db, sessionId, () => [
+                message("keep", 1, "legitimate archive"),
+                message("replacement", 2, "active branch"),
+            ]);
+            await waitUntil(() => isSessionReconciled(sessionId));
+            await wait(200);
+            expect(prepares).toBe(1);
+            expect(countMessageRows(db, sessionId, "abandoned")).toBe(0);
+            expect(countMessageRows(db, sessionId, "replacement")).toBe(1);
+        } finally {
+            timers.mockRestore();
+        }
+    });
+
+    it("rebuilds again when a removal lands during paged reconciliation", async () => {
+        let messages = Array.from({ length: 250 }, (_, i) => message(`m-${i}`, i + 1, `text ${i}`));
+        let removed = false;
+        const reader = Object.assign((_session: string) => messages, {
+            getCount: () => messages.length,
+            readPage: (_session: string, cursor: number, limit: number) => {
+                const page = messages.filter((m) => m.ordinal > cursor).slice(0, limit);
+                if (!removed) {
+                    removed = true;
+                    messages = messages.slice(1).map((m, i) => ({ ...m, ordinal: i + 1 }));
+                    scheduleClearAndReindex(db, "during", reader);
+                }
+                return page;
+            },
+        });
+        scheduleClearAndReindex(db, "during", reader);
+        await waitForCondition(
+            () => isSessionReconciled("during") && countMessageRows(db, "during", "m-0") === 0,
+        );
+        expect(countMessageRows(db, "during", "m-249")).toBe(1);
+    });
+
     it("rebuilds when removal overtakes a boot-quiet reconciliation", async () => {
         const sessionId = "ses-boot-clear";
         const surviving = [message("m-survivor", 1, "surviving searchable bytes")];
@@ -575,6 +660,114 @@ describe("message-index-async", () => {
         } finally {
             await waitUntil(() => attempted);
             piMaintenance.control("resume", "index-test", 0);
+        }
+    });
+
+    it("backfills a stalled durable prefix from its watermark in bounded pages", async () => {
+        const messages = Array.from({ length: 305 }, (_, i) => ({
+            ...message(`m-${i + 1}`, i + 1, `backfill ${i + 1}`),
+            createdAt: i,
+        }));
+        indexMessagesAfterOrdinal(db, "stalled", messages.slice(0, 2), 0, 2);
+        const pages: number[] = [];
+        const reader = Object.assign(
+            pagedReader(messages, (after) => pages.push(after)),
+            {
+                getRevision: () => 305,
+            },
+        );
+        scheduleReconciliation(db, "stalled", reader);
+        await waitUntil(() => getLastIndexedOrdinal(db, "stalled") === 305);
+        expect(pages).toEqual([2, 102, 202, 302]);
+        expect(searchMessageIds(db, "stalled", '"backfill 305"')).toEqual(["m-305"]);
+    });
+
+    it("catches appends that arrive while a revision-aware reconciliation is queued", async () => {
+        const messages = [message("first", 1, "first bytes")];
+        let appended = false;
+        const reader = Object.assign(
+            pagedReader(messages, () => {
+                if (!appended) {
+                    appended = true;
+                    messages.push(message("second", 2, "second bytes"));
+                    scheduleReconciliation(db, "coalesced-append", reader);
+                }
+            }),
+            { getRevision: () => messages.length },
+        );
+        scheduleReconciliation(db, "coalesced-append", reader);
+        await waitUntil(() => getLastIndexedOrdinal(db, "coalesced-append") === 2);
+        expect(searchMessageIds(db, "coalesced-append", "second")).toEqual(["second"]);
+    });
+
+    it("does not spin on a gap after an earlier successful snapshot", async () => {
+        let count = 1;
+        let pages = 0;
+        const reader = {
+            getRevision: () => count,
+            getCount: () => count,
+            readPage: () => {
+                pages++;
+                return count === 1 ? [{ ...message("first", 1, "first bytes"), createdAt: 1 }] : [];
+            },
+        };
+        scheduleReconciliation(db, "cached-gap", reader);
+        await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
+        expect(getLastIndexedOrdinal(db, "cached-gap")).toBe(1);
+        count = 2;
+        pages = 0;
+        scheduleReconciliation(db, "cached-gap", reader);
+        await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
+        expect(getLastIndexedOrdinal(db, "cached-gap")).toBe(1);
+        expect(pages).toBe(1);
+    });
+
+    it.each([
+        "reader error",
+        "revision error",
+        "count error",
+        "gap",
+    ])("logs a reconciliation %s once per session and retries", async (failure) => {
+        const diagnostic = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        let broken = true;
+        const reader = {
+            getRevision: () => {
+                if (broken && failure === "revision error")
+                    throw new Error("host sequence unavailable");
+                return 1;
+            },
+            getCount: () => 1,
+            getCountAfterRevision: () => {
+                if (broken && failure === "count error") throw new Error("host count unavailable");
+                return 1;
+            },
+            readPage: () => {
+                if (!broken) return [message("recovered", 1, "recovered bytes")];
+                if (failure === "reader error") throw new Error("host reader unavailable");
+                return [];
+            },
+        };
+        try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                scheduleReconciliation(db, "stalled-log", reader);
+                await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
+            }
+            expect(diagnostic).toHaveBeenCalledTimes(1);
+            expect(diagnostic.mock.calls[0]?.[1]).toContain(
+                {
+                    "reader error": "host reader unavailable",
+                    "revision error": "host sequence unavailable",
+                    "count error": "host count unavailable",
+                    gap: "gap after ordinal 0 (store count 1)",
+                }[failure],
+            );
+            broken = false;
+            scheduleReconciliation(db, "stalled-log", reader);
+            await waitUntil(() => getLastIndexedOrdinal(db, "stalled-log") === 1);
+            expect(diagnostic).toHaveBeenCalledTimes(1);
+            expect(searchMessageIds(db, "stalled-log", "recovered")).toEqual(["recovered"]);
+        } finally {
+            diagnostic.mockRestore();
         }
     });
 });

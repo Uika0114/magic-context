@@ -4,9 +4,9 @@ import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+    chmodSync,
     closeSync,
     mkdirSync,
-    mkdtempSync,
     openSync,
     readdirSync,
     readFileSync,
@@ -27,9 +27,17 @@ import {
 import { rpcPortFilePath } from "@magic-context/core/shared/rpc-utils";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { writeTestExecutable } from "@magic-context/core/shared/test-fake-executable";
+import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 
 import type { PromptIO, PromptSpinner, SelectOption } from "../lib/prompts";
-import { defaultSqliteExecutable, REPAIR_DB_EXIT, runRepairDb } from "./doctor-repair-db";
+import {
+    copyDatabaseBundle,
+    defaultSqliteExecutable,
+    migrateAndCheckRecoveredDatabase,
+    REPAIR_DB_EXIT,
+    runRepairDb,
+    schemaMigrationWarning,
+} from "./doctor-repair-db";
 
 setDefaultTimeout(60_000);
 
@@ -95,7 +103,7 @@ class MockPrompts implements PromptIO {
 }
 
 function tempStorage(): string {
-    const root = mkdtempSync(join(tmpdir(), "mc-repair-db-"));
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-repair-db-"));
     tempDirs.push(root);
     return root;
 }
@@ -280,6 +288,24 @@ afterEach(() => {
 });
 
 describe("doctor repair-db", () => {
+    it("creates private database backup files", () => {
+        if (process.platform === "win32") return;
+        // The test preload gives each run a fresh os.tmpdir(), so the shared
+        // magic-context parent may not exist yet.
+        mkdirSync(join(tmpdir(), "magic-context"), { recursive: true });
+        const root = createTestTempDirFromPath(
+            join(tmpdir(), "magic-context/doctor-backup-permissions-"),
+        );
+        tempDirs.push(root);
+        const source = join(root, "context.db");
+        const destination = join(root, "backups", "context.db");
+        writeFileSync(source, "backup fixture");
+        chmodSync(source, 0o644);
+
+        expect(copyDatabaseBundle(source, destination)).toEqual([destination]);
+        expect(statSync(destination).mode & 0o777).toBe(0o600);
+    });
+
     if (!salvageCapability.available) {
         // The salvage test below is registered as skipped; this test states why
         // and proves the skip came from a deliberate probe verdict rather than a
@@ -352,6 +378,95 @@ describe("doctor repair-db", () => {
         }
         expect(output).toContain("Backup:");
     });
+
+    salvageIt(
+        "replays internal schema, statistics and sequence rows without losing user rows",
+        async () => {
+            const storageDir = tempStorage();
+            const dbPath = join(storageDir, "context.db");
+            seedCurrentDatabase(dbPath);
+            const source = new Database(dbPath);
+            source.exec("CREATE TABLE replay_rows(id INTEGER PRIMARY KEY, contents TEXT)");
+            source.prepare("INSERT INTO replay_rows VALUES (?, ?)").run(1, "sqlite_sequence");
+            source
+                .prepare("INSERT INTO replay_rows VALUES (?, ?)")
+                .run(2, "CREATE TABLE sqlite_stat1(tbl,idx,stat);\nINSERT INTO sqlite_master");
+            // The sequence high-water mark must survive even when no row has that id.
+            source.exec("UPDATE sqlite_sequence SET seq = 10000 WHERE name = 'dream_runs'");
+            source.exec("ANALYZE");
+            const userTables = [
+                "tags",
+                "compartments",
+                "memories",
+                "notes",
+                "dream_runs",
+                "replay_rows",
+            ];
+            const rowsBefore = userTables.map((table) =>
+                source.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+            );
+            const statsBefore = source
+                .prepare("SELECT * FROM sqlite_stat1 WHERE tbl = 'replay_rows'")
+                .all();
+            const ftsSchemaBefore = source
+                .prepare("SELECT sql FROM sqlite_master WHERE name = 'memories_fts'")
+                .get();
+            expect(ftsSchemaBefore).toMatchObject({
+                sql: expect.stringContaining("CREATE VIRTUAL TABLE"),
+            });
+            expect(statsBefore).toEqual([{ tbl: "replay_rows", idx: null, stat: "2" }]);
+            expect(
+                source.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'dream_runs'").get(),
+            ).toEqual({
+                seq: 10000,
+            });
+            source.close();
+            const originalDigest = digest(dbPath);
+            const prompts = new MockPrompts();
+
+            const code = await runRepairDb({ dbPath, storageDir, prompts });
+
+            expect({
+                code,
+                errors: prompts.messages.filter((message) => message.startsWith("error:")),
+            }).toEqual({
+                code: REPAIR_DB_EXIT.salvaged,
+                errors: [],
+            });
+            expect(prompts.messages.filter((message) => message.startsWith("confirm:"))).toEqual(
+                [],
+            );
+            expect(integrity(dbPath)).toEqual(["ok"]);
+            const recovered = new Database(dbPath);
+            expect(
+                userTables.map((table) =>
+                    recovered.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+                ),
+            ).toEqual(rowsBefore);
+            expect(
+                recovered.prepare("SELECT * FROM sqlite_stat1 WHERE tbl = 'replay_rows'").all(),
+            ).toEqual(statsBefore);
+            expect(
+                recovered
+                    .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'dream_runs'")
+                    .get(),
+            ).toEqual({ seq: 10000 });
+            expect(
+                recovered
+                    .prepare("SELECT sql FROM sqlite_master WHERE name = 'memories_fts'")
+                    .get(),
+            ).toEqual(ftsSchemaBefore);
+            expect(recovered.prepare("SELECT count(*) AS count FROM memories_fts").get()).toEqual({
+                count: 26,
+            });
+            recovered.close();
+            const backup = readdirSync(storageDir).find((name) =>
+                /^context\.db\.corrupt-backup-[^.]+$/.test(name),
+            );
+            expect(backup).toBeDefined();
+            expect(digest(join(storageDir, backup!))).toBe(originalDigest);
+        },
+    );
 
     // Like the salvage test above, this test exercises a REAL `.recover` run
     // (here: one that must fail on the data), so it needs a capability-bearing
@@ -510,5 +625,58 @@ describe("doctor repair-db", () => {
         expect(output).toContain(`Refusing to repair the live database: ${dbPath}`);
         expect(output).toContain(`OpenCode server (PID ${process.pid})`);
         expect(output).toContain("Backup: not created");
+    });
+});
+
+describe("doctor repair-db schema migration warning", () => {
+    const behindCopy = {
+        host: "opencode1" as const,
+        directory: "/cache/opencode/packages/@cortexkit/opencode-magic-context@latest",
+        version: "0.40.0",
+        supportedVersion: LATEST_SUPPORTED_VERSION - 1,
+    };
+    const currentCopy = {
+        host: "opencode2" as const,
+        directory: "/cache/opencode/npm/@cortexkit/opencode-magic-context@latest",
+        spec: "latest",
+        version: "0.44.4",
+        supportedVersion: LATEST_SUPPORTED_VERSION,
+    };
+
+    it("warns when the salvaged database is below this CLI's schema floor", () => {
+        const lines = schemaMigrationWarning(LATEST_SUPPORTED_VERSION - 1, [
+            behindCopy,
+            currentCopy,
+        ]);
+        const text = lines.join("\n");
+        expect(text).toContain(`v${LATEST_SUPPORTED_VERSION - 1} to v${LATEST_SUPPORTED_VERSION}`);
+        // Names the cached copy that will refuse the database, with how to update it.
+        expect(text).toContain("OpenCode 1 has Magic Context 0.40.0 cached");
+        expect(text).toContain(behindCopy.directory);
+        expect(text).toContain("doctor --force");
+        // A copy that already supports the new schema is not flagged.
+        expect(text).not.toContain("0.44.4");
+    });
+
+    it("still warns, without naming a plugin, when no cached plugin is found", () => {
+        const text = schemaMigrationWarning(LATEST_SUPPORTED_VERSION - 3, []).join("\n");
+        expect(text).toContain(`v${LATEST_SUPPORTED_VERSION - 3} to v${LATEST_SUPPORTED_VERSION}`);
+        expect(text).toContain("older Magic Context plugin");
+    });
+
+    it("says nothing when the salvaged database is already current", () => {
+        expect(schemaMigrationWarning(LATEST_SUPPORTED_VERSION, [behindCopy])).toEqual([]);
+    });
+
+    it("reports the salvaged version before migrating it", () => {
+        const storageDir = tempStorage();
+        const dbPath = join(storageDir, "context.db");
+        seedCurrentDatabase(dbPath);
+        const seen: number[] = [];
+
+        const result = migrateAndCheckRecoveredDatabase(dbPath, (before) => seen.push(before));
+
+        expect(result.ok).toBe(true);
+        expect(seen).toEqual([LATEST_SUPPORTED_VERSION]);
     });
 });

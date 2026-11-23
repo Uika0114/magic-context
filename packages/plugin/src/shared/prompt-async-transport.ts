@@ -1,4 +1,5 @@
 import type { createOpencodeClient } from "@opencode-ai/sdk";
+import { buildHiddenAgentRegistrations } from "../agents/hidden-agent-registrations";
 import {
     createDreamTokenBudget,
     DreamTokenBudgetExceeded,
@@ -6,10 +7,36 @@ import {
     releaseBudgetFinalizeChild,
     TOKEN_BUDGET_FINALIZE_MESSAGE,
 } from "../features/magic-context/dreamer/token-budget";
-import { sumTokensFromChildMessages } from "../features/magic-context/subagent-token-capture";
+import {
+    annotateSubagentInvocationError,
+    sumTokensFromChildMessages,
+} from "../features/magic-context/subagent-token-capture";
+import { describeAssistantError } from "./assistant-message-extractor";
+import { sessionLog } from "./logger";
 import type { PromptArgs, PromptTransport } from "./model-suggestion-retry";
+import {
+    abortChildRun,
+    noteModelActivityMonitored,
+    noteModelOutputReceived,
+} from "./model-suggestion-retry";
 
 type Client = ReturnType<typeof createOpencodeClient> | undefined;
+
+const activeSessionErrors = new Map<string, unknown>();
+const budgetAbortedSessions = new Set<string>();
+
+/** Feed host errors only to active background waits, not ordinary user sessions. */
+export function recordPromptSessionError(sessionId: string, error: unknown): void {
+    // The finalize nudge intentionally aborts the previous generation. Its late
+    // event must not poison the replacement turn; other provider errors still count.
+    if (
+        budgetAbortedSessions.has(sessionId) &&
+        describeAssistantError(error).startsWith("MessageAbortedError")
+    )
+        return;
+    if (activeSessionErrors.has(sessionId) && activeSessionErrors.get(sessionId) === undefined)
+        activeSessionErrors.set(sessionId, error);
+}
 
 /**
  * Why this exists: a synchronous `session.prompt` keeps one HTTP request open
@@ -29,11 +56,18 @@ const DEFAULT_START_GRACE_MS = 30_000;
 /** The wait only looks at the newest messages: the ones this send appended and
  * the ones just before it. The host returns the most recent `limit` messages. */
 const MESSAGE_WINDOW = 100;
+const MAPPER_STEP_CAP = buildHiddenAgentRegistrations({
+    dreamerPrompt: undefined,
+    historianPrompt: undefined,
+    historianEditorPrompt: undefined,
+    historianDisallowed: [],
+}).find((agent) => agent.id === "dreamer-memory-mapper")?.maxSteps;
 
 export interface PromptAsyncWaitOptions {
     pollIntervalMs?: number;
     startGraceMs?: number;
     tokenBudget?: number;
+    modelConfigKey?: string;
     /** Shared across retries of one child session. */
     budgetGuard?: ReturnType<typeof createDreamTokenBudget>;
     onBudgetUpdate?: (
@@ -44,6 +78,7 @@ export interface PromptAsyncWaitOptions {
 }
 
 type SessionApi = {
+    prompt?: (options: unknown) => Promise<unknown>;
     promptAsync?: (options: unknown) => Promise<unknown>;
     status?: (options?: unknown) => Promise<unknown>;
     messages?: (options: unknown) => Promise<unknown>;
@@ -52,6 +87,31 @@ type SessionApi = {
 
 function sessionApi(client: Client): SessionApi | undefined {
     return (client as { session?: SessionApi } | undefined)?.session;
+}
+
+/** Marks the error the wait throws when the host reported a session error for the child. */
+const HOST_SESSION_ERROR = Symbol("promptAsyncHostSessionError");
+
+/** True for the error the wait throws when the host recorded a session error for the child. */
+export function isHostSessionError(error: unknown): boolean {
+    return (
+        error !== null &&
+        typeof error === "object" &&
+        (error as { [HOST_SESSION_ERROR]?: unknown })[HOST_SESSION_ERROR] === true
+    );
+}
+
+/** Return the original host error carried by a marked child-session failure. */
+export function hostSessionErrorOf(error: unknown): unknown {
+    if (!isHostSessionError(error)) return undefined;
+    return (error as { hostError?: unknown }).hostError;
+}
+
+function requestModelRef(request: PromptArgs): string | undefined {
+    const model = request.body?.model;
+    if (model && typeof model.providerID === "string" && typeof model.modelID === "string")
+        return `${model.providerID}/${model.modelID}`;
+    return undefined;
 }
 
 /** True when the host client can send without waiting and report session status. */
@@ -74,7 +134,44 @@ export function createPromptAsyncTransport(
     childSessionId: string,
     options: PromptAsyncWaitOptions = {},
 ): PromptTransport | undefined {
-    if (!supportsPromptAsync(client)) return undefined;
+    if (!supportsPromptAsync(client)) {
+        // Pi's synchronous facade owns the subprocess budget. Forward its final
+        // per-child state before manifest application, not just into the run ledger.
+        const readChildTokenBudget = (
+            client as unknown as
+                | {
+                      readChildTokenBudget?: (
+                          id: string,
+                      ) =>
+                          | ReturnType<ReturnType<typeof createDreamTokenBudget>["snapshot"]>
+                          | undefined;
+                  }
+                | undefined
+        )?.readChildTokenBudget;
+        const session = sessionApi(client);
+        if (!readChildTokenBudget || !session?.prompt) return undefined;
+        return Object.assign(
+            async (request: PromptArgs) => {
+                const previous = readChildTokenBudget(childSessionId);
+                const remaining =
+                    options.tokenBudget === undefined
+                        ? undefined
+                        : options.tokenBudget - (previous?.spent ?? 0);
+                if ((remaining !== undefined && remaining <= 0) || previous?.finalizeFired)
+                    throw new DreamTokenBudgetExceeded(childSessionId, previous?.spent ?? 0);
+                try {
+                    await session.prompt?.({
+                        ...request,
+                        ...(remaining === undefined ? {} : { tokenBudget: remaining }),
+                    });
+                } finally {
+                    const state = readChildTokenBudget(childSessionId);
+                    if (state) options.onBudgetUpdate?.({ ...state, sessionId: childSessionId });
+                }
+            },
+            { childSessionId },
+        );
+    }
     const budgetGuard = options.tokenBudget
         ? createDreamTokenBudget(options.tokenBudget)
         : undefined;
@@ -103,6 +200,28 @@ function messageId(message: unknown): string | null {
     return typeof id === "string" ? id : null;
 }
 
+function recordedAssistantError(message: unknown): unknown {
+    const info = infoOf(message);
+    if (info.error != null) return info.error;
+    // A completed step can retain retry parts from a provider attempt that
+    // already recovered before this poll. Its successful settlement wins.
+    if (isSettledAssistant(message)) return undefined;
+    const parts = (message as { parts?: unknown[] } | null)?.parts;
+    if (!Array.isArray(parts)) return undefined;
+    // OpenCode records a failed provider attempt as a retry part before it
+    // settles the assistant row or emits session.error.
+    const retry = parts
+        .slice()
+        .reverse()
+        .find(
+            (part) =>
+                part !== null &&
+                typeof part === "object" &&
+                (part as { type?: unknown }).type === "retry",
+        ) as { error?: unknown } | undefined;
+    return retry?.error ?? undefined;
+}
+
 /** An assistant message the host has finished writing, successfully or not. */
 function isSettledAssistant(message: unknown): boolean {
     const info = infoOf(message);
@@ -125,6 +244,29 @@ function isTerminalAssistant(message: unknown): boolean {
             )
         )
     );
+}
+
+/**
+ * True when an assistant row shows the model has answered: any token usage, or a
+ * non-empty text or reasoning part, or a tool call. A row the host creates before
+ * the provider responds carries none of these.
+ */
+function showsModelOutput(message: unknown): boolean {
+    if (infoOf(message).role !== "assistant") return false;
+    const tokens = sumTokensFromChildMessages([message]);
+    if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite > 0) return true;
+    const parts = (message as { parts?: unknown } | null)?.parts;
+    if (!Array.isArray(parts)) return false;
+    return parts.some((part) => {
+        if (!part || typeof part !== "object") return false;
+        const { type, text } = part as { type?: unknown; text?: unknown };
+        if (type === "tool") return true;
+        return (
+            (type === "text" || type === "reasoning") &&
+            typeof text === "string" &&
+            text.trim().length > 0
+        );
+    });
 }
 
 function unwrapData(response: unknown): unknown {
@@ -224,9 +366,11 @@ export async function promptAsyncAndWaitForIdle(
     const budget =
         options.budgetGuard ??
         (options.tokenBudget ? createDreamTokenBudget(options.tokenBudget) : undefined);
-    if (budget?.snapshot().finalizeFired)
+    if (budget && (budget.snapshot().finalizeFired || budget.snapshot().hardStopped))
         throw new DreamTokenBudgetExceeded(sessionId, budget.snapshot().spent);
     const seenUsage = new Set<string>();
+    const seenSteps = new Set<string>();
+    const mapper = request.body.agent === "dreamer-memory-mapper";
     let finalizing = false;
     let completionBaseline = new Set(
         (await readMessages(session, sessionId, dir, signal))
@@ -234,35 +378,135 @@ export async function promptAsyncAndWaitForIdle(
             .filter((id): id is string => id !== null),
     );
     const initialBaseline = new Set(completionBaseline);
-    const sent = await session.promptAsync?.(request);
-    if (sent && typeof sent === "object" && "error" in sent) {
-        const rejection = (sent as { error?: unknown }).error;
-        if (rejection)
-            throw new Error(`prompt_async was rejected: ${describeRejection(rejection)}`);
-    }
-    let sentAt = Date.now();
-    let sawBusy = false;
-
+    // Dispatch can fail before an assistant row exists. The plugin event hook
+    // retains that provider/model error while this child is actively awaited.
+    activeSessionErrors.set(sessionId, undefined);
+    const failForHostError = async (hostError: unknown): Promise<never> => {
+        // Stop the host's retry loop before handing the attempt to our model
+        // chain; otherwise the failed model keeps making requests in parallel.
+        await abortChildRun(client, sessionId);
+        const error = new Error(
+            `Host recorded session error: ${describeAssistantError(hostError)}`,
+        );
+        Object.assign(error, {
+            name: "DreamerProviderOutputFailureError",
+            transient: true,
+            [HOST_SESSION_ERROR]: true,
+            hostError,
+        });
+        annotateSubagentInvocationError(error, {
+            attemptedModel: requestModelRef(request),
+            modelConfigKey: options.modelConfigKey,
+            hostError,
+        });
+        throw error;
+    };
     try {
+        let sent: unknown;
+        try {
+            sent = await session.promptAsync?.(request);
+        } catch (error) {
+            annotateSubagentInvocationError(error, {
+                attemptedModel: requestModelRef(request),
+                modelConfigKey: options.modelConfigKey,
+                hostError: error,
+            });
+            throw error;
+        }
+        if (sent && typeof sent === "object" && "error" in sent) {
+            const rejection = (sent as { error?: unknown }).error;
+            if (rejection) {
+                const error = new Error(
+                    `prompt_async was rejected: ${describeRejection(rejection)}`,
+                    {
+                        cause: rejection,
+                    },
+                );
+                annotateSubagentInvocationError(error, {
+                    attemptedModel: requestModelRef(request),
+                    modelConfigKey: options.modelConfigKey,
+                    hostError: rejection,
+                });
+                throw error;
+            }
+        }
+        let sentAt = Date.now();
+        let sawBusy = false;
+        // From here on this wait reports whether the model has produced anything,
+        // which lets the model chain tell a silent model from a slow answer.
+        noteModelActivityMonitored(signal);
+        let sawOutput = false;
+
         for (;;) {
             await sleep(pollIntervalMs, signal);
+            const hostError = activeSessionErrors.get(sessionId);
+            if (hostError !== undefined) {
+                await failForHostError(hostError);
+            }
             const status = await readStatus(session, sessionId, dir, signal);
             const messages = await readMessages(session, sessionId, dir, signal);
+            const latestAssistant = messages
+                .slice()
+                .reverse()
+                .find((message) => {
+                    const id = messageId(message);
+                    return (
+                        id !== null &&
+                        !completionBaseline.has(id) &&
+                        infoOf(message).role === "assistant"
+                    );
+                });
+            const assistantError = recordedAssistantError(latestAssistant);
+            if (assistantError !== undefined) await failForHostError(assistantError);
+            if (
+                !sawOutput &&
+                messages.some((message) => {
+                    const id = messageId(message);
+                    // Rows from before this send belong to an earlier attempt.
+                    return id !== null && !initialBaseline.has(id) && showsModelOutput(message);
+                })
+            ) {
+                sawOutput = true;
+                noteModelOutputReceived(signal);
+            }
             if (budget) {
+                const latest = messages.at(-1);
+                const latestId = messageId(latest);
+                const completedAnswer =
+                    latestId !== null &&
+                    !completionBaseline.has(latestId) &&
+                    isTerminalAssistant(latest) &&
+                    infoOf(latest).error == null;
                 for (const message of messages) {
                     const id = messageId(message);
-                    if (!id || seenUsage.has(id) || infoOf(message).role !== "assistant") continue;
+                    if (!id || infoOf(message).role !== "assistant") continue;
                     // The initial baseline belongs to a previous child attempt.
                     if (initialBaseline.has(id)) continue;
+                    if (isSettledAssistant(message)) seenSteps.add(id);
+                    if (seenUsage.has(id)) continue;
                     const tokens = sumTokensFromChildMessages([message]);
-                    if (tokens.input + tokens.cacheRead + tokens.cacheWrite === 0) continue;
-                    seenUsage.add(id);
-                    const decision = budget.charge(
+                    // A streaming row may not have usage yet; let a later poll
+                    // charge its final report rather than remembering zero tokens.
+                    if (tokens.input + tokens.cacheRead + tokens.cacheWrite > 0) seenUsage.add(id);
+                    let decision = budget.charge(
                         tokens.input,
                         tokens.cacheRead,
                         tokens.cacheWrite,
-                        isTerminalAssistant(message),
+                        // A poll can receive several usage rows together. Charge
+                        // all of them, but never abort an answer already completed.
+                        completedAnswer ||
+                            (isTerminalAssistant(message) && infoOf(message).error == null),
                     );
+                    // Polling can see an in-flight turn after the newest usage row;
+                    // reserve it and a final answer before OpenCode's hard step cap.
+                    if (
+                        mapper &&
+                        MAPPER_STEP_CAP !== undefined &&
+                        !completedAnswer &&
+                        decision === "continue" &&
+                        seenSteps.size >= MAPPER_STEP_CAP - 2
+                    )
+                        decision = budget.finalize();
                     options.onBudgetUpdate?.({ ...budget.snapshot(), sessionId });
                     if (decision === "stop") {
                         await session.abort?.({ path: { id: sessionId } });
@@ -270,6 +514,12 @@ export async function promptAsyncAndWaitForIdle(
                     }
                     if (decision === "finalize") {
                         finalizing = true;
+                        sessionLog(
+                            sessionId,
+                            "dreamer token budget: finalize fired",
+                            budget.snapshot(),
+                        );
+                        budgetAbortedSessions.add(sessionId);
                         registerBudgetFinalizeChild(sessionId, budget);
                         if (!session.abort)
                             throw new DreamTokenBudgetExceeded(sessionId, budget.snapshot().spent);
@@ -311,7 +561,7 @@ export async function promptAsyncAndWaitForIdle(
                         break;
                     }
                 }
-                if (budget.snapshot().hardStopped) {
+                if (budget.snapshot().hardStopped && !completedAnswer) {
                     await session.abort?.({ path: { id: sessionId } });
                     throw new DreamTokenBudgetExceeded(sessionId, budget.snapshot().spent);
                 }
@@ -333,19 +583,17 @@ export async function promptAsyncAndWaitForIdle(
                 isSettledAssistant(last)
             )
                 return;
-            const fresh = current.some((message) => {
-                const id = messageId(message);
-                return id !== null && !completionBaseline.has(id);
-            });
-            if (sawBusy && fresh) return;
+            // An accepted user message is not a completion. A host-side rejection
+            // can leave only that row behind while the session remains idle.
             if (Date.now() - sentAt >= startGraceMs) {
-                if (fresh) return;
                 throw new Error(
-                    `prompt_async did not start a run in child session ${sessionId} within ${startGraceMs}ms`,
+                    `prompt_async did not start a run with a settled assistant in child session ${sessionId} within ${startGraceMs}ms (observed_busy=${sawBusy})`,
                 );
             }
         }
     } finally {
+        activeSessionErrors.delete(sessionId);
+        budgetAbortedSessions.delete(sessionId);
         if (budget) releaseBudgetFinalizeChild(sessionId);
     }
 }

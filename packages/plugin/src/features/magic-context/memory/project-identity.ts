@@ -3,8 +3,9 @@
  *
  * Strategy:
  *   1. Git repo with commits → root commit hash (same across worktrees, clones, forks)
- *   2. Git repo without a readable commit → reuse durable identity or defer
- *   3. No git repo → fallback to directory hash via resolveProjectIdentity()
+ *   2. Git repo with an unborn HEAD → directory hash until the first commit
+ *   3. Transient git failure → reuse durable identity or defer
+ *   4. No git repo → fallback to directory hash via resolveProjectIdentity()
  *
  * The root commit hash is immutable and survives remote renames, host
  * migrations, and SSH/HTTPS URL changes. It is the same across all
@@ -22,6 +23,7 @@ import {
     readRememberedGitIdentity,
     rememberGitIdentity,
 } from "./project-identity-cache";
+import { isUnbornHeadOnDisk } from "./unborn-head";
 
 // execFileSync is intentional here (audit #19): this runs once per unique directory per process
 // lifetime when git is healthy, and successful git identities are cached in identityCache. The
@@ -58,6 +60,8 @@ const sessionIdentityCache = new Map<string, SessionIdentityCacheEntry>();
 // Boot policy applies to identity lookups made outside the session path (historian, RPC, tools).
 let homeProjectPermission = false;
 let homeProjectSkipLogged = false;
+const pausedIdentityReasons = new Map<string, string>();
+const pausedIdentityLogged = new Set<string>();
 
 export function setHomeProjectPermission(allowed: boolean): void {
     homeProjectPermission = allowed;
@@ -82,15 +86,17 @@ export function shouldSkipHomeProjectMemory(directory: string): boolean {
     }
 }
 let execFileSyncForIdentity: typeof execFileSync = execFileSync;
+let gitTimeoutMs = GIT_TIMEOUT_MS;
 let userHomeDirectoryForIdentity = (): string => homedir();
 let nowMs = (): number => Date.now();
 let filesystemProbeObserverForTests: (() => void) | undefined;
 
-/** Git failures retain their classification; only genuine non-repositories may use dir: keys. */
+/** Git failures retain their classification; confirmed unborn repositories may use directory-based identity keys. */
 export type ProjectIdentityErrorClass =
     | "home_project_disabled"
     | "git_identity_unavailable"
     | "not_git_repo"
+    | "no_commits"
     | "git_missing"
     | "git_timeout"
     | "dubious_ownership"
@@ -174,6 +180,20 @@ function directoryFallback(directory: string): string {
     return `dir:${hash}`;
 }
 
+/**
+ * Identity for a directory that has no git metadata (or no longer exists).
+ *
+ * A directory this plugin once resolved to `git:<root>` keeps that identity after its
+ * git metadata disappears, as happens when a linked worktree is removed but its folder
+ * is left behind. Computing a fresh `dir:` hash there would start a new, empty project
+ * pool and split the repository's memory. Only the sidecar for this exact path counts:
+ * borrowing an ancestor's sidecar could pull an unrelated folder under a home-directory
+ * repository into that repository's pool.
+ */
+function rememberedIdentityOrDirectoryFallback(canonical: string): string {
+    return readRememberedGitIdentity(canonical) ?? directoryFallback(canonical);
+}
+
 function assertDirectoryUsable(canonicalDirectory: string, rawDirectory: string): void {
     try {
         const stat = statSync(canonicalDirectory);
@@ -219,12 +239,42 @@ function isGitTimeoutError(error: unknown): boolean {
     );
 }
 
+function hasUnbornHead(directory: string): boolean {
+    const options = {
+        cwd: directory,
+        encoding: "utf8" as const,
+        env: { ...process.env, LC_ALL: "C", LANG: "C" },
+        stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"],
+        timeout: gitTimeoutMs,
+        windowsHide: true,
+    };
+    try {
+        execFileSyncForIdentity("git", ["rev-parse", "--git-dir"], options);
+        // --quiet distinguishes a missing HEAD (exit 1, no stderr) from access/runtime failures.
+        try {
+            execFileSyncForIdentity("git", ["rev-parse", "--verify", "--quiet", "HEAD"], options);
+            return false;
+        } catch (error) {
+            return (
+                !isGitTimeoutError(error) &&
+                typeof error === "object" &&
+                error !== null &&
+                "status" in error &&
+                error.status === 1 &&
+                getErrorStderr(error) === ""
+            );
+        }
+    } catch {
+        return false;
+    }
+}
+
 function classifyGitError(error: unknown, rawDirectory: string): ProjectIdentityError {
     if (isGitTimeoutError(error)) {
         return new ProjectIdentityError(
             "git_timeout",
             rawDirectory,
-            `git rev-list timed out after ${GIT_TIMEOUT_MS}ms`,
+            `git rev-list timed out after ${gitTimeoutMs}ms`,
             asError(error),
         );
     }
@@ -287,14 +337,17 @@ function classifyGitError(error: unknown, rawDirectory: string): ProjectIdentity
  *
  * The cache is process-local, keyed by `path.resolve(directory)`, and stores only successful git
  * identities. Transient failures are never cached.
+ * Set `cache: false` for a fresh, read-only probe that neither reads cached identities nor
+ * updates process caches or durable identity pins.
  */
 export function resolveProjectIdentityStrict(
     directory: string,
     allowHomeProject = homeProjectPermission,
+    options: { cache?: boolean } = {},
 ): string {
     assertProjectAllowed(directory, allowHomeProject);
     const canonical = path.resolve(directory);
-    const cached = identityCache.get(canonical);
+    const cached = options.cache === false ? undefined : identityCache.get(canonical);
     if (cached !== undefined) {
         return cached;
     }
@@ -309,6 +362,18 @@ export function resolveProjectIdentityStrict(
         );
     }
 
+    // A repository with no commits yet is recognized from its files before any git process
+    // starts. Asking git first made the answer depend on git returning within the timeout:
+    // on Windows the call ran into the timeout right after `git init`, and a timeout pauses
+    // memory features instead of using the directory identity. Unusual layouts still go to git.
+    if (isUnbornHeadOnDisk(canonical)) {
+        throw new ProjectIdentityError(
+            "no_commits",
+            directory,
+            "Git repository has no commits yet",
+        );
+    }
+
     let output: string;
     try {
         output = execFileSyncForIdentity("git", ["rev-list", "--max-parents=0", "HEAD"], {
@@ -316,11 +381,19 @@ export function resolveProjectIdentityStrict(
             encoding: "utf8",
             env: { ...process.env, LC_ALL: "C", LANG: "C" },
             stdio: ["ignore", "pipe", "pipe"],
-            timeout: GIT_TIMEOUT_MS,
+            timeout: gitTimeoutMs,
             windowsHide: true,
         }) as string;
     } catch (error) {
-        throw classifyGitError(error, directory);
+        const classified = classifyGitError(error, directory);
+        if (classified.errorClass === "not_git_repo" && hasUnbornHead(canonical)) {
+            throw new ProjectIdentityError(
+                "no_commits",
+                directory,
+                "Git repository has no commits yet",
+            );
+        }
+        throw classified;
     }
 
     // Repos with grafted histories (merged with --allow-unrelated-histories) have
@@ -342,6 +415,7 @@ export function resolveProjectIdentityStrict(
     }
 
     const identity = `git:${rootCommit}`;
+    if (options.cache === false) return identity;
     identityCache.set(canonical, identity);
     lastKnownGitIdentityCache.set(canonical, identity);
     rememberGitIdentity(canonical, identity);
@@ -353,7 +427,7 @@ export function resolveProjectIdentityStrict(
     return identity;
 }
 
-/** Directory fallback is reserved for paths without git metadata. */
+/** Directory fallback is allowed for non-repositories and confirmed unborn repositories. */
 function shouldUseDirectoryFallback(error: ProjectIdentityError): boolean {
     return error.errorClass !== "home_project_disabled";
 }
@@ -512,30 +586,29 @@ export function resolveProjectIdentity(
                 "Git identity unavailable; memory features paused until the retry cooldown expires",
             );
         }
-        return directoryFallback(canonical);
+        return rememberedIdentityOrDirectoryFallback(canonical);
     }
 
     try {
         return resolveProjectIdentityStrict(directory, allowHomeProject);
     } catch (error) {
         if (error instanceof ProjectIdentityError && shouldUseDirectoryFallback(error)) {
-            const fallback = directoryFallback(canonical);
-            const hasGitMetadata = hasGitDir(canonical);
-            if (!hasGitMetadata) {
+            // Do not cache unborn fallbacks: the first commit must switch the identity to git:.
+            if (error.errorClass === "no_commits") return directoryFallback(canonical);
+            if (!hasGitDir(canonical)) {
                 if (error.errorClass === "permission_denied") throw error;
-                directoryFallbackCache.set(canonical, fallback);
+                const resolved = rememberedIdentityOrDirectoryFallback(canonical);
+                directoryFallbackCache.set(canonical, resolved);
                 transientFailureCooldown.delete(canonical);
-            } else {
-                transientFailureCooldown.set(canonical, nowMs() + TRANSIENT_FAILURE_COOLDOWN_MS);
-                const cachedGitIdentity = reuseLastKnownGitIdentity(canonical);
-                if (error.errorClass === "dubious_ownership")
-                    recordDubiousOwnershipFallback(canonical);
-                if (cachedGitIdentity !== undefined) {
-                    return cachedGitIdentity;
-                }
-                throw error;
+                return resolved;
             }
-            return fallback;
+            transientFailureCooldown.set(canonical, nowMs() + TRANSIENT_FAILURE_COOLDOWN_MS);
+            const cachedGitIdentity = reuseLastKnownGitIdentity(canonical);
+            if (error.errorClass === "dubious_ownership") recordDubiousOwnershipFallback(canonical);
+            if (cachedGitIdentity !== undefined) {
+                return cachedGitIdentity;
+            }
+            throw error;
         }
         throw error;
     }
@@ -554,7 +627,7 @@ export function resolveProjectIdentityOrFallback(
             (error instanceof ProjectIdentityError && error.errorClass === "home_project_disabled")
         )
             throw error;
-        const fallback = directoryFallback(canonical);
+        const fallback = rememberedIdentityOrDirectoryFallback(canonical);
         const message = error instanceof Error ? error.message : String(error);
         log(
             `[magic-context] project identity resolution failed for ${canonical}; using directory fallback ${fallback}: ${message}`,
@@ -698,9 +771,20 @@ export function resolveProjectIdentityForSession(
             );
         } catch (error) {
             if (!(error instanceof ProjectIdentityError)) throw error;
+            const reason =
+                error.errorClass === "git_identity_unavailable"
+                    ? (pausedIdentityReasons.get(resolvedDirectory) ?? error.errorClass)
+                    : error.errorClass;
+            pausedIdentityReasons.set(resolvedDirectory, reason);
+            const logKey = `${resolvedDirectory}\0${reason}`;
+            if (!pausedIdentityLogged.has(logKey)) {
+                pausedIdentityLogged.add(logKey);
+                log(`[magic-context] memory features paused for ${resolvedDirectory}: ${reason}`);
+            }
             identity = undefined;
         }
     }
+    if (identity !== undefined) pausedIdentityReasons.delete(resolvedDirectory);
 
     // Successful git identities are immutable. Directory/home fallbacks are
     // revalidated after the same cooldown used for recoverable git failures so a
@@ -771,7 +855,7 @@ export function isLinkedGitWorktree(directory: string): boolean {
             {
                 cwd: resolvedDirectory,
                 encoding: "utf8",
-                timeout: GIT_TIMEOUT_MS,
+                timeout: gitTimeoutMs,
                 windowsHide: true,
             },
         );
@@ -794,8 +878,10 @@ export function __setProjectIdentityTestHooks(hooks: {
     homeDirectory?: () => string;
     nowMs?: () => number;
     onFilesystemProbe?: () => void;
+    gitTimeoutMs?: number;
 }): void {
     execFileSyncForIdentity = hooks.execFileSync ?? execFileSync;
+    gitTimeoutMs = hooks.gitTimeoutMs ?? GIT_TIMEOUT_MS;
     userHomeDirectoryForIdentity = hooks.homeDirectory ?? (() => homedir());
     nowMs = hooks.nowMs ?? (() => Date.now());
     filesystemProbeObserverForTests = hooks.onFilesystemProbe;
@@ -830,6 +916,8 @@ export function __clearProjectIdentityResolutionCacheForTests(directory?: string
 export function __resetProjectIdentityForTests(): void {
     homeProjectPermission = false;
     homeProjectSkipLogged = false;
+    pausedIdentityReasons.clear();
+    pausedIdentityLogged.clear();
     identityCache.clear();
     linkedGitWorktreeCache.clear();
     lastKnownGitIdentityCache.clear();
@@ -841,6 +929,7 @@ export function __resetProjectIdentityForTests(): void {
     transientGitIdentityReuseLoggedDirectories.clear();
     sessionIdentityCache.clear();
     execFileSyncForIdentity = execFileSync;
+    gitTimeoutMs = GIT_TIMEOUT_MS;
     userHomeDirectoryForIdentity = (): string => homedir();
     nowMs = (): number => Date.now();
     filesystemProbeObserverForTests = undefined;

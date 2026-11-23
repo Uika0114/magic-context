@@ -20,6 +20,7 @@ import {
 import * as formattingModule from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { PI_CTX_REDUCE_KEEP } from "./heuristic-cleanup-pi";
 import {
+	__test,
 	assertPiTailHygieneContentUnchanged,
 	clearPiTailHygieneContentMemo,
 	effectivePiTailHygiene,
@@ -96,6 +97,20 @@ function toolArc(
 		messages,
 		stableId: withStableIds(messages, [ownerId, `${ownerId}-result`]),
 		tag: tag(1, callId, "tool", { toolName, toolOwnerMessageId: ownerId }),
+	};
+}
+
+/** Reclaimable mass: prose leaves U (#954), so U fixtures use tool output. */
+function toolMass(
+	ownerId: string,
+	output: string,
+	tagNumber: number,
+): { messages: object[]; ids: string[]; tag: TagEntry } {
+	const arc = toolArc(ownerId, `call-${ownerId}`, "read", {}, output);
+	return {
+		messages: arc.messages,
+		ids: [ownerId, `${ownerId}-result`],
+		tag: { ...arc.tag, tagNumber },
 	};
 }
 
@@ -342,20 +357,19 @@ describe("Pi rendered-tail hygiene walk", () => {
 	});
 
 	it("enforces MIN_T on measurements from Pi entries", () => {
-		const underMessages = [textMessage("user", "token ".repeat(59_000))];
-		const overMessages = [textMessage("user", "token ".repeat(61_000))];
-		const tags = [tag(1, "tail:p0", "message")];
+		const underArc = toolMass("tail", "token ".repeat(59_000), 1);
+		const overArc = toolMass("tail", "token ".repeat(61_000), 1);
 		const under = measurePiTailHygiene({
-			messages: underMessages,
-			tags,
+			messages: underArc.messages,
+			tags: [underArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds(underMessages, ["tail"]),
+			stableId: withStableIds(underArc.messages, underArc.ids),
 		});
 		const over = measurePiTailHygiene({
-			messages: overMessages,
-			tags,
+			messages: overArc.messages,
+			tags: [overArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds(overMessages, ["tail"]),
+			stableId: withStableIds(overArc.messages, overArc.ids),
 		});
 		expect(under.t).toBeLessThan(60_000);
 		expect(over.t).toBeGreaterThan(60_000);
@@ -386,18 +400,17 @@ describe("Pi rendered-tail hygiene walk", () => {
 
 describe("Pi baseline persistence and defer deltas", () => {
 	it("subtracts queued-drop mass through the defer delta without changing T or the frozen baseline", () => {
+		const queuedArc = toolMass("queued", "mass ".repeat(25_000), 1);
+		const remainingArc = toolMass("remaining", "mass ".repeat(45_000), 2);
 		const messages = [
-			textMessage("user", "mass ".repeat(25_000)),
-			textMessage("user", "mass ".repeat(45_000)),
+			...queuedArc.messages,
+			...remainingArc.messages,
 			textMessage("user", "mass ".repeat(30_000)),
 		];
-		const tags = [
-			tag(1, "queued:p0", "message"),
-			tag(2, "remaining:p0", "message"),
-		];
+		const tags = [queuedArc.tag, remainingArc.tag];
 		const stableId = withStableIds(messages, [
-			"queued",
-			"remaining",
+			...queuedArc.ids,
+			...remainingArc.ids,
 			"untagged",
 		]);
 		const initial = measurePiTailHygiene({
@@ -407,10 +420,10 @@ describe("Pi baseline persistence and defer deltas", () => {
 			stableId,
 		});
 		const queuedMass = measurePiTailHygiene({
-			messages: [messages[0]],
-			tags: [tags[0]],
+			messages: queuedArc.messages,
+			tags: [queuedArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds([messages[0]], ["queued"]),
+			stableId: withStableIds(queuedArc.messages, queuedArc.ids),
 		}).u;
 		const baseline = refreshPiTailHygieneBaseline({
 			messages,
@@ -600,34 +613,31 @@ describe("Pi baseline persistence and defer deltas", () => {
 	});
 
 	it("advances the protection boundary additively without changing generation", () => {
-		const before = [
-			textMessage("user", "old mass ".repeat(2_000)),
-			textMessage("assistant", "recent mass ".repeat(2_000)),
-		];
-		const beforeTags = [
-			tag(1, "old:p0", "message"),
-			tag(2, "recent:p0", "message"),
-		];
+		const oldArc = toolMass("old", "old mass ".repeat(2_000), 1);
+		const recentArc = toolMass("recent", "recent mass ".repeat(2_000), 2);
+		const newestArc = toolMass("newest", "newest mass ".repeat(2_000), 3);
+		const before = [...oldArc.messages, ...recentArc.messages];
+		const beforeIds = [...oldArc.ids, ...recentArc.ids];
+		const beforeTags = [oldArc.tag, recentArc.tag];
 		const baseline = refreshPiTailHygieneBaseline({
 			messages: before,
 			tags: beforeTags,
 			protectedTagNumbers: new Set([1, 2]),
-			stableId: withStableIds(before, ["old", "recent"]),
+			stableId: withStableIds(before, beforeIds),
 			cacheBusting: true,
 		});
 		const oldMass = measurePiTailHygiene({
-			messages: [before[0]],
-			tags: [beforeTags[0]],
+			messages: oldArc.messages,
+			tags: [oldArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds([before[0]], ["old"]),
+			stableId: withStableIds(oldArc.messages, oldArc.ids),
 		}).t;
-		const newest = textMessage("user", "newest mass ".repeat(2_000));
-		const messages = [...before, newest];
+		const messages = [...before, ...newestArc.messages];
 		const defer = refreshPiTailHygieneBaseline({
 			messages,
-			tags: [...beforeTags, tag(3, "newest:p0", "message")],
+			tags: [...beforeTags, newestArc.tag],
 			protectedTagNumbers: new Set([2, 3]),
-			stableId: withStableIds(messages, ["old", "recent", "newest"]),
+			stableId: withStableIds(messages, [...beforeIds, ...newestArc.ids]),
 			cacheBusting: false,
 			previous: baseline,
 		});
@@ -882,6 +892,7 @@ describe("Pi Channel-2 tail-cycle cap", () => {
 					db,
 					sessionId: session,
 					baseline: held,
+					rebuilding: true,
 				}),
 			).toBe(false);
 			expect(getChannel2NudgeState(db, session)).toBe("delivered");
@@ -892,6 +903,7 @@ describe("Pi Channel-2 tail-cycle cap", () => {
 				db,
 				sessionId: session,
 				baseline: baseline(24_999),
+				rebuilding: true,
 			}),
 		).toBe(true);
 		expect(getChannel2NudgeState(db, session)).toBe("");
@@ -1320,5 +1332,306 @@ describe("Pi hygiene walk performance", () => {
 		expect(memoizedMedian).toBeLessThan(unmemoizedMedian / 5);
 		if (process.env.MC_PERF_GATE === "1")
 			expect(memoizedMedian).toBeLessThan(15);
+	});
+});
+it("Pi adopts map edits only on rebuilding and preserves the Channel 2 lease on SOFT+", () => {
+	const db = createTestDb();
+	try {
+		const arc = toolArc("owner", "call", "probe", {}, "word ".repeat(12000));
+		const input = {
+			messages: arc.messages,
+			tags: [arc.tag],
+			stableId: arc.stableId,
+			protectedTagNumbers: new Set<number>(),
+		};
+		const before = refreshPiTailHygieneBaseline({
+			...input,
+			cacheBusting: true,
+		});
+		expect(effectivePiTailHygiene(before).u).toBeGreaterThan(6000);
+		setChannel2NudgeState(db, "pi-policy", "delivered");
+		const deferred = refreshPiTailHygieneBaseline({
+			...input,
+			previous: before,
+			cacheBusting: false,
+			protectedTools: { probe: 1 },
+		});
+		rearmChannel2AfterMeasuredCollapse({
+			db,
+			sessionId: "pi-policy",
+			baseline: deferred,
+			rebuilding: false,
+			previous: before,
+		});
+		expect(effectivePiTailHygiene(deferred)).toEqual(
+			effectivePiTailHygiene(before),
+		);
+		expect(getChannel2NudgeState(db, "pi-policy")).toBe("delivered");
+		const rebuilt = refreshPiTailHygieneBaseline({
+			...input,
+			previous: deferred,
+			cacheBusting: true,
+			protectedTools: { probe: 1 },
+		});
+		rearmChannel2AfterMeasuredCollapse({
+			db,
+			sessionId: "pi-policy",
+			baseline: rebuilt,
+			rebuilding: true,
+		});
+		expect(effectivePiTailHygiene(rebuilt).u).toBe(0);
+		expect(getChannel2NudgeState(db, "pi-policy")).toBe("");
+	} finally {
+		db.close();
+	}
+});
+
+it("Pi legacy default upgrade preserves U until rebuilding", () => {
+	const arc = toolArc("owner", "call", "todowrite", {}, "word ".repeat(12000));
+	const input = {
+		messages: arc.messages,
+		tags: [arc.tag],
+		stableId: arc.stableId,
+		protectedTagNumbers: new Set<number>(),
+	};
+	const before = refreshPiTailHygieneBaseline({
+		...input,
+		cacheBusting: true,
+		protectedTools: { todowrite: 0 },
+	});
+	delete before.protectedToolsPolicy;
+	expect(effectivePiTailHygiene(before).u).toBeGreaterThan(6000);
+	const deferred = refreshPiTailHygieneBaseline({
+		...input,
+		cacheBusting: false,
+		previous: before,
+	});
+	expect(effectivePiTailHygiene(deferred)).toEqual(
+		effectivePiTailHygiene(before),
+	);
+	const rebuilt = refreshPiTailHygieneBaseline({
+		...input,
+		cacheBusting: true,
+		previous: deferred,
+	});
+	expect(effectivePiTailHygiene(rebuilt).u).toBe(0);
+});
+
+it("Pi rotation inside the adopted policy keeps queued mass out of U on SOFT+", () => {
+	const first = toolArc("owner-1", "call-1", "probe", {}, "word ".repeat(3000));
+	const second = toolArc(
+		"owner-2",
+		"call-2",
+		"probe",
+		{},
+		"word ".repeat(3000),
+	);
+	const before = refreshPiTailHygieneBaseline({
+		messages: first.messages,
+		tags: [first.tag],
+		stableId: first.stableId,
+		protectedTagNumbers: new Set(),
+		pendingDropTagNumbers: new Set([1]),
+		protectedTools: { probe: 1 },
+		cacheBusting: true,
+	});
+	const messages = [...first.messages, ...second.messages];
+	const tags = [first.tag, { ...second.tag, tagNumber: 2 }];
+	const deferred = refreshPiTailHygieneBaseline({
+		messages,
+		tags,
+		stableId: withStableIds(messages, [
+			"owner-1",
+			"owner-1-result",
+			"owner-2",
+			"owner-2-result",
+		]),
+		protectedTagNumbers: new Set(),
+		pendingDropTagNumbers: new Set([1]),
+		protectedTools: { probe: 0 },
+		cacheBusting: false,
+		previous: before,
+	});
+	expect(effectivePiTailHygiene(deferred).u).toBe(
+		effectivePiTailHygiene(before).u,
+	);
+});
+
+it("the hygiene projection counts real user turns without a second message walk", () => {
+	const input = {
+		messages: [
+			{ role: "user", content: "synthetic leading history" },
+			{ role: "user", content: "first real prompt" },
+			{ role: "custom", content: "hidden nudge" },
+			{ role: "assistant", content: [{ type: "text", text: "reply" }] },
+			{ role: "user", content: "second real prompt" },
+		],
+		tags: [],
+		protectedTagNumbers: new Set<number>(),
+		syntheticLeadingCount: 1,
+	};
+	expect(measurePiTailHygiene(input).realUserTurnCount).toBe(2);
+	const first = refreshPiTailHygieneBaseline({ ...input, cacheBusting: true });
+	expect(first.realUserTurnCount).toBe(2);
+	const next = refreshPiTailHygieneBaseline({
+		...input,
+		messages: [
+			...input.messages,
+			{ role: "user", content: "third real prompt" },
+		],
+		cacheBusting: false,
+		previous: first,
+	});
+	expect(next.realUserTurnCount).toBe(3);
+});
+
+it("immutable hygiene tag attribution extends appends and rebuilds rewritten, deleted and reowned rows", () => {
+	const key = {};
+	const first = Object.freeze([
+		Object.freeze(tag(1, "user:p0", "message")),
+		Object.freeze(tag(2, "call", "tool", { toolOwnerMessageId: "assistant" })),
+	]);
+	const messages = [
+		{ role: "user", content: "§1§ prompt" },
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }],
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call",
+			content: [{ type: "text", text: "§2§ result" }],
+		},
+	];
+	const compare = (tags: readonly TagEntry[]) => {
+		const input = {
+			messages,
+			tags,
+			protectedTagNumbers: new Set<number>(),
+			stableId: (_message: unknown, index: number) =>
+				["user", "assistant", "result"][index],
+		};
+		expect(measurePiTailHygiene({ ...input, tagCacheKey: key })).toEqual(
+			measurePiTailHygiene(input),
+		);
+	};
+	compare(first);
+	const appended = Object.freeze([
+		...first,
+		Object.freeze(tag(3, "hidden:p0", "message")),
+	]);
+	compare(appended);
+	compare(
+		Object.freeze([
+			first[0] as TagEntry,
+			Object.freeze(
+				tag(2, "call", "tool", {
+					toolOwnerMessageId: "different",
+					status: "dropped",
+				}),
+			),
+			appended[2] as TagEntry,
+		]),
+	);
+	compare(Object.freeze([first[0] as TagEntry]));
+});
+
+describe("Pi tail-hygiene content memo across long histories", () => {
+	// Each body is about 128 Ki characters. Keyed by full content, 300 of them
+	// count as about 75 MiB against the memo's 64 MiB bound.
+	const longHistory = () =>
+		Array.from({ length: 300 }, (_, index) => ({
+			role: index % 2 ? "assistant" : "user",
+			content: [
+				{
+					type: "text",
+					text: `${index}:${"synthetic tool output line\n".repeat(5042)}`,
+				},
+			],
+		}));
+	const walk = (messages: readonly unknown[]) =>
+		measurePiTailHygiene({
+			messages,
+			tags: [],
+			protectedTagNumbers: new Set<number>(),
+			stableId: (_message: unknown, index: number) => `history-${index}`,
+		});
+
+	it("re-walks a history larger than the byte bound without re-measuring it", () => {
+		clearPiTailHygieneContentMemo();
+		const tokenizer = spyOn(
+			formattingModule,
+			"estimateTokens",
+		).mockImplementation((content) => Math.ceil(content.length / 4));
+		try {
+			const first = walk(longHistory());
+			expect(tokenizer).toHaveBeenCalledTimes(300);
+			// The host rebuilds every pass from its own store: same content, new objects.
+			tokenizer.mockClear();
+			__test.resetContentMemoCounters();
+			const second = walk(longHistory());
+			expect(__test.contentMemoStats()).toMatchObject({
+				hits: 300,
+				misses: 0,
+				evictions: 0,
+			});
+			expect(tokenizer).not.toHaveBeenCalled();
+			expect(second.contentSignature).toBe(first.contentSignature);
+			expect(second.t).toBe(first.t);
+		} finally {
+			tokenizer.mockRestore();
+			clearPiTailHygieneContentMemo();
+		}
+	});
+
+	it("re-measures an old message edited in place", () => {
+		clearPiTailHygieneContentMemo();
+		const tokenizer = spyOn(
+			formattingModule,
+			"estimateTokens",
+		).mockImplementation((content) => Math.ceil(content.length / 4));
+		try {
+			const messages = longHistory();
+			const before = walk(messages);
+			// Same length and same object, so only the content can tell them apart.
+			const part = messages[3]?.content[0] as { text: string };
+			const edited = `${part.text.slice(0, -2)}!\n`;
+			part.text = edited;
+			tokenizer.mockClear();
+			__test.resetContentMemoCounters();
+			const after = walk(messages);
+			expect(tokenizer.mock.calls).toEqual([[edited]]);
+			expect(__test.contentMemoStats()).toMatchObject({ hits: 299, misses: 1 });
+			expect(after.contentSignature).not.toBe(before.contentSignature);
+			expect(after.parts[3]?.contentHash).not.toBe(
+				before.parts[3]?.contentHash,
+			);
+		} finally {
+			tokenizer.mockRestore();
+			clearPiTailHygieneContentMemo();
+		}
+	});
+
+	it("keeps unpaired surrogates distinct in digest keys", () => {
+		clearPiTailHygieneContentMemo();
+		const tokenizer = spyOn(
+			formattingModule,
+			"estimateTokens",
+		).mockImplementation((content) => content.charCodeAt(content.length - 1));
+		try {
+			const body = "x".repeat(200);
+			// UTF-8 would encode both lone surrogates as the same replacement bytes.
+			const measured = walk([
+				{ role: "user", content: `${body}\ud800` },
+				{ role: "user", content: `${body}\udbff` },
+			]);
+			expect(measured.parts.map((part) => part.tokens)).toEqual([
+				0xd800, 0xdbff,
+			]);
+			expect(tokenizer).toHaveBeenCalledTimes(2);
+		} finally {
+			tokenizer.mockRestore();
+			clearPiTailHygieneContentMemo();
+		}
 	});
 });

@@ -7,38 +7,58 @@ import {
 import { applyDeferredPiCompactionMarker } from "./compaction-marker-manager-pi";
 import { signalPiDeferredHistoryRefresh } from "./context-handler";
 import {
+	adaptPiAppendCompaction,
+	type PiAppendCompaction,
+} from "./pi-append-compaction";
+import {
 	buildPiCompactionSummary,
-	findFirstKeptEntryId,
+	placePiMarkerKeptEntry,
 } from "./pi-historian-runner";
 
 /**
- * Advance the Pi native compaction marker to the latest compartment boundary
- * after a recomp republish, so `getBranch()` returns only the kept tail and the
- * JSONL branch actually trims.
- *
- * A full recomp rebuilds every compartment; without this call it republished
- * compartments but never moved the native marker, so the entire pre-recomp
- * branch stayed visible and grew unbounded until a later incremental historian
- * pass happened to advance it. (The m[0]/m[1] materialization signals a recomp
- * already fires drive the synthetic `<session-history>` render — NOT the native
- * marker that trims `getBranch()`; those are separate mechanisms.)
- *
- * No-ops safely when the Pi session manager exposes neither appendCompaction nor
- * getBranch, when there is no compartment yet, or when no real replay-safe
- * entry exists at or after the boundary (so we never stage an unmatchable
- * synthetic marker).
+ * The first entry a marker for the newest compartment keeps, or null while
+ * there is none yet; see placePiMarkerKeptEntry.
  */
+function placeFirstKeptEntryId(
+	db: ContextDatabase,
+	sessionId: string,
+	branchEntries: readonly unknown[],
+	last: { endMessageId: string; endMessage: number },
+): string | null {
+	return placePiMarkerKeptEntry(
+		db,
+		sessionId,
+		branchEntries,
+		last.endMessageId,
+		last.endMessage,
+	);
+}
+
 /**
- * Stage the Pi compaction marker WITHOUT applying it, then signal a deferred
- * history refresh so the next cache-busting transform pass drains and applies it
- * via the pipeline's deferred-marker path.
+ * Stage the Pi compaction marker for the newest compartment WITHOUT applying
+ * it, then signal a deferred history refresh so the next cache-busting
+ * transform pass drains and applies it via the pipeline's deferred-marker path.
+ *
+ * A full recomp rebuilds every compartment; without a marker for the rebuilt
+ * history the native marker never moves, so `getBranch()` keeps returning the
+ * whole pre-recomp branch. (The m[0]/m[1] materialization signals a recomp
+ * already fires drive the synthetic `<session-history>` render, not the native
+ * marker that trims `getBranch()`; those are separate mechanisms.)
  *
  * Used by detached recomp and upgrade runs: applying the marker eagerly
  * (`appendCompaction`) mutates `getBranch()` immediately and could alter a
  * cache-stable pass. Staging + deferred drain mirrors the background historian's
- * `onPublished` signals so the marker rides the next genuine bust. No-ops safely
- * when the boundary has no
- * replay-safe entry at or after it (same guards as the eager path).
+ * `onPublished` signals so the marker rides the next genuine bust.
+ *
+ * The staged marker replaces any marker still pending for the compartments the
+ * recomp replaced: the drain could only discard that one, since its summary no
+ * longer exists. Its kept entry is the first message the request's history cut
+ * keeps, which is the prompt of the turn when the recomp ran during one (Pi
+ * runs commands while a reply streams). When the cut keeps no message yet (a
+ * full recomp of a session with no unsummarized tail ends on the snapshot's
+ * newest message), or the stored ordinals cannot be placed on the branch, the
+ * marker is staged without a kept entry, as the historian stages it; the drain
+ * places it once the next message arrives, and keeps it waiting until then.
  */
 export function stagePiRecompMarker(args: {
 	db: ContextDatabase;
@@ -47,18 +67,19 @@ export function stagePiRecompMarker(args: {
 }): void {
 	const compartments = getCompartments(args.db, args.sessionId);
 	const last = compartments[compartments.length - 1];
-	if (!last) return;
+	if (!last || last.endMessageId.length === 0) return;
 
 	let firstKeptEntryId: string | null = null;
 	try {
-		firstKeptEntryId = findFirstKeptEntryId(
+		firstKeptEntryId = placeFirstKeptEntryId(
+			args.db,
+			args.sessionId,
 			args.branchEntries,
-			last.endMessage,
+			last,
 		);
 	} catch {
 		firstKeptEntryId = null;
 	}
-	if (!firstKeptEntryId || last.endMessageId.length === 0) return;
 
 	setPendingPiCompactionMarkerState(args.db, args.sessionId, {
 		firstKeptEntryId,
@@ -98,9 +119,11 @@ export function queueAndApplyPiRecompMarker(args: {
 
 	let firstKeptEntryId: string | null = null;
 	try {
-		firstKeptEntryId = findFirstKeptEntryId(
+		firstKeptEntryId = placeFirstKeptEntryId(
+			args.db,
+			args.sessionId,
 			readBranchEntries(),
-			last.endMessage,
+			last,
 		);
 	} catch {
 		firstKeptEntryId = null;
@@ -127,7 +150,12 @@ export function queueAndApplyPiRecompMarker(args: {
 		return;
 	}
 	if (
-		!clearPendingPiCompactionMarkerStateIf(args.db, args.sessionId, pending)
+		!clearPendingPiCompactionMarkerStateIf(
+			args.db,
+			args.sessionId,
+			pending,
+			outcome.kind === "stale-skip" ? outcome.reason : outcome.kind,
+		)
 	) {
 		signalPiDeferredHistoryRefresh(args.sessionId);
 	}
@@ -135,28 +163,10 @@ export function queueAndApplyPiRecompMarker(args: {
 
 function resolvePiAppendCompaction(
 	ctx: unknown,
-):
-	| ((
-			summary: string,
-			firstKeptEntryId: string,
-			tokensBefore: number,
-			details?: unknown,
-			fromHook?: boolean,
-	  ) => string | undefined)
-	| undefined {
-	const sm = (ctx as { sessionManager?: unknown })?.sessionManager as
-		| {
-				appendCompaction?: (
-					summary: string,
-					firstKeptEntryId: string,
-					tokensBefore: number,
-					details?: unknown,
-					fromHook?: boolean,
-				) => string | undefined;
-		  }
-		| undefined;
-	if (typeof sm?.appendCompaction !== "function") return undefined;
-	return sm.appendCompaction.bind(sm);
+): PiAppendCompaction | undefined {
+	return adaptPiAppendCompaction(
+		(ctx as { sessionManager?: unknown })?.sessionManager,
+	);
 }
 
 function resolvePiReadBranchEntries(

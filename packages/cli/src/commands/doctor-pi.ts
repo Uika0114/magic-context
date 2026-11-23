@@ -1,15 +1,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { resolveCortexKitProjectConfigPath } from "@magic-context/core/config/migrate-config-location";
 import {
     dropInheritedEmbeddingKeyOnRedirect,
     stripUnsafeProjectConfigFields,
 } from "@magic-context/core/config/project-security";
 import { loadRawConfigFile } from "@magic-context/core/config/raw-loader";
-import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import { substituteConfigVariables } from "@magic-context/core/config/variable";
 import {
     formatDreamerTickFailure,
@@ -34,15 +33,24 @@ import { getLiveMigrationBlockingProcesses } from "@magic-context/core/features/
 import {
     getMagicContextStorageDir,
     getMagicContextStorageResolution,
+    isMagicContextStorageOutsideEngram,
 } from "@magic-context/core/shared/data-path";
+import { removeJsoncValue } from "@magic-context/core/shared/jsonc-edit";
 import {
     isPrototypePollutionKey,
     parseJsoncRecovering,
     sanitizeParsedJson,
 } from "@magic-context/core/shared/jsonc-parser";
+import { piHarnessKindFromExecutable } from "@magic-context/core/shared/pi-executable";
+import { classifyProcessKind, readProcessCommand } from "@magic-context/core/shared/rpc-utils";
 import { loadPiConfig } from "@magic-context/pi-core/config";
+import {
+    findEmptyPiModelChains,
+    formatEmptyPiModelChain,
+    isPiModelRegistered,
+    runnablePiModelChains,
+} from "@magic-context/pi-core/model-chain-health";
 import { parse as parseCommentJson, stringify as stringifyJsonc } from "comment-json";
-
 import { writeFileAtomic } from "../lib/atomic-write";
 import {
     hasUserConfigLocationMigrationRefusal,
@@ -77,6 +85,7 @@ import {
 } from "../lib/paths";
 import {
     detectPiBinary,
+    getAvailableModels,
     getPiVersion,
     PI_PACKAGE_SOURCE,
     type PiBinaryInfo,
@@ -91,12 +100,19 @@ import {
 } from "../lib/pi-package-entry";
 import { type PromptIO, promptIO } from "../lib/prompts";
 import { sanitizeDiagnosticEndpoint, sanitizeDiagnosticText } from "../lib/redaction";
+import { rerankConfigSummary } from "../lib/rerank-summary";
 import {
     checkStorageVersionFence,
     formatStorageVersions,
     readStorageVersions,
 } from "../lib/storage-versions";
 import { runV22BackfillCommands, type V22BackfillCommandArgs } from "../lib/v22-backfill-commands";
+import {
+    type HostUseProbe,
+    type HostUseProbeTargets,
+    probeHostProcessesUsing,
+} from "./doctor-opencode2-cache";
+import { removeDeprecatedReasoningAge } from "./reasoning-config-migration";
 import { writePiSettingsPackage } from "./setup-pi";
 
 const PACKAGE_NAME = "@cortexkit/pi-magic-context";
@@ -117,6 +133,7 @@ interface RepairPlan {
     addPackageEntry: boolean;
     writeUserConfig: boolean;
     clearCachePaths: string[];
+    reasoningAgeConfigPaths: string[];
 }
 
 interface HealthReport {
@@ -132,10 +149,14 @@ interface DoctorDeps {
     collectDiagnostics: typeof collectDiagnostics;
     detectPiBinary: () => PiBinaryInfo | null;
     getPiVersion: (piPath: string) => string | null;
+    /** `provider/model` ids from `pi --list-models`; empty when the list is unavailable. */
+    listPiModels: (piPath: string) => string[];
     getLatestNpmVersion: () => string | null;
     selfVersion: () => string;
     probeEmbeddingEndpoint: typeof probeEmbeddingEndpoint;
     openExistingContextDatabase: typeof openExistingContextDatabase;
+    probeCacheUse: (targets: HostUseProbeTargets) => HostUseProbe;
+    readProcessCommand: typeof readProcessCommand;
     now: () => Date;
     execFileSync: typeof execFileSync;
     spawnSync: typeof spawnSync;
@@ -143,6 +164,7 @@ interface DoctorDeps {
 
 export interface RunDoctorOptions extends V22BackfillCommandArgs {
     force?: boolean;
+    fix?: boolean;
     issue?: boolean;
     report?: string;
     help?: boolean;
@@ -156,10 +178,13 @@ const DEFAULT_DEPS: DoctorDeps = {
     collectDiagnostics,
     detectPiBinary,
     getPiVersion,
+    listPiModels: getAvailableModels,
     getLatestNpmVersion: () => getLatestNpmVersion(PACKAGE_NAME),
     selfVersion,
     probeEmbeddingEndpoint,
     openExistingContextDatabase,
+    probeCacheUse: probeHostProcessesUsing,
+    readProcessCommand,
     now: () => new Date(),
     execFileSync,
     spawnSync,
@@ -180,7 +205,12 @@ function printDoctorHelp(): void {
     console.log("");
     console.log("  Usage:");
     console.log("    magic-context-pi doctor          Run health checks");
-    console.log("    magic-context-pi doctor --force  Repair safe issues, then re-check");
+    console.log(
+        "    magic-context-pi doctor --fix    Repair config and clear stale caches, then re-check",
+    );
+    console.log(
+        "    magic-context-pi doctor --force  Repair config and clear caches even if current",
+    );
     console.log("    magic-context-pi doctor --issue  Create a sanitized bug report");
     console.log(
         "    magic-context-pi doctor --issue --report <path>  Write a report without prompting",
@@ -403,6 +433,11 @@ function classifyEmbeddingOutcome(outcome: EmbeddingProbeOutcome): CheckResult {
                 status: "pass",
                 message: `Embedding endpoint OK (${outcome.status}, ${outcome.dimensions ?? "?"}-dim vectors)`,
             };
+        case "dimensions_mismatch":
+            return {
+                status: "fail",
+                message: `Embedding endpoint ignored dimensions=${outcome.requested} and returned ${outcome.returned}-dim vectors (${outcome.status}); remove embedding.dimensions or use a Matryoshka-capable model`,
+            };
         case "auth_failed":
             return {
                 status: "fail",
@@ -520,6 +555,58 @@ function findPiMagicContextCacheDirs(
     return [...found.values()];
 }
 
+/**
+ * Check the historian and scheduled dreamer model chains against the models
+ * Pi lists. Magic Context drops every configured model Pi does not register,
+ * and a chain left empty never runs (the historian then stops summarising
+ * sessions without any other sign), so each dropped model is named with the
+ * closest model Pi does list.
+ */
+function checkPiModelChains(
+    results: CheckResult[],
+    pi: PiBinaryInfo | null,
+    config: ReturnType<typeof loadPiConfig>["config"],
+    deps: DoctorDeps,
+): void {
+    const chains = runnablePiModelChains(config, "pi");
+    if (chains.length === 0) return;
+    const listed = pi ? deps.listPiModels(pi.path) : [];
+    if (listed.length === 0) {
+        add(
+            results,
+            "info",
+            "Historian/dreamer model chains not checked: `pi --list-models` returned no models",
+        );
+        return;
+    }
+    const models = listed.flatMap((entry) => {
+        const separator = entry.indexOf("/");
+        return separator > 0
+            ? [{ provider: entry.slice(0, separator), id: entry.slice(separator + 1) }]
+            : [];
+    });
+    const registry = {
+        find: (provider: string, id: string) =>
+            models.find((model) => model.provider === provider && model.id === id),
+        getAll: () => models,
+    };
+    const empty = findEmptyPiModelChains({ config, registry, harness: "pi" });
+    for (const chain of empty) {
+        add(
+            results,
+            chain.owner === "historian" ? "fail" : "warn",
+            `Pi ${chain.owner === "historian" ? "historian" : `dreamer task ${chain.owner}`} has no model Pi lists, so it will not run: ${formatEmptyPiModelChain(chain)}`,
+        );
+    }
+    const historian = chains.find((chain) => chain.owner === "historian");
+    if (historian && !empty.some((chain) => chain.owner === "historian")) {
+        const usable = historian.chain
+            .map((entry) => (typeof entry === "string" ? entry : entry.model))
+            .filter((model) => isPiModelRegistered(model, registry, "pi"));
+        add(results, "pass", `Pi historian model chain resolves: ${usable.join(", ")}`);
+    }
+}
+
 async function runHealthChecks(options: {
     cwd: string;
     prompts: PromptIO;
@@ -536,30 +623,13 @@ async function runHealthChecks(options: {
         addPackageEntry: false,
         writeUserConfig: false,
         clearCachePaths: [],
+        reasoningAgeConfigPaths: [],
     };
     const self = options.deps.selfVersion();
 
     const pi = options.deps.detectPiBinary();
-    if (!pi) {
-        add(results, "fail", "Pi binary not found on PATH or at ~/.pi/bin/pi");
-    } else {
-        const version = options.deps.getPiVersion(pi.path);
-        if (version === null) {
-            add(results, "fail", `Pi CLI was found at ${pi.path} but could not be executed`);
-        } else {
-            add(results, "pass", `Pi ${version} detected at ${pi.path}`);
-        }
-        const compare = compareSemver(version, MIN_PI_VERSION);
-        if (compare !== null && compare < 0) {
-            add(
-                results,
-                "fail",
-                `Pi ${version} is older than required ${MIN_PI_VERSION}. Subagents (historian/dreamer) use the long-form \`--extension\` flag introduced in Pi 0.71.0; older versions hard-fail with "Unknown option". Run \`pi update\` (or \`npm install -g @earendil-works/pi-coding-agent@latest\`).`,
-            );
-        } else if (version) {
-            add(results, "pass", `Pi version meets minimum ${MIN_PI_VERSION} requirement`);
-        }
-    }
+    const piVersion = pi ? options.deps.getPiVersion(pi.path) : null;
+    if (!pi) add(results, "fail", "Pi binary not found on PATH or at ~/.pi/bin/pi");
 
     const latest = options.deps.getLatestNpmVersion();
     const latestCompare = latest ? compareSemver(self, latest) : null;
@@ -583,8 +653,15 @@ async function runHealthChecks(options: {
 
     const settingsPath = getPiUserExtensionsPath();
     let packages: unknown[] = [];
+    let piPluginInstalled = false;
     if (!existsSync(settingsPath)) {
-        add(results, "fail", `Pi settings not found at ${settingsPath}`);
+        if (pi) {
+            add(
+                results,
+                "info",
+                `${piVersion ? `Pi ${piVersion}` : "Pi"} found; Magic Context is not installed there (run setup to add it)`,
+            );
+        }
         repairPlan.addPackageEntry = true;
     } else {
         const parsed = readJsonc(settingsPath);
@@ -592,13 +669,37 @@ async function runHealthChecks(options: {
             add(results, "fail", `Could not parse Pi settings ${settingsPath}: ${parsed.error}`);
         } else {
             packages = packagesFrom(parsed.value);
-            add(results, "pass", `Pi settings found at ${settingsPath}`);
             if (hasPiMagicContextPackage(packages)) {
+                piPluginInstalled = true;
+                add(results, "pass", `Pi settings found at ${settingsPath}`);
                 add(results, "pass", `${PI_PACKAGE_SOURCE} is registered in packages[]`);
             } else {
-                add(results, "fail", `${PI_PACKAGE_SOURCE} is missing from packages[]`);
+                if (pi) {
+                    add(
+                        results,
+                        "info",
+                        `${piVersion ? `Pi ${piVersion}` : "Pi"} found; Magic Context is not installed there (run setup to add it)`,
+                    );
+                }
                 repairPlan.addPackageEntry = true;
             }
+        }
+    }
+    if (pi && piPluginInstalled) {
+        if (piVersion === null) {
+            add(results, "fail", `Pi CLI was found at ${pi.path} but could not be executed`);
+        } else {
+            add(results, "pass", `Pi ${piVersion} detected at ${pi.path}`);
+        }
+        const compare = compareSemver(piVersion, MIN_PI_VERSION);
+        if (compare !== null && compare < 0) {
+            add(
+                results,
+                "fail",
+                `Pi ${piVersion} is older than required ${MIN_PI_VERSION}. Subagents (historian/dreamer) use the long-form \`--extension\` flag introduced in Pi 0.71.0; older versions hard-fail with "Unknown option". Run \`pi update\` (or \`npm install -g @earendil-works/pi-coding-agent@latest\`).`,
+            );
+        } else if (piVersion) {
+            add(results, "pass", `Pi version meets minimum ${MIN_PI_VERSION} requirement`);
         }
     }
 
@@ -626,12 +727,21 @@ async function runHealthChecks(options: {
             continue;
         }
         const parsed = readMagicContextJsonc(path, label);
+        if (!parsed.error && Object.hasOwn(parsed.value, "clear_reasoning_age")) {
+            repairPlan.reasoningAgeConfigPaths.push(path);
+            add(
+                results,
+                "warn",
+                `${label} clear_reasoning_age is deprecated and ignored; doctor removes it`,
+            );
+        }
         if (parsed.error)
             add(results, "fail", `${label} magic-context.jsonc is invalid JSONC: ${parsed.error}`);
         else add(results, "pass", `${label} magic-context.jsonc is valid JSONC: ${path}`);
     }
 
     const loadedConfig = loadPiConfig({ cwd: options.cwd });
+    add(results, "info", rerankConfigSummary(loadedConfig.config.rerank));
     if (loadedConfig.warnings.length > 0) {
         for (const warning of loadedConfig.warnings.slice(0, 4)) add(results, "warn", warning);
         if (loadedConfig.warnings.length > 4) {
@@ -679,9 +789,18 @@ async function runHealthChecks(options: {
         );
     }
 
+    if (piPluginInstalled) checkPiModelChains(results, pi, loadedConfig.config, options.deps);
+
     const storage = getMagicContextStorageResolution();
     const storageDir = storage.path;
     const dbPath = join(storageDir, "context.db");
+    if (isMagicContextStorageOutsideEngram(storageDir)) {
+        add(
+            results,
+            "warn",
+            `Magic Context storage is at ${storageDir}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`,
+        );
+    }
     add(results, "info", `Shared storage: ${storageDir} (source: ${storage.source})`);
     const existedBeforeOpen = existsSync(dbPath);
     if (existedBeforeOpen) add(results, "pass", `Shared context DB exists at ${dbPath}`);
@@ -837,6 +956,9 @@ async function runHealthChecks(options: {
             typeof mergedEmbedding.truncate === "string"
                 ? mergedEmbedding.truncate.trim()
                 : undefined;
+        // Probe the same vector space the runtime embeds into.
+        const dimensions =
+            typeof mergedEmbedding.dimensions === "number" ? mergedEmbedding.dimensions : undefined;
         if (!endpoint || !model) {
             add(
                 results,
@@ -851,6 +973,7 @@ async function runHealthChecks(options: {
                     apiKey,
                     ...(inputType ? { inputType } : {}),
                     ...(truncateMode ? { truncate: truncateMode } : {}),
+                    ...(dimensions !== undefined ? { dimensions } : {}),
                     timeoutMs: 10_000,
                 });
                 const classified = classifyEmbeddingOutcome(outcome);
@@ -865,7 +988,7 @@ async function runHealthChecks(options: {
         }
     } else if (loadedConfig.config.embedding.provider === "off") {
         add(results, "info", "Embedding provider disabled");
-    } else {
+    } else if (piPluginInstalled) {
         // Local (default) provider: verify the native ONNX runtime and the
         // persistence-capable Node WASM fallback. Resolution starts from the
         // installed plugin dir and stays silent when no tree can be inspected.
@@ -885,7 +1008,7 @@ async function runHealthChecks(options: {
                 { isBun: false, isElectron: false },
             );
             if (runtime.state === "wasm-selected") {
-                add(results, "info", formatLocalEmbeddingRuntimeWasmSelected(runtime));
+                add(results, "warn", formatLocalEmbeddingRuntimeWasmSelected(runtime));
                 runtimeReported = true;
                 break;
             }
@@ -930,84 +1053,120 @@ async function runHealthChecks(options: {
         }
     }
 
-    // Conflict detection — Pi doesn't have known competing context-management
-    // extensions today, but we still check for self-conflicts that the user
-    // can hit (e.g. accidentally registering both an npm entry AND a local
-    // dev-path entry, which causes duplicate plugin loading).
-    const piEntries = packages.filter(isConfiguredPiMagicContextEntry).map(describePiPackageEntry);
-    if (piEntries.length > 1) {
-        add(
-            results,
-            "fail",
-            `Multiple magic-context entries in Pi packages[] — this loads the plugin twice: ${piEntries.join(", ")}`,
+    if (piPluginInstalled) {
+        // Conflict detection — Pi doesn't have known competing context-management
+        // extensions today, but we still check for self-conflicts that the user
+        // can hit (e.g. accidentally registering both an npm entry AND a local
+        // dev-path entry, which causes duplicate plugin loading).
+        const piEntries = packages
+            .filter(isConfiguredPiMagicContextEntry)
+            .map(describePiPackageEntry);
+        if (piEntries.length > 1) {
+            add(
+                results,
+                "fail",
+                `Multiple magic-context entries in Pi packages[] — this loads the plugin twice: ${piEntries.join(", ")}`,
+            );
+        } else {
+            add(results, "pass", "No conflicting magic-context entries in Pi packages[]");
+        }
+
+        const otherExtensions = packages
+            .filter((entry) => !isConfiguredPiMagicContextEntry(entry))
+            .map(describePiPackageEntry);
+        if (otherExtensions.length > 0) {
+            add(results, "info", `Other Pi extensions registered: ${otherExtensions.join(", ")}`);
+        } else {
+            add(results, "info", "No other Pi extensions listed in settings.json");
+        }
+
+        const configuredEntry = packages.find(isPiMagicContextPackageEntry);
+        const configuredSpecifier = getPiMagicContextPackageSpecifier(configuredEntry);
+        const expectedPluginVersion =
+            pinnedVersionFromPackageSpecifier(configuredSpecifier) ?? latest ?? null;
+        const staleCaches = findPiMagicContextCacheDirs(
+            options.cwd,
+            expectedPluginVersion,
+            options.force === true,
         );
-    } else {
-        add(results, "pass", "No conflicting magic-context entries in Pi packages[]");
+        if (!expectedPluginVersion && !options.force) {
+            add(
+                results,
+                "warn",
+                "Pi extension cache version check unavailable; preserving cached packages. Use doctor --force to clear them.",
+            );
+        } else if (staleCaches.length > 0) {
+            repairPlan.clearCachePaths = staleCaches.map((entry) => entry.path);
+            add(
+                results,
+                "warn",
+                `${options.force ? "Pi extension cache selected for clearing" : "Stale Pi extension cache found"}: ${staleCaches.map((entry) => `${entry.path}${entry.version ? ` (v${entry.version})` : ""}`).join(", ")}`,
+            );
+        } else {
+            add(results, "pass", "Pi extension cache clean (no stale cached package found)");
+        }
+
+        const logFiles = inspectMagicContextLogs("pi");
+        const existingLogFiles = logFiles.filter((file) => file.exists);
+        if (existingLogFiles.length === 0) {
+            add(
+                results,
+                "info",
+                `No plugin log file yet; checked: ${logFiles.map((file) => file.path).join(", ")}`,
+            );
+        } else {
+            for (const file of existingLogFiles) {
+                add(results, "info", `Log file read: ${formatLogFileInspection(file)}`);
+            }
+            // Sanitize before printing — a raw log line can carry a secret/path the
+            // user then pastes into a public issue.
+            const lastLine = readLogLines(existingLogFiles).at(-1);
+            add(
+                results,
+                "info",
+                `Last plugin log line: ${lastLine ? sanitizeDiagnosticText(lastLine) : "<empty log>"}`,
+            );
+        }
     }
 
-    const otherExtensions = packages
-        .filter((entry) => !isConfiguredPiMagicContextEntry(entry))
-        .map(describePiPackageEntry);
-    if (otherExtensions.length > 0) {
-        add(results, "info", `Other Pi extensions registered: ${otherExtensions.join(", ")}`);
-    } else {
-        add(results, "info", "No other Pi extensions listed in settings.json");
-    }
-
-    const configuredEntry = packages.find(isPiMagicContextPackageEntry);
-    const configuredSpecifier = getPiMagicContextPackageSpecifier(configuredEntry);
-    const expectedPluginVersion =
-        pinnedVersionFromPackageSpecifier(configuredSpecifier) ?? latest ?? null;
-    const staleCaches = findPiMagicContextCacheDirs(
-        options.cwd,
-        expectedPluginVersion,
-        options.force === true,
-    );
-    if (staleCaches.length > 0) {
-        repairPlan.clearCachePaths = staleCaches.map((entry) => entry.path);
+    // Historian dumps: current plugins write one temp subdirectory per session;
+    // plugins up to 0.49.57 wrote them into project directories, and plugins
+    // before 0.18 directly into the temp historian dir. All three are listed so
+    // users with old dumps still find them.
+    const diagnosticsForDumps = await collectDiagnostics(options.cwd);
+    const sessionDumps = diagnosticsForDumps.historianDumps.sessionDumps;
+    if (sessionDumps.count > 0) {
         add(
             results,
             "warn",
-            `Stale Pi extension cache found: ${staleCaches.map((entry) => `${entry.path}${entry.version ? ` (v${entry.version})` : ""}`).join(", ")}`,
+            `Historian debug dumps: ${sessionDumps.count} file(s) across ${sessionDumps.sessionCount} session(s) in ${sessionDumps.dir}`,
         );
-    } else {
-        add(results, "pass", "Pi extension cache clean (no stale cached package found)");
-    }
-
-    const logFiles = inspectMagicContextLogs("pi");
-    const existingLogFiles = logFiles.filter((file) => file.exists);
-    if (existingLogFiles.length === 0) {
-        add(
-            results,
-            "info",
-            `No plugin log file yet; checked: ${logFiles.map((file) => file.path).join(", ")}`,
-        );
-    } else {
-        for (const file of existingLogFiles) {
-            add(results, "info", `Log file read: ${formatLogFileInspection(file)}`);
+        for (const session of sessionDumps.sessions) {
+            add(results, "info", `  [${session.sessionId}] ${session.count} file(s)`);
+            for (const dump of session.recent.slice(0, 3)) {
+                const age = dump.ageMinutes;
+                const ageStr = age < 60 ? `${age}m ago` : `${Math.round(age / 60)}h ago`;
+                add(results, "info", `    ${dump.name} (${ageStr})`);
+            }
+            if (session.count > 3) {
+                add(results, "info", `    ... and ${session.count - 3} more`);
+            }
         }
-        // Sanitize before printing — a raw log line can carry a secret/path the
-        // user then pastes into a public issue.
-        const lastLine = readLogLines(existingLogFiles).at(-1);
-        add(
-            results,
-            "info",
-            `Last plugin log line: ${lastLine ? sanitizeDiagnosticText(lastLine) : "<empty log>"}`,
-        );
+        if (sessionDumps.sessionCount > sessionDumps.sessions.length) {
+            add(
+                results,
+                "info",
+                `  ... and ${sessionDumps.sessionCount - sessionDumps.sessions.length} more session(s)`,
+            );
+        }
     }
-
-    // Historian dumps now live per-project under `<dir>/.cortexkit/magic-context/historian/`
-    // and are surfaced grouped by project. The legacy harness-scoped tmp-dir
-    // layout is still listed when no project-local dumps exist (older plugin
-    // versions or fresh installs).
-    const diagnosticsForDumps = await collectDiagnostics(options.cwd);
     const dumpBuckets = diagnosticsForDumps.historianDumps.byProject;
     if (dumpBuckets.length > 0) {
         const totalCount = dumpBuckets.reduce((sum, b) => sum + b.count, 0);
         add(
             results,
             "warn",
-            `Historian debug dumps: ${totalCount} file(s) across ${dumpBuckets.length} project(s)`,
+            `Historian debug dumps from older plugins in project directories: ${totalCount} file(s) across ${dumpBuckets.length} project(s)`,
         );
         for (const bucket of dumpBuckets) {
             add(results, "info", `  [${bucket.directory}] ${bucket.count} file(s)`);
@@ -1038,17 +1197,75 @@ async function runHealthChecks(options: {
 }
 
 function writeDefaultMagicContextConfig(path: string): void {
-    mkdirSync(dirname(path), { recursive: true });
+    // Only the editor schema reference: writing every schema default explicitly
+    // would pin those values, so later default changes would never take effect.
     const config = {
         $schema:
             "https://raw.githubusercontent.com/cortexkit/magic-context/master/assets/magic-context.schema.json",
-        ...MagicContextConfigSchema.parse({}),
     };
-    writeFileAtomic(path, `${stringifyJsonc(config, null, 2)}\n`);
+    writeFileAtomic(path, `${stringifyJsonc(config, null, 2)}\n`, { ownerOnly: true });
 }
 
-function repair(plan: RepairPlan, prompts: PromptIO): number {
+function cacheHolderName(command: string | null): string {
+    const [executable, script] = command?.replaceAll("\u0000", " ").trim().split(/\s+/, 2) ?? [];
+    if (classifyProcessKind(command) === "Pi") {
+        return piHarnessKindFromExecutable(executable) === "omp" ||
+            piHarnessKindFromExecutable(script) === "omp" ||
+            script?.includes("/@oh-my-pi/")
+            ? "Oh My Pi"
+            : "Pi";
+    }
+    // Report an executable name, never the command line (which can hold credentials).
+    const name = basename(executable?.replaceAll("\\", "/") ?? "");
+    return /^[\w.-]+$/.test(name) ? name : "process";
+}
+
+function piCacheClearBlocker(paths: string[], deps: DoctorDeps): string | undefined {
+    const cache = deps.probeCacheUse({ files: [], directories: paths });
+    if (cache.status === "unknown") return cache.reason;
+    if (cache.status === "in_use") {
+        const holders = cache.pids.map(
+            (pid) => `${cacheHolderName(deps.readProcessCommand(pid))} (PID ${pid})`,
+        );
+        return `cache files are in use by ${holders.join(", ")}`;
+    }
+
+    // Loaded extension files need not stay open, but Magic Context keeps the
+    // database open until Pi exits. OpenCode also uses this database, but it
+    // does not load the Pi cache.
+    const db = join(getMagicContextStorageDir(), "context.db");
+    const use = deps.probeCacheUse({ files: [db, `${db}-wal`, `${db}-shm`], directories: [] });
+    if (use.status === "unknown") return use.reason;
+    if (use.status === "free") return undefined;
+    const holders: string[] = [];
+    for (const pid of use.pids) {
+        const command = deps.readProcessCommand(pid);
+        if (!command?.trim()) return `could not identify shared database holder (PID ${pid})`;
+        if (classifyProcessKind(command) === "Pi") {
+            holders.push(`${cacheHolderName(command)} (PID ${pid})`);
+        }
+    }
+    if (holders.length) return `shared database is in use by ${holders.join(", ")}`;
+}
+
+function repair(
+    plan: RepairPlan,
+    prompts: PromptIO,
+    deps: DoctorDeps,
+): { fixed: number; cacheBlocked: boolean } {
     let fixed = 0;
+    for (const path of plan.reasoningAgeConfigPaths) {
+        const content = readFileSync(path, "utf8");
+        const parsed = readJsonc(path);
+        if (parsed.error) continue;
+        const messages = removeDeprecatedReasoningAge(parsed.value);
+        if (messages.length === 0) continue;
+        writeFileAtomic(path, removeJsoncValue(content, ["clear_reasoning_age"]), {
+            ownerOnly: true,
+        });
+        for (const message of messages) prompts.log.success(message);
+        fixed++;
+    }
     if (plan.addPackageEntry) {
         const settingsPath = getPiUserExtensionsPath();
         try {
@@ -1081,10 +1298,19 @@ function repair(plan: RepairPlan, prompts: PromptIO): number {
         }
     }
 
+    if (plan.clearCachePaths.length === 0) return { fixed, cacheBlocked: false };
+    const blocker = piCacheClearBlocker(plan.clearCachePaths, deps);
+    if (blocker !== undefined) {
+        prompts.log.warn(
+            `Pi extension cache was not cleared: ${blocker}. Quit Pi or Oh My Pi and rerun doctor.`,
+        );
+        return { fixed, cacheBlocked: true };
+    }
+
     for (const path of plan.clearCachePaths) {
         try {
             rmSync(path, { recursive: true, force: true });
-            prompts.log.success(`Cleared stale Pi extension cache: ${path}`);
+            prompts.log.success(`Cleared Pi extension cache: ${path}`);
             fixed += 1;
         } catch (error) {
             console.error(
@@ -1093,7 +1319,7 @@ function repair(plan: RepairPlan, prompts: PromptIO): number {
         }
     }
 
-    return fixed;
+    return { fixed, cacheBlocked: false };
 }
 
 function runGhCommandWithDeps(deps: DoctorDeps, args: string[]): GhCommandResult {
@@ -1286,8 +1512,8 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<number>
     console.log("");
     prompts.log.message(`Summary: PASS ${first.pass} / WARN ${first.warn} / FAIL ${first.fail}`);
 
-    if (options.force) {
-        const fixed = repair(first.repairPlan, prompts);
+    if (options.fix || options.force) {
+        const { fixed, cacheBlocked } = repair(first.repairPlan, prompts, deps);
         console.log("");
         prompts.log.message(
             `Repair attempted; ${fixed} item(s) changed. Re-running health checks.`,
@@ -1303,10 +1529,11 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<number>
         prompts.log.message(
             `Summary: PASS ${second.pass} / WARN ${second.warn} / FAIL ${second.fail}`,
         );
+        const failed = second.fail > 0 || cacheBlocked;
         prompts.outro(
-            second.fail > 0 ? "Doctor found failures after repair" : "Doctor repair complete",
+            failed ? "Doctor found issues that need manual attention" : "Doctor repair complete",
         );
-        return second.fail > 0 ? 1 : 0;
+        return failed ? 1 : 0;
     }
 
     prompts.outro(first.fail > 0 ? "Doctor found failures" : "Doctor complete");
@@ -1330,6 +1557,7 @@ export function parseDoctorArgs(args: string[]): RunDoctorOptions {
     const report = valueAfter(args, "--report");
     return {
         force: args.includes("--force"),
+        fix: args.includes("--fix"),
         issue: args.includes("--issue") || report !== null,
         ...(report !== null ? { report } : {}),
         help: args.includes("--help") || args.includes("-h"),

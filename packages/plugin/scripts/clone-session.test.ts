@@ -253,6 +253,7 @@ function makeFixture(
         CREATE TABLE pending_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, tag_id INTEGER, operation TEXT, queued_at INTEGER, harness TEXT NOT NULL DEFAULT 'opencode');
         CREATE TABLE session_meta (
             session_id TEXT PRIMARY KEY,
+            tags_version INTEGER NOT NULL DEFAULT 0,
             harness TEXT NOT NULL DEFAULT 'opencode',
             counter INTEGER DEFAULT 0,
             cleared_reasoning_through_tag INTEGER DEFAULT 0,
@@ -278,6 +279,7 @@ function makeFixture(
             nudge_anchor_message_id TEXT,
             prior_boundary_ordinal INTEGER DEFAULT 1
         );
+        CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE session_projects (session_id TEXT NOT NULL, harness TEXT NOT NULL, project_path TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(session_id, harness));
         CREATE TABLE compression_depth (session_id TEXT NOT NULL, message_ordinal INTEGER NOT NULL, depth INTEGER NOT NULL, harness TEXT NOT NULL, PRIMARY KEY(session_id, message_ordinal));
         CREATE TABLE session_facts (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, category TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, harness TEXT NOT NULL);
@@ -304,7 +306,7 @@ function makeFixture(
         "opencode",
         null,
     );
-    const toolTag = context
+    context
         .prepare(
             "INSERT INTO tags (session_id, message_id, type, status, byte_size, tag_number, harness, tool_owner_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -312,9 +314,10 @@ function makeFixture(
     context
         .prepare("INSERT INTO source_contents (tag_id, session_id, content, created_at, harness) VALUES (?, ?, ?, ?, ?)")
         .run(Number(sourceTag.lastInsertRowid), sourceSessionId, "source text", 10, "opencode");
+    // Queued drops name their tag by per-session tag number, never by row id.
     context
         .prepare("INSERT INTO pending_ops (session_id, tag_id, operation, queued_at, harness) VALUES (?, ?, ?, ?, ?)")
-        .run(sourceSessionId, Number(toolTag.lastInsertRowid), "drop", 11, "opencode");
+        .run(sourceSessionId, 2, "drop", 11, "opencode");
     context
         .prepare(
             "INSERT INTO session_meta (session_id, harness, counter, cleared_reasoning_through_tag, tool_reclaim_watermark, stripped_placeholder_ids, compaction_marker_state, channel2_nudge_state, emergency_drain_active, cached_m0_bytes, cached_m1_bytes, nudge_anchor_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -362,6 +365,38 @@ afterEach(() => {
 });
 
 describe("clone-session", () => {
+    it("offline clone and deletion publish session tag revisions", () => {
+        const fixture = makeFixture();
+        const reader = new Database(fixture.contextPath, { readonly: true });
+        try {
+            const sourceBefore = reader.prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                .get(`tag_revision:${fixture.sourceSessionId}`);
+            const result = cloneSession({
+                sessionId: fixture.sourceSessionId,
+                opencodeDbPath: fixture.opencodePath,
+                contextDbPath: fixture.contextPath,
+                force: true,
+            });
+            const destination = result.plan.destinationSessionId;
+            const revision = () => reader.prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                .get(`tag_revision:${destination}`) as { value: string } | undefined;
+            const copied = revision();
+            expect(copied?.value).toMatch(/^\d+:[1-9]\d*$/);
+            expect(reader.prepare("SELECT COUNT(*) AS n FROM tags WHERE session_id = ?").get(destination))
+                .toEqual({ n: 2 });
+            deleteClonedSession({
+                sessionId: destination,
+                opencodeDbPath: fixture.opencodePath,
+                contextDbPath: fixture.contextPath,
+            });
+            expect(revision()).not.toEqual(copied);
+            expect(reader.prepare("SELECT COUNT(*) AS n FROM tags WHERE session_id = ?").get(destination))
+                .toEqual({ n: 0 });
+            expect(reader.prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                .get(`tag_revision:${fixture.sourceSessionId}`)).toEqual(sourceBefore);
+        } finally { reader.close(); }
+    });
+
     it("clones OpenCode and Magic Context state with independent remapped ids", () => {
         const fixture = makeFixture();
         const result = cloneSession({
@@ -455,7 +490,7 @@ describe("clone-session", () => {
         const clonedPending = context
             .prepare("SELECT tag_id FROM pending_ops WHERE session_id = ?")
             .get(destinationSessionId) as { tag_id: number };
-        expect(clonedPending.tag_id).toBe(clonedTags[1].id);
+        expect(clonedPending.tag_id).toBe(2);
         const clonedCompartment = context
             .prepare("SELECT start_message_id, end_message_id, start_message, end_message FROM compartments WHERE session_id = ?")
             .get(destinationSessionId) as {

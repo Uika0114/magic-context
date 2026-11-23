@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 
 import { createSmartNoteCapabilities, type SmartNoteCapabilityApi } from "./capabilities";
 import {
@@ -12,6 +13,7 @@ import {
     normalizeManifest,
     parseCompilerOutput,
 } from "./compiler";
+import { SMART_NOTE_COMPILER_SYSTEM_PROMPT } from "./compiler-prompt";
 import { runCompiledSmartNoteCheck } from "./sandbox-runner";
 import { SmartNoteNetworkError } from "./types";
 
@@ -24,7 +26,7 @@ const fakeCap: SmartNoteCapabilityApi = {
 };
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-    const dir = await mkdtemp(path.join(tmpdir(), "mc-smart-note-compiler-"));
+    const dir = await createTestTempDirFromPath(path.join(tmpdir(), "mc-smart-note-compiler-"));
     try {
         return await fn(dir);
     } finally {
@@ -190,5 +192,12 @@ describe("smart-note compiler output bounds", () => {
             }).signals,
         ).toHaveLength(64);
         expect(() => normalizeCron("*".repeat(257))).toThrow(/256 characters/);
+    });
+
+    test("requires frequent crons and keeps future dates in the compiled check", () => {
+        expect(SMART_NOTE_COMPILER_SYSTEM_PROMPT).toContain("fires at least once every 24 hours");
+        expect(SMART_NOTE_COMPILER_SYSTEM_PROMPT).toContain(
+            "put date conditions inside check(cap)",
+        );
     });
 });

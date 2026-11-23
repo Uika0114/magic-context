@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -73,14 +73,19 @@ for (const seconds of [7, 60]) {
             await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(80000) });
             const requests = () => host.mock.requests().filter(request => request.body.model === "mock-model" && JSON.stringify(request).includes(text));
             if (seconds === 7) {
+                // session.wait can observe an idle state before the resumed hook has
+                // delivered its request. Wait for the actual provider capture instead.
+                const deadline = started + 80_000;
+                while (requests().length === 0 && Date.now() < deadline) await Bun.sleep(50);
                 const elapsed = Date.now() - started;
                 console.info(`storage-busy 7s elapsed=${elapsed}ms requests=${requests().length}`);
                 expect(requests().length).toBeGreaterThan(0);
+                expect(JSON.stringify(requests())).toContain("<session-history>");
                 expect(elapsed).toBeGreaterThan(5000);
             } else {
                 expect(requests()).toHaveLength(0);
                 const rows = () => {
-                    const db = new Database(join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!), { readonly: true });
+                    const db = openTestDb(join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!), { readonly: true });
                     try { return db.prepare("SELECT type,data FROM session_message WHERE session_id=? ORDER BY seq").all(session.id) as {type: string; data: string}[]; }
                     finally { db.close(); }
                 };

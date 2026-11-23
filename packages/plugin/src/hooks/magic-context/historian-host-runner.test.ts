@@ -226,12 +226,129 @@ function runnerOver(
     return { runner, logs };
 }
 
-/** Let the loop's own promise chain settle without advancing any timer. */
+/** Yield an event-loop turn so the runner's report and session-slot cleanup promises finish. */
 async function settle(): Promise<void> {
-    for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe("historian host runner", () => {
+    it("rejects provider suggestions outside the claimed historian model chain", async () => {
+        const lane = new FakeClaimLane();
+        lane.queue({
+            runId: "suggestion",
+            sessionId: "ses-a",
+            modelChain: ["prov/cheap", "other/good"],
+        });
+        const models: string[] = [];
+        const executor: HiddenCompletionExecutor = {
+            capabilities: { tools: false, harness: "opencode2" },
+            open: async () => ({ id: "child" }),
+            attempt: async (_handle, request) => {
+                const model = request.body?.model;
+                models.push(`${model?.providerID}/${model?.modelID}`);
+                if (model?.modelID === "cheap")
+                    throw new Error("model not found: prov/cheap. Did you mean: user?");
+            },
+            collect: async () => ({
+                text: "<compartments/>",
+                lengthCapped: false,
+                usage: { input: 120, output: 40, cacheRead: 80, cacheWrite: 10 },
+            }),
+            close: async () => {},
+        };
+        const { runner } = runnerOver(lane, { executors: new Map([["ses-a", executor]]) });
+        await runner.pump("ses-a");
+        await settle();
+        expect(models).toEqual(["prov/cheap", "other/good"]);
+        expect(lane.reports).toHaveLength(1);
+        expect(lane.reports[0]?.body.output).toEqual({
+            text: "<compartments/>",
+            length_capped: false,
+        });
+    });
+
+    it("forwards every failed and fallback model attempt with provider usage", async () => {
+        const lane = new FakeClaimLane();
+        lane.queue({
+            runId: "accounted",
+            sessionId: "ses-a",
+            modelChain: ["prov/broken", "other/good"],
+        });
+        const executor: HiddenCompletionExecutor = {
+            capabilities: { tools: false, harness: "opencode2" },
+            open: async () => ({ id: "child" }),
+            attempt: async (_handle, request) => {
+                if (request.body?.model?.modelID === "broken")
+                    throw new Error("provider unavailable");
+            },
+            collect: async () => ({
+                text: "<compartments/>",
+                lengthCapped: false,
+                providerId: "other",
+                modelId: "good",
+                usage: { input: 120, output: 40, cacheRead: 80, cacheWrite: 10 },
+            }),
+            close: async () => {},
+        };
+        const { runner } = runnerOver(lane, { executors: new Map([["ses-a", executor]]) });
+        await runner.pump("ses-a");
+        await settle();
+        expect(lane.reports).toHaveLength(1);
+        expect(lane.reports[0]?.body.invocations).toEqual([
+            expect.objectContaining({
+                provider_id: "prov",
+                model_id: "broken",
+                status: "failed",
+                error: "provider unavailable",
+            }),
+            expect.objectContaining({
+                provider_id: "other",
+                model_id: "good",
+                status: "completed",
+                input_tokens: 120,
+                output_tokens: 40,
+                cache_read_tokens: 80,
+                cache_write_tokens: 10,
+                error: null,
+            }),
+        ]);
+    });
+
+    it("forwards an empty attempt before the terminal provider failure", async () => {
+        const lane = new FakeClaimLane();
+        lane.queue({
+            runId: "empty",
+            sessionId: "ses-a",
+            modelChain: ["prov/empty", "other/broken"],
+        });
+        const executor: HiddenCompletionExecutor = {
+            capabilities: { tools: false, harness: "opencode" },
+            open: async () => ({ id: "child" }),
+            attempt: async (_handle, request) => {
+                if (request.body?.model?.modelID === "broken")
+                    throw new Error("provider unavailable");
+            },
+            collect: async () => ({
+                text: "",
+                lengthCapped: false,
+                usage: { input: 5, output: 0, cacheRead: 0, cacheWrite: 0 },
+            }),
+            close: async () => {},
+        };
+        const { runner } = runnerOver(lane, { executors: new Map([["ses-a", executor]]) });
+        await runner.pump("ses-a");
+        await settle();
+        expect(lane.reports[0]?.body.invocations).toEqual([
+            expect.objectContaining({ model_id: "empty", status: "empty", input_tokens: 5 }),
+            expect.objectContaining({
+                model_id: "broken",
+                status: "failed",
+                error: "provider unavailable",
+            }),
+        ]);
+        expect(lane.reports[0]?.body.error).toBeDefined();
+    });
+
     it("claims a queued run and reports the completion the module can publish", async () => {
         const lane = new FakeClaimLane();
         lane.queue({ runId: "run-a", sessionId: "ses-a" });
@@ -482,6 +599,45 @@ describe("historian host runner", () => {
         expect(error.message).toContain("provider refused");
     });
 
+    it("sends each chain model's configured variant, for the head model and its fallback", async () => {
+        const lane = new FakeClaimLane();
+        lane.queue({
+            runId: "run-a",
+            sessionId: "ses-a",
+            modelChain: ["anthropic/claude-sonnet-5-5", "prov/fallback"],
+        });
+        const { executor, script } = scriptedExecutor();
+        const bodies: Array<{ model?: unknown; variant?: unknown }> = [];
+        let attempts = 0;
+        executor.attempt = async (_handle, request) => {
+            bodies.push({ model: request.body?.model, variant: request.body?.variant });
+            attempts += 1;
+            // The head model fails so the fallback is attempted too.
+            if (attempts === 1) throw new Error("provider refused");
+        };
+        const variants: Record<string, string> = {
+            "anthropic/claude-sonnet-5-5": "medium",
+            "prov/fallback": "high",
+        };
+        const { runner } = runnerOver(lane, {
+            executors: new Map([["ses-a", executor]]),
+            resolveVariant: (model) => variants[model],
+        });
+
+        await runner.pump("ses-a");
+        for (let i = 0; i < 40 && bodies.length < 2; i += 1) await Bun.sleep(5);
+        script.settle({ text: "<compartments>fold</compartments>" });
+        await settle();
+
+        expect(bodies).toEqual([
+            {
+                model: { providerID: "anthropic", modelID: "claude-sonnet-5-5" },
+                variant: "medium",
+            },
+            { model: { providerID: "prov", modelID: "fallback" }, variant: "high" },
+        ]);
+    });
+
     it("gives each model the host's historian_timeout_ms, not the whole await budget", async () => {
         const lane = new FakeClaimLane();
         lane.queue({ runId: "run-a", sessionId: "ses-a", modelChain: ["prov/only"] });
@@ -609,6 +765,33 @@ describe("historian host runner", () => {
             },
         });
         expect(late).toEqual({ ok: false, refusal: "superseded_token" });
+    });
+
+    it("does not start a run whose claim answer arrives after the loop was stopped", async () => {
+        const lane = new FakeClaimLane();
+        lane.queue({ runId: "run-a", sessionId: "ses-a" });
+        const { executor, script } = scriptedExecutor();
+        let started = false;
+        void script.started.then(() => {
+            started = true;
+        });
+        let stopping: Promise<void> | null = null;
+        const { runner } = runnerOver(lane, {
+            executors: new Map([["ses-a", executor]]),
+            // Shutdown lands while the claim is on the wire.
+            call: async (args) => {
+                if (args.method === "historian.claim") stopping = runner.stop();
+                return lane.call(args);
+            },
+        });
+
+        await runner.pump("ses-a");
+        await stopping;
+        await settle();
+
+        expect(started).toBe(false);
+        expect(runner.inFlightSessions()).toEqual([]);
+        expect(lane.reports).toHaveLength(0);
     });
 
     it("stops holding a claim when the loop is stopped", async () => {

@@ -2,20 +2,30 @@
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { convertToModelMessages, type UIMessage } from "ai";
 import todoRideGolden from "../../../../../crates/mc-module/testdata/todo-ride-only.json";
-
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
-import { getProtectionWindowForSession } from "../../features/magic-context/protection-window";
+import * as embeddingModule from "../../features/magic-context/memory/embedding";
+import { runMigrations } from "../../features/magic-context/migrations";
+import { isPrefixBoundThinkingModel } from "../../features/magic-context/overflow-detection";
 import {
+    computeProtectionWindow,
+    getProtectionWindowForSession,
+} from "../../features/magic-context/protection-window";
+import { protectedToolTagNumbers } from "../../features/magic-context/reclaim-protection";
+import { v2ToolDefinitionsHash } from "../../features/magic-context/request-tool-definitions";
+import {
+    addNote,
     addProcessedImageStrippedIds,
     addStaleReduceStrippedIds,
     advanceToolReclaimWatermark,
     applyStrippedPlaceholderDelta,
     getActiveTagsBySession,
     getChannel2NudgeState,
+    getNoteNudgeAnchors,
     getOrCreateSessionMeta,
     getPendingCompactionMarkerState,
     getPendingOps,
@@ -32,12 +42,15 @@ import {
     updateTagDropMode,
 } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
+import * as replayStorage from "../../features/magic-context/storage-meta-persisted";
 import {
     addMergedReasoningStrippedIds,
     addTrailingBlankDecisions,
     armThinkingBindingRecovery,
     clearThinkingBindingRecoveryIf,
     getCompactionMarkerHealth,
+    getDeferredClearedCompactionMarkerState,
+    getEmergencyInputSample,
     getMergedReasoningStrippedIds,
     getPersistedCompactionMarkerState,
     getPersistedTodoPermissionDenied,
@@ -47,7 +60,11 @@ import {
     setPersistedCompactionMarkerState,
     setPersistedTodoPermissionDenied,
     setPersistedTodoSyntheticAnchor,
+    thinkingBindingRecoveryFrozenId,
 } from "../../features/magic-context/storage-meta-persisted";
+import * as reasoningStorage from "../../features/magic-context/storage-reasoning-removal";
+import { getRemovedReasoningIds } from "../../features/magic-context/storage-reasoning-removal";
+import * as storageTags from "../../features/magic-context/storage-tags";
 import {
     markWhitespaceAssistantTagInert,
     updateTagStatus,
@@ -55,17 +72,39 @@ import {
 import { createTagger } from "../../features/magic-context/tagger";
 import * as loggerModule from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { adaptPayload } from "../../v2/hooks/payload";
+import type { SessionContext } from "../../v2/hooks/types";
+import {
+    createAutoSearchReplayFixture,
+    replayHint,
+    replayPrompt,
+} from "./auto-search-replay.fixture";
+import * as autoSearchRunner from "./auto-search-runner";
+import { autoSearchTestSnapshot } from "./auto-search-snapshot.fixture";
+import * as searchModule from "./auto-search-worker-client";
 import { MARKER_SUMMARY_TEXT } from "./compaction-marker-manager";
+import { withCachedM0ToolDefinitionsHash } from "./compartment-render-epoch";
 import { registerActiveCompartmentRun } from "./compartment-runner";
+import { queueDropsForCompartmentalizedMessages } from "./compartment-runner-drop-queue";
 import { clearToolPermissionDenied } from "./ctx-reduce-availability";
 import type { Channel1State } from "./ctx-reduce-nudge";
+import * as staleReduce from "./drop-stale-reduce-calls";
 import { estimateMessageTokens } from "./final-wire-token-estimate";
+import * as heuristicCleanup from "./heuristic-cleanup";
 import * as compartmentInjection from "./inject-compartments";
 import {
     capturePrefixTrimSourceOrder,
     injectM0M1,
     type M0HardSignals,
+    materializeM0,
 } from "./inject-compartments";
+import * as noteNudger from "./note-nudger";
+import { createPassOutcome } from "./pass-outcome";
+import {
+    pendingMaterializationOrigin,
+    requestPendingMaterialization,
+} from "./pending-materialization";
 import * as readSessionFormatting from "./read-session-formatting";
 import { snapshotTrailingBlankSourceDecisions } from "./strip-content";
 import { stripStructuralNoise } from "./strip-structural-noise";
@@ -82,9 +121,12 @@ import {
     type ToolCallIndex,
     ToolMutationBatch,
 } from "./tool-drop-target";
+import { findLastUserMessageId } from "./transform-message-helpers";
+import * as operations from "./transform-operations";
 import { applyFlushedStatuses } from "./transform-operations";
 import {
     abortSessionFailClosed,
+    applyRustModeDeferredCompactionMarker,
     checkM0MutationDriftAndSignal,
     clearPendingCompactionMarkerAfterSuccessfulDrain,
     evaluateEmergencyFailClosed,
@@ -101,11 +143,15 @@ const originalXdgDataHome = process.env.XDG_DATA_HOME;
 let db: Database;
 
 function createOpenCodeDbWithoutMessages(prefix: string): void {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = createTestTempDirFromPath(join(tmpdir(), prefix));
     tempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
     mkdirSync(join(dir, "opencode"), { recursive: true });
     const opencodeDb = new Database(join(dir, "opencode", "opencode.db"));
+    // Create the fixture in WAL mode like OpenCode. Schema writes create the
+    // -wal/-shm files; without them, macOS SQLite can reject a readonly worker's
+    // first read after a late switch from rollback journaling to WAL.
+    opencodeDb.exec("PRAGMA journal_mode=WAL");
     opencodeDb.exec(
         "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
     );
@@ -113,6 +159,14 @@ function createOpenCodeDbWithoutMessages(prefix: string): void {
         "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
     );
     opencodeDb.close();
+}
+
+/** Wait, starting nothing, for marker discovery that an earlier pass started in
+ * the background: the time between turns that a real session gives it. */
+async function waitForMarkerDiscovery(sessionId: string): Promise<void> {
+    const deadline = Date.now() + 5_000;
+    while (!isCompactionMarkerDiscoveryReady(sessionId) && Date.now() < deadline)
+        await Bun.sleep(10);
 }
 
 afterEach(() => {
@@ -247,6 +301,19 @@ function basePostTransformArgs(
     messages: MessageLike[],
     overrides: Partial<PostTransformArgs> = {},
 ): PostTransformArgs {
+    // Raw set membership in these fixtures represents a command request. Use
+    // the production API so admission can distinguish it from deferred work.
+    if (
+        overrides.pendingMaterializationSessions?.has(sessionId) &&
+        pendingMaterializationOrigin(overrides.pendingMaterializationSessions, sessionId) ===
+            "pending_materialization"
+    ) {
+        requestPendingMaterialization(
+            overrides.pendingMaterializationSessions,
+            sessionId,
+            "user_flush",
+        );
+    }
     return {
         sessionId,
         db,
@@ -300,7 +367,1262 @@ function cloneMessages(messages: MessageLike[]): MessageLike[] {
     return structuredClone(messages);
 }
 
+/**
+ * The request served before a history refresh. A pass that consumes newly
+ * published history serves a different history head than this one, and that
+ * change gives the pass rewrite permission (the published-history ride). These
+ * fixtures render history through the legacy single-message head, whose change
+ * is proven against the previously served head.
+ */
+const servedBeforeHistoryRefresh = (): readonly unknown[] => [
+    {
+        info: { role: "user" },
+        parts: [
+            {
+                type: "text",
+                text: "<session-history>\nhistory served before this refresh\n</session-history>",
+            },
+        ],
+    },
+];
+
+describe("issue 643 subagent skeleton retirement", () => {
+    function fixture(thinking = false, databasePath = ":memory:") {
+        db = new Database(databasePath);
+        initializeDatabase(db);
+        const sessionId = "subagent-skeleton-retirement";
+        const source: MessageLike[] = [
+            { info: { id: "start", role: "user" }, parts: [{ type: "text", text: "work" }] },
+            ...Array.from(
+                { length: 60 },
+                (_, i) =>
+                    ({
+                        info: { id: `assistant-${i}`, role: "assistant" },
+                        parts: [
+                            ...(thinking && i === 0
+                                ? [
+                                      {
+                                          type: "reasoning",
+                                          text: "signed thought",
+                                          signature: "signature",
+                                      },
+                                  ]
+                                : []),
+                            {
+                                type: "tool",
+                                tool: "bash",
+                                callID: `call-${i}`,
+                                state: {
+                                    status: "completed",
+                                    input: {
+                                        command: Array.from(
+                                            { length: 60 },
+                                            (_, n) => `file-${i}-${n}`,
+                                        ).join(" "),
+                                    },
+                                    output: `output ${i} ${"word ".repeat(5000)}`,
+                                },
+                            },
+                        ],
+                    }) as MessageLike,
+            ),
+            { info: { id: "tail", role: "user" }, parts: [{ type: "text", text: "continue" }] },
+        ];
+        const tagger = createTagger();
+        tagMessages(sessionId, cloneMessages(source), tagger, db);
+        const tools = getTagsBySession(db, sessionId).filter((tag) => tag.type === "tool");
+        // These calls were dropped while each was recent on an earlier request.
+        for (const tag of tools) {
+            updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
+            updateTagDropMode(db, sessionId, tag.tagNumber, "skeleton_real");
+        }
+        const serve = async (execute: boolean, primary = false) => {
+            const messages = cloneMessages(source);
+            const replayTagger = createTagger();
+            replayTagger.initFromDb(sessionId, db);
+            const tagged = tagMessages(sessionId, messages, replayTagger, db);
+            applyFlushedStatuses(sessionId, db, tagged.targets);
+            const result = await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    ...tagged,
+                    tagger: replayTagger,
+                    tags: getTagsBySession(db, sessionId),
+                    fullFeatureMode: primary,
+                    schedulerDecision: execute ? "execute" : "defer",
+                    resolvedProviderID: "anthropic",
+                    resolvedModelID: "claude-opus-5-5",
+                    thinkingBindingRecoveryEnabledForModel: thinking,
+                    // Exercise a real rebuild permission even in the primary control.
+                    historyRebuiltThisPass: execute && primary,
+                }),
+            );
+            return { messages, result };
+        };
+        const modes = () =>
+            getTagsBySession(db, sessionId)
+                .filter((tag) => tag.type === "tool")
+                .map((tag) => tag.dropMode);
+        return { sessionId, source, serve, modes, tools };
+    }
+
+    it("converts the 40 older skeletons on subagent execute and defers byte-identically", async () => {
+        const { source, serve, modes } = fixture();
+        const held = await serve(false);
+        expect(modes()).toEqual(Array(60).fill("skeleton_real"));
+        const priced = await serve(true);
+        expect(modes()).toEqual([...Array(40).fill("full"), ...Array(20).fill("skeleton_real")]);
+        const calls = priced.messages
+            .flatMap((message) => message.parts)
+            .filter((part) => part.type === "tool");
+        expect(calls).toHaveLength(20);
+        expect(calls.map((part) => (part as { callID: string }).callID)).toEqual(
+            Array.from({ length: 20 }, (_, i) => `call-${i + 40}`),
+        );
+        const deferred = await serve(false);
+        expect(JSON.stringify(deferred.messages)).toBe(JSON.stringify(priced.messages));
+        const tokens = (messages: MessageLike[]) =>
+            messages.reduce((sum, message) => {
+                const estimate = estimateMessageTokens(message);
+                return sum + estimate.toolCall + estimate.conversation;
+            }, 0);
+        const raw = tokens(source);
+        const before = tokens(held.messages);
+        const after = tokens(priced.messages);
+        console.log(
+            `issue 643 long subagent fixture: raw=${raw}, skeletons=${before}, retired=${after} estimated tokens`,
+        );
+        expect(raw).toBeGreaterThan(280000);
+        expect(raw).toBeLessThan(330000);
+        expect(after).toBeLessThan(before / 2);
+    });
+
+    it("releases a thinking-held skeleton only after a persisted strip and a rebuild", async () => {
+        const { sessionId, serve, modes } = fixture(true);
+        await serve(true);
+        expect(modes()[0]).toBe("skeleton_real");
+        addMergedReasoningStrippedIds(db, sessionId, [
+            thinkingBindingRecoveryFrozenId("assistant-0"),
+        ]);
+        await serve(false);
+        expect(modes()[0]).toBe("skeleton_real");
+        const rebuilt = await serve(true);
+        expect(modes()[0]).toBe("full");
+        expect(JSON.stringify(rebuilt.messages)).not.toContain("signed thought");
+        expect(JSON.stringify((await serve(false)).messages)).toBe(
+            JSON.stringify(rebuilt.messages),
+        );
+    });
+
+    it("keeps primary skeletons unchanged even on a rebuilding pass", async () => {
+        const { serve, modes } = fixture();
+        const before = await serve(false, true);
+        const rebuilt = await serve(true, true);
+        expect(modes()).toEqual(Array(60).fill("skeleton_real"));
+        expect(JSON.stringify(rebuilt.messages)).toBe(JSON.stringify(before.messages));
+    });
+
+    it("replays retired arcs byte-identically after reopening the database", async () => {
+        const dir = createTestTempDirFromPath(join(tmpdir(), "issue-643-restart-"));
+        tempDirs.push(dir);
+        const path = join(dir, "context.db");
+        const { serve, modes } = fixture(false, path);
+        const rebuilt = await serve(true);
+        expect(modes()).toEqual([...Array(40).fill("full"), ...Array(20).fill("skeleton_real")]);
+        db.close();
+        db = new Database(path);
+        expect(modes()).toEqual([...Array(40).fill("full"), ...Array(20).fill("skeleton_real")]);
+        const replayed = await serve(false);
+        expect(JSON.stringify(replayed.messages)).toBe(JSON.stringify(rebuilt.messages));
+    });
+});
+
+it("repairs previously served tag-emptied history through one shared rebuild, then defers identically", async () => {
+    const db = new Database(":memory:");
+    initializeDatabase(db);
+    runMigrations(db);
+    const { markServedShapeRepair } = await import("./served-shape-repair");
+    const sessionId = "served-shape-recovery";
+    const source = (): MessageLike[] => [
+        {
+            info: { id: "old", role: "assistant", providerID: "openai" },
+            parts: [{ type: "text", text: "§58§" }],
+        },
+        { info: { id: "error-1", role: "assistant", finish: "error" }, parts: [] },
+        { info: { id: "error-2", role: "assistant", finish: "error" }, parts: [] },
+        { info: { id: "retry", role: "user" }, parts: [{ type: "text", text: "retry" }] },
+    ];
+    const old = source();
+    (old[0].parts[0] as { text: string }).text = "";
+    let previous = old;
+    for (let pass = 0; pass < 3; pass++) {
+        const messages = source();
+        markServedShapeRepair(messages[0].info, [{ index: 0, text: "§58§" }]);
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                readLastServedMessages: () => previous,
+                resolvedProviderID: "openai",
+            }),
+        );
+        expect(result.bustedThisPass).toBe(pass === 0);
+        expect((messages[0].parts[0] as { text: string }).text).toBe("§58§");
+        if (pass > 0) expect(JSON.stringify(messages)).toBe(JSON.stringify(previous));
+        previous = structuredClone(messages);
+    }
+    db.close();
+});
+
+it("cache thread: projects only generated structural sentinels after tagging and freezes defer bytes", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    runMigrations(db);
+    const sessionId = "signed-structural-projection";
+    const history: MessageLike = {
+        info: { id: "history", role: "user" },
+        parts: [{ type: "text", text: "work" }],
+    };
+    const source = (): MessageLike[] => [
+        structuredClone(history),
+        {
+            info: { id: "signed", role: "assistant" },
+            parts: [
+                { type: "step-start", snapshot: "snapshot" },
+                {
+                    type: "reasoning",
+                    text: "thinking",
+                    metadata: { anthropic: { signature: "sig" } },
+                },
+                // Native empty text is not ours to remove: OpenCode uses it to
+                // preserve positions when its SDK splits and regroups steps.
+                { type: "text", text: "" },
+                {
+                    type: "tool",
+                    tool: "read",
+                    callID: "call",
+                    state: {
+                        status: "completed",
+                        input: { filePath: "file.ts" },
+                        output: "result",
+                    },
+                },
+                { type: "step-finish", reason: "tool-calls" },
+            ],
+        },
+    ];
+    let previous = [structuredClone(history)];
+    const { prepareStructuralSentinelChoices } = await import("./project-structural-sentinels");
+    prepareStructuralSentinelChoices({ db, sessionId, messages: [structuredClone(history)] });
+    const serve = async () => {
+        const messages = source();
+        const tagger = createTagger();
+        tagger.initFromDb(sessionId, db);
+        const tagged = tagMessages(sessionId, messages, tagger, db);
+        const signed = messages[1].parts[1];
+        const tool = messages[1].parts[3];
+        const tagRows = getTagsBySession(db, sessionId);
+        const toolTag = tagRows.find((tag) => tag.type === "tool");
+        expect(toolTag).toBeDefined();
+        expect(tagged.targets.get(toolTag!.tagNumber)?.readInput?.()).toEqual({
+            filePath: "file.ts",
+        });
+        expect(stripStructuralNoise(messages)).toBe(2);
+        // Projection must not shift the coordinates while tag targets are in use.
+        expect(messages[1].parts[1]).toBe(signed);
+        expect(messages[1].parts[3]).toBe(tool);
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                ...tagged,
+                tagger,
+                tags: tagRows,
+                resolvedProviderID: "anthropic",
+                opencode1: true,
+                resolvedModelID: "claude-opus-5-5",
+                activeThinkingTurn: true,
+                activeThinkingPrefixHold: true,
+                thinkingBindingRecoveryEnabledForModel: true,
+                readLastServedMessages: () => previous,
+            }),
+        );
+        expect(result.prefixMutationPermitted).toBe(false);
+        expect(result.bustedThisPass).toBe(false);
+        expect(messages[1].parts).toEqual([signed, { type: "text", text: "" }, tool]);
+        expect((messages[1].parts[0] as { metadata: unknown }).metadata).toEqual({
+            anthropic: { signature: "sig" },
+        });
+        expect(JSON.stringify(tool)).toContain(`§${toolTag!.tagNumber}§`);
+        return messages;
+    };
+    const first = await serve();
+    previous = structuredClone(first);
+    expect(JSON.stringify(await serve())).toBe(JSON.stringify(first));
+
+    // This is the UI-message shape OpenCode 1.19.4 passes to ai@6.0.168.
+    // Its native leading step-start must be a no-op, and only the native empty
+    // text (not our removed placeholders) may become a space beside thinking.
+    const hostParts = (parts: unknown[]): UIMessage["parts"] =>
+        parts.flatMap<unknown>((value) => {
+            const part = value as {
+                type: string;
+                text?: string;
+                metadata?: UIMessage["metadata"];
+                state?: { input: unknown; output: unknown };
+            };
+            if (part.type === "step-start") return [{ type: "step-start" }];
+            if (part.type === "reasoning")
+                return [{ type: "reasoning", text: part.text, providerMetadata: part.metadata }];
+            if (part.type === "text")
+                return [{ type: "text", text: part.text === "" ? " " : part.text }];
+            if (part.type === "tool")
+                return [
+                    {
+                        type: "tool-read",
+                        toolCallId: "call",
+                        state: "output-available",
+                        input: part.state?.input,
+                        output: part.state?.output,
+                    },
+                ];
+            return [];
+        }) as UIMessage["parts"];
+    const convert = (parts: unknown[]) =>
+        convertToModelMessages([
+            {
+                id: "signed",
+                role: "assistant",
+                parts: hostParts(parts),
+            },
+        ]);
+    const converted = await convert(first[1].parts);
+    expect(converted).toEqual(await convert([{ type: "step-start" }, ...first[1].parts]));
+    expect(converted.map((message) => message.role)).toEqual(["assistant", "tool"]);
+    expect(converted[0].content).toEqual([
+        {
+            type: "reasoning",
+            text: "thinking",
+            providerOptions: { anthropic: { signature: "sig" } },
+        },
+        { type: "text", text: " " },
+        { type: "tool-call", toolCallId: "call", toolName: "read", input: { filePath: "file.ts" } },
+    ]);
+
+    // Removing the omission ledger models an upgrade of already served history:
+    // its old empty slots cannot disappear on an otherwise identical warm pass.
+    const { updateReplayDocument } = await import(
+        "../../features/magic-context/storage-replay-document"
+    );
+    updateReplayDocument(db, sessionId, (document) => {
+        delete document.structuralSentinelOmissions;
+        delete document.structuralSentinelUpgrade;
+        return true;
+    });
+    const legacy = source();
+    const legacyTagger = createTagger();
+    legacyTagger.initFromDb(sessionId, db);
+    const tagged = tagMessages(sessionId, legacy, legacyTagger, db);
+    stripStructuralNoise(legacy);
+    previous = structuredClone(legacy);
+    const result = await runPostTransformPhase(
+        basePostTransformArgs(db, sessionId, legacy, {
+            ...tagged,
+            tagger: legacyTagger,
+            tags: getTagsBySession(db, sessionId),
+            resolvedProviderID: "anthropic",
+            opencode1: true,
+            readLastServedMessages: () => previous,
+        }),
+    );
+    expect(result.prefixMutationPermitted).toBe(false);
+    expect(JSON.stringify(legacy)).toBe(JSON.stringify(previous));
+    expect(legacy[1].parts[0]).toEqual({ type: "text", text: "" });
+});
+
+it("cache thread: a signed served-shape repair cannot retag an earlier recovery tail", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    runMigrations(db);
+    const { markServedShapeRepair } = await import("./served-shape-repair");
+    const sessionId = "bounded-recovery-tags";
+    const projectionModule = await import("./project-structural-sentinels");
+    const projection = spyOn(projectionModule, "projectStructuralSentinels");
+    const source = (): MessageLike[] => [
+        {
+            info: { id: "recovered-a", role: "user" },
+            parts: [{ type: "text", text: "untagged a" }],
+        },
+        {
+            info: { id: "recovered-b", role: "assistant" },
+            parts: [{ type: "text", text: "untagged b" }],
+        },
+        {
+            info: { id: "repair", role: "assistant" },
+            parts: [
+                { type: "text", text: "" },
+                {
+                    type: "reasoning",
+                    text: "signed thought",
+                    metadata: { anthropic: { signature: "sig" } },
+                },
+            ],
+        },
+    ];
+    let previous = source();
+    let normalized = false;
+    const logs: string[] = [];
+    const log = spyOn(loggerModule, "sessionLog").mockImplementation((_session, ...parts) => {
+        logs.push(parts.join(" "));
+    });
+    const serve = async (cold = false) => {
+        const messages = source();
+        markServedShapeRepair(messages[2].info, [{ index: 0, text: "restored text" }]);
+        const tagger = createTagger();
+        tagger.initFromDb(sessionId, db);
+        let tagged = normalized ? tagMessages(sessionId, messages.slice(0, 2), tagger, db) : null;
+        const targets = tagged?.targets ?? new Map();
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                targets,
+                tagger,
+                resolvedProviderID: "anthropic",
+                resolvedModelID: "claude-opus-5-5",
+                opencode1: true,
+                activeThinkingTurn: true,
+                thinkingBindingRecoveryEnabledForModel: true,
+                readLastServedMessages: () => previous,
+                normalizeRecoveryTail: () => {
+                    normalized = true;
+                    tagged = tagMessages(sessionId, messages.slice(0, 2), tagger, db);
+                    for (const [tag, target] of tagged.targets) targets.set(tag, target);
+                },
+                ...(cold
+                    ? {
+                          m0M1: {
+                              historyBudgetTokens: 98_000,
+                              hardSignals: {
+                                  systemHash: "system",
+                                  modelKey: "anthropic/claude-opus-5-5",
+                                  cacheExpired: true,
+                                  lastResponseTime: 0,
+                              },
+                          },
+                      }
+                    : {}),
+            }),
+        );
+        previous = structuredClone(messages);
+        return { messages, result };
+    };
+    try {
+        const repaired = await serve();
+        expect(repaired.result.prefixMutationPermitted).toBe(true);
+        expect(repaired.result.bustedThisPass).toBe(true);
+        expect(normalized).toBe(false);
+        expect(projection).toHaveBeenLastCalledWith(expect.objectContaining({ rebuilding: false }));
+        expect(repaired.messages.slice(0, 2)).toEqual(source().slice(0, 2));
+        expect(
+            logs.some(
+                (line) =>
+                    line.includes("rewrite permission:") &&
+                    line.includes("served_shape_repair=true") &&
+                    line.includes("signed_prefix_release=true") &&
+                    line.includes("recovery_head_changed=false"),
+            ),
+        ).toBe(true);
+        const deferred = await serve();
+        expect(deferred.result.prefixMutationPermitted).toBe(false);
+        expect(deferred.result.bustedThisPass).toBe(false);
+        expect(JSON.stringify(deferred.messages)).toBe(JSON.stringify(repaired.messages));
+        const cold = await serve(true);
+        expect(normalized).toBe(false);
+        expect(cold.messages.slice(0, 2)).toEqual(source().slice(0, 2));
+        const replay = await serve();
+        expect(replay.result.prefixMutationPermitted).toBe(false);
+        expect(JSON.stringify(replay.messages)).toBe(JSON.stringify(cold.messages));
+    } finally {
+        log.mockRestore();
+        projection.mockRestore();
+    }
+});
+
+for (const host of ["opencode", "opencode2"] as const) {
+    describe(`${host} auto-search served decisions`, () => {
+        function setup(label: string) {
+            const fixture = createAutoSearchReplayFixture(host, label);
+            const snapshot = spyOn(embeddingModule, "getProjectEmbeddingSnapshot").mockReturnValue(
+                autoSearchTestSnapshot(fixture.projectPath),
+            );
+            const search = spyOn(searchModule, "searchAutoHint").mockResolvedValue([replayHint]);
+            return {
+                ...fixture,
+                search,
+                async invoke(id: string, busting = false, enabled = true) {
+                    const user = {
+                        info: { id, role: "user" },
+                        parts: [{ type: "text", text: replayPrompt }],
+                    } as MessageLike;
+                    const input = basePostTransformArgs(fixture.db, fixture.sessionId, [user], {
+                        currentTurnId: id,
+                        schedulerDecision: busting ? "execute" : "defer",
+                        projectPath: fixture.projectPath,
+                        autoSearch: { enabled, scoreThreshold: 0.6, minPromptChars: 12 },
+                        m0M1: fixture.renderOptions(
+                            busting ? "anthropic/other" : "anthropic/claude",
+                        ),
+                    });
+                    const result = await runPostTransformPhase(input);
+                    return { userBytes: JSON.stringify(user), result };
+                },
+                close() {
+                    search.mockRestore();
+                    snapshot.mockRestore();
+                    fixture.close();
+                },
+            };
+        }
+
+        it("full host processor logs a disabled auto-search turn without searching", async () => {
+            const fixture = setup("disabled-logging");
+            const log = spyOn(loggerModule, "sessionLog");
+            try {
+                const first = await fixture.invoke("disabled", false, false);
+                const replay = await fixture.invoke("disabled", false, false);
+                expect(replay.userBytes).toBe(first.userBytes);
+                expect(fixture.search).not.toHaveBeenCalled();
+                expect(
+                    log.mock.calls.filter(([, line]) =>
+                        line.includes("auto-search: decision outcome=disabled"),
+                    ),
+                ).toHaveLength(1);
+                expect(
+                    replayStorage.getAutoSearchHintDecisions(fixture.db, fixture.sessionId),
+                ).toEqual([]);
+            } finally {
+                log.mockRestore();
+                fixture.close();
+            }
+        });
+
+        it("full host processor cannot retry a served search exception", async () => {
+            const fixture = setup("host-exception");
+            fixture.search.mockImplementationOnce(async () => {
+                throw new Error("transient host-search failure");
+            });
+            try {
+                const first = await fixture.invoke("u1");
+                expect(first.userBytes).not.toContain("<ctx-search-hint>");
+                expect(fixture.search).toHaveBeenCalledTimes(1);
+                const second = await fixture.invoke("u1");
+                expect(second.userBytes).toBe(first.userBytes);
+                expect(fixture.search).toHaveBeenCalledTimes(1);
+            } finally {
+                fixture.close();
+            }
+        });
+
+        it("full host processor preserves a served hint when a truncated branch is restored", async () => {
+            const fixture = setup("host-restore");
+            try {
+                const first = await fixture.invoke("u1");
+                expect(first.userBytes).toContain("Independent search-only hint");
+                const truncated = await fixture.invoke("u2", true);
+                expect(truncated.result.materialized).toBe(true);
+                expect(truncated.result.bustedThisPass).toBe(true);
+                const retained = replayStorage.getAutoSearchHintDecisions(
+                    fixture.db,
+                    fixture.sessionId,
+                );
+                expect(retained.some((decision) => decision.messageId === "u1")).toBe(true);
+                fixture.search.mockResolvedValue([
+                    { ...replayHint, memoryId: 9001, content: "Recomputed changed hint" },
+                ]);
+                const restored = await fixture.invoke("u1");
+                expect(restored.userBytes).toBe(first.userBytes);
+                expect(restored.userBytes).not.toContain("Recomputed changed hint");
+                expect(fixture.search).toHaveBeenCalledTimes(2);
+            } finally {
+                fixture.close();
+            }
+        });
+
+        it("busting host flushes retirement staged by a prior cached cut", async () => {
+            const fixture = setup("staged-retirement");
+            try {
+                expect((await fixture.invoke("u1")).userBytes).toContain(
+                    "Independent search-only hint",
+                );
+                appendCompartments(fixture.db, fixture.sessionId, [
+                    {
+                        sequence: 0,
+                        startMessage: 0,
+                        endMessage: 0,
+                        startMessageId: "u1",
+                        endMessageId: "u1",
+                        title: "Covered",
+                        content: "Earlier question was answered.",
+                    },
+                ]);
+                materializeM0(fixture.renderOptions());
+                const live = ["u1", "u2"].map(
+                    (id) =>
+                        ({
+                            info: { id, role: "user" },
+                            parts: [{ type: "text", text: replayPrompt }],
+                        }) as MessageLike,
+                );
+                expect(
+                    injectM0M1({
+                        ...fixture.renderOptions(),
+                        messages: live,
+                        isCacheBustingPass: false,
+                    }).prefixTrimStatus,
+                ).toBe("applied");
+                expect(
+                    replayStorage
+                        .getAutoSearchHintDecisions(fixture.db, fixture.sessionId)
+                        .some((entry) => entry.messageId === "u1"),
+                ).toBe(true);
+                await fixture.invoke("u2", true);
+                expect(
+                    replayStorage
+                        .getAutoSearchHintDecisions(fixture.db, fixture.sessionId)
+                        .some((entry) => entry.messageId === "u1"),
+                ).toBe(false);
+            } finally {
+                fixture.close();
+            }
+        });
+
+        it("ordinary pass preserves visible user bytes at the omission cap boundary", async () => {
+            const fixture = setup("visible-cap-boundary");
+            const count = replayStorage.AUTO_SEARCH_DECISION_SOFT_LIMIT + 2;
+            const visibleIds = Array.from({ length: count }, (_, index) => `visible-${index}`);
+            const serve = async () => {
+                const messages = visibleIds.map(
+                    (id) =>
+                        ({
+                            info: { id, role: "user" },
+                            parts: [{ type: "text", text: replayPrompt }],
+                        }) as MessageLike,
+                );
+                await runPostTransformPhase(
+                    basePostTransformArgs(fixture.db, fixture.sessionId, messages),
+                );
+                return JSON.stringify(messages);
+            };
+            try {
+                for (const [index, messageId] of visibleIds.entries())
+                    replayStorage.appendAutoSearchHintDecision(
+                        fixture.db,
+                        fixture.sessionId,
+                        index === 0
+                            ? {
+                                  messageId,
+                                  decision: "hint",
+                                  text: "\n\n<ctx-search-hint>stable cap-boundary hint</ctx-search-hint>",
+                              }
+                            : { messageId, decision: "no-hint", reason: "error" },
+                    );
+                const first = await serve();
+                expect(first).toContain("stable cap-boundary hint");
+                const retired = replayStorage.flushAutoSearchHintDecisionRetirement(
+                    fixture.db,
+                    fixture.sessionId,
+                    new Set(visibleIds),
+                );
+                expect(await serve()).toBe(first);
+                expect(retired).toBe(0);
+                expect(
+                    replayStorage.getAutoSearchHintDecisions(fixture.db, fixture.sessionId),
+                ).toHaveLength(count);
+            } finally {
+                fixture.close();
+            }
+        });
+    });
+}
+
+describe("postprocess replay-or-refuse", () => {
+    const sites = [
+        "pending-operation-failure",
+        "stale-reduce-strip-exception",
+        "image-strip-exception",
+        "m0-m1-fold-preexecution-degradation",
+        "m0-m1-injection-degradation",
+        "compaction-marker-drain-failure",
+        "reasoning-removal-persistence-failure",
+        "reasoning-removal-committed-read-failure",
+        "thinking-binding-recovery-persistence-failure",
+        "merged-reasoning-strip-persistence-failure",
+        "merged-reasoning-strip-exception",
+        "trailing-blank-heal-persistence-failure",
+        "trailing-blank-heal-exception",
+        "trailing-blank-decision-persistence-failure",
+        "trailing-blank-decision-exception",
+        "proactive-thinking-strip-persistence-failure",
+    ] as const;
+
+    for (const site of sites) {
+        it(`refuses an under-limit pass at ${site}`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `ses-refuse-${site}`;
+            const messages = [
+                { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "question" }] },
+                ...["a1", "a2", "a3"].map((id) => ({
+                    info: { id, role: "assistant" },
+                    parts: [
+                        { type: "thinking", thinking: `signed ${id}`, signature: `sig-${id}` },
+                        { type: "text", text: `answer ${id}` },
+                    ],
+                })),
+                { info: { id: "u2", role: "user" }, parts: [{ type: "text", text: "next" }] },
+            ] as unknown as MessageLike[];
+            const passOutcome = createPassOutcome();
+            const args = basePostTransformArgs(db, sessionId, messages, {
+                resolvedProviderID: "anthropic",
+                passOutcome,
+            });
+            const error = new Error(`injected ${site}`);
+            const fail = () => {
+                throw error;
+            };
+            const spies: Array<{ mockRestore(): void }> = [];
+            let reached = 0;
+            const throwAtSite = () => {
+                reached++;
+                return fail();
+            };
+            const falseAtSite = () => {
+                reached++;
+                return false;
+            };
+            try {
+                switch (site) {
+                    case "pending-operation-failure":
+                        args.batch = {
+                            finalize: () => {
+                                // Model a stage that edits some bytes before failing.
+                                messages[1].parts.splice(0, 1);
+                                throwAtSite();
+                            },
+                        };
+                        break;
+                    case "stale-reduce-strip-exception":
+                        spies.push(
+                            spyOn(staleReduce, "dropStaleReduceCalls").mockImplementation(
+                                throwAtSite,
+                            ),
+                        );
+                        break;
+                    case "image-strip-exception":
+                        spies.push(
+                            spyOn(operations, "stripProcessedImages").mockImplementation(
+                                throwAtSite,
+                            ),
+                        );
+                        break;
+                    case "m0-m1-fold-preexecution-degradation":
+                    case "m0-m1-injection-degradation":
+                        args.m0M1 = {
+                            projectDirectory: "/throwaway-project",
+                            injectDocs: false,
+                            memoryEnabled: false,
+                            historyBudgetTokens: 1000,
+                        };
+                        if (site === "m0-m1-injection-degradation") {
+                            args.pendingCompartmentInjection = {
+                                compartmentEndMessage: 1,
+                                compartmentEndMessageId: "u1",
+                                compartmentCount: 1,
+                                renderedText: "history",
+                                skippedVisibleMessages: 0,
+                            } as PostTransformArgs["pendingCompartmentInjection"];
+                            const legacy = spyOn(
+                                compartmentInjection,
+                                "renderCompartmentInjection",
+                            );
+                            spies.push(legacy);
+                        }
+                        spies.push(
+                            spyOn(compartmentInjection, "mustMaterialize").mockReturnValue({
+                                value: site === "m0-m1-fold-preexecution-degradation",
+                                reason: null,
+                            }),
+                        );
+                        spies.push(
+                            spyOn(compartmentInjection, "injectM0M1").mockImplementation(
+                                throwAtSite,
+                            ),
+                        );
+                        break;
+                    case "compaction-marker-drain-failure":
+                        setPendingCompactionMarkerState(db, sessionId, {
+                            ordinal: 1,
+                            endMessageId: "u1",
+                            publishedAt: 1,
+                        });
+                        args.historyRebuiltThisPass = true;
+                        args.canConsumeDeferredLate = true;
+                        args.deferredHistoryWasPendingAtPassStart = true;
+                        // The drain runs only on a pass with rewrite permission.
+                        args.readLastServedMessages = servedBeforeHistoryRefresh;
+                        args.pendingCompartmentInjection = {
+                            compartmentEndMessage: 1,
+                            compartmentEndMessageId: "u1",
+                            compartmentCount: 1,
+                            renderedText: "history",
+                            skippedVisibleMessages: 0,
+                        } as PostTransformArgs["pendingCompartmentInjection"];
+                        args.compactionMarkerStrategy = {
+                            applyDeferred: () => {
+                                reached++;
+                                return { kind: "retryable-failure", error };
+                            },
+                            reconcile: () => {},
+                        };
+                        break;
+                    case "reasoning-removal-persistence-failure":
+                    case "reasoning-removal-committed-read-failure":
+                        args.resolvedProviderID = "openai";
+                        requestPendingMaterialization(
+                            args.pendingMaterializationSessions,
+                            sessionId,
+                            "user_flush",
+                        );
+                        args.keepReasoningTokens = 0;
+                        messages.forEach((message, index) => {
+                            args.messageTagNumbers.set(message, index + 1);
+                        });
+                        if (site === "reasoning-removal-persistence-failure")
+                            spies.push(
+                                spyOn(
+                                    reasoningStorage,
+                                    "addRemovedReasoningIds",
+                                ).mockImplementation(falseAtSite),
+                            );
+                        else {
+                            const read = reasoningStorage.getReasoningRemovalState;
+                            spies.push(
+                                spyOn(reasoningStorage, "getReasoningRemovalState")
+                                    .mockImplementationOnce(read)
+                                    .mockImplementationOnce(throwAtSite),
+                            );
+                        }
+                        break;
+                    case "thinking-binding-recovery-persistence-failure":
+                        armThinkingBindingRecovery(db, sessionId);
+                        args.thinkingBindingRecoveryEnabledForModel = true;
+                        spies.push(
+                            spyOn(
+                                replayStorage,
+                                "addMergedReasoningStrippedIds",
+                            ).mockImplementation(falseAtSite),
+                        );
+                        break;
+                    case "merged-reasoning-strip-persistence-failure":
+                    case "merged-reasoning-strip-exception":
+                        requestPendingMaterialization(
+                            args.pendingMaterializationSessions,
+                            sessionId,
+                            "user_flush",
+                        );
+                        spies.push(
+                            spyOn(
+                                replayStorage,
+                                "addMergedReasoningStrippedIds",
+                            ).mockImplementation(
+                                site.endsWith("exception") ? throwAtSite : falseAtSite,
+                            ),
+                        );
+                        break;
+                    case "trailing-blank-heal-persistence-failure":
+                    case "trailing-blank-heal-exception":
+                        expect(addTrailingBlankDecisions(db, sessionId, [["a1", "keep:2"]])).toBe(
+                            true,
+                        );
+                        requestPendingMaterialization(
+                            args.pendingMaterializationSessions,
+                            sessionId,
+                            "user_flush",
+                        );
+                        args.trailingBlankSourceDecisions = new Map([["a1", "strip"]]);
+                        spies.push(
+                            spyOn(
+                                replayStorage,
+                                "demoteTrailingBlankKeepDecisions",
+                            ).mockImplementation(() => {
+                                reached++;
+                                if (site.endsWith("exception")) fail();
+                                return null;
+                            }),
+                        );
+                        break;
+                    case "trailing-blank-decision-persistence-failure":
+                    case "trailing-blank-decision-exception":
+                        spies.push(
+                            spyOn(replayStorage, "addTrailingBlankDecisions").mockImplementation(
+                                site.endsWith("exception") ? throwAtSite : falseAtSite,
+                            ),
+                        );
+                        break;
+                    case "proactive-thinking-strip-persistence-failure":
+                        requestPendingMaterialization(
+                            args.pendingMaterializationSessions,
+                            sessionId,
+                            "user_flush",
+                        );
+                        args.thinkingBindingRecoveryEnabledForModel = true;
+                        // Isolate the proactive lane from merged-run detection.
+                        messages.splice(2, 0, {
+                            info: { id: "separator", role: "user" },
+                            parts: [{ type: "text", text: "another question" }],
+                        } as unknown as MessageLike);
+                        messages.splice(4, 0, {
+                            info: { id: "separator2", role: "user" },
+                            parts: [{ type: "text", text: "another question" }],
+                        } as unknown as MessageLike);
+                        spies.push(
+                            spyOn(
+                                replayStorage,
+                                "addMergedReasoningStrippedIds",
+                            ).mockImplementation(falseAtSite),
+                        );
+                        break;
+                }
+                await expect(runPostTransformPhase(args)).rejects.toMatchObject({
+                    name: "DegradedPassRefusalError",
+                    site:
+                        site === "reasoning-removal-committed-read-failure"
+                            ? "reasoning-removal-read-failure"
+                            : site,
+                });
+                expect(reached).toBeGreaterThan(0);
+                expect(
+                    passOutcome.degradations.some(
+                        (degradation) =>
+                            degradation.site ===
+                            (site === "reasoning-removal-committed-read-failure"
+                                ? "reasoning-removal-read-failure"
+                                : site),
+                    ),
+                ).toBe(true);
+            } finally {
+                for (const spy of spies.reverse()) spy.mockRestore();
+            }
+        });
+    }
+});
+
+describe("note nudge first-serve fence", () => {
+    const makeNoteDb = (path = ":memory:") => {
+        db = new Database(path);
+        initializeDatabase(db);
+        runMigrations(db);
+    };
+    const oldId = "msg_0fde60284001HWrjLLMr7NA6U3";
+    const newestId = "msg_1132b8f570015eW5juiKW3okXV";
+    const source = () =>
+        [
+            {
+                info: { id: oldId, role: "user" },
+                parts: [{ type: "text", text: "old real user prompt" }],
+            },
+            {
+                info: { id: "answer", role: "assistant" },
+                parts: [{ type: "text", text: "working" }],
+            },
+            {
+                info: { id: newestId, role: "user" },
+                parts: [
+                    {
+                        type: "text",
+                        text: '§25124§ <system-reminder><channel-notice room="fleet">Hold launches.</channel-notice></system-reminder>',
+                    },
+                ],
+            },
+        ] as MessageLike[];
+
+    it("delivers on the SYNAPSE rebuild to the resolved wire user and replays identically on defer", async () => {
+        makeNoteDb();
+        const sessionId = "synapse-rebuild-note";
+        getOrCreateSessionMeta(db, sessionId);
+        // Serve the old user and assistant first, so the observer can prove the
+        // later channel notice is an unserved user message at the tail.
+        await runPostTransformPhase(basePostTransformArgs(db, sessionId, source().slice(0, 2)));
+        addNote(db, "session", { sessionId, content: "Check deferred work" });
+        noteNudger.onNoteTrigger(db, sessionId, "historian_complete");
+        // The raw meaningful-user resolver skipped the newest channel notice.
+        replayStorage.setPersistedNoteNudgeTriggerMessageId(db, sessionId, oldId);
+        const raw = source();
+        (raw[2].parts[0] as { text: string }).text =
+            '<system-reminder><channel-notice room="fleet">Hold launches.</channel-notice></system-reminder>';
+        expect(findLastUserMessageId(raw)).toBe(oldId);
+        expect(findLastUserMessageId(source())).toBe(newestId);
+        const pass = async (bust: boolean) => {
+            const messages = source();
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    currentTurnId: bust ? oldId : newestId,
+                    pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                }),
+            );
+            return messages;
+        };
+        const rebuild = await pass(true);
+        expect(getNoteNudgeAnchors(db, sessionId).map((a) => a.messageId)).toEqual([newestId]);
+        expect(JSON.stringify(rebuild[0])).not.toContain("deferred_notes");
+        expect(JSON.stringify(rebuild[2])).toContain("deferred_notes");
+        expect(await pass(false)).toEqual(rebuild);
+        expect(await pass(false)).toEqual(rebuild);
+    });
+
+    it("never delivers a late trigger to an already-served user, even when trigger identity differs", async () => {
+        makeNoteDb();
+        const sessionId = "synapse-late-note";
+        const pass = async (next = false) => {
+            const messages = source();
+            if (next)
+                messages.push({
+                    info: { id: "next-user", role: "user" },
+                    parts: [{ type: "text", text: "New work" }],
+                });
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, { currentTurnId: newestId }),
+            );
+            return messages;
+        };
+        const served = await pass();
+        addNote(db, "session", { sessionId, content: "Late condition check" });
+        noteNudger.onNoteTrigger(db, sessionId, "historian_complete");
+        replayStorage.setPersistedNoteNudgeTriggerMessageId(db, sessionId, oldId);
+        expect(await pass()).toEqual(served);
+        expect(getNoteNudgeAnchors(db, sessionId)).toEqual([]);
+        const delivered = await pass(true);
+        expect(delivered.slice(0, 3)).toEqual(served);
+        expect(getNoteNudgeAnchors(db, sessionId).map((a) => a.messageId)).toEqual(["next-user"]);
+        expect(await pass(true)).toEqual(delivered);
+    });
+
+    it("a restart with a stale trigger cannot append to the previously served newest user", async () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "note-restart-"));
+        const path = join(root, "context.db");
+        makeNoteDb(path);
+        const sessionId = "note-restart";
+        const pass = async (bust = false, fresh = false) => {
+            const messages = source();
+            if (fresh)
+                messages.push({
+                    info: { id: "after-restart", role: "user" },
+                    parts: [{ type: "text", text: "Next task" }],
+                } as MessageLike);
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    currentTurnId: newestId,
+                    pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                }),
+            );
+            return messages;
+        };
+        try {
+            const served = await pass();
+            addNote(db, "session", { sessionId, content: "Survives restart" });
+            noteNudger.onNoteTrigger(db, sessionId, "historian_complete");
+            replayStorage.setPersistedNoteNudgeTriggerMessageId(db, sessionId, oldId);
+            db.close();
+            makeNoteDb(path);
+            expect(await pass()).toEqual(served);
+            expect(await pass()).toEqual(served);
+            expect(getNoteNudgeAnchors(db, sessionId)).toEqual([]);
+            // A requested materialization with no proven earlier wire edit is
+            // not permission to rewrite an already-served user message.
+            expect(await pass(true)).toEqual(served);
+            const fresh = await pass(false, true);
+            expect(JSON.stringify(fresh.at(-1))).toContain("deferred_notes");
+            expect(await pass(false, true)).toEqual(fresh);
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    it("the Rust host requires a fresh tail when only bust permission is available", () => {
+        makeNoteDb();
+        const sessionId = "rust-note-first-serve";
+        getOrCreateSessionMeta(db, sessionId);
+        const pass = (cacheBustingPass = false, fresh = false) => {
+            const messages = source();
+            if (fresh)
+                messages.push({
+                    info: { id: "rust-fresh", role: "user" },
+                    parts: [{ type: "text", text: "Next task" }],
+                } as MessageLike);
+            runRustModePostprocess({
+                db,
+                sessionId,
+                messages,
+                fullFeatureMode: true,
+                cacheBustingPass,
+            });
+            return messages;
+        };
+        const served = pass();
+        addNote(db, "session", { sessionId, content: "Rust boundary note" });
+        noteNudger.onNoteTrigger(db, sessionId, "historian_complete");
+        replayStorage.setPersistedNoteNudgeTriggerMessageId(db, sessionId, oldId);
+        expect(pass()).toEqual(served);
+        expect(getNoteNudgeAnchors(db, sessionId)).toEqual([]);
+        expect(pass(true)).toEqual(served);
+        replayStorage.appendAutoSearchHintDecision(db, sessionId, {
+            messageId: "rust-fresh",
+            decision: "hint",
+            text: "\n\n<ctx-search-hint>saved hint</ctx-search-hint>",
+        });
+        const fresh = pass(false, true);
+        expect(JSON.stringify(fresh.at(-1))).toContain("deferred_notes");
+        expect(JSON.stringify(fresh.at(-1))).toContain("ctx-search-hint");
+        expect(pass(false, true)).toEqual(fresh);
+    });
+});
+
+describe("optional fresh-tail additions", () => {
+    for (const site of ["note-nudge-cas-failure", "auto-search-internal-failure"] as const) {
+        it(`serves an under-limit pass at ${site} without changing the historical prefix`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `ses-optional-${site}`;
+            const source = [
+                {
+                    info: { id: "old-user", role: "user" },
+                    parts: [{ type: "text", text: "old question" }],
+                },
+                {
+                    info: { id: "old-answer", role: "assistant" },
+                    parts: [
+                        {
+                            type: "thinking",
+                            thinking: "persisted reasoning to strip",
+                            signature: "old-signature",
+                        },
+                        { type: "text", text: "old answer" },
+                    ],
+                },
+                {
+                    info: { id: "fresh-user", role: "user" },
+                    parts: [{ type: "text", text: "new question" }],
+                },
+            ] as unknown as MessageLike[];
+            expect(
+                addMergedReasoningStrippedIds(db, sessionId, [
+                    replayStorage.thinkingBindingRecoveryFrozenId("old-answer"),
+                ]),
+            ).toBe(true);
+            const savedReminder =
+                '\n\n<instruction name="deferred_notes">saved reminder</instruction>';
+            const savedHint = "\n\n<ctx-search-hint>saved fragment</ctx-search-hint>";
+            expect(
+                replayStorage.deliverNoteNudgeAtomic(db, sessionId, "old-user", savedReminder).ok,
+            ).toBe(true);
+            expect(
+                replayStorage.appendAutoSearchHintDecision(db, sessionId, {
+                    messageId: "old-user",
+                    decision: "hint",
+                    text: savedHint,
+                }).ok,
+            ).toBe(true);
+            const argsFor = (messages: MessageLike[], passOutcome = createPassOutcome()) =>
+                basePostTransformArgs(db, sessionId, messages, {
+                    resolvedProviderID: "anthropic",
+                    currentTurnId: "fresh-user",
+                    passOutcome,
+                    ...(site === "auto-search-internal-failure"
+                        ? {
+                              projectPath: "/throwaway-project",
+                              autoSearch: { enabled: true, scoreThreshold: 0, minPromptChars: 1 },
+                          }
+                        : {}),
+                });
+            const spies: Array<{ mockRestore(): void }> = [];
+            let failed = false;
+            let reached = 0;
+            const addition =
+                site === "note-nudge-cas-failure"
+                    ? '\n\n<instruction name="deferred_notes">optional reminder</instruction>'
+                    : "\n\n<ctx-search-hint>optional fragment</ctx-search-hint>";
+            try {
+                if (site === "note-nudge-cas-failure") {
+                    spies.push(
+                        spyOn(noteNudger, "peekNoteNudgeText").mockReturnValue("optional reminder"),
+                    );
+                    spies.push(
+                        spyOn(noteNudger, "markNoteNudgeDelivered").mockImplementation(() => {
+                            reached++;
+                            return failed
+                                ? { ok: false, kind: "cas-exhausted" }
+                                : { ok: true, kind: "appended" };
+                        }),
+                    );
+                } else {
+                    spies.push(
+                        spyOn(autoSearchRunner, "runAutoSearchHint").mockImplementation(
+                            async ({ messages }) => {
+                                reached++;
+                                if (failed) throw new Error("optional fresh-tail search failed");
+                                const part = messages.at(-1)!.parts[0] as { text: string };
+                                part.text += addition;
+                                return { ok: true };
+                            },
+                        ),
+                    );
+                }
+                const healthy = cloneMessages(source);
+                const healthyOutcome = createPassOutcome();
+                await runPostTransformPhase(argsFor(healthy, healthyOutcome));
+                expect(healthyOutcome.degradations).toEqual([]);
+                expect((healthy[0].parts[0] as { text: string }).text).toBe(
+                    `old question${savedReminder}${savedHint}`,
+                );
+                expect((healthy.at(-1)!.parts[0] as { text: string }).text).toBe(
+                    `new question${addition}`,
+                );
+                expect(JSON.stringify(healthy)).not.toContain("persisted reasoning to strip");
+                // Compare served arrays, not the raw input: the reasoning replay
+                // after these optional lanes must still complete on a failed pass.
+                const healthyMinusAddition = cloneMessages(healthy);
+                (healthyMinusAddition.at(-1)!.parts[0] as { text: string }).text = "new question";
+                failed = true;
+                for (let pass = 0; pass < 2; pass++) {
+                    const messages = cloneMessages(source);
+                    const passOutcome = createPassOutcome();
+                    await runPostTransformPhase(argsFor(messages, passOutcome));
+                    expect(passOutcome.degradations).toEqual([{ site, kind: "degraded" }]);
+                    expect(JSON.stringify(messages.slice(0, -1))).toBe(
+                        JSON.stringify(healthy.slice(0, -1)),
+                    );
+                    expect(JSON.stringify(messages)).toBe(JSON.stringify(healthyMinusAddition));
+                    expect(JSON.stringify(messages).length).toBeLessThan(
+                        JSON.stringify(healthy).length,
+                    );
+                }
+                expect(reached).toBe(3);
+            } finally {
+                for (const spy of spies.reverse()) spy.mockRestore();
+            }
+        });
+    }
+});
+
 describe("postprocess replay snapshot", () => {
+    it("preparing an execute request does not refresh the provider response clock", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-prepared-not-served";
+        getOrCreateSessionMeta(db, sessionId);
+        updateSessionMeta(db, sessionId, { lastResponseTime: 1_000, cacheTtl: "1h" });
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, [], {
+                schedulerDecision: "execute",
+                schedulerDeferReason: null,
+            }),
+        );
+        expect(getOrCreateSessionMeta(db, sessionId).lastResponseTime).toBe(1_000);
+    });
     it("serves byte-identical passes from one cached row and reloads after a database write", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
@@ -393,7 +1715,11 @@ describe("tail hygiene last-writer guard", () => {
             return result;
         };
         const originalNodeEnv = process.env.NODE_ENV;
+        const originalDebugAssertions = process.env.MAGIC_CONTEXT_DEBUG_ASSERTIONS;
         process.env.NODE_ENV = "production";
+        // This control isolates the production structural guard. The separate
+        // debug-assertion test deliberately enables the exact-content walk.
+        delete process.env.MAGIC_CONTEXT_DEBUG_ASSERTIONS;
         const sessionLog = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
 
         try {
@@ -413,6 +1739,9 @@ describe("tail hygiene last-writer guard", () => {
             sessionLog.mockRestore();
             if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
             else process.env.NODE_ENV = originalNodeEnv;
+            if (originalDebugAssertions === undefined)
+                delete process.env.MAGIC_CONTEXT_DEBUG_ASSERTIONS;
+            else process.env.MAGIC_CONTEXT_DEBUG_ASSERTIONS = originalDebugAssertions;
         }
     });
 });
@@ -581,8 +1910,89 @@ function serializeAnthropicVisibleRoleGroups(messages: MessageLike[]): string {
 }
 
 describe("stripped placeholder replay across temporary marker windows", () => {
+    it("sends byte-identical postprocess output with linear and legacy trimmed-tag retirement", async () => {
+        const sessionId = "ses-trim-wire-differential";
+        const served = [
+            {
+                info: { id: "tail-user", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "continue" }],
+            },
+            {
+                info: { id: "tail-assistant", role: "assistant", sessionID: sessionId },
+                parts: [{ type: "text", text: "visible answer" }],
+            },
+        ] as MessageLike[];
+        const trimmed = [
+            {
+                info: { id: "trim", role: "assistant", sessionID: sessionId },
+                parts: [{ type: "text", text: "archived output" }],
+            },
+        ] as MessageLike[];
+        const run = async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            insertTag(db, sessionId, "trim:p0", "message", 10, 1);
+            insertTag(db, sessionId, "call-trim", "tool", 10, 2, 0, "read", 0, "trim");
+            insertTag(db, sessionId, "tail-user:p0", "message", 10, 3);
+            const messages = structuredClone(served);
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    schedulerDecision: "execute",
+                    pendingMaterializationSessions: new Set([sessionId]),
+                    schedulerDeferReason: null,
+                    resolvedProviderID: "anthropic",
+                    trimmedMessagesAtCompactionBoundary: structuredClone(trimmed),
+                }),
+            );
+            expect(getTagsBySession(db, sessionId).map((tag) => tag.status)).toEqual([
+                "compacted",
+                "compacted",
+                "active",
+            ]);
+            const bytes = Buffer.from(JSON.stringify(messages));
+            db.close();
+            return bytes;
+        };
+        const linear = await run();
+        let legacyCalls = 0;
+        const old = spyOn(storageTags, "markTagsCompactedByMessageIds").mockImplementation(
+            (store, session, ids) => {
+                legacyCalls++;
+                const update = store.prepare(`UPDATE tags SET status = 'compacted'
+                WHERE session_id = ? AND status IN ('active','dropped')
+                AND (message_id = ? OR message_id LIKE ? ESCAPE '\\'
+                    OR message_id LIKE ? ESCAPE '\\' OR tool_owner_message_id = ?) RETURNING id`);
+                return store
+                    .transaction(() => {
+                        let count = 0;
+                        for (const id of new Set(ids)) {
+                            const escaped = id.replace(/[\\%_]/g, "\\$&");
+                            count += update.all(
+                                session,
+                                id,
+                                `${escaped}:p%`,
+                                `${escaped}:file%`,
+                                id,
+                            ).length;
+                        }
+                        return count;
+                    })
+                    .immediate();
+            },
+        );
+        try {
+            const legacyBytes = await run();
+            expect(legacyCalls).toBe(1);
+            expect(linear.equals(legacyBytes)).toBe(true);
+            expect(linear.includes("visible answer")).toBe(true);
+            expect(linear.includes("archived output")).toBe(false);
+        } finally {
+            old.mockRestore();
+        }
+    });
+
     for (const providerID of ["anthropic", "openai-compatible"]) {
-        it(`freezes a marker-only final assistant across a priced pass and appended defer (${providerID})`, async () => {
+        it(`defers a new blank-tag marker byte-identically until the next rebuild (${providerID})`, async () => {
             db = new Database(":memory:");
             initializeDatabase(db);
             const sessionId = `ses-marker-only-${providerID}`;
@@ -614,13 +2024,12 @@ describe("stripped placeholder replay across temporary marker windows", () => {
             expect(first[1]?.parts).toEqual([
                 { type: "text", text: providerID === "anthropic" ? "" : "[dropped]" },
             ]);
-            const second = [
-                ...makePrefix(),
-                {
-                    info: { id: "new", role: "assistant", sessionID: sessionId },
-                    parts: [{ type: "text", text: "§655§ [cleared]" }],
-                },
-            ] as MessageLike[];
+            const appended = {
+                info: { id: "new", role: "assistant", sessionID: sessionId },
+                parts: [{ type: "text", text: "§775§ [dropped ]" }],
+            };
+            const deferWire = JSON.stringify([...first, appended]);
+            const second = [...makePrefix(), structuredClone(appended)] as MessageLike[];
             await runPostTransformPhase(
                 basePostTransformArgs(db, sessionId, second, {
                     schedulerDecision: "defer",
@@ -628,8 +2037,22 @@ describe("stripped placeholder replay across temporary marker windows", () => {
                 }),
             );
             expect(JSON.stringify(second.slice(0, first.length))).toBe(prefix);
-            expect(second[2]?.parts).toEqual([{ type: "text", text: "§655§ [cleared]" }]);
+            expect(JSON.stringify(second)).toBe(deferWire);
             expect(getStrippedPlaceholderIds(db, sessionId).has("new")).toBe(false);
+
+            const rebuilt = [...makePrefix(), structuredClone(appended)] as MessageLike[];
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, rebuilt, {
+                    schedulerDecision: "execute",
+                    pendingMaterializationSessions: new Set([sessionId]),
+                    schedulerDeferReason: null,
+                    resolvedProviderID: providerID,
+                }),
+            );
+            expect(getStrippedPlaceholderIds(db, sessionId).has("new")).toBe(true);
+            expect(rebuilt[2]?.parts).toEqual([
+                { type: "text", text: providerID === "anthropic" ? "" : "[dropped]" },
+            ]);
         });
     }
 
@@ -1001,7 +2424,7 @@ describe("deferred compaction marker representation", () => {
         expect(rustMessages).toEqual(tsMessages);
     });
 
-    it("applies a Rust materialized boundary on its serving pass and replays identical bytes", () => {
+    it("applies a Rust materialized boundary on its serving pass and replays identical bytes", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-rust-marker-reverse-edge";
@@ -1038,6 +2461,7 @@ describe("deferred compaction marker representation", () => {
             },
         ] as unknown as MessageLike[];
         const first = structuredClone(source);
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
         const applied = runRustModePostprocess({
             db,
             sessionId,
@@ -1048,6 +2472,7 @@ describe("deferred compaction marker representation", () => {
                 ordinal: 10,
                 endMessageId: "msg-boundary",
             },
+            cacheBustingPass: true,
             fullFeatureMode: true,
             tagger: createTagger(),
             ctxReduceAvailability: { callable: false, frozen: true },
@@ -1075,11 +2500,347 @@ describe("deferred compaction marker representation", () => {
         expect(JSON.stringify(replay)).toBe(firstBytes);
     });
 
-    it("retries a retained marker on every defer and serves byte-identical output", () => {
+    it("newer pending publication waits until consumed by the served response", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-rust-consumed-coverage";
+        createOpenCodeDbWithoutMessages("rust-consumed-coverage-");
+        const oc = new Database(join(process.env.XDG_DATA_HOME!, "opencode", "opencode.db"));
+        for (const ordinal of [1, 10, 11, 20]) {
+            oc.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+                `m${ordinal}`,
+                sessionId,
+                ordinal,
+                ordinal,
+                JSON.stringify({ role: "user" }),
+            );
+        }
+        oc.close();
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 10,
+                startMessageId: "m1",
+                endMessageId: "m10",
+                startBlockIndex: 0,
+                endBlockIndex: 0,
+                title: "first",
+                content: "first",
+            },
+            {
+                sequence: 1,
+                startMessage: 11,
+                endMessage: 20,
+                startMessageId: "m11",
+                endMessageId: "m20",
+                startBlockIndex: 0,
+                endBlockIndex: 0,
+                title: "later",
+                content: "later",
+            },
+        ]);
+        const pending = {
+            ordinal: 20,
+            endMessageId: "m20",
+            publishedAt: 2,
+            injectAttempts: 3,
+            firstInjectFailedAt: 1,
+            lastInjectError: "writer busy",
+        };
+        setPendingCompactionMarkerState(db, sessionId, pending);
+        for (const committed of [true, false]) {
+            applyRustModeDeferredCompactionMarker({
+                db,
+                sessionId,
+                cacheBustingPass: true,
+                admissionProven: true,
+                ...(committed
+                    ? { boundary: { rowVersion: 7, ordinal: 10, endMessageId: "m10" } }
+                    : {}),
+                consumedBoundary: { rowVersion: 7, ordinal: 10, endMessageId: "m10" },
+            });
+            expect(getPersistedCompactionMarkerState(db, sessionId)).toBeNull();
+            expect(getPendingCompactionMarkerState(db, sessionId)).toEqual(pending);
+            expect(getCompactionMarkerHealth(db, sessionId).attempts).toBe(3);
+        }
+        // A noncommitting response can retry, but only with its own consumed coverage.
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
+        applyRustModeDeferredCompactionMarker({
+            db,
+            sessionId,
+            cacheBustingPass: true,
+            admissionProven: true,
+            consumedBoundary: { rowVersion: 8, ordinal: 20, endMessageId: "m20" },
+        });
+        expect(getPersistedCompactionMarkerState(db, sessionId)?.boundaryOrdinal).toBe(20);
+        expect(getPendingCompactionMarkerState(db, sessionId)).toBeNull();
+
+        // Pause a legacy publication until the response's target transaction
+        // commits, then publish through a different connection before the drain
+        // rereads pending. The response still represents only ordinal 10.
+        db.close();
+        const home = createTestTempDirFromPath(join(tmpdir(), "rust-publication-interleave-"));
+        tempDirs.push(home);
+        db = new Database(join(home, "context.db"));
+        initializeDatabase(db);
+        const racingSession = `${sessionId}-paused`;
+        createOpenCodeDbWithoutMessages("rust-publication-raw-");
+        const raw = new Database(join(process.env.XDG_DATA_HOME!, "opencode", "opencode.db"));
+        for (const ordinal of [1, 10, 11, 20])
+            raw.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+                `m${ordinal}`,
+                racingSession,
+                ordinal,
+                ordinal,
+                JSON.stringify({ role: "user" }),
+            );
+        raw.close();
+        appendCompartments(db, racingSession, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 10,
+                startMessageId: "m1",
+                endMessageId: "m10",
+                startBlockIndex: 0,
+                endBlockIndex: 0,
+                title: "served",
+                content: "served",
+            },
+        ]);
+        const publisher = new Database(join(home, "context.db"));
+        const newer = { ...pending, injectAttempts: 4 };
+        const prepare = db.prepare.bind(db);
+        let pendingReads = 0;
+        const publication = spyOn(db, "prepare").mockImplementation((sql) => {
+            if (
+                String(sql).includes("SELECT pending_compaction_marker_state") &&
+                ++pendingReads === 2
+            ) {
+                publisher
+                    .transaction(() => {
+                        appendCompartments(publisher, racingSession, [
+                            {
+                                sequence: 1,
+                                startMessage: 11,
+                                endMessage: 20,
+                                startMessageId: "m11",
+                                endMessageId: "m20",
+                                startBlockIndex: 0,
+                                endBlockIndex: 0,
+                                title: "published later",
+                                content: "published later",
+                            },
+                        ]);
+                        setPendingCompactionMarkerState(publisher, racingSession, newer);
+                    })
+                    .immediate();
+            }
+            return prepare(sql);
+        });
+        let fences = 0;
+        try {
+            applyRustModeDeferredCompactionMarker({
+                db,
+                sessionId: racingSession,
+                cacheBustingPass: true,
+                admissionProven: true,
+                boundary: { rowVersion: 7, ordinal: 10, endMessageId: "m10" },
+                beforeApply: () => {
+                    fences++;
+                },
+            });
+            expect(pendingReads).toBe(2);
+            expect(fences).toBe(0);
+            expect(getPersistedCompactionMarkerState(db, racingSession)).toBeNull();
+            expect(getPendingCompactionMarkerState(db, racingSession)).toEqual(newer);
+            expect(getCompactionMarkerHealth(db, racingSession).attempts).toBe(4);
+        } finally {
+            publication.mockRestore();
+            publisher.close();
+        }
+    });
+
+    it("genuine rebuild without fresh coordinates retires the cleared marker in the same cycle", () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-rust-cleared-marker";
+        setPersistedCompactionMarkerState(db, sessionId, {
+            boundaryMessageId: "m10",
+            targetEndMessageId: "m10",
+            boundaryOrdinal: 10,
+            summaryMessageId: "summary",
+            summaryPartId: "summary-part",
+            compactionPartId: "compaction",
+        });
+        setPersistedCompactionMarkerState(db, sessionId, null);
+        const serve = (cacheBustingPass: boolean) => {
+            const messages = [
+                {
+                    info: { id: "tail", role: "user", sessionID: sessionId },
+                    parts: [{ type: "text", text: "tail" }],
+                },
+            ] as MessageLike[];
+            runRustModePostprocess({
+                db: db!,
+                sessionId,
+                messages,
+                cacheBustingPass,
+                fullFeatureMode: true,
+                tagger: createTagger(),
+                ctxReduceAvailability: { callable: false, frozen: true },
+            });
+            return messages;
+        };
+        expect(serve(false).some((message) => message.info.summary === true)).toBe(true);
+        expect(getDeferredClearedCompactionMarkerState(db, sessionId)).not.toBeNull();
+        expect(serve(true).some((message) => message.info.summary === true)).toBe(false);
+        expect(getDeferredClearedCompactionMarkerState(db, sessionId)).toBeNull();
+    });
+
+    it("committed scheduler-execute boundary metadata cannot drain a marker without served bust permission", () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-metadata-only-marker";
+        const pending = {
+            ordinal: 10,
+            endMessageId: "msg-boundary",
+            publishedAt: 1,
+            injectAttempts: 3,
+        };
+        setPendingCompactionMarkerState(db, sessionId, pending);
+        const messages = [] as MessageLike[];
+        let writes = 0;
+        runRustModePostprocess({
+            db,
+            sessionId,
+            messages,
+            fullFeatureMode: true,
+            tagger: createTagger(),
+            materializedBoundary: { rowVersion: 7, ordinal: 10, endMessageId: "msg-boundary" },
+            compactionMarkerStrategy: {
+                applyDeferred: () => {
+                    writes++;
+                    return { kind: "applied", markerOrdinal: 10 };
+                },
+                reconcile: () => {},
+            },
+        });
+        expect(writes).toBe(0);
+        expect(getPendingCompactionMarkerState(db, sessionId)).toEqual(pending);
+        expect(getPersistedCompactionMarkerState(db, sessionId)).toBeNull();
+    });
+
+    it("an upgraded indexed pending waits through byte-identical defers and moves on the next bust", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-upgraded-indexed-pending";
+        createOpenCodeDbWithoutMessages("postprocess-indexed-upgrade-");
+        const opencodeDb = new Database(
+            join(process.env.XDG_DATA_HOME!, "opencode", "opencode.db"),
+        );
+        for (const [id, role, time] of [
+            ["msg-user", "user", 1_000],
+            ["msg-partial", "assistant", 1_001],
+        ] as const) {
+            opencodeDb
+                .prepare(
+                    "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)",
+                )
+                .run(id, sessionId, time, time, JSON.stringify({ role }));
+        }
+        opencodeDb.close();
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 10,
+                startMessageId: "msg-user",
+                endMessageId: "msg-partial",
+                endBlockIndex: 0,
+                title: "indexed",
+                content: "stable",
+            },
+        ]);
+        const pending = {
+            ordinal: 10,
+            endMessageId: "msg-partial",
+            publishedAt: 1,
+            injectAttempts: 3,
+            firstInjectFailedAt: 1,
+            lastInjectError: "host store was locked",
+        };
+        setPendingCompactionMarkerState(db, sessionId, pending);
+        const source = [
+            {
+                info: { role: "user", sessionID: sessionId, syntheticHead: true },
+                parts: [{ type: "text", text: "<session-history>stable</session-history>" }],
+            },
+            {
+                info: { id: "msg-user", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "kept tool turn" }],
+            },
+            {
+                info: { id: "msg-partial", role: "assistant", sessionID: sessionId },
+                parts: [
+                    { type: "text", text: "covered block" },
+                    {
+                        type: "tool_use",
+                        id: "call-kept",
+                        name: "read",
+                        input: { path: "README.md" },
+                    },
+                    {
+                        type: "tool_result",
+                        tool_use_id: "call-kept",
+                        content: "unsummarized result",
+                    },
+                    { type: "text", text: "uncovered block" },
+                ],
+            },
+        ] as unknown as MessageLike[];
+        const serve = (cacheBustingPass = false): MessageLike[] => {
+            const messages = structuredClone(source);
+            runRustModePostprocess({
+                db: db!,
+                sessionId,
+                messages,
+                cacheBustingPass,
+                consumedBoundary: { rowVersion: 7, ordinal: 10, endMessageId: "msg-partial" },
+                fullFeatureMode: true,
+                tagger: createTagger(),
+                ctxReduceAvailability: { callable: false, frozen: true },
+            });
+            return messages;
+        };
+        const before = JSON.stringify(serve());
+        for (let pass = 0; pass < 3; pass++) {
+            expect(JSON.stringify(serve())).toBe(before);
+            expect(getPendingCompactionMarkerState(db, sessionId)).toEqual(pending);
+            expect(getPersistedCompactionMarkerState(db, sessionId)).toBeNull();
+            expect(getCompactionMarkerHealth(db, sessionId).attempts).toBe(3);
+        }
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
+        const bust = serve(true);
+        expect(getPendingCompactionMarkerState(db, sessionId)).toBeNull();
+        expect(getPersistedCompactionMarkerState(db, sessionId)?.boundaryMessageId).toBe(
+            "msg-user",
+        );
+        expect(bust.find((message) => message.info.id === "msg-partial")?.parts).toEqual(
+            source.at(-1)!.parts,
+        );
+        for (let pass = 0; pass < 3; pass++)
+            expect(JSON.stringify(serve())).toBe(JSON.stringify(bust));
+    });
+
+    it("retries a retained marker only on busts and retains retry health on defers", () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-rust-marker-retry-every-defer";
-        const dataHome = mkdtempSync(join(tmpdir(), "postprocess-rust-marker-retry-"));
+        const dataHome = createTestTempDirFromPath(
+            join(tmpdir(), "postprocess-rust-marker-retry-"),
+        );
         tempDirs.push(dataHome);
         process.env.XDG_DATA_HOME = dataHome;
         appendCompartments(db, sessionId, [
@@ -1116,6 +2877,8 @@ describe("deferred compaction marker representation", () => {
                 sessionId,
                 messages,
                 sessionDirectory: dataHome,
+                cacheBustingPass: true,
+                consumedBoundary: { rowVersion: 7, ordinal: 10, endMessageId: "msg-boundary" },
                 fullFeatureMode: true,
                 tagger: createTagger(),
                 ctxReduceAvailability: { callable: false, frozen: true },
@@ -1132,13 +2895,26 @@ describe("deferred compaction marker representation", () => {
             }
         }
         expect(new Set(served).size).toBe(1);
+        const pendingBeforeDefer = getPendingCompactionMarkerState(db, sessionId);
+        const messages = structuredClone(source);
+        runRustModePostprocess({
+            db,
+            sessionId,
+            messages,
+            sessionDirectory: dataHome,
+            fullFeatureMode: true,
+            tagger: createTagger(),
+            ctxReduceAvailability: { callable: false, frozen: true },
+        });
+        expect(getPendingCompactionMarkerState(db, sessionId)).toEqual(pendingBeforeDefer);
+        expect(JSON.stringify(messages)).toBe(served[0]);
     });
 
-    it("clears retry health when the second injection attempt succeeds", () => {
+    it("clears retry health when the next bust retries successfully, not on the intervening defer", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-rust-marker-retry-heals";
-        const dataHome = mkdtempSync(join(tmpdir(), "postprocess-rust-marker-heal-"));
+        const dataHome = createTestTempDirFromPath(join(tmpdir(), "postprocess-rust-marker-heal-"));
         tempDirs.push(dataHome);
         process.env.XDG_DATA_HOME = dataHome;
         appendCompartments(db, sessionId, [
@@ -1171,13 +2947,15 @@ describe("deferred compaction marker representation", () => {
                 parts: [{ type: "text", text: "new turn" }],
             },
         ] as unknown as MessageLike[];
-        const drain = (): string => {
+        const drain = (cacheBustingPass = false): string => {
             const served = structuredClone(messages);
             runRustModePostprocess({
                 db,
                 sessionId,
                 messages: served,
                 sessionDirectory: dataHome,
+                cacheBustingPass,
+                consumedBoundary: { rowVersion: 7, ordinal: 10, endMessageId: "msg-boundary" },
                 fullFeatureMode: true,
                 tagger: createTagger(),
                 ctxReduceAvailability: { callable: false, frozen: true },
@@ -1185,11 +2963,12 @@ describe("deferred compaction marker representation", () => {
             return serializeAnthropicWireWithAdjacentAssistantMerge(served);
         };
 
-        const failedAttemptBytes = drain();
+        const failedAttemptBytes = drain(true);
         expect(getPendingCompactionMarkerState(db, sessionId)?.injectAttempts).toBe(1);
 
         mkdirSync(join(dataHome, "opencode"), { recursive: true });
         const opencodeDb = new Database(join(dataHome, "opencode", "opencode.db"));
+        opencodeDb.exec("PRAGMA journal_mode=WAL");
         opencodeDb.exec(
             "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
         );
@@ -1203,7 +2982,10 @@ describe("deferred compaction marker representation", () => {
             .run("msg-boundary", sessionId, 1_000, 1_000, JSON.stringify({ role: "user" }));
         opencodeDb.close();
 
-        const healedAttemptBytes = drain();
+        expect(drain()).toBe(failedAttemptBytes);
+        expect(getPendingCompactionMarkerState(db, sessionId)?.injectAttempts).toBe(1);
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
+        const healedAttemptBytes = drain(true);
         expect(healedAttemptBytes).toBe(failedAttemptBytes);
         expect(getPendingCompactionMarkerState(db, sessionId)).toBeNull();
         expect(getCompactionMarkerHealth(db, sessionId)).toEqual({
@@ -1349,11 +3131,12 @@ describe("deferred compaction marker representation", () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-marker-wire-stability";
-        const dataHome = mkdtempSync(join(tmpdir(), "postprocess-marker-wire-"));
+        const dataHome = createTestTempDirFromPath(join(tmpdir(), "postprocess-marker-wire-"));
         tempDirs.push(dataHome);
         process.env.XDG_DATA_HOME = dataHome;
         mkdirSync(join(dataHome, "opencode"), { recursive: true });
         const opencodeDb = new Database(join(dataHome, "opencode", "opencode.db"));
+        opencodeDb.exec("PRAGMA journal_mode=WAL");
         opencodeDb.exec(
             "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
         );
@@ -1425,6 +3208,11 @@ describe("deferred compaction marker representation", () => {
         ] as unknown as MessageLike[];
         const taggedFold = tagMessages(sessionId, foldMessages, tagger, db);
         const deferredHistoryRefreshSessions = new Set<string>([sessionId]);
+        // This pass is the first to see the pending target in a fresh process, so
+        // no earlier pass or move could have started discovery and production
+        // would defer it once (covered by the no-wait drain tests). This test is
+        // about the pass that applies, so discovery has already finished.
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
 
         await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, foldMessages, {
@@ -1661,11 +3449,14 @@ describe("deferred compaction marker advance representation", () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-marker-advance-wire-stability";
-        const dataHome = mkdtempSync(join(tmpdir(), "postprocess-marker-advance-wire-"));
+        const dataHome = createTestTempDirFromPath(
+            join(tmpdir(), "postprocess-marker-advance-wire-"),
+        );
         tempDirs.push(dataHome);
         process.env.XDG_DATA_HOME = dataHome;
         mkdirSync(join(dataHome, "opencode"), { recursive: true });
         const opencodeDb = new Database(join(dataHome, "opencode", "opencode.db"));
+        opencodeDb.exec("PRAGMA journal_mode=WAL");
         opencodeDb.exec(
             "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
         );
@@ -1701,7 +3492,14 @@ describe("deferred compaction marker advance representation", () => {
             sessionId,
             1_001,
             1_001,
-            JSON.stringify({ role: "assistant", summary: true, finish: "stop" }),
+            JSON.stringify({
+                role: "assistant",
+                parentID: "old-boundary",
+                summary: true,
+                finish: "stop",
+                providerID: "magic-context",
+                modelID: "magic-context",
+            }),
         );
         opencodeDb
             .prepare(
@@ -1807,6 +3605,16 @@ describe("deferred compaction marker advance representation", () => {
             expect(getPersistedCompactionMarkerState(db, sessionId)).toBeNull();
             expect(getPendingCompactionMarkerState(db, sessionId)?.ordinal).toBe(20);
         }
+        if (cleared) {
+            // The two defer passes above saw the pending target and started
+            // discovery in the background; give it the time a turn would.
+            await waitForMarkerDiscovery(sessionId);
+        } else {
+            // No pass has seen the pending target in this fresh process yet, so
+            // production would defer this first one (covered by the no-wait drain
+            // tests). This test is about the pass that applies.
+            expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
+        }
 
         await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, drainMessages, {
@@ -1819,6 +3627,7 @@ describe("deferred compaction marker advance representation", () => {
                 deferredHistoryWasPendingAtPassStart: true,
                 historyRebuiltThisPass: true,
                 canConsumeDeferredLate: true,
+                readLastServedMessages: servedBeforeHistoryRefresh,
                 deferredHistoryRefreshSessions,
                 pendingCompartmentInjection: {
                     block: "",
@@ -1888,6 +3697,7 @@ describe("deferred compaction marker advance representation", () => {
                 deferredHistoryWasPendingAtPassStart: true,
                 historyRebuiltThisPass: true,
                 canConsumeDeferredLate: true,
+                readLastServedMessages: servedBeforeHistoryRefresh,
                 deferredHistoryRefreshSessions: new Set([sessionId]),
                 pendingCompartmentInjection: {
                     block: "",
@@ -1915,6 +3725,356 @@ describe("deferred compaction marker advance representation", () => {
 });
 
 describe("deferred compaction marker CAS drain", () => {
+    for (const unavailableAt of ["preparation", "replacement"] as const) {
+        it(`serves rebuilt history when marker candidates are unavailable at ${unavailableAt}`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            createOpenCodeDbWithoutMessages("postprocess-deferred-candidates-");
+            const sessionId = `ses-marker-candidates-${unavailableAt}`;
+            const pending = { ordinal: 1, endMessageId: "u1", publishedAt: 1 };
+            setPendingCompactionMarkerState(db, sessionId, pending);
+            const messages = [
+                {
+                    info: { id: "fresh", role: "user", sessionID: sessionId },
+                    parts: [{ type: "text", text: "fresh rebuilt turn" }],
+                },
+            ] as MessageLike[];
+            const deferredHistoryRefreshSessions = new Set([sessionId]);
+            const passOutcome = createPassOutcome();
+            const prepare = spyOn(
+                markerCandidates,
+                "prepareMarkerCandidateBasis",
+            ).mockResolvedValue(false);
+            let replacementCalls = 0;
+            try {
+                await runPostTransformPhase(
+                    basePostTransformArgs(db, sessionId, messages, {
+                        fullFeatureMode: false,
+                        passOutcome,
+                        historyRebuiltThisPass: true,
+                        canConsumeDeferredLate: true,
+                        deferredHistoryWasPendingAtPassStart: true,
+                        readLastServedMessages: servedBeforeHistoryRefresh,
+                        deferredHistoryRefreshSessions,
+                        pendingCompartmentInjection: {
+                            compartmentEndMessage: 1,
+                            compartmentEndMessageId: "u1",
+                            compartmentCount: 1,
+                            renderedText: "rebuilt history",
+                            skippedVisibleMessages: 0,
+                        } as PostTransformArgs["pendingCompartmentInjection"],
+                        ...(unavailableAt === "replacement"
+                            ? {
+                                  compactionMarkerStrategy: {
+                                      applyDeferred: () => {
+                                          replacementCalls++;
+                                          return {
+                                              kind: "deferred",
+                                              reason: "candidate-preparation",
+                                          };
+                                      },
+                                      reconcile: () => {},
+                                  } as PostTransformArgs["compactionMarkerStrategy"],
+                              }
+                            : {}),
+                    }),
+                );
+                expect(passOutcome.degradations).toEqual([]);
+                expect(JSON.stringify(messages)).toContain("fresh rebuilt turn");
+                expect(getPendingCompactionMarkerState(db, sessionId)).toEqual(pending);
+                // The history this pass consumed was served, so its refresh
+                // signal is released; the pending marker alone carries the retry.
+                expect(deferredHistoryRefreshSessions.has(sessionId)).toBe(false);
+                if (unavailableAt === "preparation") expect(prepare).toHaveBeenCalled();
+                else expect(replacementCalls).toBe(1);
+            } finally {
+                prepare.mockRestore();
+            }
+        });
+    }
+
+    // A pass held for recent signed thinking has no rewrite permission, so a
+    // pending move waits on it exactly as on any other pass without permission.
+    // This fixture serves history without the cached m[0]/m[1] history head; with
+    // it, a held pass also serves that head frozen, which proves nothing about
+    // the pending boundary, so the drain is not entered at all.
+    it("a pass held for signed thinking leaves a pending marker for a later pass with rewrite permission", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        createOpenCodeDbWithoutMessages("postprocess-held-marker-");
+        const sessionId = "ses-marker-held";
+        const pending = { ordinal: 1, endMessageId: "u1", publishedAt: 1 };
+        setPendingCompactionMarkerState(db, sessionId, pending);
+        const messages = [
+            {
+                info: { id: "fresh", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "fresh rebuilt turn" }],
+            },
+        ] as MessageLike[];
+        let replacementCalls = 0;
+        const logs = spyOn(loggerModule, "sessionLog");
+        try {
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    fullFeatureMode: false,
+                    passOutcome: createPassOutcome(),
+                    activeThinkingPrefixHold: true,
+                    historyRebuiltThisPass: true,
+                    canConsumeDeferredLate: true,
+                    deferredHistoryWasPendingAtPassStart: true,
+                    // Without the hold, this changed history head would give the
+                    // pass rewrite permission.
+                    readLastServedMessages: servedBeforeHistoryRefresh,
+                    deferredHistoryRefreshSessions: new Set([sessionId]),
+                    pendingCompartmentInjection: {
+                        compartmentEndMessage: 1,
+                        compartmentEndMessageId: "u1",
+                        compartmentCount: 1,
+                        renderedText: "rebuilt history",
+                        skippedVisibleMessages: 0,
+                    } as PostTransformArgs["pendingCompartmentInjection"],
+                    compactionMarkerStrategy: {
+                        applyDeferred: () => {
+                            replacementCalls++;
+                            return { kind: "applied", markerOrdinal: 1 };
+                        },
+                        reconcile: () => {},
+                    } as PostTransformArgs["compactionMarkerStrategy"],
+                }),
+            );
+            const lines = logs.mock.calls.map(([, line]) => String(line));
+            const permission = lines.find((line) => line.startsWith("rewrite permission:"));
+            expect(permission).toContain("allowed=false");
+            expect(permission).toContain("thinking_hold=true");
+            expect(
+                lines.some((line) =>
+                    line.includes("compaction-marker drain: pass has no rewrite permission"),
+                ),
+            ).toBe(true);
+            expect(replacementCalls).toBe(0);
+            expect(getPendingCompactionMarkerState(db, sessionId)).toEqual(pending);
+        } finally {
+            logs.mockRestore();
+        }
+    });
+
+    // A stand-in discovery worker. It records each start in `<store>.starts`, then
+    // holds until `<store>.release` exists, as a long scan of a large session would,
+    // and finally returns the real scan or reports a failure.
+    function heldDiscoveryWorker(outcome: "scan" | "error"): URL {
+        const entry = join(process.env.XDG_DATA_HOME!, `held-discovery-${outcome}.mjs`);
+        const sqlite = new URL("../../shared/sqlite.ts", import.meta.url).href;
+        const scan = new URL(
+            "../../features/magic-context/compaction-marker-candidates.ts",
+            import.meta.url,
+        ).href;
+        writeFileSync(
+            entry,
+            `import {parentPort,workerData} from 'node:worker_threads';
+            import {appendFileSync,existsSync} from 'node:fs';
+            parentPort.postMessage({kind:'accepted'});
+            appendFileSync(workerData.path+'.starts','x');
+            while(!existsSync(workerData.path+'.release'))await new Promise(r=>setTimeout(r,5));
+            ${
+                outcome === "error"
+                    ? "parentPort.postMessage({kind:'error',error:'injected discovery failure'});"
+                    : `const {Database}=await import(${JSON.stringify(sqlite)});
+            const {scanMarkerCandidateSnapshot}=await import(${JSON.stringify(scan)});
+            const db=new Database(workerData.path,{readonly:true});
+            const snapshot=scanMarkerCandidateSnapshot(db,workerData.sessionId,workerData.references!==false);
+            db.close();
+            parentPort.postMessage({kind:'candidates',snapshot});`
+            }
+            parentPort.close();`,
+        );
+        return new URL(`file://${entry}`);
+    }
+
+    // A session with a pending marker its rebuilt history covers, a host store
+    // holding the boundary user message, and no prepared discovery.
+    function noWaitDrainFixture(label: string, outcome: "scan" | "error") {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        createOpenCodeDbWithoutMessages(`postprocess-no-wait-${label}-`);
+        const sessionId = `ses-marker-no-wait-${label}`;
+        const hostPath = join(process.env.XDG_DATA_HOME!, "opencode", "opencode.db");
+        const host = new Database(hostPath);
+        host.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+            "u1",
+            sessionId,
+            1,
+            1,
+            JSON.stringify({ role: "user" }),
+        );
+        host.close();
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "u1",
+                endMessageId: "u1",
+                startBlockIndex: 0,
+                endBlockIndex: 0,
+                title: "history",
+                content: "history",
+            },
+        ]);
+        const pending = { ordinal: 1, endMessageId: "u1", publishedAt: 1 };
+        setPendingCompactionMarkerState(db, sessionId, pending);
+        const deferredHistoryRefreshSessions = new Set([sessionId]);
+        const entry = heldDiscoveryWorker(outcome);
+        const prepareBasis = markerCandidates.prepareMarkerCandidateBasis;
+        const prepare = spyOn(markerCandidates, "prepareMarkerCandidateBasis").mockImplementation(
+            (database, sid, options) =>
+                prepareBasis(database, sid, {
+                    ...options,
+                    entry,
+                    acceptMs: 60_000,
+                    resultMs: 60_000,
+                }),
+        );
+        const logs = spyOn(loggerModule, "sessionLog");
+        const release = () => writeFileSync(`${hostPath}.release`, "go");
+        // Without a release from the test, the stand-in discovery takes 3 s.
+        const timer = setTimeout(release, 3_000);
+        const pass = async () => {
+            const messages = [
+                {
+                    info: { id: "fresh", role: "user", sessionID: sessionId },
+                    parts: [{ type: "text", text: "fresh rebuilt turn" }],
+                },
+            ] as MessageLike[];
+            const passOutcome = createPassOutcome();
+            const startedAt = performance.now();
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    fullFeatureMode: false,
+                    passOutcome,
+                    historyRebuiltThisPass: true,
+                    canConsumeDeferredLate: true,
+                    deferredHistoryWasPendingAtPassStart: true,
+                    readLastServedMessages: servedBeforeHistoryRefresh,
+                    deferredHistoryRefreshSessions,
+                    pendingCompartmentInjection: {
+                        compartmentEndMessage: 1,
+                        compartmentEndMessageId: "u1",
+                        compartmentCount: 1,
+                        renderedText: "rebuilt history",
+                        skippedVisibleMessages: 0,
+                    } as PostTransformArgs["pendingCompartmentInjection"],
+                }),
+            );
+            return { elapsedMs: performance.now() - startedAt, messages, passOutcome };
+        };
+        const hostRows = () => {
+            const reader = new Database(hostPath, { readonly: true });
+            try {
+                return {
+                    messages: reader.prepare("SELECT * FROM message ORDER BY id").all(),
+                    parts: reader.prepare("SELECT * FROM part ORDER BY id").all(),
+                };
+            } finally {
+                reader.close();
+            }
+        };
+        return {
+            sessionId,
+            pending,
+            deferredHistoryRefreshSessions,
+            pass,
+            hostRows,
+            release,
+            starts: () => readFileSync(`${hostPath}.starts`, "utf8").length,
+            released: () => existsSync(`${hostPath}.release`),
+            deferralLogs: () =>
+                logs.mock.calls.filter(([, line]) =>
+                    String(line).includes(
+                        "compaction-marker drain: candidate preparation deferred",
+                    ),
+                ).length,
+            restore() {
+                clearTimeout(timer);
+                release();
+                prepare.mockRestore();
+                logs.mockRestore();
+            },
+        };
+    }
+
+    // A deferring pass takes a few milliseconds in this fixture (2.5 ms and 0.7 ms
+    // on the Linux runner) and the stand-in discovery is held for 3 s, so a
+    // 200 ms bound separates "served now" from "waited for discovery" with a wide
+    // margin either way.
+    const NO_WAIT_PASS_BOUND_MS = 200;
+
+    it("defers at once while discovery runs, starting one discovery, then applies after it finishes", async () => {
+        const f = noWaitDrainFixture("held", "scan");
+        try {
+            for (const attempt of [1, 2]) {
+                const { elapsedMs, messages, passOutcome } = await f.pass();
+                console.log(
+                    `no-wait marker drain: deferring pass ${attempt} took ${elapsedMs.toFixed(1)}ms`,
+                );
+                expect(elapsedMs).toBeLessThan(NO_WAIT_PASS_BOUND_MS);
+                expect(passOutcome.degradations).toEqual([]);
+                expect(JSON.stringify(messages)).toContain("fresh rebuilt turn");
+                expect(getPendingCompactionMarkerState(db, f.sessionId)).toEqual(f.pending);
+                expect(getPersistedCompactionMarkerState(db, f.sessionId)).toBeNull();
+                // The pending marker alone carries the retry; the served
+                // history's refresh signal is released.
+                expect(f.deferredHistoryRefreshSessions.has(f.sessionId)).toBe(false);
+                expect(f.deferralLogs()).toBe(attempt);
+            }
+            // Both passes were served while discovery was still held.
+            expect(f.released()).toBe(false);
+            f.release();
+            await waitForMarkerDiscovery(f.sessionId);
+            expect(isCompactionMarkerDiscoveryReady(f.sessionId)).toBe(true);
+            expect(f.starts()).toBe(1);
+
+            await f.pass();
+            expect(getPendingCompactionMarkerState(db, f.sessionId)).toBeNull();
+            expect(getPersistedCompactionMarkerState(db, f.sessionId)?.boundaryMessageId).toBe(
+                "u1",
+            );
+            expect(f.deferredHistoryRefreshSessions.has(f.sessionId)).toBe(false);
+            expect(f.hostRows().parts).toHaveLength(2);
+            // The committed move invalidated the basis and started the next move's
+            // discovery right away; the applying pass itself started none.
+            await waitForMarkerDiscovery(f.sessionId);
+            expect(f.starts()).toBe(2);
+        } finally {
+            f.restore();
+        }
+    });
+
+    it("serves the pass at once and leaves the marker unchanged when discovery fails", async () => {
+        const f = noWaitDrainFixture("failed", "error");
+        try {
+            const before = f.hostRows();
+            const first = await f.pass();
+            expect(first.elapsedMs).toBeLessThan(NO_WAIT_PASS_BOUND_MS);
+            expect(f.released()).toBe(false);
+            f.release();
+            // The background discovery reports its failure; nothing was certified.
+            expect(await prepareCompactionMarkerCandidates(f.sessionId)).toBe(false);
+            const second = await f.pass();
+            for (const { messages, passOutcome } of [first, second]) {
+                expect(passOutcome.degradations).toEqual([]);
+                expect(JSON.stringify(messages)).toContain("fresh rebuilt turn");
+            }
+            expect(getPendingCompactionMarkerState(db, f.sessionId)).toEqual(f.pending);
+            expect(getPersistedCompactionMarkerState(db, f.sessionId)).toBeNull();
+            // The pending marker alone carries the retry; the served history's
+            // refresh signal is released.
+            expect(f.deferredHistoryRefreshSessions.has(f.sessionId)).toBe(false);
+            expect(f.hostRows()).toEqual(before);
+            expect(f.deferralLogs()).toBe(2);
+        } finally {
+            f.restore();
+        }
+    });
     it("preserves the deferred-history signal when a newer pending blob exists", () => {
         db = new Database(":memory:");
         initializeDatabase(db);
@@ -1992,12 +4152,18 @@ describe("deferred compaction marker CAS drain", () => {
         const covered = { ordinal: 10, endMessageId: "msg-10", publishedAt: 1 };
         setPendingCompactionMarkerState(db, sessionId, covered);
         const deferredHistoryRefreshSessions = new Set<string>([sessionId]);
+        // This pass is the first to see the pending target in a fresh process, so
+        // production would defer it once while discovery starts (in TypeScript
+        // mode even a stale target waits for discovery). This test is about the
+        // pass that drains, so discovery has already finished.
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
 
         await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, [], {
                 deferredHistoryWasPendingAtPassStart: true,
                 historyRebuiltThisPass: true,
                 canConsumeDeferredLate: true,
+                readLastServedMessages: servedBeforeHistoryRefresh,
                 deferredHistoryRefreshSessions,
                 pendingCompartmentInjection: {
                     block: "",
@@ -2040,7 +4206,7 @@ describe("emergency fail-closed decision", () => {
         ).toEqual({ shouldAbort: false, reason: "proceed" });
     });
 
-    it("never aborts proactive model-shrink recovery", () => {
+    it("does not abort proactive model-shrink recovery without a served-request count over the line", () => {
         expect(
             evaluateEmergencyFailClosed({
                 usagePercentage: 112,
@@ -2049,6 +4215,77 @@ describe("emergency fail-closed decision", () => {
                 foldMaterializedThisPass: false,
             }),
         ).toEqual({ shouldAbort: false, reason: "proceed" });
+    });
+
+    it("refuses a proactive model-shrink pass whose served request is still over the 95% line after a partial fold", () => {
+        expect(
+            evaluateEmergencyFailClosed({
+                usagePercentage: 95,
+                emergencyRecoveryArmed: true,
+                emergencyRecoveryOrigin: "proactive_model_shrink",
+                foldMaterializedThisPass: true,
+                recoveryServedRequest: { tokens: 504_495, lineTokens: 159_600 },
+            }),
+        ).toEqual({ shouldAbort: true, reason: "recovery-request-over-limit" });
+    });
+
+    it("refuses a provider-overflow pass whose partial history refresh still leaves the request over the line", () => {
+        expect(
+            evaluateEmergencyFailClosed({
+                usagePercentage: 95,
+                emergencyRecoveryArmed: true,
+                emergencyRecoveryOrigin: "provider_overflow",
+                foldMaterializedThisPass: true,
+                recoveryServedRequest: { tokens: 207_602, lineTokens: 159_600 },
+            }),
+        ).toEqual({ shouldAbort: true, reason: "recovery-request-over-limit" });
+    });
+
+    it("sends a recovery request that fits under the 95% line", () => {
+        for (const origin of ["provider_overflow", "proactive_model_shrink"] as const)
+            expect(
+                evaluateEmergencyFailClosed({
+                    usagePercentage: 95,
+                    emergencyRecoveryArmed: true,
+                    emergencyRecoveryOrigin: origin,
+                    foldMaterializedThisPass: true,
+                    recoveryServedRequest: { tokens: 108_655, lineTokens: 159_600 },
+                }),
+            ).toEqual({ shouldAbort: false, reason: "proceed" });
+    });
+
+    it("applies the served-request line only to a pass in recovery at the emergency band", () => {
+        const over = { tokens: 300_000, lineTokens: 159_600 };
+        // No recovery latch: the pass is served exactly as before.
+        expect(
+            evaluateEmergencyFailClosed({
+                usagePercentage: 97,
+                emergencyRecoveryArmed: false,
+                emergencyRecoveryOrigin: null,
+                foldMaterializedThisPass: true,
+                recoveryServedRequest: over,
+            }),
+        ).toEqual({ shouldAbort: false, reason: "proceed" });
+        // Below the band (the no-eligible-head escape) recovery still sends.
+        expect(
+            evaluateEmergencyFailClosed({
+                usagePercentage: 60,
+                emergencyRecoveryArmed: true,
+                emergencyRecoveryOrigin: "proactive_model_shrink",
+                foldMaterializedThisPass: false,
+                recoveryServedRequest: over,
+            }),
+        ).toEqual({ shouldAbort: false, reason: "below-emergency-band" });
+        // A provider overflow with no fold keeps its own refusal.
+        expect(
+            evaluateEmergencyFailClosed({
+                usagePercentage: 95,
+                emergencyRecoveryArmed: true,
+                emergencyRecoveryOrigin: "provider_overflow",
+                foldMaterializedThisPass: false,
+                recoveryServedRequest: { tokens: 1_000, lineTokens: 159_600 },
+            }),
+        ).toEqual({ shouldAbort: true, reason: "provider-overflow-abort" });
     });
 
     it("does not abort below the emergency band", () => {
@@ -2224,7 +4461,7 @@ describe("postprocess emergency drop accounting", () => {
             basePostTransformArgs(db, sessionId, messages, {
                 tags: getActiveTagsBySession(db, sessionId),
                 targets,
-                contextUsage: { percentage: 110, inputTokens: 20_000 },
+                contextUsage: { percentage: 110, inputTokens: 8_000 },
                 emergencyCeilingTokens: 10_000,
                 currentTurnId: "turn-reclaim",
             }),
@@ -2463,6 +4700,81 @@ describe("dropped-token telemetry", () => {
             clearInterval(timer);
         }
     }, 30_000);
+
+    it("serves a busting pass without waiting for the log-only ctx_reduce permission read", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-ctx-reduce-permission-background";
+        clearToolPermissionDenied(sessionId);
+        const message = makeToolMessage("background-drop");
+        insertKnownToolTag(sessionId, "background-drop", 1, 41);
+        queuePendingOp(db, sessionId, 1, "drop", 1);
+
+        // A host that has not answered yet, like the loaded OpenCode server that
+        // held this read for 14 seconds. The ctx_reduce read only feeds a log line.
+        let answerHost: (() => void) | undefined;
+        const hostAnswered = new Promise<void>((resolve) => {
+            answerHost = resolve;
+        });
+        let hostCalls = 0;
+        const slowHost = async (value: unknown): Promise<unknown> => {
+            hostCalls += 1;
+            await hostAnswered;
+            return { data: value };
+        };
+        const client = {
+            app: {
+                agents: () =>
+                    slowHost([{ name: "test-agent", permission: { ctx_reduce: "deny" } }]),
+            },
+            session: { get: () => slowHost({ agent: "test-agent", permission: [] }) },
+        } as never;
+        const logged: string[] = [];
+        const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(
+            (_session, ...values) => {
+                logged.push(values.map(String).join(" "));
+            },
+        );
+        try {
+            const pass = runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, [message], {
+                    schedulerDecision: "execute",
+                    pendingMaterializationSessions: new Set([sessionId]),
+                    schedulerDeferReason: null,
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets: new Map([[1, makeDropTarget(message)]]),
+                    client,
+                    activeAgent: "test-agent",
+                    // Keep the todowrite read, which does decide served bytes,
+                    // out of this pass so only the ctx_reduce read can block it.
+                    todowriteAvailability: { callable: false, frozen: true },
+                }),
+            );
+            const outcome = await Promise.race([
+                pass.then(() => "served" as const),
+                new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 2_000)),
+            ]);
+            expect(outcome).toBe("served");
+            expect(hostCalls).toBe(2);
+            expect(getTagsBySession(db, sessionId)[0]?.status).toBe("dropped");
+            expect(logged.some((line) => line.includes("ctx_reduce permission is denied"))).toBe(
+                false,
+            );
+
+            // The read still completes in the background and logs the deny once.
+            answerHost?.();
+            for (let turn = 0; turn < 10; turn += 1) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+            expect(
+                logged.filter((line) => line.includes("ctx_reduce permission is denied")),
+            ).toHaveLength(1);
+        } finally {
+            logSpy.mockRestore();
+            answerHost?.();
+            clearToolPermissionDenied(sessionId);
+        }
+    });
 });
 
 describe("two-pass tool reclaim", () => {
@@ -2683,7 +4995,7 @@ describe("two-pass tool reclaim", () => {
         expect(tagStatuses(sessionId).get(1)).toBe("active");
     });
 
-    it("advances the watermark on a force-materialization bust even without execute", async () => {
+    it("does not age the current task on a force-materialization bust without distance", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-reclaim-force-defer";
@@ -2700,7 +5012,7 @@ describe("two-pass tool reclaim", () => {
             }),
         );
 
-        expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(1);
+        expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(0);
     });
 });
 
@@ -2728,7 +5040,7 @@ describe("automatic reclaim ignores the ctx_reduce verdict", () => {
             basePostTransformArgs(db, sessionId, messages, {
                 tags: getActiveTagsBySession(db, sessionId),
                 targets,
-                contextUsage: { percentage: 110, inputTokens: 20_000 },
+                contextUsage: { percentage: 110, inputTokens: 8_000 },
                 emergencyCeilingTokens: 10_000,
                 currentTurnId: "turn-verdict-emergency",
                 ctxReduceAvailability: { callable, frozen: true },
@@ -2923,7 +5235,7 @@ describe("issue #386 sustained execute-pressure batching", () => {
             );
         };
 
-        await runPressurePass(90_000);
+        await runPressurePass(60_000);
         const firstStatuses = new Map(
             getTagsBySession(db, sessionId).map((tag) => [tag.tagNumber, tag.status]),
         );
@@ -2954,7 +5266,7 @@ describe("issue #386 sustained execute-pressure batching", () => {
             );
         }
 
-        await runPressurePass(91_000);
+        await runPressurePass(43_000);
         const secondStatuses = new Map(
             getTagsBySession(db, sessionId).map((tag) => [tag.tagNumber, tag.status]),
         );
@@ -2963,10 +5275,10 @@ describe("issue #386 sustained execute-pressure batching", () => {
         expect(JSON.stringify(messages.slice(0, 30))).toBe(pricedPrefix);
 
         queuePendingOp(db, sessionId, 19, "drop", 1);
-        await runPressurePass(92_000);
+        await runPressurePass(44_000);
         expect(getPendingOps(db, sessionId)).toHaveLength(1);
         expect(JSON.stringify(messages.slice(0, 30))).toBe(pricedPrefix);
-        await runPressurePass(92_000, true);
+        await runPressurePass(44_000, true);
         const ridingStatuses = new Map(
             getTagsBySession(db, sessionId).map((tag) => [tag.tagNumber, tag.status]),
         );
@@ -2976,7 +5288,7 @@ describe("issue #386 sustained execute-pressure batching", () => {
     });
 });
 
-describe("smart-drops supersession reclaim (flag-gated)", () => {
+describe("ride-only supersession reclaim", () => {
     function tagStatuses(sessionId: string): Map<number, string> {
         return new Map(getTagsBySession(db, sessionId).map((tag) => [tag.tagNumber, tag.status]));
     }
@@ -3009,11 +5321,28 @@ describe("smart-drops supersession reclaim (flag-gated)", () => {
         return { trigger, older, newer, recentTail };
     }
 
-    it("OFF (default): superseded todowrite is NOT dropped even on a mutating execute pass", async () => {
+    it("legacy smart_drops false backlog stays byte-identical on defer and lands on the first rebuilding pass", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-smart-off";
         const { trigger, older, newer, recentTail } = seedTodowriteSession(sessionId);
+        const messages = [trigger, older, newer, ...recentTail];
+        const before = JSON.stringify(messages);
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                schedulerDecision: "defer",
+                smartDrops: false,
+                tags: getActiveTagsBySession(db, sessionId),
+                targets: new Map([
+                    [1, makeDropTarget(trigger)],
+                    [2, makeDropTarget(older)],
+                    [3, makeDropTarget(newer)],
+                ]),
+                sessionMeta: getOrCreateSessionMeta(db, sessionId),
+            }),
+        );
+        expect(JSON.stringify(messages)).toBe(before);
+        expect(tagStatuses(sessionId).get(2)).toBe("active");
 
         await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, [trigger, older, newer, ...recentTail], {
@@ -3031,9 +5360,121 @@ describe("smart-drops supersession reclaim (flag-gated)", () => {
         );
 
         const statuses = tagStatuses(sessionId);
-        expect(statuses.get(1)).toBe("dropped"); // dropped by its own queued drop, not smart-drops
-        expect(statuses.get(2)).toBe("active"); // untouched: flag off
+        expect(statuses.get(1)).toBe("dropped"); // Its explicit queued drop is applied.
+        expect(statuses.get(2)).toBe("dropped"); // The queued older result is also removed during this rebuild.
         expect(statuses.get(3)).toBe("active");
+
+        const afterRebuild = JSON.stringify(messages);
+        const args = (schedulerDecision: "defer" | "execute") =>
+            basePostTransformArgs(db, sessionId, messages, {
+                schedulerDecision,
+                protectedTools: { todowrite: 0 },
+                ...(schedulerDecision === "execute"
+                    ? { pendingMaterializationSessions: new Set([sessionId]) }
+                    : {}),
+                tags: getActiveTagsBySession(db, sessionId),
+                targets: new Map([
+                    [1, makeDropTarget(trigger)],
+                    [2, makeDropTarget(older)],
+                    [3, makeDropTarget(newer)],
+                ]),
+                sessionMeta: getOrCreateSessionMeta(db, sessionId),
+            });
+        await runPostTransformPhase(args("defer"));
+        expect(JSON.stringify(messages)).toBe(afterRebuild);
+        expect(tagStatuses(sessionId).get(3)).toBe("active");
+        await runPostTransformPhase(args("execute"));
+        expect(tagStatuses(sessionId).get(3)).toBe("dropped");
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                schedulerDecision: "defer",
+                protectedTools: { todowrite: 20 },
+                tags: getActiveTagsBySession(db, sessionId),
+                sessionMeta: getOrCreateSessionMeta(db, sessionId),
+            }),
+        );
+        expect(tagStatuses(sessionId).get(3)).toBe("dropped");
+    });
+
+    it("protected tool N+1 rotation never originates a bust", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-protection-rotation";
+        const { trigger, older, newer, recentTail } = seedTodowriteSession(sessionId);
+        const arriving = structuredClone(newer);
+        arriving.info.id = "tool-24";
+        insertTag(db, sessionId, "tool-24", "tool", 4000, 24, 0, "todowrite", 0, "tool-24");
+        const messages = [trigger, older, newer, ...recentTail, arriving];
+        const before = JSON.stringify(messages);
+        const targets = new Map([
+            [1, makeDropTarget(trigger)],
+            [2, makeDropTarget(older)],
+            [3, makeDropTarget(newer)],
+            [24, makeDropTarget(arriving)],
+        ]);
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                schedulerDecision: "defer",
+                tags: getActiveTagsBySession(db, sessionId),
+                targets,
+                sessionMeta: getOrCreateSessionMeta(db, sessionId),
+            }),
+        );
+        expect(result.bustedThisPass).toBe(false);
+        expect(JSON.stringify(messages)).toBe(before);
+        expect(tagStatuses(sessionId).get(3)).toBe("active");
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                schedulerDecision: "execute",
+                pendingMaterializationSessions: new Set([sessionId]),
+                tags: getActiveTagsBySession(db, sessionId),
+                targets,
+                sessionMeta: getOrCreateSessionMeta(db, sessionId),
+            }),
+        );
+        expect(tagStatuses(sessionId).get(3)).toBe("dropped");
+        expect(tagStatuses(sessionId).get(24)).toBe("active");
+    });
+
+    it("queued protected tool drop stays held at 95 until rotation and a rebuilding pass", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-held-protected-todo";
+        const { trigger, older, newer, recentTail } = seedTodowriteSession(sessionId);
+        queuePendingOp(db, sessionId, 3, "drop", 1);
+        const messages = [trigger, older, newer, ...recentTail];
+        const targets = new Map([
+            [1, makeDropTarget(trigger)],
+            [2, makeDropTarget(older)],
+            [3, makeDropTarget(newer)],
+        ]);
+        const run = () =>
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    schedulerDecision: "execute",
+                    pendingMaterializationSessions: new Set([sessionId]),
+                    contextUsage: { percentage: 95, inputTokens: 95000 },
+                    targets,
+                    tags: getActiveTagsBySession(db, sessionId),
+                    sessionMeta: getOrCreateSessionMeta(db, sessionId),
+                }),
+            );
+        await run();
+        expect(tagStatuses(sessionId).get(3)).toBe("active");
+        expect(getPendingOps(db, sessionId).some((op) => op.tagId === 3)).toBe(true);
+        await run();
+        expect(tagStatuses(sessionId).get(3)).toBe("active");
+        const arriving = structuredClone(newer);
+        arriving.info.id = "tool-24";
+        insertTag(db, sessionId, "tool-24", "tool", 4000, 24, 0, "todowrite", 0, "tool-24");
+        messages.push(arriving);
+        targets.set(24, makeDropTarget(arriving));
+        expect(tagStatuses(sessionId).get(3)).toBe("active");
+        await run();
+        expect(tagStatuses(sessionId).get(3)).toBe("dropped");
+        expect(getPendingOps(db, sessionId).some((op) => op.tagId === 3)).toBe(false);
+        await run();
+        expect(tagStatuses(sessionId).get(3)).toBe("dropped");
     });
 
     it("ON: superseded todowrite is dropped, newest kept, on a mutating execute pass", async () => {
@@ -3197,6 +5638,297 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         });
     }
 
+    it("independent tool witness: force band drains held drops once, and a same-turn tool removal folds once more", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "independent-tool-force";
+        materializeBaseline(sessionId);
+        const identity = (temporary: boolean) =>
+            v2ToolDefinitionsHash({
+                read: { description: "Read a file", input: {} },
+                ...(temporary ? { temporary: { description: "A temporary tool", input: {} } } : {}),
+            });
+        updateSessionMeta(db, sessionId, {
+            cachedM0UpgradeState: withCachedM0ToolDefinitionsHash(
+                getOrCreateSessionMeta(db, sessionId).cachedM0UpgradeState,
+                identity(false),
+            ),
+        });
+        insertTag(db, sessionId, "drop-call", "tool", 1000, 1, 0, "bash", 0, "drop-owner");
+        padRecentToolSkeletonWindow(sessionId, 1);
+        queuePendingOp(db, sessionId, 1, "drop");
+        registerActiveCompartmentRun(sessionId, new Promise<void>(() => {}));
+        db.exec(`CREATE TEMP TABLE force_head_writes (n INTEGER);
+            CREATE TEMP TRIGGER count_force_head AFTER UPDATE OF cached_m0_bytes ON session_meta
+            BEGIN INSERT INTO force_head_writes VALUES (1); END`);
+        const run = async (percentage: number, temporary = true) => {
+            const message = makeToolMessage("drop-owner");
+            const messages = [message];
+            const targets = new Map([[1, makeDropTarget(message)]]);
+            applyFlushedStatuses(sessionId, db, targets, getTagsBySession(db, sessionId));
+            const result = await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    targets,
+                    canRunCompartments: true,
+                    schedulerDecision: "defer",
+                    currentTurnId: "one-user-turn",
+                    contextUsage: { percentage, inputTokens: 110_000 },
+                    m0M1: {
+                        projectPath: FOLD_PROJECT,
+                        projectDirectory: FOLD_PROJECT,
+                        historyBudgetTokens: 98_000,
+                        hardSignals: { ...BASE_HARD, toolDefinitionsHash: identity(temporary) },
+                    },
+                }),
+            );
+            return { result, wire: JSON.stringify(messages) };
+        };
+        const folded = await run(86);
+        expect(folded.result.materialized).toBe(true);
+        expect(getPendingOps(db, sessionId)).toHaveLength(0);
+        expect(getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 1)?.status).toBe(
+            "dropped",
+        );
+        expect(db.query("SELECT COUNT(*) AS n FROM force_head_writes").get()).toEqual({ n: 1 });
+        const replay = await run(40);
+        expect(replay.result.materialized).toBe(false);
+        expect(replay.wire).toBe(folded.wire);
+        expect(db.query("SELECT COUNT(*) AS n FROM force_head_writes").get()).toEqual({ n: 1 });
+        const removed = await run(40, false);
+        expect(removed.result.materialized).toBe(true);
+        expect(db.query("SELECT COUNT(*) AS n FROM force_head_writes").get()).toEqual({ n: 2 });
+        const stable = await run(40, false);
+        expect(stable.result.materialized).toBe(false);
+        expect(stable.wire).toBe(removed.wire);
+        expect(db.query("SELECT COUNT(*) AS n FROM force_head_writes").get()).toEqual({ n: 2 });
+    });
+
+    it("consumes an OpenCode flush on a hard fold and replays the next defer byte-identically", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "oc-fold-flush-defer";
+        materializeBaseline(sessionId);
+        insertTag(db, sessionId, "drop-call", "tool", 1000, 1, 0, "bash", 0, "drop-owner");
+        padRecentToolSkeletonWindow(sessionId, 1);
+        queuePendingOp(db, sessionId, 1, "drop");
+        const pendingMaterializationSessions = new Set([sessionId]);
+        const lines: string[] = [];
+        const log = spyOn(loggerModule, "sessionLog").mockImplementation((_id, ...values) => {
+            lines.push(values.join(" "));
+        });
+        const pass = async (currentTurnId: string | null = null) => {
+            const message = makeToolMessage("drop-owner");
+            const messages = [
+                message,
+                {
+                    info: { id: "live-user", role: "user" },
+                    parts: [{ type: "text", text: "retained tail" }],
+                } as MessageLike,
+            ];
+            const targets = new Map([[1, makeDropTarget(message)]]);
+            applyFlushedStatuses(sessionId, db, targets, getTagsBySession(db, sessionId));
+            const result = await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    currentTurnId,
+                    targets,
+                    pendingMaterializationSessions,
+                    resolvedProviderID: "anthropic",
+                    m0M1: {
+                        projectPath: FOLD_PROJECT,
+                        projectDirectory: FOLD_PROJECT,
+                        historyBudgetTokens: 98_000,
+                        hardSignals: { ...BASE_HARD, modelKey: "anthropic/sonnet" },
+                    },
+                }),
+            );
+            return { result, wire: JSON.stringify(messages) };
+        };
+        try {
+            const fold = await pass();
+            expect(fold.result.materialized).toBe(true);
+            expect(lines).toContain(
+                "heuristics WILL RUN — reason=pending_materialization origin=user_flush, context=20.0%, turn=null",
+            );
+            expect(getPendingOps(db, sessionId)).toHaveLength(0);
+            expect(pendingMaterializationSessions.has(sessionId)).toBe(false);
+            lines.length = 0;
+            const defer = await pass();
+            expect(defer.result.materialized).toBe(false);
+            expect(lines).toContain("heuristics WILL NOT RUN — reason=scheduler_defer");
+            expect(defer.wire).toBe(fold.wire);
+            const repeated = await pass();
+            expect(repeated.wire).toBe(defer.wire);
+            expect(lines.filter((line) => line.startsWith("heuristics WILL NOT RUN"))).toHaveLength(
+                1,
+            );
+            expect(
+                lines.filter((line) => line.startsWith("pending ops WILL NOT APPLY")),
+            ).toHaveLength(1);
+            lines.length = 0;
+            const nextTurn = await pass("next-real-user");
+            expect(nextTurn.wire).toBe(defer.wire);
+            expect(
+                lines.filter((line) => line.startsWith("pending ops WILL NOT APPLY")),
+            ).toHaveLength(1);
+            await pass("next-real-user");
+            expect(
+                lines.filter((line) => line.startsWith("pending ops WILL NOT APPLY")),
+            ).toHaveLength(1);
+        } finally {
+            log.mockRestore();
+        }
+    });
+
+    it("review regression: executed fold must retire the held historian row it actually trims", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        createOpenCodeDbWithoutMessages("postprocess-held-fold-");
+        const sessionId = "ses-hardfold-held-retirement";
+        materializeBaseline(sessionId);
+        const covered = makeToolMessage("covered-owner");
+        const live = makeToolMessage("live-owner");
+        const messages = [covered, live];
+        for (const [index, message] of messages.entries()) {
+            const part = message.parts[0] as { tool: string; callID: string };
+            part.tool = "todowrite";
+            // Reused call IDs must not retire a different, retained owner.
+            part.callID = "shared-call";
+            insertTag(
+                db,
+                sessionId,
+                "shared-call",
+                "tool",
+                4000,
+                index + 1,
+                0,
+                "todowrite",
+                0,
+                message.info.id,
+            );
+        }
+        queueDropsForCompartmentalizedMessages(db, sessionId, 1, {
+            messageFileKeys: new Set(),
+            toolObservations: new Map([["shared-call", new Set(["covered-owner"])]]),
+        });
+        queuePendingOp(db, sessionId, 2, "drop");
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "covered-owner",
+                endMessageId: "covered-owner",
+                title: "covered todo",
+                content: "The covered todo was recorded.",
+            },
+        ]);
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                tags: getActiveTagsBySession(db, sessionId),
+                targets: new Map([
+                    [1, makeDropTarget(covered)],
+                    [2, makeDropTarget(live)],
+                ]),
+                protectedTools: { todowrite: 2 },
+                prefixTrimSourceOrder: capturePrefixTrimSourceOrder(messages),
+                m0M1: {
+                    projectPath: FOLD_PROJECT,
+                    projectDirectory: FOLD_PROJECT,
+                    historyBudgetTokens: 98_000,
+                    hardSignals: { ...BASE_HARD, modelKey: "anthropic/sonnet" },
+                },
+            }),
+        );
+        expect(result.materialized).toBe(true);
+        expect(result.prefixTrimStatus).toBe("applied");
+        expect(messages.some((message) => message.info.id === "covered-owner")).toBe(false);
+        expect(messages.find((message) => message.info.id === "live-owner")).toBe(live);
+        expect((live.parts[0] as { state: { output: string } }).state.output).toContain("word ");
+        expect(getTagsBySession(db, sessionId).map((tag) => tag.status)).toEqual([
+            "compacted",
+            "active",
+        ]);
+        expect(getPendingOps(db, sessionId).map((op) => op.tagId)).toEqual([2]);
+    });
+
+    it("folded protected results stay out of N when protection is disabled and restored", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        createOpenCodeDbWithoutMessages("postprocess-rotated-protection-");
+        const sessionId = "ses-folded-protection-rotation";
+        materializeBaseline(sessionId);
+        const messages = [1, 2, 3].map((number) => {
+            const message = makeToolMessage(`rotation-owner-${number}`);
+            const part = message.parts[0] as { tool: string; callID: string };
+            part.tool = "probe";
+            part.callID = `rotation-call-${number}`;
+            insertTag(
+                db,
+                sessionId,
+                part.callID,
+                "tool",
+                4000,
+                number,
+                0,
+                "probe",
+                0,
+                message.info.id,
+            );
+            return message;
+        });
+        const channel1StateBySession = new Map<string, Channel1State>();
+        const toolMessages = messages.slice();
+        const run = (protectedTools: Record<string, number>, rebuilding = false) =>
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets: new Map(
+                        toolMessages.map((message, index) => [index + 1, makeDropTarget(message)]),
+                    ),
+                    protectedTools,
+                    channel1StateBySession,
+                    m0M1: {
+                        projectPath: FOLD_PROJECT,
+                        projectDirectory: FOLD_PROJECT,
+                        historyBudgetTokens: 98_000,
+                        hardSignals: rebuilding
+                            ? { ...BASE_HARD, modelKey: "anthropic/sonnet" }
+                            : BASE_HARD,
+                    },
+                }),
+            );
+        await run({ probe: 3 });
+        queuePendingOp(db, sessionId, 1, "drop");
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 2,
+                startMessageId: "rotation-owner-1",
+                endMessageId: "rotation-owner-2",
+                title: "folded probes",
+                content: "The first two probes were recorded.",
+            },
+        ]);
+        const fold = await run({ probe: 0 }, true);
+        expect(fold.materialized).toBe(true);
+        expect(getTagsBySession(db, sessionId).map((tag) => tag.status)).toEqual([
+            "compacted",
+            "compacted",
+            "active",
+        ]);
+        expect(getPendingOps(db, sessionId)).toEqual([]);
+        expect([
+            ...protectedToolTagNumbers(getActiveTagsBySession(db, sessionId), { probe: 3 }),
+        ]).toEqual([3]);
+        await run({ probe: 3 });
+        expect(getTagsBySession(db, sessionId).map((tag) => tag.status)).toEqual([
+            "compacted",
+            "compacted",
+            "active",
+        ]);
+    });
+
     it("keeps OpenCode final bytes identical to a one-shot executed fold", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
@@ -3243,11 +5975,14 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-hardfold-inert-whitespace";
-        const dataHome = mkdtempSync(join(tmpdir(), "postprocess-hardfold-whitespace-"));
+        const dataHome = createTestTempDirFromPath(
+            join(tmpdir(), "postprocess-hardfold-whitespace-"),
+        );
         tempDirs.push(dataHome);
         process.env.XDG_DATA_HOME = dataHome;
         mkdirSync(join(dataHome, "opencode"), { recursive: true });
         const opencodeDb = new Database(join(dataHome, "opencode", "opencode.db"));
+        opencodeDb.exec("PRAGMA journal_mode=WAL");
         opencodeDb.exec(
             "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
         );
@@ -3297,6 +6032,10 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         const hardMessages = makeTail();
         const hardTagged = tagMessages(sessionId, hardMessages, tagger, db);
         const deferredHistoryRefreshSessions = new Set<string>([sessionId]);
+        // This HARD fold is the first pass to see the pending target in a fresh
+        // process, so production would defer the marker once while discovery
+        // starts. This test is about the fold that applies it.
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
         const hardResult = await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, hardMessages, {
                 tagger,
@@ -3575,10 +6314,6 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
     const ADV_TRIGGERS: Array<{ name: string; signals: (base: M0HardSignals) => M0HardSignals }> = [
         { name: "model change", signals: (b) => ({ ...b, modelKey: "anthropic/sonnet" }) },
         { name: "system hash", signals: (b) => ({ ...b, systemHash: "sys-v2" }) },
-        {
-            name: "TTL idle",
-            signals: (b) => ({ ...b, cacheExpired: true, lastResponseTime: Date.now() + 60_000 }),
-        },
     ];
     function advTail(sessionId: string, newer: number): MessageLike[] {
         const tool = (id: string, callID: string, name: string, input: unknown) => ({
@@ -3969,6 +6704,23 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
             expect(advSha(shared)).toBe(advSha(hard.messages));
         });
     }
+    it("ADV: legacy markers keep replaying byte-identically through an idle expiry", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-adv-TTL-idle";
+        materializeBaseline(sessionId);
+        const tags = advSeedLegacy(sessionId);
+        const d1 = await advPass(sessionId, {});
+        const modesBefore = advModes(sessionId, tags);
+        // An idle expiry only means the provider forgot the cache: no fold, so the
+        // legacy markers are not converted and the request replays unchanged.
+        const idle = await advPass(sessionId, {
+            hard: { ...BASE_HARD, cacheExpired: true, lastResponseTime: Date.now() + 60_000 },
+        });
+        expect(idle.result.materialized).toBe(false);
+        expect(advModes(sessionId, tags)).toEqual(modesBefore);
+        expect(advSha(idle.messages)).toBe(advSha(d1.messages));
+    });
     it("drains queued pending ops on a DEFER scheduler pass when m[0] HARD-folds", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
@@ -4007,7 +6759,10 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         );
     });
 
-    it("drains queued pending ops on an m[0] HARD-fold pass EVEN WHILE the historian runs", async () => {
+    it.each([
+        "model_change",
+        "tool_definitions",
+    ])("%s drains pending ops and cleanup on a HARD fold EVEN WHILE the historian runs", async (reason) => {
         // The double-bust fix: a HARD fold (e.g. system-prompt change) re-caches
         // m[0] this pass, so the prefix is busting regardless. If the historian is
         // mid-run, the compartmentRunning veto USED to block the drain → it spilled
@@ -4018,6 +6773,12 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         initializeDatabase(db);
         const sessionId = "ses-hardfold-drain-while-historian";
         materializeBaseline(sessionId);
+        updateSessionMeta(db, sessionId, {
+            cachedM0UpgradeState: withCachedM0ToolDefinitionsHash(
+                getOrCreateSessionMeta(db, sessionId).cachedM0UpgradeState,
+                "tools-before",
+            ),
+        });
 
         const message = makeToolMessage("tool-1");
         insertTag(db, sessionId, "tool-1", "tool", 4000, 1, 0, "bash");
@@ -4026,6 +6787,7 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
 
         // Historian in progress for this session (never resolves during the test).
         registerActiveCompartmentRun(sessionId, new Promise<void>(() => {}));
+        const cleanup = spyOn(heuristicCleanup, "applyHeuristicCleanup");
 
         await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, [message], {
@@ -4040,7 +6802,9 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
                     historyBudgetTokens: 98_000,
                     hardSignals: {
                         ...BASE_HARD,
-                        modelKey: "anthropic/sonnet", // ← the HARD trigger
+                        ...(reason === "model_change"
+                            ? { modelKey: "anthropic/sonnet" }
+                            : { toolDefinitionsHash: "tools-after" }),
                     },
                 },
             }),
@@ -4051,9 +6815,206 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         expect(getTagsBySession(db, sessionId).find((t) => t.tagNumber === 1)?.status).toBe(
             "dropped",
         );
+        expect(getPendingOps(db, sessionId)).toHaveLength(0);
+        expect(cleanup).toHaveBeenCalled();
+        cleanup.mockRestore();
     });
 
-    it("drains pending ops and age reclaim on the same low-usage TTL fold", async () => {
+    it.each([
+        2, 3, 5,
+    ])("OpenCode 1/2 distance bookmark keeps the current task through %i TTL rebuilds and a model switch", async (rebuilds) => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = `ses-distance-idle-${rebuilds}`;
+        materializeBaseline(sessionId);
+        const tools = Array.from({ length: 8 }, (_, index) => makeToolMessage(`tool-${index + 1}`));
+        const messages: MessageLike[] = [
+            {
+                info: { id: "task", role: "user" },
+                parts: [{ type: "text", text: "implement the feature" }],
+            },
+            ...tools,
+        ];
+        const targets = new Map(
+            tools.map((message, index) => {
+                insertTag(db, sessionId, message.info.id, "tool", 4000, index + 1, 0, "bash");
+                return [
+                    index + 1,
+                    {
+                        ...makeDropTarget(message),
+                        mutationParts: [{ message, part: message.parts[0] }],
+                    },
+                ] as const;
+            }),
+        );
+        for (let pass = 0; pass <= rebuilds; pass++) {
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets,
+                    contextUsage: { percentage: 2, inputTokens: 4000 },
+                    usableWindow: 200_000,
+                    m0M1: {
+                        projectPath: FOLD_PROJECT,
+                        projectDirectory: FOLD_PROJECT,
+                        historyBudgetTokens: 98_000,
+                        hardSignals: {
+                            ...BASE_HARD,
+                            cacheExpired: pass < rebuilds,
+                            lastResponseTime: Number.MAX_SAFE_INTEGER,
+                            modelKey: pass === rebuilds ? "other/model" : BASE_HARD.modelKey,
+                        },
+                    },
+                }),
+            );
+            expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(0);
+            expect(
+                getTagsBySession(db, sessionId).filter((tag) => tag.status === "active"),
+            ).toHaveLength(8);
+        }
+        queuePendingOp(db, sessionId, 1, "drop", 1);
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                tags: getActiveTagsBySession(db, sessionId),
+                targets,
+                pendingMaterializationSessions: new Set([sessionId]),
+            }),
+        );
+        expect(
+            getTagsBySession(db, sessionId)
+                .filter((tag) => tag.status === "dropped")
+                .map((tag) => tag.tagNumber),
+        ).toEqual([1]);
+    });
+
+    it("OpenCode 1/2 single-user tool loop ages by a quarter-window of newer tokens", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-oc-token-distance";
+        const tools = Array.from({ length: 4 }, (_, index) => makeToolMessage(`loop-${index}`));
+        const targets = new Map<number, TagTarget>();
+        for (const [index, message] of tools.entries()) {
+            (message.parts[0] as { state: { output: string } }).state.output =
+                `unique ${index} ${"payload ".repeat(index === 0 ? 500 : 17_000)}`;
+            insertTag(db, sessionId, message.info.id, "tool", 4000, index + 1, 0, "bash");
+            targets.set(index + 1, {
+                ...makeDropTarget(message),
+                mutationParts: [{ message, part: message.parts[0] }],
+            });
+        }
+        const messages: MessageLike[] = [
+            {
+                info: { id: "task", role: "user" },
+                parts: [{ type: "text", text: "one coding task" }],
+            },
+            ...tools,
+        ];
+        const pass = () =>
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets,
+                    usableWindow: 200_000,
+                    pendingMaterializationSessions: new Set([sessionId]),
+                }),
+            );
+        await pass();
+        expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(1);
+        expect(getTagsBySession(db, sessionId).map((tag) => tag.status)).toEqual(
+            Array(4).fill("active"),
+        );
+        await pass();
+        expect(getTagsBySession(db, sessionId).map((tag) => tag.status)).toEqual([
+            "dropped",
+            "active",
+            "active",
+            "active",
+        ]);
+    });
+
+    it("OpenCode 1/2 distant outputs and edits survive one free rebuild, then reclaim at low usage", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-distance-edit";
+        materializeBaseline(sessionId);
+        const tools = [
+            makeToolMessage("old-edit"),
+            makeToolMessage("new-edit"),
+            makeToolMessage("old-bash"),
+        ];
+        const tail: MessageLike[] = Array.from({ length: 24 }, (_, index) => ({
+            info: { id: `tail-${index}`, role: index < 3 ? "user" : "assistant" },
+            parts: [
+                {
+                    type: "text",
+                    text:
+                        index < 3
+                            ? "<system-reminder>Background task finished.</system-reminder>"
+                            : `continuation ${index}`,
+                },
+            ],
+        }));
+        const messages = [...tools, ...tail];
+        const targets = new Map<number, TagTarget>();
+        for (const [index, message] of tools.entries()) {
+            const tag = index + 1;
+            if (index < 2)
+                (message.parts[0] as { state: { output: string } }).state.output = "edited";
+            insertTag(
+                db,
+                sessionId,
+                message.info.id,
+                "tool",
+                index < 2 ? 24 : 4000,
+                tag,
+                0,
+                index < 2 ? "edit" : "bash",
+                0,
+                message.info.id,
+                null,
+                { tokenCount: index < 2 ? 100 : 1000, inputTokenCount: 0, reasoningTokenCount: 0 },
+            );
+            const target = makeDropTarget(message);
+            targets.set(tag, {
+                ...target,
+                mutationParts: [{ message, part: message.parts[0] }],
+                readInput: () => ({ filePath: "/feature.ts", oldString: "a", newString: "b" }),
+                editMarker: target.truncate,
+            });
+        }
+        tail.forEach((message, index) => {
+            insertTag(db, sessionId, message.info.id, "message", 50, index + 4);
+        });
+        const pass = (bust: boolean) =>
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets,
+                    contextUsage: { percentage: 2, inputTokens: 4000 },
+                    usableWindow: 200_000,
+                    pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                }),
+            );
+        await pass(true);
+        expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(3);
+        expect(
+            getTagsBySession(db, sessionId)
+                .slice(0, 3)
+                .map((tag) => tag.status),
+        ).toEqual(["active", "active", "active"]);
+        const replay = JSON.stringify(messages);
+        await pass(false);
+        expect(JSON.stringify(messages)).toBe(replay);
+        expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(3);
+        await pass(true);
+        expect(
+            getTagsBySession(db, sessionId)
+                .slice(0, 3)
+                .map((tag) => tag.status),
+        ).toEqual(["dropped", "active", "dropped"]);
+    });
+
+    it("an idle expiry at low usage drains neither pending ops nor bookmarked age reclaim", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-hardfold-reclaim-drain";
@@ -4073,6 +7034,23 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
             [2, makeDropTarget(reclaimable)],
             [3, makeDropTarget(newer)],
         ]);
+        // What a warm pass serves from the same input.
+        const warm = structuredClone(messages);
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, warm, {
+                schedulerDecision: "defer",
+                contextUsage: { percentage: 40, inputTokens: 4000 },
+                tags: getActiveTagsBySession(db, sessionId),
+                targets,
+                currentTurnId: "turn-hardfold-reclaim-warm",
+                m0M1: {
+                    projectPath: FOLD_PROJECT,
+                    projectDirectory: FOLD_PROJECT,
+                    historyBudgetTokens: 98_000,
+                    hardSignals: BASE_HARD,
+                },
+            }),
+        );
 
         await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, messages, {
@@ -4097,10 +7075,14 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         const statuses = new Map(
             getTagsBySession(db, sessionId).map((tag) => [tag.tagNumber, tag.status]),
         );
-        expect(statuses.get(1)).toBe("dropped");
-        expect(statuses.get(2)).toBe("dropped");
+        // Only the provider forgot the cache: the pass replays byte-identically
+        // and the queued drop waits for a real rebuild.
+        expect(statuses.get(1)).toBe("active");
+        expect(statuses.get(2)).toBe("active");
         expect(statuses.get(3)).toBe("active");
-        expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(3);
+        expect(getPendingOps(db, sessionId)).toHaveLength(1);
+        expect(JSON.stringify(messages)).toBe(JSON.stringify(warm));
+        expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(2);
 
         const deferReplayBytes = JSON.stringify(messages);
         await runPostTransformPhase(
@@ -4119,6 +7101,78 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
             "active",
         );
     });
+
+    for (const trigger of [
+        { reason: "model_change", hard: { ...BASE_HARD, modelKey: "anthropic/sonnet" } },
+        { reason: "system_hash", hard: { ...BASE_HARD, systemHash: "sys-v2" } },
+    ]) {
+        it(`drains pending ops and previously bookmarked age reclaim on the same low-usage ${trigger.reason} fold`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `ses-hardfold-reclaim-drain-${trigger.reason}`;
+            materializeBaseline(sessionId);
+
+            const queued = makeToolMessage("tool-1");
+            const reclaimable = makeToolMessage("tool-2");
+            const newer = makeToolMessage("tool-3");
+            insertTag(db, sessionId, "tool-1", "tool", 4000, 1, 0, "edit");
+            insertTag(db, sessionId, "tool-2", "tool", 4000, 2, 0, "bash");
+            insertTag(db, sessionId, "tool-3", "tool", 4000, 3, 0, "read");
+            queuePendingOp(db, sessionId, 1, "drop", 1);
+            advanceToolReclaimWatermark(db, sessionId, 2);
+            const messages = [queued, reclaimable, newer];
+            const targets = new Map<number, TagTarget>([
+                [1, makeDropTarget(queued)],
+                [2, makeDropTarget(reclaimable)],
+                [3, makeDropTarget(newer)],
+            ]);
+
+            // A changed model or system prompt rewrites the bytes in front of the
+            // conversation, so the fold lands everything queued at 40% usage:
+            // the queued drop and the age reclaim bookmarked up to tag 2.
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    schedulerDecision: "defer",
+                    contextUsage: { percentage: 40, inputTokens: 4000 },
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets,
+                    currentTurnId: `turn-hardfold-reclaim-${trigger.reason}`,
+                    m0M1: {
+                        projectPath: FOLD_PROJECT,
+                        projectDirectory: FOLD_PROJECT,
+                        historyBudgetTokens: 98_000,
+                        hardSignals: trigger.hard,
+                    },
+                }),
+            );
+
+            const statuses = new Map(
+                getTagsBySession(db, sessionId).map((tag) => [tag.tagNumber, tag.status]),
+            );
+            expect(statuses.get(1)).toBe("dropped");
+            expect(statuses.get(2)).toBe("dropped");
+            expect(statuses.get(3)).toBe("active");
+            expect(getPendingOps(db, sessionId)).toHaveLength(0);
+            expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(2);
+
+            const deferReplayBytes = JSON.stringify(messages);
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    schedulerDecision: "defer",
+                    contextUsage: { percentage: 40, inputTokens: 4000 },
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets,
+                    currentTurnId: `turn-hardfold-reclaim-${trigger.reason}-replay`,
+                    sessionMeta: getOrCreateSessionMeta(db, sessionId),
+                }),
+            );
+
+            expect(JSON.stringify(messages)).toBe(deferReplayBytes);
+            expect(getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 3)?.status).toBe(
+                "active",
+            );
+        });
+    }
 
     it("does NOT drain while the historian runs on a NON-busting defer pass", async () => {
         // Counterpart: same historian-running condition, but NO hard fold and NOT
@@ -4338,16 +7392,21 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
                 arm: async () => ({ ...BASE_HARD, systemHash: "sys-v2" }),
                 identical: true,
             },
-            {
-                reason: "ttl_idle",
-                arm: async () => ({
-                    ...BASE_HARD,
-                    cacheExpired: true,
-                    lastResponseTime: Date.now() + 60_000,
-                }),
-                identical: true,
-            },
         ];
+
+        it("an idle expiry executes no HARD fold and serves the same m[0]/m[1]", async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = "ses-identical-ttl_idle";
+            materializeBaseline(sessionId);
+            const defer = await pass(sessionId);
+            const idle = await pass(sessionId, {
+                hard: { ...BASE_HARD, cacheExpired: true, lastResponseTime: Date.now() + 60_000 },
+            });
+            expect(idle.result.materialized).toBe(false);
+            expect(idle.result.materializeReason).not.toBe("ttl_idle");
+            expect(head(idle.messages)).toBe(head(defer.messages));
+        });
 
         for (const trigger of TRIGGERS) {
             it(`${trigger.reason}: HARD fold executes and ${trigger.identical ? "re-renders m[0]/m[1] byte-identically" : "changes m[0]/m[1]"}`, async () => {
@@ -4611,7 +7670,7 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         // as a change.
         for (const lean of [false, true]) {
             it(`REGATE mural unchanged (${lean ? "lean" : "hydrated"} state): an identical-bytes epoch HARD holds the drop`, async () => {
-                const xdg = mkdtempSync(join(tmpdir(), "mc-regate-oc-mural-"));
+                const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-regate-oc-mural-"));
                 tempDirs.push(xdg);
                 process.env.XDG_DATA_HOME = xdg;
                 const modelsDev = await import("../../shared/models-dev-cache");
@@ -4696,7 +7755,7 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
             getTagsBySession(db, sessionId).find((row) => row.tagNumber === tag)?.status;
 
         it("mural-only change: an OpenCode HARD that swaps only the mural image opens the lanes", async () => {
-            const xdg = mkdtempSync(join(tmpdir(), "mc-adv-oc-mural-"));
+            const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-adv-oc-mural-"));
             tempDirs.push(xdg);
             process.env.XDG_DATA_HOME = xdg;
             const modelsDev = await import("../../shared/models-dev-cache");
@@ -4902,14 +7961,6 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
         }> = [
             { reason: "system_hash", arm: async () => ({ ...BASE_HARD, systemHash: "sys-v2" }) },
             {
-                reason: "ttl_idle",
-                arm: async () => ({
-                    ...BASE_HARD,
-                    cacheExpired: true,
-                    lastResponseTime: Date.now() + 60_000,
-                }),
-            },
-            {
                 reason: "cached_m1_missing",
                 arm: async (sessionId) => {
                     db.prepare(
@@ -4957,11 +8008,7 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
                 expect(hard.result.materialized).toBe(true);
                 expect(hard.result.materializeReason).toBe(trigger.reason);
                 expect(statusOf(sessionId, target)).toBe("dropped");
-                // A ttl_idle signal stays armed while cacheExpired is true, so the
-                // follow-up pass uses the settled signals the provider would send.
-                const after = await pass(sessionId, {
-                    hard: trigger.reason === "ttl_idle" ? BASE_HARD : hardSignals,
-                });
+                const after = await pass(sessionId, { hard: hardSignals });
                 console.log(
                     `ADV_OPEN_AFTER reason=${trigger.reason} afterMaterialized=${after.result.materialized} afterReason=${after.result.materializeReason} identical=${sha(after.messages) === sha(hard.messages)}`,
                 );
@@ -4982,6 +8029,23 @@ describe("executed m[0] hard-fold folds the execute pass in", () => {
                 expect(sha(after.messages)).toBe(sha(hard.messages));
             });
         }
+
+        it("an idle expiry opens no lane: the queued drop stays queued and the request replays", async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = "ses-adv-open-ttl_idle";
+            materializeBaseline(sessionId);
+            const defer = await pass(sessionId);
+            const target = toolTag(sessionId, "c-mid", "m-mid");
+            queuePendingOp(db, sessionId, target, "drop");
+            const idle = await pass(sessionId, {
+                hard: { ...BASE_HARD, cacheExpired: true, lastResponseTime: Date.now() + 60_000 },
+            });
+            expect(idle.result.materialized).toBe(false);
+            expect(statusOf(sessionId, target)).toBe("active");
+            expect(getPendingOps(db, sessionId)).toHaveLength(1);
+            expect(sha(idle.messages)).toBe(sha(defer.messages));
+        });
     });
 });
 
@@ -5030,7 +8094,7 @@ describe("postprocess empty-sentinel provider gate", () => {
                 contextUsage: { percentage: 60, inputTokens: 6000 },
                 currentTurnId: "turn-clear-write",
                 resolvedProviderID: "github-copilot",
-                clearReasoningAge: 1,
+                keepReasoningTokens: 0,
                 reasoningByMessage: new Map([[oldMsg, [oldThinking]]]) as never,
                 messageTagNumbers: new Map([
                     [oldMsg, 1],
@@ -5066,7 +8130,7 @@ describe("postprocess empty-sentinel provider gate", () => {
                 contextUsage: { percentage: 60, inputTokens: 6000 },
                 currentTurnId: "turn-clear-write-anthropic",
                 resolvedProviderID: "anthropic",
-                clearReasoningAge: 1,
+                keepReasoningTokens: 0,
                 reasoningByMessage: new Map([[oldMsg, [oldThinking]]]) as never,
                 messageTagNumbers: new Map([
                     [oldMsg, 1],
@@ -5080,7 +8144,7 @@ describe("postprocess empty-sentinel provider gate", () => {
         expect(oldMsg.parts).toEqual([{ type: "text", text: "" }]);
     });
 
-    it("leaves processed image file parts native for github-copilot", async () => {
+    it("leaves processed image file parts native for github-copilot on defer without frozen ids", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-copilot-processed-image";
@@ -5152,6 +8216,64 @@ describe("postprocess empty-sentinel provider gate", () => {
 
         expect(userMessage.parts).toEqual([{ type: "text", text: "" }]);
         expect([...getProcessedImageStrippedIds(db, sessionId)]).toEqual(["m-image"]);
+    });
+
+    it("keeps processed image bytes stable after failed freeze persistence and retries only on a bust", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-anthropic-processed-image-persistence-failure";
+        const nativeMessages: MessageLike[] = [
+            {
+                info: { id: "m-image", role: "user" },
+                parts: [
+                    {
+                        type: "file",
+                        mime: "image/png",
+                        url: `data:image/png;base64,${"a".repeat(220)}`,
+                    },
+                ],
+            },
+            {
+                info: { id: "m-assistant", role: "assistant" },
+                parts: [{ type: "text", text: "seen" }],
+            },
+        ] as unknown as MessageLike[];
+        const runPass = async (bust: boolean, turn: string) => {
+            const messages = cloneMessages(nativeMessages);
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    watermark: 1,
+                    messageTagNumbers: new Map([[messages[0], 1]]),
+                    resolvedProviderID: "anthropic",
+                    schedulerDecision: bust ? "execute" : "defer",
+                    pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                    contextUsage: { percentage: 60, inputTokens: 6000 },
+                    currentTurnId: turn,
+                }),
+            );
+            return messages;
+        };
+
+        const persist = spyOn(replayStorage, "addProcessedImageStrippedIds").mockReturnValue(false);
+        let first: MessageLike[];
+        let deferred: MessageLike[];
+        try {
+            first = await runPass(true, "turn-img-failed");
+            expect(persist).toHaveBeenCalledTimes(1);
+            expect([...getProcessedImageStrippedIds(db, sessionId)]).toEqual([]);
+            deferred = await runPass(false, "turn-img-deferred");
+            expect(persist).toHaveBeenCalledTimes(1);
+        } finally {
+            persist.mockRestore();
+        }
+        expect(JSON.stringify(deferred[0].parts)).toBe(JSON.stringify(first[0].parts));
+        expect(first[0].parts).toEqual(nativeMessages[0].parts);
+
+        const retried = await runPass(true, "turn-img-retry");
+        expect(retried[0].parts).toEqual([{ type: "text", text: "" }]);
+        expect([...getProcessedImageStrippedIds(db, sessionId)]).toEqual(["m-image"]);
+        const replayed = await runPass(false, "turn-img-replay");
+        expect(JSON.stringify(replayed[0].parts)).toBe(JSON.stringify(retried[0].parts));
     });
 
     it("replays frozen processed image strips on defer passes even when the watermark is zero", async () => {
@@ -5959,6 +9081,37 @@ describe("final message representation", () => {
             resolvedProviderID: "anthropic",
         });
         expect(JSON.stringify(lkgReplay)).toBe(replayBytes);
+    });
+
+    it("supported false permission captures the newest-tail decision while unsupported permission holds it", () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        for (const permission of [false, undefined, null, "true", 1, {}]) {
+            const sessionId = `ses-newest-tail-${String(permission)}`;
+            const messages = [
+                {
+                    info: { id: "newest", role: "assistant", sessionID: sessionId },
+                    parts: [{ type: "text", text: "already served tail" }],
+                },
+            ] as MessageLike[];
+            runRustModePostprocess({
+                db,
+                sessionId,
+                messages,
+                cacheBustingPass: false,
+                prefixPermissionSupported: typeof permission === "boolean",
+                fullFeatureMode: true,
+                resolvedProviderID: "anthropic",
+                trailingBlankSourceDecisions: new Map([["newest", "strip"]]),
+                trailingBlankNewestAssistantId: "newest",
+                tagger: createTagger(),
+                ctxReduceAvailability: { callable: false, frozen: true },
+            });
+            expect(getTrailingBlankDecisions(db, sessionId).get("newest")).toBe(
+                permission === false ? "strip" : undefined,
+            );
+            expect(messages[0]!.parts).toEqual([{ type: "text", text: "already served tail" }]);
+        }
     });
 
     it("lets Rust module trailing-blank output outrank host keep decisions", () => {
@@ -6866,14 +10019,17 @@ describe("final message representation", () => {
         expect(getTrailingBlankDecisions(db, sessionId).get("assistant-target")).toBe("strip");
     });
 
-    it("serves the frozen keep count when a live refresh loses its persistence race", async () => {
+    it("refuses when a live trailing-blank refresh loses its persistence race", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const sessionId = "ses-trailing-refresh-cas-failure";
         addTrailingBlankDecisions(db, sessionId, [["assistant-target", "keep:3"]]);
+        // Each decision is its own row, updated only while it still holds the value
+        // the writer read. Ignoring the update leaves zero changed rows, which the
+        // writer treats as a lost race on every retry.
         db.exec(`
             CREATE TRIGGER reject_trailing_blank_refresh
-            BEFORE UPDATE OF trailing_blank_decisions ON session_meta
+            BEFORE UPDATE ON session_replay_decisions
             WHEN NEW.session_id = '${sessionId}'
             BEGIN
                 SELECT RAISE(IGNORE);
@@ -6889,19 +10045,17 @@ describe("final message representation", () => {
             },
         ] as unknown as MessageLike[];
 
-        await runPostTransformPhase(
-            basePostTransformArgs(db, sessionId, messages, {
-                schedulerDecision: "defer",
-                resolvedProviderID: "anthropic",
-            }),
-        );
-
-        expect(messages[0].parts).toEqual([
-            { type: "text", text: "answer" },
-            { type: "text", text: "" },
-            { type: "text", text: "" },
-            { type: "text", text: "" },
-        ]);
+        await expect(
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    schedulerDecision: "defer",
+                    resolvedProviderID: "anthropic",
+                }),
+            ),
+        ).rejects.toMatchObject({
+            name: "DegradedPassRefusalError",
+            site: "trailing-blank-decision-persistence-failure",
+        });
         expect(getTrailingBlankDecisions(db, sessionId).get("assistant-target")).toBe("keep:3");
     });
 
@@ -7586,11 +10740,16 @@ describe("marker-drain reasoning representation", () => {
         applyFlushedStatuses(sessionId, db, first.targets);
         first.batch.finalize();
         stripStructuralNoise(applying);
+        // The applying pass is the first to see the pending target in a fresh
+        // process, so production would defer the marker once while discovery
+        // starts. This test is about the pass that applies it.
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
         await runPostTransformPhase(
             basePostTransformArgs(db, sessionId, applying, {
                 ...first,
                 tagger,
                 resolvedProviderID: "anthropic",
+                readLastServedMessages: () => source(),
                 deferredMaterializationSessions: new Set([sessionId]),
                 hiddenMessagesAtCompactionSeam: [applyingRaw[1]],
                 deferredHistoryWasPendingAtPassStart: true,
@@ -7968,7 +11127,7 @@ describe("ride-only configuration table", () => {
             targets,
             tags: getActiveTagsBySession(db, sessionId),
             sessionMeta: getOrCreateSessionMeta(db, sessionId),
-            emergencyCeilingTokens: 10_000,
+            emergencyCeilingTokens: 18_000,
         };
         const before = JSON.stringify(messages);
         const routine = await runPostTransformPhase(
@@ -8314,7 +11473,7 @@ describe("contract adversarial cache sequences", () => {
         const { resolveEpochFloorForPass, resetEpochFloorRegistryForTest } = await import(
             "../../features/magic-context/storage-meta-persisted"
         );
-        const dir = mkdtempSync(join(tmpdir(), "audit-floor-"));
+        const dir = createTestTempDirFromPath(join(tmpdir(), "audit-floor-"));
         tempDirs.push(dir);
         const path = join(dir, "context.db");
         db = new Database(path);
@@ -8397,7 +11556,7 @@ describe("contract adversarial cache sequences", () => {
     });
 
     it("contract marker contraction reopen reexpansion keeps frozen visible bytes", async () => {
-        const dir = mkdtempSync(join(tmpdir(), "audit-marker-"));
+        const dir = createTestTempDirFromPath(join(tmpdir(), "audit-marker-"));
         tempDirs.push(dir);
         const path = join(dir, "context.db");
         db = new Database(path);
@@ -8589,7 +11748,17 @@ it("contract OC 95 backstop bypasses consumed tool latch", async () => {
         return runPostTransformPhase(
             basePostTransformArgs(db, sessionId, messages, {
                 schedulerDecision: "execute",
-                contextUsage: { percentage, inputTokens: percentage * 1000 },
+                contextUsage: {
+                    percentage,
+                    // Follow the served tail after the first batch rather than
+                    // treating removed output as irreducible overhead.
+                    inputTokens:
+                        60_000 +
+                        messages.reduce(
+                            (sum, message) => sum + estimateMessageTokens(message).toolCall,
+                            0,
+                        ),
+                },
                 emergencyCeilingTokens: 65000,
                 targets,
                 tags: getActiveTagsBySession(db, sessionId),
@@ -8720,6 +11889,77 @@ it("contract OC zero yield stays armed and text-only reclaim consumes the shared
 });
 
 describe("ride-only queued drops", () => {
+    for (const [name, fullFeatureMode, schedulerDecision, queued, applies] of [
+        ["subagent execute drains queued drops", false, "execute", true, true],
+        ["primary execute holds queued drops", true, "execute", true, false],
+        ["subagent defer holds queued drops", false, "defer", true, false],
+        ["subagent empty execute is byte-identical", false, "execute", false, false],
+    ] as const) {
+        it(`issue 619 ${name}`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `issue-619-${name}`;
+            const message = makeToolMessage("issue-619-tool");
+            insertTag(
+                db,
+                sessionId,
+                "issue-619-call",
+                "tool",
+                1000,
+                1,
+                0,
+                "bash",
+                0,
+                message.info.id,
+            );
+            if (queued) padRecentToolSkeletonWindow(sessionId, 1);
+            const args = basePostTransformArgs(db, sessionId, [message], {
+                fullFeatureMode,
+                schedulerDecision: "defer",
+                schedulerDeferReason: undefined,
+                contextUsage: { percentage: 40, inputTokens: 40000 },
+                targets: new Map([[1, makeDropTarget(message)]]),
+                protectedTagIds: new Set(queued ? [] : [1]),
+            });
+            await runPostTransformPhase(args);
+            if (applies) {
+                const aged = makeToolMessage("issue-619-aged-tool");
+                insertTag(
+                    db,
+                    sessionId,
+                    "issue-619-aged-call",
+                    "tool",
+                    1000,
+                    22,
+                    0,
+                    "bash",
+                    0,
+                    aged.info.id,
+                );
+                args.messages.push(aged);
+                args.targets.set(22, makeDropTarget(aged));
+                // The queued drop and a distinct eligible age candidate must
+                // consume the same permission, not bust on successive passes.
+                args.sessionMeta.toolReclaimWatermark = 22;
+            }
+            const baseline = JSON.stringify(args.messages);
+            if (queued) queuePendingOp(db, sessionId, 1, "drop");
+            await runPostTransformPhase({ ...args, schedulerDecision });
+            expect(getPendingOps(db, sessionId)).toHaveLength(queued && !applies ? 1 : 0);
+            if (applies) {
+                expect(JSON.stringify(args.messages)).not.toBe(baseline);
+                expect(
+                    getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 22)?.status,
+                ).toBe("dropped");
+            } else expect(JSON.stringify(args.messages)).toBe(baseline);
+            const appliedBytes = JSON.stringify(args.messages);
+            for (let pass = 0; pass < 3; pass++) {
+                await runPostTransformPhase({ ...args, schedulerDecision });
+                expect(JSON.stringify(args.messages)).toBe(appliedBytes);
+            }
+        });
+    }
+
     for (const historianRunning of [false, true]) {
         it(`holds execute-only queued drops with historian=${historianRunning}`, async () => {
             db = new Database(":memory:");
@@ -8769,7 +12009,11 @@ describe("ride-only queued drops", () => {
                     await runPostTransformPhase({ ...args, schedulerDecision: "defer" });
                     expect(JSON.stringify(args.messages)).toBe(baseline);
                 }
-                args.pendingMaterializationSessions.add(sessionId);
+                requestPendingMaterialization(
+                    args.pendingMaterializationSessions,
+                    sessionId,
+                    "user_flush",
+                );
                 await runPostTransformPhase(args);
                 expect(getPendingOps(db, sessionId)).toHaveLength(0);
             } finally {
@@ -8816,7 +12060,7 @@ it("queued agent batches consume only one force episode", async () => {
     await runPostTransformPhase(args);
     expect(getPendingOps(db, sessionId)).toHaveLength(1);
     expect(JSON.stringify(args.messages)).toBe(frozen);
-    args.pendingMaterializationSessions.add(sessionId);
+    requestPendingMaterialization(args.pendingMaterializationSessions, sessionId, "user_flush");
     await runPostTransformPhase(args);
     expect(getPendingOps(db, sessionId)).toHaveLength(0);
 });
@@ -8878,12 +12122,16 @@ describe("postprocess defer instrumentation and scaling", () => {
             for (const increment of [7, 13]) {
                 step = increment;
                 logs.length = 0;
-                await runPostTransformPhase(
-                    basePostTransformArgs(db, "timed-defer", [], {
-                        channel1StateBySession: new Map(),
-                        resolvedProviderID: "anthropic",
-                    }),
+                await withTransformTimingSummary(() =>
+                    runPostTransformPhase(
+                        basePostTransformArgs(db, "timed-defer", [], {
+                            channel1StateBySession: new Map(),
+                            resolvedProviderID: "anthropic",
+                        }),
+                    ),
                 );
+                const summary = logs.filter((line) => line.startsWith("transform stages:"));
+                expect(summary).toHaveLength(1);
                 for (const stage of [
                     "setupAndOperations",
                     "replaySnapshot",
@@ -8898,9 +12146,11 @@ describe("postprocess defer instrumentation and scaling", () => {
                     "tailBaseline",
                     "tailGuard",
                 ]) {
-                    const records = logs.filter((line) => line.includes(`stage=pp.${stage} `));
+                    const records = [
+                        ...summary[0].matchAll(new RegExp(`pp\\.${stage}=([\\d.]+)ms`, "g")),
+                    ];
                     expect(records).toHaveLength(1);
-                    const elapsed = Number(records[0].match(/elapsed=([\d.]+)ms/)?.[1]);
+                    const elapsed = Number(records[0][1]);
                     expect(elapsed).toBeGreaterThanOrEqual(increment);
                     if (stage === "tailReads") expect(elapsed).toBe(increment);
                 }
@@ -8984,6 +12234,9 @@ describe("pending-ops and heuristics permission labels", () => {
         initializeDatabase(db);
 
         const publishedHistory = await permissionLines("ses-ride-published-history", {
+            readLastServedMessages: () => [
+                { info: { role: "user" }, parts: [{ type: "text", text: "previous history" }] },
+            ],
             contextUsage: { percentage: 20, inputTokens: 1_000 },
             historyRebuiltThisPass: true,
             pendingCompartmentInjection: {
@@ -9016,7 +12269,7 @@ describe("pending-ops and heuristics permission labels", () => {
     });
 });
 
-// Claude Fable 5.1 and Claude Opus 5.5 bind each signed thinking block to every
+// Claude Fable 5.1, Opus 5.5 and Sonnet 5.5 bind each signed thinking block to every
 // byte served before it, so a pass that busts the cache removes every thinking
 // block still on the wire (the provider would drop it or reject the request).
 // Every later pass replays the removal byte-identically; a defer pass never
@@ -9123,6 +12376,54 @@ describe("proactive strip of thinking on busting passes", () => {
         initializeDatabase(db);
     };
 
+    it("a budget-shrink HARD strips thinking on the resizing pass and not the next replay", async () => {
+        openDb();
+        const sessionId = "ses-proactive-budget-shrink";
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 1,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "user-prefix",
+                endMessageId: "user-prefix",
+                title: "large history",
+                content: "",
+                p1: "history bytes ".repeat(500),
+                p2: "dense",
+                p3: "brief",
+                p4: "anchor",
+                importance: 100,
+            },
+        ]);
+        const pass = (messages: MessageLike[], historyBudgetTokens: number) =>
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    resolvedProviderID: "anthropic",
+                    thinkingBindingRecoveryEnabledForModel: true,
+                    fullFeatureMode: true,
+                    schedulerDecision: "defer",
+                    m0M1: {
+                        projectPath: "git:budget-shrink",
+                        projectDirectory: "/nonexistent",
+                        historyBudgetTokens,
+                        historyBudgetPolicyIdentity: "p0.15:percentage:40",
+                    },
+                }),
+            );
+        await pass(buildSession(sessionId), 12000);
+        const shrinking = appendTurn(buildSession(sessionId), sessionId, "shrink");
+        const result = await pass(shrinking, 1);
+        expect(result.materializeReason).toContain("render_config:budget_shrink(");
+        expect(result.bustedThisPass).toBe(true);
+        expect(result.proactiveThinkingStrip?.messageIds).toContain("assistant-shrink");
+        expect(reasoningCount(findMessage(shrinking, "assistant-shrink"))).toBe(0);
+        const replay = appendTurn(shrinking, sessionId, "after-shrink");
+        const next = await pass(replay, 1);
+        expect(next.materialized).toBe(false);
+        expect(next.proactiveThinkingStrip).toBeNull();
+        expect(reasoningCount(findMessage(replay, "assistant-after-shrink"))).toBe(1);
+    });
+
     it("strips every thinking block on a busting pass; the next defer pass keeps the shared prefix hash", async () => {
         openDb();
         const sessionId = "ses-proactive-bust";
@@ -9152,6 +12453,98 @@ describe("proactive strip of thinking on busting passes", () => {
         expect(sha256(passB.slice(0, passA.length))).toBe(sha256(passA));
         expect(reasoningCount(findMessage(passB, "assistant-four"))).toBe(1);
     });
+
+    for (const [providerID, modelID] of [
+        ["google-vertex-anthropic", "claude-sonnet-5-5@20260930"],
+        ["vertex-eu-anthropic", "claude-opus-5-5"],
+        ["amazon-bedrock", "us.anthropic.claude-fable-5-1-v1:0"],
+        // Fable 5.2 and Mythos 5.1/5.2 run the same prefix check as Fable 5.1.
+        ["amazon-bedrock", "us.anthropic.claude-fable-5-2-v1:0"],
+        ["google-vertex-anthropic", "claude-fable-5-2@20261109"],
+        ["vertex-eu-anthropic", "claude-mythos-5-1"],
+        ["amazon-bedrock", "us.anthropic.claude-mythos-5-2-v1:0"],
+    ]) {
+        it(`TS and Rust-mode host strip/replay parity for ${providerID}/${modelID}`, async () => {
+            openDb();
+            const outputs: MessageLike[][] = [];
+            for (const rustMode of [false, true]) {
+                const sessionId = `ses-cloud-parity-${rustMode}`;
+                const postprocess = async (messages: MessageLike[], busting: boolean) => {
+                    const enabled = isPrefixBoundThinkingModel(providerID, modelID);
+                    if (rustMode) {
+                        return runRustModePostprocess({
+                            db,
+                            sessionId,
+                            messages,
+                            fullFeatureMode: true,
+                            resolvedProviderID: providerID,
+                            thinkingBindingRecoveryEnabledForModel: enabled,
+                            cacheBustingPass: busting,
+                            tagger: createTagger(),
+                            ctxReduceAvailability: { callable: true, frozen: true },
+                        });
+                    }
+                    return runPostTransformPhase(
+                        basePostTransformArgs(db, sessionId, messages, {
+                            resolvedProviderID: providerID,
+                            thinkingBindingRecoveryEnabledForModel: enabled,
+                            ...(busting
+                                ? { pendingMaterializationSessions: new Set([sessionId]) }
+                                : { schedulerDecision: "defer" as const }),
+                        }),
+                    );
+                };
+                const cloudSession = () => {
+                    const messages = buildSession(sessionId, "rebuilt prefix");
+                    messages.push({
+                        info: { id: "reasoning-only", role: "assistant", sessionID: sessionId },
+                        parts: [{ type: "redacted_thinking", data: "signed-redacted" }],
+                    } as unknown as MessageLike);
+                    return messages;
+                };
+                const cloudAssistants = [...ALL_ASSISTANTS, "reasoning-only"];
+                const initial = cloudSession();
+                const original = JSON.stringify(initial);
+                expect((await postprocess(initial, false)).proactiveThinkingStrip).toBeNull();
+                expect(JSON.stringify(initial)).toBe(original);
+                const bust = cloudSession();
+                expect((await postprocess(bust, true)).proactiveThinkingStrip).toEqual({
+                    messageIds: cloudAssistants,
+                });
+                expect(findMessage(bust, "reasoning-only").parts).toEqual([
+                    { type: "text", text: "[dropped]" },
+                ]);
+                for (const id of cloudAssistants) {
+                    expect(reasoningCount(findMessage(bust, id))).toBe(0);
+                }
+                for (let pass = 0; pass < 2; pass++) {
+                    const replay = appendTurn(cloudSession(), sessionId, "four");
+                    expect((await postprocess(replay, false)).proactiveThinkingStrip).toBeNull();
+                    expect(JSON.stringify(replay.slice(0, bust.length))).toBe(JSON.stringify(bust));
+                    expect(reasoningCount(findMessage(replay, "assistant-four"))).toBe(1);
+                }
+                const lkg = cloudSession();
+                replayRustModeBindingMismatchStrips({
+                    db,
+                    sessionId,
+                    messages: lkg,
+                    resolvedProviderID: providerID,
+                });
+                expect(JSON.stringify(lkg)).toBe(JSON.stringify(bust));
+                const recovery = appendTurn(cloudSession(), sessionId, "recovery");
+                armThinkingBindingRecovery(db, sessionId, "all_reasoning_bearing_assistants");
+                expect(
+                    (await postprocess(recovery, false)).thinkingBindingRecovery?.messageIds,
+                ).toContain("assistant-recovery");
+                expect(reasoningCount(findMessage(recovery, "assistant-recovery"))).toBe(0);
+                outputs.push(bust);
+            }
+            // Session routing metadata differs; provider-facing parts must not.
+            expect(outputs[0].map((message) => message.parts)).toEqual(
+                outputs[1].map((message) => message.parts),
+            );
+        });
+    }
 
     it("replays a strip byte-identically on a reasoning-only assistant with a trailing blank", async () => {
         openDb();
@@ -9215,7 +12608,7 @@ describe("proactive strip of thinking on busting passes", () => {
         );
     });
 
-    it("strips nothing and remembers nothing when the frozen set cannot be written", async () => {
+    it("refuses and remembers nothing when the proactive frozen set cannot be written", async () => {
         openDb();
         const sessionId = "ses-proactive-persist-failure";
         await serve(sessionId, buildSession(sessionId), { busting: false });
@@ -9224,8 +12617,10 @@ describe("proactive strip of thinking on busting passes", () => {
         );
         const failed = buildSession(sessionId, "re-rendered first user message");
         const before = JSON.stringify(failed);
-        const result = await serve(sessionId, failed, { busting: true });
-        expect(result.proactiveThinkingStrip).toBeNull();
+        await expect(serve(sessionId, failed, { busting: true })).rejects.toMatchObject({
+            name: "DegradedPassRefusalError",
+            site: "proactive-thinking-strip-persistence-failure",
+        });
         expect(JSON.stringify(failed)).toBe(before);
         expect(getMergedReasoningStrippedIds(db, sessionId)).toEqual(new Set());
 
@@ -9249,14 +12644,41 @@ describe("proactive strip of thinking on busting passes", () => {
         expect(getMergedReasoningStrippedIds(db, sessionId)).toEqual(new Set());
     });
 
-    it("leaves subagent sessions alone, as Rust mode does", async () => {
+    // Subagents used to be left out. The age lane no longer removes reasoning on
+    // prefix-bound models (an older removal invalidates every newer signed
+    // block), so a busting pass strips subagents' thinking the same way.
+    it("strips subagent sessions on a busting pass too", async () => {
         openDb();
         const sessionId = "ses-proactive-subagent";
         const pass = buildSession(sessionId, "re-rendered first user message");
         const result = await serve(sessionId, pass, { busting: true, fullFeatureMode: false });
-        expect(result.proactiveThinkingStrip).toBeNull();
-        expect(reasoningCount(findMessage(pass, "assistant-one"))).toBe(1);
-        expect(getMergedReasoningStrippedIds(db, sessionId)).toEqual(new Set());
+        expect(result.proactiveThinkingStrip).toEqual({ messageIds: ALL_ASSISTANTS });
+        for (const id of ALL_ASSISTANTS) expect(reasoningCount(findMessage(pass, id))).toBe(0);
+    });
+
+    it("strips Rust-mode subagents on a busting pass and replays it on defer", () => {
+        openDb();
+        const sessionId = "ses-proactive-rust-subagent";
+        const postprocess = (messages: MessageLike[], cacheBustingPass: boolean) =>
+            runRustModePostprocess({
+                db,
+                sessionId,
+                messages,
+                fullFeatureMode: false,
+                resolvedProviderID: "anthropic",
+                thinkingBindingRecoveryEnabledForModel: true,
+                cacheBustingPass,
+                tagger: createTagger(),
+                ctxReduceAvailability: { callable: true, frozen: true },
+            });
+        const busting = buildSession(sessionId, "re-rendered first user message");
+        expect(postprocess(busting, true).proactiveThinkingStrip).toEqual({
+            messageIds: ALL_ASSISTANTS,
+        });
+        for (const id of ALL_ASSISTANTS) expect(reasoningCount(findMessage(busting, id))).toBe(0);
+        const defer = buildSession(sessionId, "re-rendered first user message");
+        expect(postprocess(defer, false).proactiveThinkingStrip).toBeNull();
+        expect(sha256(defer)).toBe(sha256(busting));
     });
 
     it("strips through Rust-mode host postprocess only on a busting pass and replays it", () => {
@@ -9331,5 +12753,2985 @@ describe("proactive strip of thinking on busting passes", () => {
         });
         expect(result.proactiveThinkingStrip).toBeNull();
         expect(JSON.stringify(busting)).toBe(before);
+    });
+});
+
+// Each test is named after the row of Anthropic's "What counts as an edit" table
+// (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) that
+// the behavior relies on.
+describe("issue 619 first-application thinking accounting", () => {
+    for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]) {
+        for (const lane of ["image", "stale reduce", "sentinel"] as const) {
+            it(`${lane} alone invalidates later signed thinking on ${model}`, async () => {
+                db = new Database(":memory:");
+                initializeDatabase(db);
+                const sessionId = `accounting-${lane}-${model}`;
+                getOrCreateSessionMeta(db, sessionId);
+                updateSessionMeta(db, sessionId, { isSubagent: true });
+                const raw = [
+                    {
+                        info: { id: "head-user", role: "user" },
+                        parts: [{ type: "text", text: "first request" }],
+                    },
+                    {
+                        info: { id: "edit-owner", role: lane === "image" ? "user" : "assistant" },
+                        parts:
+                            lane === "image"
+                                ? [
+                                      {
+                                          type: "file",
+                                          mime: "image/png",
+                                          url: `data:image/png;base64,${"a".repeat(220)}`,
+                                      },
+                                  ]
+                                : lane === "stale reduce"
+                                  ? [
+                                        {
+                                            type: "tool",
+                                            tool: "ctx_reduce",
+                                            callID: "old-reduce",
+                                            state: {
+                                                status: "completed",
+                                                input: { drop: "1" },
+                                                output: "Queued",
+                                            },
+                                        },
+                                    ]
+                                  : [{ type: "text", text: "[dropped §1§]" }],
+                    },
+                    {
+                        info: { id: "middle-user", role: "user" },
+                        parts: [{ type: "text", text: "next request" }],
+                    },
+                    {
+                        info: { id: "a1", role: "assistant" },
+                        parts: [
+                            {
+                                type: "reasoning",
+                                text: "signed one",
+                                metadata: { anthropic: { signature: "sig-one" } },
+                            },
+                            { type: "text", text: "answer one" },
+                        ],
+                    },
+                    {
+                        info: { id: "later-user", role: "user" },
+                        parts: [{ type: "text", text: "last request" }],
+                    },
+                    {
+                        info: { id: "a2", role: "assistant" },
+                        parts: [
+                            {
+                                type: "reasoning",
+                                text: "signed two",
+                                metadata: { anthropic: { signature: "sig-two" } },
+                            },
+                            { type: "text", text: "answer two" },
+                        ],
+                    },
+                ] as MessageLike[];
+                addTrailingBlankDecisions(db, sessionId, [
+                    ["edit-owner", "strip"],
+                    ["a1", "strip"],
+                    ["a2", "strip"],
+                ]);
+                const serve = async (decision: "execute" | "defer") => {
+                    const messages = structuredClone(raw);
+                    const result = await runPostTransformPhase(
+                        basePostTransformArgs(db, sessionId, messages, {
+                            fullFeatureMode: false,
+                            resolvedProviderID: "anthropic",
+                            thinkingBindingRecoveryEnabledForModel: isPrefixBoundThinkingModel(
+                                "anthropic",
+                                model,
+                            ),
+                            schedulerDecision: decision,
+                            schedulerDeferReason: undefined,
+                            contextUsage: { percentage: 70, inputTokens: 70000 },
+                            watermark: lane === "image" ? 1 : 0,
+                            messageTagNumbers: new Map([[messages[1], 1]]),
+                        }),
+                    );
+                    return { messages, result };
+                };
+                const baseline = await serve("defer");
+                const applied = await serve("execute");
+                expect(JSON.stringify(applied.messages)).not.toBe(
+                    JSON.stringify(baseline.messages),
+                );
+                expect(applied.result.bustedThisPass).toBe(true);
+                expect(applied.result.proactiveThinkingStrip?.messageIds).toEqual(["a1", "a2"]);
+                expect(
+                    applied.messages
+                        .flatMap((message) => message.parts)
+                        .some((part) => part.type === "reasoning"),
+                ).toBe(false);
+                for (const decision of ["defer", "execute"] as const) {
+                    const replay = await serve(decision);
+                    expect(JSON.stringify(replay.messages)).toBe(JSON.stringify(applied.messages));
+                    expect(replay.result.bustedThisPass).toBe(false);
+                    expect(replay.result.proactiveThinkingStrip).toBeNull();
+                }
+            });
+        }
+    }
+});
+
+describe("issue 619 metadata-only trailing decisions", () => {
+    for (const [name, isSubagent, model] of [
+        ["primary bound", false, "claude-sonnet-5-5"],
+        ["subagent unbound", true, "claude-sonnet-4-5"],
+        ["subagent bound", true, "claude-sonnet-5-5"],
+    ] as const) {
+        it(`${name} keeps bytes and reports no bust when a historical strip already matches`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `metadata-only-${name}`;
+            getOrCreateSessionMeta(db, sessionId);
+            updateSessionMeta(db, sessionId, { isSubagent });
+            const raw = [
+                { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "one" }] },
+                {
+                    info: { id: "a1", role: "assistant" },
+                    parts: [
+                        {
+                            type: "reasoning",
+                            text: "signed one",
+                            metadata: { anthropic: { signature: "sig-one" } },
+                        },
+                        { type: "text", text: "answer one" },
+                    ],
+                },
+                { info: { id: "u2", role: "user" }, parts: [{ type: "text", text: "two" }] },
+                {
+                    info: { id: "a2", role: "assistant" },
+                    parts: [
+                        {
+                            type: "reasoning",
+                            text: "signed two",
+                            metadata: { anthropic: { signature: "sig-two" } },
+                        },
+                        { type: "text", text: "answer two" },
+                    ],
+                },
+            ] as MessageLike[];
+            const pass = async (schedulerDecision: "defer" | "execute") => {
+                const messages = structuredClone(raw);
+                const result = await runPostTransformPhase(
+                    basePostTransformArgs(db, sessionId, messages, {
+                        fullFeatureMode: !isSubagent,
+                        resolvedProviderID: "anthropic",
+                        thinkingBindingRecoveryEnabledForModel: isPrefixBoundThinkingModel(
+                            "anthropic",
+                            model,
+                        ),
+                        schedulerDecision,
+                        schedulerDeferReason: undefined,
+                        contextUsage: { percentage: 70, inputTokens: 70000 },
+                    }),
+                );
+                return { messages, result };
+            };
+            const baseline = await pass("defer");
+            expect(getTrailingBlankDecisions(db, sessionId).has("a1")).toBe(false);
+            for (let index = 0; index < 3; index++) {
+                const execute = await pass("execute");
+                expect(JSON.stringify(execute.messages)).toBe(JSON.stringify(baseline.messages));
+                expect(execute.result.prefixMutationPermitted).toBe(isSubagent);
+                expect(execute.result.bustedThisPass).toBe(false);
+                expect(execute.result.proactiveThinkingStrip).toBeNull();
+            }
+            expect(getTrailingBlankDecisions(db, sessionId).has("a1")).toBe(isSubagent);
+        });
+    }
+});
+
+describe("issue 619 terminal first edits", () => {
+    for (const [lane, placement, name] of [
+        [
+            "image",
+            "terminal",
+            "primary terminal image edit preserves thinking whose preceding prefix is unchanged",
+        ],
+        [
+            "stale",
+            "terminal",
+            "primary terminal stale edit preserves thinking whose preceding prefix is unchanged",
+        ],
+        [
+            "sentinel",
+            "terminal",
+            "primary terminal sentinel edit preserves thinking whose preceding prefix is unchanged",
+        ],
+        [
+            "stale",
+            "same-message",
+            "terminal stale part after its own signed block preserves the untouched prefix",
+        ],
+        [
+            "image",
+            "frozen-later",
+            "terminal image edit ignores later thinking already frozen for removal",
+        ],
+    ] as const) {
+        it(name, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `terminal-${lane}`;
+            getOrCreateSessionMeta(db, sessionId);
+            updateSessionMeta(db, sessionId, { isSubagent: false });
+            const raw = [
+                { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "one" }] },
+                {
+                    info: { id: "a1", role: "assistant" },
+                    parts: [
+                        {
+                            type: "reasoning",
+                            text: "signed one",
+                            metadata: { anthropic: { signature: "sig-one" } },
+                        },
+                        { type: "text", text: "answer one" },
+                    ],
+                },
+                { info: { id: "u2", role: "user" }, parts: [{ type: "text", text: "two" }] },
+                {
+                    info: { id: "edit", role: lane === "image" ? "user" : "assistant" },
+                    parts:
+                        lane === "image"
+                            ? [
+                                  {
+                                      type: "file",
+                                      mime: "image/png",
+                                      url: `data:image/png;base64,${"a".repeat(220)}`,
+                                  },
+                              ]
+                            : lane === "stale"
+                              ? [
+                                    {
+                                        type: "tool",
+                                        tool: "ctx_reduce",
+                                        callID: "terminal-reduce",
+                                        state: {
+                                            status: "completed",
+                                            input: { drop: "1" },
+                                            output: "Queued",
+                                        },
+                                    },
+                                ]
+                              : [{ type: "text", text: "[dropped §1§]" }],
+                },
+                { info: { id: "u3", role: "user" }, parts: [{ type: "text", text: "three" }] },
+                {
+                    info: { id: "a2", role: "assistant" },
+                    parts: [{ type: "text", text: "plain answer" }],
+                },
+            ] as MessageLike[];
+            if (placement === "same-message") {
+                raw[1].parts.push(raw[3].parts[0]);
+                raw.splice(3, 1);
+            }
+            if (placement === "frozen-later") {
+                raw[5].parts.unshift({
+                    type: "reasoning",
+                    text: "already frozen",
+                    metadata: { anthropic: { signature: "sig-two" } },
+                });
+                addMergedReasoningStrippedIds(db, sessionId, ["binding_mismatch:a2"]);
+            }
+            addTrailingBlankDecisions(db, sessionId, [
+                ["a1", "strip"],
+                ["edit", "strip"],
+                ["a2", "strip"],
+            ]);
+            const pass = async (force: boolean) => {
+                const messages = structuredClone(raw);
+                const result = await runPostTransformPhase(
+                    basePostTransformArgs(db, sessionId, messages, {
+                        resolvedProviderID: "anthropic",
+                        thinkingBindingRecoveryEnabledForModel: isPrefixBoundThinkingModel(
+                            "anthropic",
+                            "claude-sonnet-5-5",
+                        ),
+                        contextUsage: {
+                            percentage: force ? 96 : 20,
+                            inputTokens: force ? 96000 : 20000,
+                        },
+                        watermark: lane === "image" ? 1 : 0,
+                        messageTagNumbers: new Map([[messages[3], 1]]),
+                    }),
+                );
+                return { messages, result };
+            };
+            const baseline = await pass(false);
+            const edited = await pass(true);
+            expect(
+                edited.messages
+                    .flatMap((message) => message.parts)
+                    .filter((part) => part.type === "reasoning"),
+            ).toHaveLength(1);
+            if (placement === "same-message")
+                expect(JSON.stringify(edited.messages[1].parts[0])).toBe(
+                    JSON.stringify(baseline.messages[1].parts[0]),
+                );
+            else
+                expect(JSON.stringify(edited.messages.slice(0, 3))).toBe(
+                    JSON.stringify(baseline.messages.slice(0, 3)),
+                );
+            expect(JSON.stringify(edited.messages)).not.toBe(JSON.stringify(baseline.messages));
+            expect(edited.result.bustedThisPass).toBe(true);
+            expect(edited.result.proactiveThinkingStrip).toBeNull();
+            expect(edited.result.materialized).toBe(false);
+            for (const force of [false, true]) {
+                const replay = await pass(force);
+                expect(JSON.stringify(replay.messages)).toBe(JSON.stringify(edited.messages));
+                expect(replay.result.bustedThisPass).toBe(false);
+                expect(replay.result.proactiveThinkingStrip).toBeNull();
+            }
+        });
+    }
+});
+
+describe("prefix-bound all-or-none reasoning", () => {
+    const PROVIDER = "google-vertex-anthropic";
+    const sha256 = (value: unknown): string =>
+        createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const reasoningCount = (message: MessageLike): number =>
+        message.parts.filter((part) => (part as { type?: unknown }).type === "reasoning").length;
+
+    /**
+     * One user message (tag 1) and `steps` assistant steps; step i carries a
+     * signed reasoning part and a completed tool call and owns tag i + 2.
+     */
+    const boundLoop = (sessionId: string, steps: number, options: { untagged?: number } = {}) => {
+        const messages: MessageLike[] = [
+            {
+                // A historical context carrier, not the active real-user request.
+                info: { id: "user-0", role: "user", sessionID: sessionId, synthetic: true },
+                parts: [{ type: "text", text: "do the work" }],
+            } as unknown as MessageLike,
+        ];
+        const tags = new Map<MessageLike, number>([[messages[0], 1]]);
+        for (let step = 0; step < steps; step += 1) {
+            const message = {
+                info: {
+                    id: `assistant-${step}`,
+                    role: "assistant",
+                    sessionID: sessionId,
+                    tokens: { reasoning: 100 },
+                },
+                parts: [
+                    {
+                        type: "reasoning",
+                        text: `signed ${step}`,
+                        metadata: { anthropic: { signature: `sig-${step}` } },
+                    },
+                    {
+                        type: "tool",
+                        tool: "bash",
+                        callID: `call-${step}`,
+                        state: {
+                            status: "completed",
+                            input: {},
+                            output: `out ${step} `.repeat(200),
+                        },
+                    },
+                ],
+            } as unknown as MessageLike;
+            messages.push(message);
+            if (options.untagged !== step) tags.set(message, step + 2);
+        }
+        return { messages, tags };
+    };
+
+    const serve = (
+        sessionId: string,
+        session: ReturnType<typeof boundLoop>,
+        options: {
+            /** A force-band pass: busting, with no drop, fold or materialization of its own. */
+            force?: boolean;
+            /** A requested materialization, which also busts. */
+            flush?: boolean;
+            fullFeatureMode?: boolean;
+            clearReasoningAge?: number;
+            overrides?: Partial<PostTransformArgs>;
+        } = {},
+    ) =>
+        runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, session.messages, {
+                resolvedProviderID: PROVIDER,
+                thinkingBindingRecoveryEnabledForModel: true,
+                messageTagNumbers: session.tags,
+                keepReasoningTokens: options.clearReasoningAge === 999 ? 100_000 : 300,
+                fullFeatureMode: options.fullFeatureMode ?? true,
+                contextUsage: options.force
+                    ? { percentage: 96, inputTokens: 96_000 }
+                    : { percentage: 20, inputTokens: 1000 },
+                ...(options.flush ? { pendingMaterializationSessions: new Set([sessionId]) } : {}),
+                ...options.overrides,
+            }),
+        );
+
+    const openDb = () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+    };
+    const message = (session: ReturnType<typeof boundLoop>, id: string) =>
+        findMessage(session.messages, id);
+    const AGED = [0, 1, 2, 3, 4].map((step) => `assistant-${step}`);
+    const NEWER = [5, 6, 7].map((step) => `assistant-${step}`);
+
+    for (const fullFeatureMode of [true, false]) {
+        const who = fullFeatureMode ? "primary" : "subagent";
+        it(`${who}: a pressure opportunity alone keeps every signed block byte-identical instead of trimming an older prefix`, async () => {
+            openDb();
+            const sessionId = `ses-bound-trim-only-${who}`;
+            const served = boundLoop(sessionId, 8);
+            await serve(sessionId, served, { fullFeatureMode });
+            expect(served.messages.slice(1).every((m) => reasoningCount(m) === 1)).toBe(true);
+
+            const trim = boundLoop(sessionId, 8);
+            const result = await serve(sessionId, trim, { force: true, fullFeatureMode });
+            expect(getRemovedReasoningIds(db, sessionId)).toEqual(new Set());
+            for (const id of AGED) expect(reasoningCount(message(trim, id))).toBe(1);
+            // Nothing else changed, so no newer block is stripped.
+            expect(result.proactiveThinkingStrip).toBeNull();
+            expect(getMergedReasoningStrippedIds(db, sessionId)).toEqual(new Set());
+            for (const id of NEWER) {
+                expect(JSON.stringify(message(trim, id))).toBe(JSON.stringify(message(served, id)));
+            }
+
+            for (const steps of [8, 10]) {
+                const defer = boundLoop(sessionId, steps);
+                const deferResult = await serve(sessionId, defer, { fullFeatureMode });
+                expect(deferResult.proactiveThinkingStrip).toBeNull();
+                expect(sha256(defer.messages.slice(0, trim.messages.length))).toBe(
+                    sha256(trim.messages),
+                );
+            }
+        });
+    }
+
+    it('"Clear or shorten an earlier `tool_result`" invalidates every later block, so a pass that trims and also applies a drop strips every signed block', async () => {
+        openDb();
+        const sessionId = "ses-bound-trim-and-drop";
+        await serve(sessionId, boundLoop(sessionId, 8));
+        const pass = boundLoop(sessionId, 8);
+        const dropped = message(pass, "assistant-6");
+        insertTag(db, sessionId, "call-6", "tool", 1000, 8, 0, "bash", 0, "assistant-6");
+        padRecentToolSkeletonWindow(sessionId, 9);
+        queuePendingOp(db, sessionId, 8, "drop");
+        const result = await serve(sessionId, pass, {
+            force: true,
+            overrides: { targets: new Map([[8, makeDropTarget(dropped)]]) },
+        });
+        expect(getPendingOps(db, sessionId)).toHaveLength(0);
+        expect(getRemovedReasoningIds(db, sessionId)).toEqual(new Set());
+        expect(result.proactiveThinkingStrip?.messageIds).toEqual(
+            expect.arrayContaining([...AGED, ...NEWER]),
+        );
+        for (const m of pass.messages.slice(1)) expect(reasoningCount(m)).toBe(0);
+    });
+
+    it('"Change the top-level `system` string or blocks" is invalid, and a requested materialization cannot say whether it changed it, so a trimming pass that materializes strips every signed block', async () => {
+        openDb();
+        const sessionId = "ses-bound-trim-and-flush";
+        await serve(sessionId, boundLoop(sessionId, 8));
+        const pass = boundLoop(sessionId, 8);
+        const result = await serve(sessionId, pass, { flush: true });
+        expect(getRemovedReasoningIds(db, sessionId)).toEqual(new Set());
+        expect(result.proactiveThinkingStrip?.messageIds).toEqual(expect.arrayContaining(NEWER));
+        for (const m of pass.messages.slice(1)) expect(reasoningCount(m)).toBe(0);
+    });
+
+    it("a missing tag cannot authorize partial stripping before kept signed thinking", async () => {
+        openDb();
+        const sessionId = "ses-bound-gap";
+        await serve(sessionId, boundLoop(sessionId, 8, { untagged: 2 }));
+        const pass = boundLoop(sessionId, 8, { untagged: 2 });
+        const result = await serve(sessionId, pass, { force: true });
+        expect(result.proactiveThinkingStrip).toBeNull();
+        expect(getRemovedReasoningIds(db, sessionId)).toEqual(new Set());
+        for (const step of [0, 1, 2, 3, 4, 5, 6, 7]) {
+            expect(reasoningCount(message(pass, `assistant-${step}`))).toBe(1);
+        }
+    });
+
+    it("full-bust omissions never return and newer blocks are not partially stripped", async () => {
+        openDb();
+        const sessionId = "ses-bound-never-restore";
+        await serve(sessionId, boundLoop(sessionId, 8));
+        await serve(sessionId, boundLoop(sessionId, 8), { force: true });
+        expect(getRemovedReasoningIds(db, sessionId)).toEqual(new Set());
+
+        // A later busting pass that selects nothing new still serves the removal.
+        const quiet = boundLoop(sessionId, 8);
+        await serve(sessionId, quiet, { force: true, clearReasoningAge: 999 });
+        for (const id of AGED) expect(reasoningCount(message(quiet, id))).toBe(1);
+
+        // A materializing pass strips everything; the strip set is replayed.
+        const flush = boundLoop(sessionId, 8);
+        await serve(sessionId, flush, { flush: true });
+        for (const m of flush.messages.slice(1)) expect(reasoningCount(m)).toBe(0);
+
+        // New steps arrive. The trim passes over the stripped messages and
+        // removes the newly aged steps, without stripping the newest ones.
+        const grown = boundLoop(sessionId, 14);
+        const result = await serve(sessionId, grown, { force: true });
+        expect(result.proactiveThinkingStrip).toBeNull();
+        for (const step of [0, 1, 2, 3, 4, 5, 6, 7]) {
+            expect(reasoningCount(message(grown, `assistant-${step}`))).toBe(0);
+        }
+        for (const step of [8, 9, 10, 11, 12, 13]) {
+            expect(reasoningCount(message(grown, `assistant-${step}`))).toBe(1);
+        }
+        expect(getRemovedReasoningIds(db, sessionId)).toEqual(new Set());
+    });
+
+    it("timeout skips do not treat provisional hint rows as served prefix edits", async () => {
+        openDb();
+        let provisional = false;
+        const spy = spyOn(autoSearchRunner, "runAutoSearchHint").mockImplementation(
+            async ({ sessionId }) => {
+                if (provisional)
+                    replayStorage.appendAutoSearchHintDecision(db, sessionId, {
+                        messageId: "fresh-user",
+                        decision: "hint",
+                        text: "\n\n<ctx-search-hint>unserved row</ctx-search-hint>",
+                    });
+                return { ok: false, kind: "timeout" };
+            },
+        );
+        try {
+            const outputs: string[] = [];
+            for (const writeRow of [false, true]) {
+                provisional = writeRow;
+                const sessionId = `ses-skip-provisional-${writeRow}`;
+                const warm = boundLoop(sessionId, 8);
+                warm.messages.push({
+                    info: { id: "fresh-user", role: "user" },
+                    parts: [{ type: "text", text: "new question" }],
+                } as unknown as MessageLike);
+                await serve(sessionId, warm, { clearReasoningAge: 999 });
+                const pass = boundLoop(sessionId, 8);
+                pass.messages.push({
+                    info: { id: "fresh-user", role: "user" },
+                    parts: [{ type: "text", text: "new question" }],
+                } as unknown as MessageLike);
+                const result = await serve(sessionId, pass, {
+                    force: true,
+                    clearReasoningAge: 999,
+                    overrides: {
+                        projectPath: "git:throwaway",
+                        autoSearch: { enabled: true, scoreThreshold: 0, minPromptChars: 1 },
+                    },
+                });
+                expect(result.proactiveThinkingStrip).toBeNull();
+                outputs.push(
+                    JSON.stringify(
+                        pass.messages.map((message) => ({
+                            role: message.info.role,
+                            parts: message.parts,
+                        })),
+                    ),
+                );
+            }
+            expect(outputs[1]).toBe(outputs[0]);
+            expect(outputs[1]).toContain("signed 7");
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    it("review: a served hint still strips signed thinking and its defer replay is byte-identical", async () => {
+        openDb();
+        const embedding = await import("../../features/magic-context/memory/embedding");
+        const worker = await import("./auto-search-worker-client");
+        const { autoSearchTestSnapshot } = await import("./auto-search-snapshot.fixture");
+        const snapshot = spyOn(embedding, "getProjectEmbeddingSnapshot").mockReturnValue(
+            autoSearchTestSnapshot("git:review-healthy"),
+        );
+        const search = spyOn(worker, "searchAutoHint").mockResolvedValue([
+            {
+                source: "memory",
+                content: "historian cache wiring details",
+                score: 1,
+                memoryId: 1,
+                category: "ARCHITECTURE_DECISIONS",
+                matchType: "fts",
+            },
+        ]);
+        const sessionId = "review-healthy-thinking";
+        const fresh = () =>
+            ({
+                info: { id: "fresh-user", role: "user" },
+                parts: [{ type: "text", text: "historian cache wiring details" }],
+            }) as MessageLike;
+        try {
+            const warm = boundLoop(sessionId, 8);
+            warm.messages.push(fresh());
+            await serve(sessionId, warm, { clearReasoningAge: 999 });
+            const pass = boundLoop(sessionId, 8);
+            pass.messages.push(fresh());
+            const result = await serve(sessionId, pass, {
+                force: true,
+                clearReasoningAge: 999,
+                overrides: {
+                    projectPath: "git:review-healthy",
+                    autoSearch: { enabled: true, scoreThreshold: 0, minPromptChars: 1 },
+                },
+            });
+            expect(search).toHaveBeenCalledTimes(1);
+            expect(JSON.stringify(pass.messages)).toContain("<ctx-search-hint>");
+            expect(result.proactiveThinkingStrip?.messageIds).toHaveLength(8);
+            expect(JSON.stringify(pass.messages)).not.toContain("signed 7");
+            const defer = boundLoop(sessionId, 8);
+            defer.messages.push(fresh());
+            const replay = await serve(sessionId, defer, {
+                clearReasoningAge: 999,
+                overrides: {
+                    projectPath: "git:review-healthy",
+                    autoSearch: { enabled: true, scoreThreshold: 0, minPromptChars: 1 },
+                },
+            });
+            expect(replay.proactiveThinkingStrip).toBeNull();
+            const bytes = (messages: MessageLike[]) =>
+                JSON.stringify(
+                    messages.map((message) => ({ role: message.info.role, parts: message.parts })),
+                );
+            expect(bytes(defer.messages)).toBe(bytes(pass.messages));
+        } finally {
+            search.mockRestore();
+            snapshot.mockRestore();
+        }
+    });
+
+    it("Rust-mode host keeps newer blocks on a module bust whose only edit is the oldest-prefix trim, and strips them otherwise", () => {
+        openDb();
+        const postprocess = (
+            sessionId: string,
+            messages: MessageLike[],
+            moduleReasoningTrimOnly: boolean,
+        ) =>
+            runRustModePostprocess({
+                db,
+                sessionId,
+                messages,
+                fullFeatureMode: true,
+                resolvedProviderID: PROVIDER,
+                thinkingBindingRecoveryEnabledForModel: true,
+                cacheBustingPass: true,
+                moduleReasoningTrimOnly,
+                tagger: createTagger(),
+                ctxReduceAvailability: { callable: true, frozen: true },
+            });
+        const kept = boundLoop("ses-rust-trim-only", 8).messages;
+        const before = JSON.stringify(kept);
+        expect(postprocess("ses-rust-trim-only", kept, true).proactiveThinkingStrip).toBeNull();
+        expect(JSON.stringify(kept)).toBe(before);
+
+        const stripped = boundLoop("ses-rust-other-edit", 8).messages;
+        expect(
+            postprocess("ses-rust-other-edit", stripped, false).proactiveThinkingStrip?.messageIds,
+        ).toHaveLength(8);
+        for (const m of stripped.slice(1)) expect(reasoningCount(m)).toBe(0);
+    });
+});
+function seedProtectedReviewSession(id: string, tool = "probe", repeats = 3000) {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    const add = (number: number): MessageLike => {
+        insertTag(
+            db,
+            id,
+            `call-${number}`,
+            "tool",
+            repeats * 5,
+            number,
+            0,
+            tool,
+            0,
+            `owner-${number}`,
+            null,
+            { tokenCount: repeats, inputTokenCount: 0, reasoningTokenCount: 0 },
+        );
+        return {
+            info: { id: `owner-${number}`, role: "assistant" },
+            parts: [
+                {
+                    type: "tool",
+                    tool,
+                    callID: `call-${number}`,
+                    state: { status: "completed", input: {}, output: "word ".repeat(repeats) },
+                },
+            ],
+        } as MessageLike;
+    };
+    return { add };
+}
+
+it("impossible protected reclaim refuses an over-limit wire before provider rejection", async () => {
+    const id = "protected-impossible-reclaim";
+    const { add } = seedProtectedReviewSession(id, "probe", 12000);
+    const messages = Array.from({ length: 8 }, (_, index) => add(index + 1));
+    const total = estimateMessageTokens(messages[0]).toolCall * messages.length;
+    expect(total).toBeGreaterThan(16000);
+    const result = await runPostTransformPhase(
+        basePostTransformArgs(db, id, messages, {
+            tags: getActiveTagsBySession(db, id),
+            protectedTools: { probe: 8 },
+            targets: new Map(
+                messages.map((message, index) => [index + 1, makeDropTarget(message)]),
+            ),
+            schedulerDecision: "execute",
+            contextUsage: { percentage: 100, inputTokens: total },
+            usableWindow: 16000,
+            emergencyCeilingTokens: 16000,
+        }),
+    );
+    expect(result.emergencyReclaimedTokens).toBe(0);
+    expect(getTagsBySession(db, id).every((tag) => tag.status === "active")).toBe(true);
+    expect(
+        messages.reduce((sum, message) => sum + estimateMessageTokens(message).toolCall, 0),
+    ).toBeGreaterThan(16000);
+    expect(
+        evaluateEmergencyFailClosed({
+            usagePercentage: 100,
+            emergencyRecoveryArmed: false,
+            emergencyRecoveryOrigin: null,
+            foldMaterializedThisPass: false,
+            finalWireEstimate: {
+                tokens: total,
+                trusted: true,
+                refusalGrade: true,
+                refusalTokens: total,
+            },
+            providerProvenLimitTokens: 16000,
+            protectedToolTokens: total,
+        }).shouldAbort,
+    ).toBe(true);
+});
+it("newest protected ctx_reduce results survive automatic stale stripping", async () => {
+    const id = "protected-stale-reduce";
+    const { add } = seedProtectedReviewSession(id, "ctx_reduce");
+    const messages = [
+        add(1),
+        add(2),
+        add(3),
+        ...Array.from(
+            { length: 30 },
+            (_, n) =>
+                ({
+                    info: { id: `later-${n}`, role: n % 2 ? "assistant" : "user" },
+                    parts: [{ type: "text", text: `later unrelated message ${n}` }],
+                }) as MessageLike,
+        ),
+    ];
+    const before = JSON.stringify(messages.slice(0, 3));
+    await runPostTransformPhase(
+        basePostTransformArgs(db, id, messages, {
+            tags: getActiveTagsBySession(db, id),
+            schedulerDecision: "execute",
+            pendingMaterializationSessions: new Set([id]),
+            protectedCount: 20,
+            resolvedProviderID: "anthropic",
+        }),
+    );
+    expect(getTagsBySession(db, id).every((tag) => tag.status === "active")).toBe(true);
+    expect(JSON.stringify(messages.slice(0, 3))).toBe(before);
+});
+it("protected map edits on SOFT+ leave U and the Channel 2 lease unchanged until rebuilding", async () => {
+    const id = "protected-map-nudge";
+    const { add } = seedProtectedReviewSession(id, "probe", 12000);
+    const messages = [
+        add(1),
+        {
+            info: { id: "tail", role: "user" },
+            parts: [{ type: "text", text: "continue" }],
+        } as MessageLike,
+    ];
+    const state = new Map<string, Channel1State>();
+    const run = (overrides: Partial<PostTransformArgs> = {}) =>
+        runPostTransformPhase(
+            basePostTransformArgs(db, id, messages, {
+                tags: getActiveTagsBySession(db, id),
+                channel1StateBySession: state,
+                ...overrides,
+            }),
+        );
+    await run();
+    const before = JSON.stringify(messages);
+    const previousU = effectiveTailHygiene(state.get(id)!).u;
+    expect(previousU).toBeGreaterThan(6000);
+    setChannel2NudgeState(db, id, "delivered");
+    const deferred = await run({ protectedTools: { probe: 1 } });
+    expect(deferred.bustedThisPass).toBe(false);
+    expect(JSON.stringify(messages)).toBe(before);
+    expect({
+        u: effectiveTailHygiene(state.get(id)!).u,
+        lease: getChannel2NudgeState(db, id),
+    }).toEqual({ u: previousU, lease: "delivered" });
+    // This queued drop changes the request bytes, unlike replaying an unchanged baseline.
+    const trigger = makeToolMessage("flush-trigger");
+    messages.splice(1, 0, trigger);
+    insertTag(db, id, "flush-call", "tool", 4000, 2, 0, "bash", 0, "flush-trigger");
+    queuePendingOp(db, id, 2, "drop");
+    const rebuilt = await run({
+        protectedTools: { probe: 1 },
+        targets: new Map([[2, makeDropTarget(trigger)]]),
+        pendingMaterializationSessions: new Set([id]),
+    });
+    expect(rebuilt.bustedThisPass).toBe(true);
+    expect(effectiveTailHygiene(state.get(id)!).u).toBeLessThanOrEqual(6000);
+    expect(getChannel2NudgeState(db, id)).toBe("");
+});
+
+it("legacy default-only upgrade does not rearm Channel 2 on SOFT+", async () => {
+    const id = "protected-default-upgrade";
+    const { add } = seedProtectedReviewSession(id, "todowrite", 12000);
+    const messages = [
+        add(1),
+        {
+            info: { id: "tail", role: "user" },
+            parts: [{ type: "text", text: "continue" }],
+        } as MessageLike,
+    ];
+    const previous = refreshTailHygieneBaseline({
+        messages,
+        tags: getActiveTagsBySession(db, id),
+        protectedTagNumbers: new Set(),
+        protectedTools: { todowrite: 0 },
+        cacheBusting: true,
+    });
+    // Legacy baselines have no saved policy; they protect three ctx_reduce results
+    // but do not protect todowrite results.
+    delete previous.protectedToolsPolicy;
+    expect(effectiveTailHygiene(previous).u).toBeGreaterThan(6000);
+    const state = new Map<string, Channel1State>([
+        [
+            id,
+            {
+                ...previous,
+                usableWindow: 128000,
+                realUserTurnCount: 1,
+                reducedSinceRefresh: false,
+                oldestReclaimableToolTags: [],
+            },
+        ],
+    ]);
+    setChannel2NudgeState(db, id, "delivered");
+    const before = JSON.stringify(messages);
+    const result = await runPostTransformPhase(
+        basePostTransformArgs(db, id, messages, {
+            tags: getActiveTagsBySession(db, id),
+            channel1StateBySession: state,
+        }),
+    );
+    expect(result.bustedThisPass).toBe(false);
+    expect(JSON.stringify(messages)).toBe(before);
+    expect(effectiveTailHygiene(state.get(id)!).u).toBe(effectiveTailHygiene(previous).u);
+    expect(getChannel2NudgeState(db, id)).toBe("delivered");
+});
+
+it("rotation on SOFT+ preserves served bytes and keeps queued mass out of U", async () => {
+    const id = "protected-nudge-rotation";
+    const { add } = seedProtectedReviewSession(id);
+    const first = add(1);
+    const messages = [
+        first,
+        {
+            info: { id: "tail", role: "user" },
+            parts: [{ type: "text", text: "continue" }],
+        } as MessageLike,
+    ];
+    const state = new Map<string, Channel1State>();
+    queuePendingOp(db, id, 1, "drop");
+    const run = () =>
+        runPostTransformPhase(
+            basePostTransformArgs(db, id, messages, {
+                tags: getActiveTagsBySession(db, id),
+                protectedTools: { probe: 1 },
+                channel1StateBySession: state,
+                targets: new Map([[1, makeDropTarget(first)]]),
+            }),
+        );
+    await run();
+    const before = JSON.stringify(messages);
+    const beforeU = effectiveTailHygiene(state.get(id)!).u;
+    messages.push(add(2));
+    const result = await run();
+    expect(result.bustedThisPass).toBe(false);
+    expect(JSON.stringify(messages.slice(0, 2))).toBe(before);
+    expect(getPendingOps(db, id)).toHaveLength(1);
+    expect(effectiveTailHygiene(state.get(id)!).u).toBe(beforeU);
+});
+
+import { effectiveTailHygiene, refreshTailHygieneBaseline } from "./tail-hygiene-walk";
+
+it("unchanged defaults do not imply identical emergency selection on a rebuilding upgrade", () => {
+    const id = "protected-upgrade-emergency";
+    const { add } = seedProtectedReviewSession(id, "todowrite", 12000);
+    for (let n = 1; n <= 8; n++) add(n);
+    const tags = getActiveTagsBySession(db, id).map((tag) => ({
+        ...tag,
+        servedTokens: 12000,
+        reclaimableTokens: 12000,
+    }));
+    const input = {
+        tags,
+        floorTags: tags,
+        maxTag: 8,
+        protectedCutoff: null,
+        usagePercentage: 95,
+        currentTotalInputTokens: 96000,
+        ceilingTokens: 16000,
+        priorInputSample: 0,
+        hasPriorDrop: false,
+    };
+    // Under the old policy, one todowrite result was not exempt from emergency removal.
+    expect(planEmergencyDrop({ ...input, protectedTools: { todowrite: 0 } }).tagNumbers).toContain(
+        8,
+    );
+    expect(planEmergencyDrop(input).tagNumbers).not.toContain(8);
+});
+
+it("a rotated held drop strips newer signed reasoning on its priced application", async () => {
+    const id = "protected-held-thinking";
+    const { add } = seedProtectedReviewSession(id);
+    const first = add(1);
+    const signed = {
+        info: { id: "signed", role: "assistant" },
+        parts: [
+            {
+                type: "reasoning",
+                text: "signed thinking",
+                metadata: { anthropic: { signature: "opaque" } },
+            },
+            { type: "text", text: "answer" },
+        ],
+    } as MessageLike;
+    const messages = [
+        first,
+        signed,
+        {
+            info: { id: "tail", role: "user" },
+            parts: [{ type: "text", text: "continue" }],
+        } as MessageLike,
+    ];
+    queuePendingOp(db, id, 1, "drop");
+    const run = (overrides: Partial<PostTransformArgs> = {}) =>
+        runPostTransformPhase(
+            basePostTransformArgs(db, id, messages, {
+                tags: getActiveTagsBySession(db, id),
+                protectedTools: { probe: 1 },
+                resolvedProviderID: "anthropic",
+                thinkingBindingRecoveryEnabledForModel: true,
+                targets: new Map([[1, makeDropTarget(first)]]),
+                ...overrides,
+            }),
+        );
+    await run();
+    expect(signed.parts.some((part) => part.type === "reasoning")).toBe(true);
+    messages.push(add(2));
+    const result = await run({
+        schedulerDecision: "execute",
+        pendingMaterializationSessions: new Set([id]),
+    });
+    expect(getTagsBySession(db, id)[0].status).toBe("dropped");
+    expect(result.proactiveThinkingStrip?.messageIds).toContain("signed");
+    expect(
+        signed.parts.some(
+            (part) =>
+                part.type === "reasoning" && (part as { text?: string }).text === "signed thinking",
+        ),
+    ).toBe(false);
+});
+
+import { planEmergencyDrop } from "./emergency-drop";
+
+it("logs the executed pressure fold reason instead of the earlier soft decision", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    const sessionId = "ses-fold-log-reason";
+    const projectPath = "git:fold-log-reason";
+    const state = getOrCreateSessionMeta(db, sessionId);
+    const m0M1 = {
+        projectPath,
+        projectDirectory: "/missing-fold-log-project",
+        injectDocs: false,
+        historyBudgetTokens: 1000,
+    };
+    injectM0M1({ db, sessionId, state, ...m0M1 });
+    appendCompartments(db, sessionId, [
+        {
+            sequence: 0,
+            startMessage: 0,
+            endMessage: 1,
+            startMessageId: "fold-log-start",
+            endMessageId: "fold-log-end",
+            title: "Large delta",
+            content: "Large delta",
+            p1: "substantive history ".repeat(600),
+            p2: "summary",
+            p3: "outcome",
+            p4: "anchor",
+            importance: 70,
+            legacy: 0,
+        },
+    ]);
+    const log = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+    try {
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, [], { schedulerDecision: "execute", m0M1 }),
+        );
+        const lines = log.mock.calls.map((call) => call[1]);
+        expect(lines).toContain(
+            "m[0] HARD fold decision: reason=drift executed=true bustsServedPrefix=true",
+        );
+        expect(lines.some((line) => line.includes("reason=unknown"))).toBe(false);
+    } finally {
+        log.mockRestore();
+    }
+});
+
+it("fold preparation retries rather than overwriting a changed legacy tool tag", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    const sessionId = "ses-fold-tag-snapshot";
+    getOrCreateSessionMeta(db, sessionId);
+    db.prepare(
+        "INSERT INTO tags (session_id, tag_number, type, status, drop_mode) VALUES (?, 1, 'tool', 'dropped', 'truncated')",
+    ).run(sessionId);
+    const targets = new Map<number, TagTarget>([
+        [
+            1,
+            {
+                canDrop: () => true,
+                inputStringBytes: () => 10,
+                cannotRemove: () => false,
+                wouldStrandConversationEnd: () => false,
+                drop: () => "absent",
+                skeletonReal: () => "absent",
+            } as TagTarget,
+        ],
+    ]);
+    const original = compartmentInjection.injectM0M1;
+    let attempts = 0;
+    const inject = spyOn(compartmentInjection, "injectM0M1").mockImplementation((options) =>
+        original({
+            ...options,
+            beforeCacheCommitForTest: () => {
+                attempts++;
+                if (attempts === 1)
+                    db.prepare(
+                        "UPDATE tags SET status = 'active', drop_mode = 'full' WHERE session_id = ? AND tag_number = 1",
+                    ).run(sessionId);
+            },
+        }),
+    );
+    try {
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, [], {
+                targets,
+                m0M1: {
+                    projectPath: "git:fold-tag-snapshot",
+                    projectDirectory: "/missing-fold-tag-project",
+                    injectDocs: false,
+                },
+            }),
+        );
+        expect(attempts).toBe(2);
+        expect(
+            db
+                .prepare(
+                    "SELECT status, drop_mode FROM tags WHERE session_id = ? AND tag_number = 1",
+                )
+                .get(sessionId),
+        ).toEqual({ status: "active", drop_mode: "full" });
+    } finally {
+        inject.mockRestore();
+    }
+});
+
+// Observe each named edit's admission or persisted decision, plus served bytes.
+// A tool loop held for recent heavy reasoning must retain queued work while the
+// hold lasts, even when usage crosses the execute threshold.
+describe("active-thinking shared bust permission", () => {
+    for (const lane of [
+        "pending drain",
+        "heuristics",
+        "caveman",
+        "age sweep",
+        "synthetic todo",
+        "thinking strip",
+    ] as const) {
+        it(`held execute denies ${lane}`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `hold-${lane}`;
+            const source = [
+                {
+                    info: { id: "old-user", role: "user" },
+                    parts: [{ type: "text", text: "old task" }],
+                },
+                {
+                    info: { id: "old-answer", role: "assistant" },
+                    parts: [
+                        { type: "reasoning", text: "old signed thought" },
+                        {
+                            type: "text",
+                            text: "The project is in the directory and it is the important file.".repeat(
+                                20,
+                            ),
+                        },
+                    ],
+                },
+                {
+                    info: { id: "active-user", role: "user" },
+                    parts: [{ type: "text", text: "continue" }],
+                },
+                {
+                    info: { id: "active-answer", role: "assistant" },
+                    parts: [
+                        { type: "reasoning", text: "active signed thought" },
+                        {
+                            type: "text",
+                            text: "The current task is in the directory and it is the important file.".repeat(
+                                20,
+                            ),
+                        },
+                    ],
+                },
+            ] as MessageLike[];
+            const pending = new Set([sessionId]);
+            const pass = async (execute: boolean) => {
+                const messages = structuredClone(source);
+                const tagger = createTagger();
+                tagger.initFromDb(sessionId, db);
+                const tagged = tagMessages(sessionId, messages, tagger, db);
+                const result = await runPostTransformPhase(
+                    basePostTransformArgs(db, sessionId, messages, {
+                        tagger,
+                        ...tagged,
+                        tags: getActiveTagsBySession(db, sessionId),
+                        freezeM0M1: true,
+                        activeThinkingTurn: true,
+                        // The transform's bounded hold verdict: recent heavy reasoning
+                        // below the cap (66% < 75%).
+                        activeThinkingPrefixHold: true,
+                        resolvedProviderID: "anthropic",
+                        resolvedModelID: "claude-opus-5-5",
+                        thinkingBindingRecoveryEnabledForModel: true,
+                        schedulerDecision: execute ? "execute" : "defer",
+                        contextUsage: { percentage: execute ? 66 : 20, inputTokens: 66_000 },
+                        pendingMaterializationSessions: execute ? pending : new Set(),
+                        cavemanTextCompression: { enabled: true, minChars: 10 },
+                        currentTurnId: "active-user",
+                    }),
+                );
+                return { messages, result };
+            };
+            const baseline = await pass(false);
+            const tag = getTagsBySession(db, sessionId).find((row) =>
+                row.messageId.startsWith("old-answer"),
+            )!;
+            expect(tag).toBeDefined();
+            queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+            updateSessionMeta(db, sessionId, {
+                lastTodoState: JSON.stringify([
+                    {
+                        id: "held-todo",
+                        content: "deferred todo",
+                        status: "pending",
+                        priority: "medium",
+                    },
+                ]),
+            });
+            const drain = spyOn(operations, "applyPendingOperations");
+            const cleanup = spyOn(heuristicCleanup, "applyHeuristicCleanup");
+            try {
+                const held = await pass(true);
+                if (lane === "pending drain") expect(drain).not.toHaveBeenCalled();
+                if (lane === "heuristics" || lane === "caveman")
+                    expect(cleanup).not.toHaveBeenCalled();
+                if (lane === "age sweep")
+                    expect(getOrCreateSessionMeta(db, sessionId).toolReclaimWatermark).toBe(0);
+                if (lane === "synthetic todo")
+                    expect(getPersistedTodoSyntheticAnchor(db, sessionId)).toBeNull();
+                if (lane === "thinking strip")
+                    expect(held.result.proactiveThinkingStrip).toBeNull();
+                expect(JSON.stringify(held.messages)).toBe(JSON.stringify(baseline.messages));
+                expect(getPendingOps(db, sessionId)).toHaveLength(1);
+                expect(pending.has(sessionId)).toBe(true);
+            } finally {
+                drain.mockRestore();
+                cleanup.mockRestore();
+            }
+        });
+    }
+});
+
+// Signed-prefix hold invariants: the hold must never outrank
+// pressure relief at the absolute 95% wall, and a whole randomized tool loop of
+// held passes must serve one byte sequence until the next real user turn.
+describe("signed-prefix hold review", () => {
+    const heldSource = (): MessageLike[] =>
+        [
+            { info: { id: "old-user", role: "user" }, parts: [{ type: "text", text: "old task" }] },
+            {
+                info: { id: "old-answer", role: "assistant" },
+                parts: [
+                    { type: "reasoning", text: "old signed thought" },
+                    { type: "text", text: "Old answer about the important file. ".repeat(40) },
+                ],
+            },
+            {
+                info: { id: "old-followup", role: "assistant" },
+                parts: [{ type: "text", text: "Old follow-up about the directory. ".repeat(40) }],
+            },
+            {
+                info: { id: "active-user", role: "user" },
+                parts: [{ type: "text", text: "continue" }],
+            },
+            {
+                info: { id: "active-answer", role: "assistant" },
+                parts: [
+                    { type: "reasoning", text: "active signed thought" },
+                    { type: "text", text: "Current answer about the important file. ".repeat(40) },
+                ],
+            },
+        ] as MessageLike[];
+
+    const runHeld = async (
+        sessionId: string,
+        options: {
+            held: boolean;
+            percentage: number;
+            execute: boolean;
+            flush: Set<string>;
+            deferred?: Set<string>;
+            fromEstimate?: boolean;
+            subagent?: boolean;
+        },
+    ) => {
+        const messages = heldSource();
+        const tagger = createTagger();
+        tagger.initFromDb(sessionId, db);
+        const tagged = tagMessages(sessionId, messages, tagger, db);
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                tagger,
+                ...tagged,
+                tags: getActiveTagsBySession(db, sessionId),
+                freezeM0M1: options.held,
+                activeThinkingTurn: options.held,
+                activeThinkingPrefixHold: options.held,
+                resolvedProviderID: "anthropic",
+                resolvedModelID: "claude-opus-5-5",
+                thinkingBindingRecoveryEnabledForModel: true,
+                schedulerDecision: options.execute ? "execute" : "defer",
+                contextUsage: {
+                    percentage: options.percentage,
+                    inputTokens: options.percentage * 1000,
+                },
+                contextUsageFromEstimate: options.fromEstimate,
+                fullFeatureMode: options.subagent !== true,
+                emergencyCeilingTokens: 65_000,
+                pendingMaterializationSessions: options.flush,
+                deferredMaterializationSessions: options.deferred ?? new Set(),
+                canConsumeDeferredLate: options.execute,
+                currentTurnId: options.held ? "active-user" : "next-user",
+            }),
+        );
+        return { messages: JSON.stringify(messages), result };
+    };
+
+    const oldTags = (sessionId: string) =>
+        getTagsBySession(db, sessionId).filter(
+            (row) =>
+                row.messageId.startsWith("old-answer") || row.messageId.startsWith("old-followup"),
+        );
+
+    it("a held pass at the 95% wall still admits the shared drain", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "hold-review-wall";
+        await runHeld(sessionId, { held: true, percentage: 20, execute: false, flush: new Set() });
+        for (const tag of oldTags(sessionId)) queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+        expect(getPendingOps(db, sessionId).length).toBeGreaterThan(0);
+        const drain = spyOn(operations, "applyPendingOperations");
+        try {
+            await runHeld(sessionId, {
+                held: true,
+                percentage: 96,
+                execute: true,
+                flush: new Set([sessionId]),
+            });
+            // At 95% or more the emergency ("force") reclaim permission lifts the
+            // hold, so the queued drain runs once. Individual drops may still be
+            // refused by per-target thinking protection, which is a separate gate.
+            expect(drain).toHaveBeenCalledTimes(1);
+        } finally {
+            drain.mockRestore();
+        }
+    });
+
+    it("a held pass at the 85% force band still admits the shared drain", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "hold-review-force-band";
+        await runHeld(sessionId, { held: true, percentage: 20, execute: false, flush: new Set() });
+        for (const tag of oldTags(sessionId)) queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+        const drain = spyOn(operations, "applyPendingOperations");
+        try {
+            await runHeld(sessionId, {
+                held: true,
+                percentage: 85,
+                execute: true,
+                flush: new Set([sessionId]),
+            });
+            expect(drain).toHaveBeenCalledTimes(1);
+        } finally {
+            drain.mockRestore();
+        }
+    });
+
+    it("a held subagent execute pass that only a local count puts in the force band keeps its hold below 95%", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "hold-review-local-count";
+        const baseline = await runHeld(sessionId, {
+            held: true,
+            percentage: 20,
+            execute: false,
+            flush: new Set(),
+            subagent: true,
+        });
+        for (const tag of oldTags(sessionId)) queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+        const queued = getPendingOps(db, sessionId).length;
+        expect(queued).toBeGreaterThan(0);
+        const drain = spyOn(operations, "applyPendingOperations");
+        const log = spyOn(loggerModule, "sessionLog");
+        try {
+            // Every subagent execute pass is a ride, so only the hold can
+            // refuse this one.
+            const held = await runHeld(sessionId, {
+                held: true,
+                percentage: 90,
+                execute: true,
+                flush: new Set(),
+                fromEstimate: true,
+                subagent: true,
+            });
+            expect(
+                log.mock.calls.some((call) =>
+                    String(call[1]).startsWith(
+                        "rewrite permission: allowed=false ride=subagentExecute",
+                    ),
+                ),
+            ).toBe(true);
+            // A local count can overstate the provider, so below 95% it is not
+            // the emergency pressure that lifts the hold: the drops wait and the
+            // pass replays the same bytes.
+            expect(drain).not.toHaveBeenCalled();
+            expect(held.messages).toBe(baseline.messages);
+            expect(getPendingOps(db, sessionId)).toHaveLength(queued);
+            // At 95% or more the same local count lifts the hold.
+            await runHeld(sessionId, {
+                held: true,
+                percentage: 96,
+                execute: true,
+                flush: new Set(),
+                fromEstimate: true,
+                subagent: true,
+            });
+            expect(drain).toHaveBeenCalledTimes(1);
+        } finally {
+            drain.mockRestore();
+            log.mockRestore();
+        }
+    });
+
+    it("a randomized held tool loop serves one byte sequence, then one release applies the queue", async () => {
+        // Small deterministic generator so a failure names a reproducible seed.
+        let seed = 0x6650_0001;
+        const random = () => {
+            seed = (seed * 1_103_515_245 + 12_345) >>> 0;
+            return seed / 0x1_0000_0000;
+        };
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "hold-review-loop";
+        const flush = new Set<string>();
+        const deferred = new Set<string>();
+        const baseline = await runHeld(sessionId, {
+            held: true,
+            percentage: 20,
+            execute: false,
+            flush,
+        });
+        const queueable = oldTags(sessionId).map((tag) => tag.tagNumber);
+        expect(queueable.length).toBeGreaterThan(0);
+        let queued = 0;
+        for (let step = 0; step < 24; step++) {
+            const roll = random();
+            if (roll < 0.3 && queued < queueable.length) {
+                queuePendingOp(db, sessionId, queueable[queued++]!, "drop");
+            } else if (roll < 0.45) {
+                flush.add(sessionId);
+            } else if (roll < 0.55) {
+                deferred.add(sessionId);
+            }
+            // Usage 20-74%: always below the 75% hold cap (execute threshold plus
+            // 10 points), randomly crossing the 65% execute threshold.
+            const percentage = 20 + Math.floor(random() * 55);
+            const held = await runHeld(sessionId, {
+                held: true,
+                percentage,
+                execute: percentage >= 65,
+                flush,
+                deferred,
+            });
+            expect({ step, seed, bytes: held.messages }).toEqual({
+                step,
+                seed,
+                bytes: baseline.messages,
+            });
+            expect(held.result.proactiveThinkingStrip).toBeNull();
+            expect(getPendingOps(db, sessionId)).toHaveLength(queued);
+        }
+        while (queued < queueable.length)
+            queuePendingOp(db, sessionId, queueable[queued++]!, "drop");
+        flush.add(sessionId);
+        const released = await runHeld(sessionId, {
+            held: false,
+            percentage: 61,
+            execute: false,
+            flush,
+        });
+        expect(released.messages).not.toBe(baseline.messages);
+        expect(getPendingOps(db, sessionId)).toHaveLength(0);
+    });
+});
+
+// A session whose provider reports no usage has its execute passes sized from a
+// local count of the request. Between the force band (85% here) and 95% such a
+// reading gets no force ride: it waits for a provider measurement, which this
+// provider never sends. The execute pass's own bounded rebuild must therefore
+// stay available in that band, with every one of its bounds.
+describe("execute rebuild while the force ride waits on a local count", () => {
+    const WINDOW = 100_000;
+
+    /**
+     * Queues a drop of one tool output of `bytes` and returns a runner for a
+     * primary execute pass at `percentage`, with the reading marked as a local
+     * count when `fromEstimate` is set.
+     */
+    const setup = (
+        sessionId: string,
+        options: {
+            bytes: number;
+            percentage: number;
+            fromEstimate: boolean;
+            summaryCanCome?: boolean;
+        },
+    ) => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const message = makeToolMessage(`${sessionId}-tool`);
+        insertTag(
+            db,
+            sessionId,
+            `${sessionId}-call`,
+            "tool",
+            options.bytes,
+            1,
+            0,
+            "bash",
+            0,
+            message.info.id,
+        );
+        padRecentToolSkeletonWindow(sessionId, 1);
+        const args = basePostTransformArgs(db, sessionId, [message], {
+            schedulerDecision: "execute",
+            schedulerDeferReason: null,
+            contextUsage: {
+                percentage: options.percentage,
+                inputTokens: options.percentage * (WINDOW / 100),
+            },
+            contextUsageFromEstimate: options.fromEstimate,
+            usableWindow: WINDOW,
+            emergencyCeilingTokens: 65_000,
+            tags: getActiveTagsBySession(db, sessionId),
+            targets: new Map([[1, makeDropTarget(message)]]),
+            sessionMeta: {
+                ...getOrCreateSessionMeta(db, sessionId),
+                compartmentInProgress: options.summaryCanCome === true,
+            },
+        });
+        const baseline = JSON.stringify(args.messages);
+        queuePendingOp(db, sessionId, 1, "drop");
+        return {
+            baseline,
+            async pass() {
+                await runPostTransformPhase(args);
+                return {
+                    pendingOps: getPendingOps(db, sessionId).length,
+                    unchanged: JSON.stringify(args.messages) === baseline,
+                };
+            },
+        };
+    };
+
+    // 40,000 bytes count as 10,000 tokens: 10% of the window, past the 2% bound.
+    const WORTHWHILE = 40_000;
+    // 1,000 bytes count as 250 tokens: below the 2% bound.
+    const SMALL = 1_000;
+
+    it("lands a queued drop worth 2% of the window on the first execute pass", async () => {
+        const s = setup("local-band-worthwhile", {
+            bytes: WORTHWHILE,
+            percentage: 90,
+            fromEstimate: true,
+        });
+        expect(await s.pass()).toEqual({ pendingOps: 0, unchanged: false });
+    });
+
+    it("holds the drop while a summary can come", async () => {
+        const s = setup("local-band-summary", {
+            bytes: WORTHWHILE,
+            percentage: 90,
+            fromEstimate: true,
+            summaryCanCome: true,
+        });
+        for (let pass = 0; pass < 4; pass++)
+            expect(await s.pass()).toEqual({ pendingOps: 1, unchanged: true });
+    });
+
+    it("holds a drop worth less than 2% until the third execute pass", async () => {
+        const s = setup("local-band-small", { bytes: SMALL, percentage: 90, fromEstimate: true });
+        expect(await s.pass()).toEqual({ pendingOps: 1, unchanged: true });
+        expect(await s.pass()).toEqual({ pendingOps: 1, unchanged: true });
+        expect(await s.pass()).toEqual({ pendingOps: 0, unchanged: false });
+    });
+
+    it("control: a provider-measured reading in the band leaves the drop to the force ride", async () => {
+        // The force ride takes a provider-measured reading in the band, so the
+        // drop lands on the first pass whatever its size.
+        const s = setup("local-band-provider", {
+            bytes: SMALL,
+            percentage: 90,
+            fromEstimate: false,
+        });
+        expect(await s.pass()).toEqual({ pendingOps: 0, unchanged: false });
+    });
+
+    for (const [percentage, emergency] of [
+        [90, false],
+        [96, true],
+    ] as const) {
+        it(`a local count at ${percentage}% ${emergency ? "runs" : "runs no"} tiered emergency tool drop on the rebuild`, async () => {
+            const s = setup(`local-band-emergency-${percentage}`, {
+                bytes: WORTHWHILE,
+                percentage,
+                fromEstimate: true,
+            });
+            const cleanup = spyOn(heuristicCleanup, "applyHeuristicCleanup");
+            try {
+                expect(await s.pass()).toEqual({ pendingOps: 0, unchanged: false });
+                // The rebuild still runs routine cleanup; only the emergency
+                // tool drop waits for 95%.
+                expect(cleanup).toHaveBeenCalled();
+                const options = cleanup.mock.calls[0]?.[4] as
+                    | { emergency?: unknown; routine?: boolean }
+                    | undefined;
+                expect({
+                    emergency: options?.emergency !== undefined,
+                    routine: options?.routine,
+                }).toEqual({ emergency, routine: true });
+            } finally {
+                cleanup.mockRestore();
+            }
+        });
+    }
+});
+
+describe("signed-prefix riders on unavoidable busts", () => {
+    for (const cause of ["first render", "idle expiry"] as const) {
+        it(
+            cause === "first render"
+                ? "a rewriting first render strips every signed block and admits queued work"
+                : "idle expiry admits no work on a held pass and keeps every signed block",
+            async () => {
+                db = new Database(":memory:");
+                initializeDatabase(db);
+                const sessionId = `held-priced-${cause}`;
+                const injection = {
+                    projectPath: "git:held-priced",
+                    projectDirectory: "/nonexistent",
+                    memoryEnabled: false,
+                    injectDocs: false,
+                    historyBudgetTokens: 1000,
+                };
+                if (cause === "idle expiry")
+                    injectM0M1({
+                        db,
+                        sessionId,
+                        state: getOrCreateSessionMeta(db, sessionId),
+                        ...injection,
+                        isCacheBustingPass: true,
+                    });
+                insertTag(db, sessionId, "late-call", "tool", 4000, 1, 0, "bash");
+                queuePendingOp(db, sessionId, 1, "drop");
+                const pass = async (cold: boolean) => {
+                    const late = makeToolMessage("late-tool");
+                    const source: MessageLike[] = [
+                        {
+                            info: { id: "old-user", role: "user" },
+                            parts: [{ type: "text", text: "old task" }],
+                        },
+                        {
+                            info: { id: "old-thought", role: "assistant" },
+                            parts: [
+                                { type: "reasoning", text: "old signed thought" },
+                                { type: "text", text: "old answer" },
+                            ],
+                        },
+                        {
+                            info: { id: "active-user", role: "user" },
+                            parts: [{ type: "text", text: "continue" }],
+                        },
+                        {
+                            info: { id: "active-thought", role: "assistant" },
+                            parts: [
+                                { type: "reasoning", text: "active signed thought" },
+                                { type: "text", text: "tool loop" },
+                            ],
+                        },
+                        late,
+                    ];
+                    const target = {
+                        ...makeDropTarget(late),
+                        mutationParts: [{ message: late, part: late.parts[0] }],
+                        dropReasoningParts: [],
+                    };
+                    const targets = new Map([[1, target]]);
+                    const replayed = applyFlushedStatuses(sessionId, db, targets);
+                    const result = await runPostTransformPhase(
+                        basePostTransformArgs(db, sessionId, source, {
+                            activeThinkingTurn: true,
+                            activeThinkingPrefixHold: true,
+                            freezeM0M1: true,
+                            resolvedProviderID: "anthropic",
+                            resolvedModelID: "claude-opus-5-5",
+                            thinkingBindingRecoveryEnabledForModel: true,
+                            contextUsage: { percentage: 66, inputTokens: 66_000 },
+                            schedulerDecision: cold ? "execute" : "defer",
+                            tags: getActiveTagsBySession(db, sessionId),
+                            targets,
+                            protectedTools: { bash: 0 },
+                            didMutateFromFlushedStatuses: replayed,
+                            m0M1: {
+                                ...injection,
+                                hardSignals: {
+                                    systemHash: "",
+                                    modelKey: "anthropic/claude-opus-5-5",
+                                    cacheExpired: cold && cause === "idle expiry",
+                                    lastResponseTime: Date.now(),
+                                },
+                            },
+                        }),
+                    );
+                    return { messages: source, result };
+                };
+                const priced = await pass(true);
+                // A first render rebuilds the prefix anyway, so queued work rides it.
+                // An idle expiry only means the provider forgot the cache: the hold
+                // stands and the queued drop waits.
+                expect(getPendingOps(db, sessionId)).toHaveLength(cause === "first render" ? 0 : 1);
+                expect(
+                    getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 1)?.status,
+                ).toBe(cause === "first render" ? "dropped" : "active");
+                expect(priced.result.proactiveThinkingStrip).toBeNull();
+                if (cause === "first render") {
+                    expect(getMergedReasoningStrippedIds(db, sessionId)).toContain(
+                        "binding_mismatch:old-thought",
+                    );
+                    expect(getMergedReasoningStrippedIds(db, sessionId)).toContain(
+                        "binding_mismatch:active-thought",
+                    );
+                    expect(
+                        priced.messages
+                            .flatMap((message) => message.parts)
+                            .filter((part) => (part as { type?: string }).type === "reasoning"),
+                    ).toHaveLength(0);
+                } else {
+                    expect(
+                        priced.messages.find((message) => message.info.id === "old-thought")
+                            ?.parts[0],
+                    ).toEqual({ type: "reasoning", text: "old signed thought" });
+                    expect(
+                        priced.messages.find((message) => message.info.id === "active-thought")
+                            ?.parts[0],
+                    ).toEqual({ type: "reasoning", text: "active signed thought" });
+                }
+                const replay = await pass(false);
+                expect(replay.result.proactiveThinkingStrip).toBeNull();
+                expect(replay.result.bustedThisPass).toBe(false);
+                expect(JSON.stringify(replay.messages)).toBe(JSON.stringify(priced.messages));
+            },
+        );
+    }
+});
+
+it("an already-cold held pass runs no routine cleanup and keeps every signed block", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    const sessionId = "held-cold-protected-only";
+    const injection = {
+        projectPath: "git:held-cold",
+        projectDirectory: "/nonexistent",
+        memoryEnabled: false,
+        injectDocs: false,
+        historyBudgetTokens: 1000,
+    };
+    injectM0M1({
+        db,
+        sessionId,
+        state: getOrCreateSessionMeta(db, sessionId),
+        ...injection,
+        isCacheBustingPass: true,
+    });
+    const old = makeToolMessage("old-tool");
+    old.parts.unshift({ type: "reasoning", text: "old signed thought" });
+    const active: MessageLike = {
+        info: { id: "active-thought", role: "assistant" },
+        parts: [{ type: "reasoning", text: "active signed thought" }],
+    };
+    const messages: MessageLike[] = [
+        old,
+        { info: { id: "active-user", role: "user" }, parts: [{ type: "text", text: "continue" }] },
+        active,
+    ];
+    insertTag(db, sessionId, "old-call", "tool", 4000, 1, 0, "bash");
+    queuePendingOp(db, sessionId, 1, "drop");
+    const target = {
+        ...makeDropTarget(old),
+        mutationParts: [{ message: old, part: old.parts[1] }],
+        dropReasoningParts: [],
+    };
+    const cleanup = spyOn(heuristicCleanup, "applyHeuristicCleanup");
+    try {
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                freezeM0M1: true,
+                activeThinkingPrefixHold: true,
+                activeThinkingTurn: true,
+                resolvedProviderID: "anthropic",
+                resolvedModelID: "claude-opus-5-5",
+                thinkingBindingRecoveryEnabledForModel: true,
+                contextUsage: { percentage: 66, inputTokens: 66000 },
+                schedulerDecision: "execute",
+                currentTurnId: "active-user",
+                lastHeuristicsTurnId: new Map([[sessionId, "active-user"]]),
+                targets: new Map([[1, target]]),
+                tags: getActiveTagsBySession(db, sessionId),
+                protectedTools: { bash: 0 },
+                messageTagNumbers: new Map([
+                    [old, 2],
+                    [active, 4],
+                ]),
+                keepReasoningTokens: 10000,
+                m0M1: {
+                    ...injection,
+                    hardSignals: {
+                        systemHash: "",
+                        modelKey: "",
+                        cacheExpired: true,
+                        lastResponseTime: 1,
+                    },
+                },
+            }),
+        );
+        // The expired cache lifts nothing: the held pass stays a replay.
+        expect(cleanup).toHaveBeenCalledTimes(0);
+        expect(getPendingOps(db, sessionId)).toHaveLength(1);
+        expect(result.proactiveThinkingStrip).toBeNull();
+        expect(old.parts[0]).toEqual({ type: "reasoning", text: "old signed thought" });
+        expect(active.parts).toEqual([{ type: "reasoning", text: "active signed thought" }]);
+    } finally {
+        cleanup.mockRestore();
+    }
+});
+
+it("a first render reproducing the served pair keeps all signed thinking", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    const sessionId = "first-render-same-binding-prefix";
+    const injection = {
+        projectPath: "git:same-pair",
+        projectDirectory: "/nonexistent",
+        memoryEnabled: false,
+        injectDocs: false,
+        historyBudgetTokens: 1000,
+    };
+    const warm: MessageLike[] = [
+        { info: { id: "u0", role: "user" }, parts: [{ type: "text", text: "start" }] },
+    ];
+    await runPostTransformPhase(basePostTransformArgs(db, sessionId, warm, { m0M1: injection }));
+    const heads = structuredClone(warm.slice(0, 2));
+    updateSessionMeta(db, sessionId, { cachedM0Bytes: null, cachedM1Bytes: null });
+    const messages: MessageLike[] = [
+        { info: { id: "old-user", role: "user" }, parts: [{ type: "text", text: "old" }] },
+        {
+            info: { id: "old-thinking", role: "assistant" },
+            parts: [
+                { type: "reasoning", text: "old signed" },
+                { type: "text", text: "old answer" },
+            ],
+        },
+        { info: { id: "active-user", role: "user" }, parts: [{ type: "text", text: "new" }] },
+        {
+            info: { id: "active-thinking", role: "assistant" },
+            parts: [{ type: "reasoning", text: "active signed" }],
+        },
+    ];
+    const result = await runPostTransformPhase(
+        basePostTransformArgs(db, sessionId, messages, {
+            activeThinkingTurn: true,
+            activeThinkingPrefixHold: true,
+            freezeM0M1: true,
+            resolvedProviderID: "anthropic",
+            resolvedModelID: "claude-opus-5-5",
+            thinkingBindingRecoveryEnabledForModel: true,
+            m0M1: injection,
+            readLastServedMessages: () => heads,
+            schedulerDecision: "execute",
+            contextUsage: { percentage: 66, inputTokens: 66000 },
+        }),
+    );
+    expect(messages.slice(0, 2)).toEqual(heads);
+    expect(
+        messages
+            .flatMap((message) => message.parts)
+            .filter((part) => (part as { type?: string }).type === "reasoning"),
+    ).toHaveLength(2);
+    expect(result.proactiveThinkingStrip).toBeNull();
+});
+
+import {
+    getPreparedCompactionMarkerSummaryIds,
+    isCompactionMarkerDiscoveryReady,
+    prepareCompactionMarkerCandidates,
+} from "../../features/magic-context/compaction-marker";
+import * as markerCandidates from "../../features/magic-context/compaction-marker-candidates";
+import { withTransformTimingSummary } from "./transform-stage-logger";
+
+describe("issue 699 processed-image provider replay", () => {
+    const image = () => ({
+        type: "file",
+        mime: "image/png",
+        url: `data:image/png;base64,${"a".repeat(300)}`,
+    });
+    const source = (): MessageLike[] =>
+        [
+            { info: { id: "old-image", role: "user" }, parts: [image()] },
+            {
+                info: { id: "tool-image", role: "assistant" },
+                parts: [
+                    {
+                        type: "tool",
+                        callID: "image-read",
+                        tool: "read",
+                        state: {
+                            status: "completed",
+                            input: {},
+                            output: "read",
+                            attachments: [image()],
+                        },
+                    },
+                ],
+            },
+            { info: { id: "answer", role: "assistant" }, parts: [{ type: "text", text: "seen" }] },
+            { info: { id: "recent-image", role: "user" }, parts: [image()] },
+        ] as unknown as MessageLike[];
+    const serve = async (
+        sessionId: string,
+        provider: string,
+        bust: boolean,
+        overrides: Partial<PostTransformArgs> = {},
+    ) => {
+        const messages = source();
+        if (overrides.activeThinkingPrefixHold)
+            messages[2].parts.unshift({
+                type: "reasoning",
+                text: "retained signed thinking",
+                metadata: { anthropic: { signature: "retained-signature" } },
+            });
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                watermark: 2,
+                messageTagNumbers: new Map(messages.map((msg, i) => [msg, i + 1])),
+                resolvedProviderID: provider,
+                schedulerDecision: bust ? "execute" : "defer",
+                pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                contextUsage: { percentage: 60, inputTokens: 6000 },
+                currentTurnId: "image-turn",
+                ...overrides,
+            }),
+        );
+        return messages;
+    };
+    const open = () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+    };
+
+    it("issue 699 OpenAI rewrite strips answered aged images and defer only replays frozen bytes", async () => {
+        open();
+        const sessionId = "image-openai";
+        const deferFirst = await serve(sessionId, "openai", false);
+        expect(deferFirst[0].parts).toEqual(source()[0].parts);
+        expect(deferFirst[1].parts).toEqual(source()[1].parts);
+        expect([...getProcessedImageStrippedIds(db, sessionId)]).toEqual([]);
+        const rewritten = await serve(sessionId, "openai", true);
+        expect(rewritten[0].parts).toEqual([{ type: "text", text: "[image stripped]" }]);
+        expect(JSON.stringify(rewritten[1].parts)).not.toContain("data:image");
+        expect(JSON.stringify(rewritten[1].parts)).toContain("[image stripped]");
+        expect(rewritten[3].parts).toEqual(source()[3].parts);
+        const replayed = await serve(sessionId, "openai", false, { watermark: 100 });
+        expect(JSON.stringify(replayed.slice(0, 2))).toBe(JSON.stringify(rewritten.slice(0, 2)));
+        expect(replayed[3].parts).toEqual(source()[3].parts);
+    });
+
+    it("issue 699 provider switches retain each frozen marker form including legacy Anthropic ids", async () => {
+        open();
+        const sessionId = "image-switch";
+        const anthropic = await serve(sessionId, "anthropic", true);
+        expect(anthropic[0].parts).toEqual([{ type: "text", text: "" }]);
+        expect(JSON.stringify(anthropic[1].parts)).toContain("[image stripped]");
+        const openai = await serve(sessionId, "openai", false);
+        expect(JSON.stringify(openai.slice(0, 2))).toBe(JSON.stringify(anthropic.slice(0, 2)));
+        const other = await serve("image-switch-reverse", "openai", true);
+        const back = await serve("image-switch-reverse", "anthropic", false);
+        expect(JSON.stringify(back.slice(0, 2))).toBe(JSON.stringify(other.slice(0, 2)));
+        addProcessedImageStrippedIds(db, "legacy-switch", ["old-image"]);
+        const legacy = await serve("legacy-switch", "openai", false);
+        expect(legacy[0].parts).toEqual([{ type: "text", text: "" }]);
+    });
+
+    it("issue 699 a protected signed prefix prevents new user and tool image detection", async () => {
+        open();
+        const messages = await serve("image-signed", "anthropic", true, {
+            activeThinkingPrefixHold: true,
+        });
+        expect(messages[0].parts).toEqual(source()[0].parts);
+        expect(messages[1].parts).toEqual(source()[1].parts);
+        expect(messages[2].parts[0]).toEqual({
+            type: "reasoning",
+            text: "retained signed thinking",
+            metadata: { anthropic: { signature: "retained-signature" } },
+        });
+        expect([...getProcessedImageStrippedIds(db, "image-signed")]).toEqual([]);
+    });
+
+    it("issue 699 protected newest tags keep answered tool images despite a later dropped tag", async () => {
+        open();
+        const sessionId = "image-protected";
+        const window = computeProtectionWindow(
+            [{ tag_number: 2, type: "tool", token_count: 50 }],
+            4000,
+        );
+        expect(window.protectedTagNumbers.has(2)).toBe(true);
+        const messages = await serve(sessionId, "openai", true, {
+            watermark: 100,
+            protectedTagNumbers: window.protectedTagNumbers,
+            protectedCutoff: window.cutoff,
+        });
+        expect(messages[0].parts).toEqual([{ type: "text", text: "[image stripped]" }]);
+        expect(messages[1].parts).toEqual(source()[1].parts);
+        expect([...getProcessedImageStrippedIds(db, sessionId)]).toEqual(["old-image"]);
+    });
+
+    it("issue 699 emergency window bypass retains independent protected-tool images", async () => {
+        open();
+        const sessionId = "image-emergency-exemplar";
+        insertTag(db, sessionId, "image-read", "tool", 100, 2, 0, "read", 0, "tool-image");
+        const messages = await serve(sessionId, "openai", true, {
+            watermark: 100,
+            protectedCutoff: 1,
+            protectedTagNumbers: new Set([2]),
+            tags: getActiveTagsBySession(db, sessionId),
+            protectedTools: { read: 1 },
+            contextUsage: { percentage: 95, inputTokens: 1000 },
+        });
+        expect(messages[0].parts).toEqual([{ type: "text", text: "[image stripped]" }]);
+        expect(messages[1].parts).toEqual(source()[1].parts);
+    });
+
+    it("issue 699 compaction off disables detection and frozen replay", async () => {
+        open();
+        await serve("image-off", "openai", true);
+        const messages = await serve("image-off", "openai", true, { compactionOff: true });
+        expect(messages[0].parts).toEqual(source()[0].parts);
+        expect(messages[1].parts).toEqual(source()[1].parts);
+    });
+});
+
+describe("issue 699 post-drain image watermark", () => {
+    it("issue 699 uses newly drained drops for image discovery on the same admitted bust, never defer", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "image-post-drain";
+        insertTag(db, sessionId, "drop-tool", "tool", 4000, 5, 0, "bash");
+        queuePendingOp(db, sessionId, 5, "drop", 1);
+        const source = (): MessageLike[] =>
+            [
+                {
+                    info: { id: "aged-image", role: "user" },
+                    parts: [
+                        {
+                            type: "file",
+                            mime: "image/png",
+                            url: `data:image/png;base64,${"a".repeat(300)}`,
+                        },
+                    ],
+                },
+                makeToolMessage("drop-tool"),
+                {
+                    info: { id: "answer", role: "assistant" },
+                    parts: [{ type: "text", text: "seen" }],
+                },
+            ] as MessageLike[];
+        const pass = async (bust: boolean) => {
+            const messages = source();
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    resolvedProviderID: "openai",
+                    watermark: 0,
+                    tags: getActiveTagsBySession(db, sessionId),
+                    targets: new Map([[5, makeDropTarget(messages[1])]]),
+                    messageTagNumbers: new Map([
+                        [messages[0], 1],
+                        [messages[1], 5],
+                    ]),
+                    batch: { finalize: () => {} } as PostTransformArgs["batch"],
+                    pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                    schedulerDecision: bust ? "execute" : "defer",
+                    contextUsage: { percentage: 60, inputTokens: 1000 },
+                }),
+            );
+            return messages;
+        };
+        const deferred = await pass(false);
+        expect(deferred[0].parts).toEqual(source()[0].parts);
+        expect(getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 5)?.status).toBe(
+            "active",
+        );
+        const rewritten = await pass(true);
+        expect(getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 5)?.status).toBe(
+            "dropped",
+        );
+        expect(rewritten[0].parts).toEqual([{ type: "text", text: "[image stripped]" }]);
+        const replay = await pass(false);
+        expect(replay[0].parts).toEqual(rewritten[0].parts);
+    });
+});
+
+describe("issue 699 position-based recent-image retention", () => {
+    const image = (native: boolean) =>
+        native
+            ? {
+                  type: "media",
+                  media: {
+                      mediaType: "image/png",
+                      source: { type: "base64", data: "a".repeat(300) },
+                  },
+              }
+            : { type: "file", mime: "image/png", url: `data:image/png;base64,${"a".repeat(300)}` };
+    const pass = async (
+        sessionId: string,
+        native: boolean,
+        options: { nextTag: number; watermark: number; percentage?: number; bust?: boolean },
+    ) => {
+        const messages = [
+            { info: { id: "position-image", role: "user" }, parts: [image(native)] },
+            {
+                info: { id: "position-answer", role: "assistant" },
+                parts: [{ type: "text", text: "seen" }],
+            },
+        ] as MessageLike[];
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                resolvedProviderID: "openai",
+                watermark: options.watermark,
+                messageTagNumbers: new Map([[messages[1], options.nextTag]]),
+                protectedCutoff: 5,
+                protectedTagNumbers: new Set([5, 6, 7, 8]),
+                pendingMaterializationSessions: new Set(options.bust === false ? [] : [sessionId]),
+                schedulerDecision: options.bust === false ? "defer" : "execute",
+                contextUsage: { percentage: options.percentage ?? 60, inputTokens: 1000 },
+            }),
+        );
+        return messages;
+    };
+    for (const native of [false, true]) {
+        it(`issue 699 answered image-only ${native ? "native media" : "file"} stays recent, ages outside the window, and yields only at emergency`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const recent = await pass(`image-position-recent-${native}`, native, {
+                nextTag: 6,
+                watermark: 1,
+            });
+            expect(recent[0].parts).toEqual([image(native)]);
+            const crossed = await pass(`image-position-protected-${native}`, native, {
+                nextTag: 6,
+                watermark: 8,
+                percentage: 94.99,
+            });
+            expect(crossed[0].parts).toEqual([image(native)]);
+            const emergency = await pass(`image-position-emergency-${native}`, native, {
+                nextTag: 6,
+                watermark: 8,
+                percentage: 95,
+            });
+            expect(emergency[0].parts).toEqual([{ type: "text", text: "[image stripped]" }]);
+            const sessionId = `image-position-old-${native}`;
+            const deferred = await pass(sessionId, native, {
+                nextTag: 3,
+                watermark: 4,
+                bust: false,
+            });
+            expect(deferred[0].parts).toEqual([image(native)]);
+            const aged = await pass(sessionId, native, { nextTag: 3, watermark: 4 });
+            expect(aged[0].parts).toEqual([{ type: "text", text: "[image stripped]" }]);
+            const replay = await pass(sessionId, native, {
+                nextTag: 100,
+                watermark: 0,
+                bust: false,
+            });
+            expect(replay[0].parts).toEqual(aged[0].parts);
+        });
+    }
+});
+
+describe("independent image cache safety through both host projections", () => {
+    for (const host of ["oc1", "oc2-base64", "oc2-bytes"] as const) {
+        function project(provider: string, signed = false, precedingAssistant = false) {
+            const file = {
+                type: "file",
+                mime: "image/png",
+                url: `data:image/png;base64,${"a".repeat(300)}`,
+            };
+            const signature = {
+                type: "reasoning",
+                text: "kept signed thinking",
+                metadata: { anthropic: { signature: "sig-independent" } },
+            };
+            if (host === "oc1") {
+                const messages: MessageLike[] = [
+                    { info: { id: "independent-image", role: "user" }, parts: [file] },
+                    {
+                        info: { id: "independent-tool", role: "assistant" },
+                        parts: [
+                            {
+                                type: "tool",
+                                callID: "independent-read",
+                                tool: "read",
+                                state: {
+                                    status: "completed",
+                                    input: {},
+                                    output: "read",
+                                    attachments: [file],
+                                },
+                            },
+                        ],
+                    },
+                    {
+                        info: { id: "independent-answer", role: "assistant" },
+                        parts: [...(signed ? [signature] : []), { type: "text", text: "seen" }],
+                    },
+                ];
+                if (precedingAssistant)
+                    messages.unshift({
+                        info: { id: "before-image", role: "assistant" },
+                        parts: [{ type: "text", text: "before" }],
+                    });
+                return { messages, commit: () => {}, bytes: () => JSON.stringify(messages) };
+            }
+            class NativeAsset {
+                readonly mediaType = "image/png";
+                readonly source =
+                    host === "oc2-bytes"
+                        ? { type: "bytes", data: new Uint8Array(300) }
+                        : { type: "base64", data: "a".repeat(300) };
+            }
+            const draft: SessionContext = {
+                sessionID: "independent-host-projection",
+                model: { providerID: provider, id: "model" },
+                agent: "build",
+                system: [],
+                tools: {},
+                options: {},
+                messages: [
+                    {
+                        id: "independent-image",
+                        role: "user",
+                        content: [{ type: "media", media: new NativeAsset() }],
+                    },
+                    {
+                        id: "independent-tool",
+                        role: "assistant",
+                        content: [
+                            { type: "tool-call", id: "independent-read", name: "read", input: {} },
+                        ],
+                    },
+                    {
+                        role: "tool",
+                        content: [
+                            {
+                                type: "tool-result",
+                                id: "independent-read",
+                                name: "read",
+                                result: {
+                                    type: "content",
+                                    value: [
+                                        { type: "text", text: "read" },
+                                        { type: "file", mime: file.mime, uri: file.url },
+                                    ],
+                                },
+                            },
+                        ],
+                    },
+                    {
+                        id: "independent-answer",
+                        role: "assistant",
+                        content: [...(signed ? [signature] : []), { type: "text", text: "seen" }],
+                    },
+                ],
+            };
+            if (precedingAssistant)
+                draft.messages.unshift({
+                    id: "before-image",
+                    role: "assistant",
+                    content: [{ type: "text", text: "before" }],
+                });
+            return { ...adaptPayload(draft), bytes: () => JSON.stringify(draft.messages) };
+        }
+
+        async function serve(
+            sessionId: string,
+            bust: boolean,
+            provider = "openai",
+            signed = false,
+            precedingAssistant = false,
+        ) {
+            const projected = project(provider, signed, precedingAssistant);
+            const before = projected.bytes();
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, projected.messages, {
+                    resolvedProviderID: provider,
+                    resolvedModelID: "claude-opus-5-5",
+                    watermark: 5,
+                    messageTagNumbers: new Map(
+                        projected.messages.map((message, i) => [message, i + 1]),
+                    ),
+                    protectedCutoff: 4,
+                    pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                    schedulerDecision: bust ? "execute" : "defer",
+                    activeThinkingPrefixHold: signed,
+                    contextUsage: { percentage: 60, inputTokens: 1000 },
+                }),
+            );
+            projected.commit();
+            return { ...projected, before };
+        }
+
+        it(`independent ${host}: signed hold preserves image-only and tool-result images before kept thinking`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `independent-signed-${host}`;
+            const result = await serve(sessionId, true, "anthropic", true);
+            expect(result.bytes()).toBe(result.before);
+            expect(result.bytes()).toContain("sig-independent");
+            expect([...getProcessedImageStrippedIds(db, sessionId)]).toEqual([]);
+        });
+
+        it(`independent ${host}: failed durable freeze leaves both image carriers native and defer cannot retry`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `independent-fault-${host}`;
+            getOrCreateSessionMeta(db, sessionId);
+            db.exec(
+                `CREATE TRIGGER fail_independent_image_freeze BEFORE UPDATE OF processed_image_stripped_ids ON session_meta BEGIN SELECT RAISE(ABORT, 'independent image persistence fault'); END`,
+            );
+            const projected = project("openai");
+            const before = projected.bytes();
+            await expect(
+                runPostTransformPhase(
+                    basePostTransformArgs(db, sessionId, projected.messages, {
+                        resolvedProviderID: "openai",
+                        watermark: 5,
+                        messageTagNumbers: new Map(
+                            projected.messages.map((message, i) => [message, i + 1]),
+                        ),
+                        pendingMaterializationSessions: new Set([sessionId]),
+                        schedulerDecision: "execute",
+                    }),
+                ),
+            ).rejects.toThrow();
+            projected.commit();
+            expect(projected.bytes()).toBe(before);
+            expect([...getProcessedImageStrippedIds(db, sessionId)]).toEqual([]);
+            db.exec("DROP TRIGGER fail_independent_image_freeze");
+            const deferred = await serve(sessionId, false);
+            expect(deferred.bytes()).toBe(deferred.before);
+            const retry = await serve(sessionId, true);
+            expect(retry.bytes()).not.toContain("data:image");
+            expect(retry.bytes()).not.toContain('"type":"media"');
+            expect([...getProcessedImageStrippedIds(db, sessionId)].sort()).toEqual([
+                "independent-image",
+                "independent-tool",
+            ]);
+        });
+
+        it(`independent ${host}: post-drain watermark admits both carriers on the same rewrite, never on defer`, async () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            const sessionId = `independent-post-drain-${host}`;
+            insertTag(db, sessionId, "independent-drop", "tool", 4000, 8, 0, "bash");
+            queuePendingOp(db, sessionId, 8, "drop", 1);
+            const pass = async (bust: boolean) => {
+                const projected = project("openai");
+                const before = projected.bytes();
+                const drop = makeToolMessage("independent-drop");
+                projected.messages.push(drop);
+                await runPostTransformPhase(
+                    basePostTransformArgs(db, sessionId, projected.messages, {
+                        resolvedProviderID: "openai",
+                        watermark: 0,
+                        tags: getActiveTagsBySession(db, sessionId),
+                        targets: new Map([[8, makeDropTarget(drop)]]),
+                        messageTagNumbers: new Map(
+                            projected.messages.map((message, i) => [message, i === 3 ? 8 : i + 1]),
+                        ),
+                        batch: { finalize: () => {} } as PostTransformArgs["batch"],
+                        pendingMaterializationSessions: new Set(bust ? [sessionId] : []),
+                        schedulerDecision: bust ? "execute" : "defer",
+                        contextUsage: { percentage: 60, inputTokens: 1000 },
+                    }),
+                );
+                // Inspect only the original image carriers; the separate drop
+                // target is a fixture for advancing the persisted watermark.
+                projected.messages.splice(3);
+                projected.commit();
+                return { bytes: projected.bytes(), before };
+            };
+            const deferred = await pass(false);
+            expect(deferred.bytes).toBe(deferred.before);
+            expect(getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 8)?.status).toBe(
+                "active",
+            );
+            const rewritten = await pass(true);
+            expect(getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === 8)?.status).toBe(
+                "dropped",
+            );
+            expect(rewritten.bytes).not.toContain("data:image");
+            expect(rewritten.bytes).not.toContain('"type":"media"');
+            expect([...getProcessedImageStrippedIds(db, sessionId)].sort()).toEqual([
+                "independent-image",
+                "independent-tool",
+            ]);
+            expect((await pass(false)).bytes).toBe(rewritten.bytes);
+        });
+
+        it(`independent ${host}: reopen reconstructs frozen output before and after both provider switches`, async () => {
+            const dir = createTestTempDirFromPath(
+                join(tmpdir(), `independent-image-restart-${host}-`),
+            );
+            tempDirs.push(dir);
+            const path = join(dir, "review.sqlite");
+            db = new Database(path);
+            initializeDatabase(db);
+            for (const initialProvider of ["openai", "anthropic"]) {
+                const sessionId = `independent-restart-${host}-${initialProvider}`;
+                const firstDefer = await serve(sessionId, false, initialProvider);
+                expect(firstDefer.bytes()).toBe(firstDefer.before);
+                const first = await serve(sessionId, true, initialProvider);
+                const bytes = first.bytes();
+                db.close();
+                db = new Database(path);
+                expect((await serve(sessionId, false, initialProvider)).bytes()).toBe(bytes);
+                const otherProvider = initialProvider === "openai" ? "anthropic" : "openai";
+                const switched = (await serve(sessionId, false, otherProvider)).bytes();
+                expect(switched).toBe(bytes);
+                expect((await serve(sessionId, false, initialProvider)).bytes()).toBe(bytes);
+            }
+        });
+
+        it(`independent ${host}: structural image marker persists across reopen and provider switch`, async () => {
+            const dir = createTestTempDirFromPath(join(tmpdir(), `image-separator-${host}-`));
+            tempDirs.push(dir);
+            const path = join(dir, "separator.sqlite");
+            db = new Database(path);
+            initializeDatabase(db);
+            const sessionId = `image-separator-${host}`;
+            const frozen = await serve(sessionId, true, "anthropic", false, true);
+            expect(frozen.messages[1].parts).toEqual([{ type: "text", text: "[image stripped]" }]);
+            expect(
+                replayStorage.getProcessedImageMarkers(db, sessionId).get("independent-image"),
+            ).toBe("[image stripped]");
+            const bytes = frozen.bytes();
+            db.close();
+            db = new Database(path);
+            expect((await serve(sessionId, false, "anthropic", false, true)).bytes()).toBe(bytes);
+            expect((await serve(sessionId, false, "openai", false, true)).bytes()).toBe(bytes);
+            expect(
+                replayStorage.getProcessedImageMarkers(db, sessionId).get("independent-image"),
+            ).toBe("[image stripped]");
+        });
+    }
+});
+
+// Subagents have no historian prefix to trade for their current working results.
+it("issue 731 small subagent preserves results when fixed overhead exceeds the ceiling", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    for (const percentage of [72.3, 95]) {
+        const sessionId = `issue731-subagent-${percentage}`;
+        const messages = [makeToolMessage("old"), makeToolMessage("latest")];
+        const targets = new Map<number, TagTarget>();
+        for (let tag = 1; tag <= 2; tag++) {
+            insertTag(db, sessionId, `tool-${tag}`, "tool", 4000, tag, 0, "bash");
+            targets.set(tag, makeDropTarget(messages[tag - 1]!));
+        }
+        const before = JSON.stringify(messages);
+        const pending = new Set<string>();
+        requestPendingMaterialization(pending, sessionId, "fit_retry");
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                fullFeatureMode: false,
+                schedulerDecision: "execute",
+                contextUsage: { percentage, inputTokens: 144_520 },
+                usableWindow: 200_000,
+                emergencyCeilingTokens: 93_938,
+                forceSignedRebuildForFit: true,
+                pendingMaterializationSessions: pending,
+                tags: getActiveTagsBySession(db, sessionId),
+                targets,
+            }),
+        );
+        expect(getTagsBySession(db, sessionId).map((tag) => tag.status)).toEqual([
+            "active",
+            "active",
+        ]);
+        expect(JSON.stringify(messages)).toBe(before);
+        expect(getEmergencyInputSample(db, sessionId)).toBe(0);
+    }
+});
+
+it("inline thinking replay does not leave an empty strict-provider slot after full postprocess", async () => {
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    runMigrations(db);
+    const sessionId = "review775-inline-postprocess";
+    const messages: MessageLike[] = [
+        { info: { id: "first", role: "user" }, parts: [{ type: "text", text: "first" }] },
+        {
+            info: { id: "thinking-only", role: "assistant", providerID: "openai" },
+            parts: [{ type: "text", text: "<think>private reasoning</think>" }],
+        },
+        { info: { id: "next", role: "user" }, parts: [{ type: "text", text: "continue" }] },
+    ];
+    const tagger = createTagger();
+    const tagged = tagMessages(sessionId, messages, tagger, db, { skipPrefixInjection: true });
+    const tag = tagged.messageTagNumbers.get(messages[1]);
+    expect(tag).toBeGreaterThan(0);
+    updateSessionMeta(db, sessionId, { clearedReasoningThroughTag: tag });
+    await runPostTransformPhase(
+        basePostTransformArgs(db, sessionId, messages, {
+            ...tagged,
+            tagger,
+            resolvedProviderID: "openai",
+            fullFeatureMode: false,
+            schedulerDecision: "execute",
+        }),
+    );
+    console.log("inline thinking after full postprocess", JSON.stringify(messages));
+    const assistant = messages.find((message) => message.info.id === "thinking-only");
+    expect(assistant).toBeDefined();
+    expect((assistant!.parts[0] as { text: string }).text).not.toBe("");
+});
+
+it("an unseen copied-tag suffix with unavailable replay evidence does not originate a prefix bust", async () => {
+    const { loadPersistedLkgSlot } = await import("./lkg-persist");
+    const root = createTestTempDirFromPath(join(tmpdir(), "review775-no-lkg-"));
+    tempDirs.push(root);
+    const path = join(root, "context.db");
+    db = new Database(path);
+    initializeDatabase(db);
+    runMigrations(db);
+    const sessionId = "review775-unseen-no-lkg";
+    const project = join(root, "project");
+    const m0M1 = {
+        projectPath: project,
+        projectDirectory: project,
+        injectDocs: false,
+        memoryEnabled: false,
+        historyBudgetTokens: 98000,
+        hardSignals: {
+            systemHash: "stable",
+            modelKey: "openai/mock",
+            cacheExpired: false,
+            lastResponseTime: 0,
+        },
+    };
+    const raw = [
+        {
+            id: "old-tool",
+            role: "assistant",
+            content: [
+                {
+                    type: "tool",
+                    tool: "bash",
+                    callID: "old-call",
+                    state: {
+                        status: "completed",
+                        input: { command: "echo stable" },
+                        output: "stable original output ".repeat(200),
+                    },
+                },
+            ],
+        },
+        { id: "old-user", role: "user", content: [{ type: "text", text: "continue" }] },
+    ];
+    const source = (suffix = false): SessionContext =>
+        ({
+            sessionID: sessionId,
+            model: { providerID: "openai", id: "mock" },
+            agent: "build",
+            messages: structuredClone(
+                suffix
+                    ? [
+                          ...raw,
+                          {
+                              id: "new-copy",
+                              role: "assistant",
+                              content: [{ type: "text", text: "§58§" }],
+                          },
+                          {
+                              id: "new-user",
+                              role: "user",
+                              content: [{ type: "text", text: "continue again" }],
+                          },
+                      ]
+                    : raw,
+            ),
+            system: [],
+            tools: {},
+            options: {},
+        }) as SessionContext;
+    const warm = adaptPayload(source());
+    let tagger = createTagger();
+    const tagged = tagMessages(sessionId, warm.messages, tagger, db);
+    await runPostTransformPhase(
+        basePostTransformArgs(db, sessionId, warm.messages, {
+            ...tagged,
+            tagger,
+            tags: getTagsBySession(db, sessionId),
+            resolvedProviderID: "openai",
+            m0M1,
+        }),
+    );
+    expect(JSON.stringify(warm.messages)).not.toContain('"text":""');
+    const oldTag = getTagsBySession(db, sessionId).find((tag) => tag.type === "tool")!;
+    expect(oldTag).toBeDefined();
+    expect(oldTag.status).toBe("active");
+    padRecentToolSkeletonWindow(
+        sessionId,
+        Math.max(...getTagsBySession(db, sessionId).map((tag) => tag.tagNumber)),
+    );
+    db.close();
+    db = new Database(path);
+    initializeDatabase(db);
+    expect(getOrCreateSessionMeta(db, sessionId).cachedM0Bytes).not.toBeNull();
+    expect(loadPersistedLkgSlot(db, sessionId)).toBeUndefined();
+    queuePendingOp(db, sessionId, oldTag.tagNumber, "drop");
+    tagger = createTagger();
+    const next = adaptPayload(source(true));
+    const nextTagged = tagMessages(sessionId, next.messages, tagger, db);
+    const result = await runPostTransformPhase(
+        basePostTransformArgs(db, sessionId, next.messages, {
+            ...nextTagged,
+            tagger,
+            tags: getTagsBySession(db, sessionId),
+            resolvedProviderID: "openai",
+            m0M1,
+            readLastServedMessages: () => {
+                const slot = loadPersistedLkgSlot(db, sessionId);
+                return slot ? JSON.parse(slot.jsonPrefix) : null;
+            },
+        }),
+    );
+    console.log(
+        "unseen suffix after missing replay evidence",
+        JSON.stringify({
+            busted: result.bustedThisPass,
+            reason: result.materializeReason,
+            pending: getPendingOps(db, sessionId).length,
+            oldStatus: getTagsBySession(db, sessionId).find(
+                (tag) => tag.tagNumber === oldTag.tagNumber,
+            )?.status,
+        }),
+    );
+    expect(result.bustedThisPass).toBe(false);
+    expect(getPendingOps(db, sessionId)).toHaveLength(1);
+    expect(
+        getTagsBySession(db, sessionId).find((tag) => tag.tagNumber === oldTag.tagNumber)?.status,
+    ).toBe("active");
+});
+
+it("repairs a served inline-thinking empty slot exactly once through the shared rebuild", async () => {
+    const { replayStrippedInlineThinking } = await import("./strip-content");
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    runMigrations(db);
+    const sessionId = "inline-empty-repair";
+    let previous: MessageLike[] = [
+        { info: { id: "inline", role: "assistant" }, parts: [{ type: "text", text: "" }] },
+        { info: { id: "next", role: "user" }, parts: [{ type: "text", text: "continue" }] },
+    ];
+    for (let pass = 0; pass < 4; pass++) {
+        const messages: MessageLike[] = [
+            {
+                info: { id: "inline", role: "assistant" },
+                parts: [{ type: "text", text: "<think>private</think>" }],
+            },
+            { info: { id: "next", role: "user" }, parts: [{ type: "text", text: "continue" }] },
+        ];
+        const tagger = createTagger();
+        const tagged = tagMessages(sessionId, messages, tagger, db, { skipPrefixInjection: true });
+        const tag = tagged.messageTagNumbers.get(messages[0])!;
+        updateSessionMeta(db, sessionId, { clearedReasoningThroughTag: tag });
+        // Match transform's early persisted replay before entering shared postprocess.
+        if (pass > 0) replayStrippedInlineThinking(messages, tagged.messageTagNumbers, tag, true);
+        const result = await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                ...tagged,
+                tagger,
+                resolvedProviderID: "openai",
+                readLastServedMessages: () => previous,
+            }),
+        );
+        expect(result.bustedThisPass).toBe(pass === 0);
+        expect(messages[0].parts).toEqual([{ type: "text", text: "[cleared]" }]);
+        if (pass) expect(messages).toEqual(previous);
+        previous = structuredClone(messages);
+    }
+});
+
+it("defers an unproven inline-empty repair without freezing or changing previously served bytes", async () => {
+    const { replayStrippedInlineThinking } = await import("./strip-content");
+    const { readReplayEnvelope } = await import(
+        "../../features/magic-context/storage-replay-document"
+    );
+    db = new Database(":memory:");
+    initializeDatabase(db);
+    runMigrations(db);
+    const sessionId = "inline-unknown-repair";
+    const messages: MessageLike[] = [
+        {
+            info: { id: "inline", role: "assistant" },
+            parts: [{ type: "text", text: "<think>private</think>" }],
+        },
+        { info: { id: "next", role: "user" }, parts: [{ type: "text", text: "continue" }] },
+    ];
+    const tagger = createTagger();
+    const tagged = tagMessages(sessionId, messages, tagger, db, { skipPrefixInjection: true });
+    const tag = tagged.messageTagNumbers.get(messages[0])!;
+    updateSessionMeta(db, sessionId, { clearedReasoningThroughTag: tag });
+    replayStrippedInlineThinking(messages, tagged.messageTagNumbers, tag, true);
+    const previous = structuredClone(messages);
+    const result = await runPostTransformPhase(
+        basePostTransformArgs(db, sessionId, messages, {
+            ...tagged,
+            tagger,
+            resolvedProviderID: "openai",
+            readLastServedMessages: () => null,
+        }),
+    );
+    expect(result.bustedThisPass).toBe(false);
+    expect(messages).toEqual(previous);
+    expect(readReplayEnvelope(db, sessionId).servedShapeRepair).toBeUndefined();
+});
+
+// Review witnesses for marker discovery that a transform pass never waits for.
+describe("marker no-wait review witnesses", () => {
+    // A host store with user boundaries u1 and u2. Each publish adds the
+    // compartment ending at that boundary and records it as the pending target,
+    // as a background historian publish does.
+    function twoMoveFixture() {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        createOpenCodeDbWithoutMessages("postprocess-no-wait-review-");
+        const sessionId = "ses-marker-no-wait-review";
+        const host = new Database(join(process.env.XDG_DATA_HOME!, "opencode", "opencode.db"));
+        for (const [id, time] of [
+            ["u1", 1],
+            ["u2", 2],
+        ] as const)
+            host.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+                id,
+                sessionId,
+                time,
+                time,
+                JSON.stringify({ role: "user" }),
+            );
+        host.close();
+        const deferredHistoryRefreshSessions = new Set<string>();
+        const publish = (ordinal: number, id: string) => {
+            appendCompartments(db, sessionId, [
+                {
+                    sequence: ordinal - 1,
+                    startMessage: ordinal,
+                    endMessage: ordinal,
+                    startMessageId: id,
+                    endMessageId: id,
+                    startBlockIndex: 0,
+                    endBlockIndex: 0,
+                    title: id,
+                    content: id,
+                },
+            ]);
+            setPendingCompactionMarkerState(db, sessionId, {
+                ordinal,
+                endMessageId: id,
+                publishedAt: ordinal,
+            });
+            deferredHistoryRefreshSessions.add(sessionId);
+        };
+        const messages = () =>
+            [
+                {
+                    info: { id: "fresh", role: "user", sessionID: sessionId },
+                    parts: [{ type: "text", text: "fresh turn" }],
+                },
+            ] as MessageLike[];
+        // A pass that rebuilds history and consumes the published compartments.
+        const consumingPass = (ordinal: number, id: string) =>
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages(), {
+                    fullFeatureMode: false,
+                    passOutcome: createPassOutcome(),
+                    historyRebuiltThisPass: true,
+                    canConsumeDeferredLate: true,
+                    deferredHistoryWasPendingAtPassStart: true,
+                    readLastServedMessages: servedBeforeHistoryRefresh,
+                    deferredHistoryRefreshSessions,
+                    pendingCompartmentInjection: {
+                        compartmentEndMessage: ordinal,
+                        compartmentEndMessageId: id,
+                        compartmentCount: ordinal,
+                        renderedText: "rebuilt history",
+                        skippedVisibleMessages: 0,
+                    } as PostTransformArgs["pendingCompartmentInjection"],
+                }),
+            );
+        // A cache-hit pass between rebuilds: the pending target waits for the next one.
+        const ordinaryPass = () =>
+            runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages(), {
+                    fullFeatureMode: false,
+                    passOutcome: createPassOutcome(),
+                    deferredHistoryRefreshSessions,
+                }),
+            );
+        return { sessionId, publish, consumingPass, ordinaryPass };
+    }
+
+    // A transform pass never waits for summary discovery, and every marker
+    // injection invalidates the session's discovery basis. Discovery therefore
+    // starts on any pass that sees a pending target and again right after each
+    // committed move, so by the pass that consumes the next rebuilt history it
+    // has normally finished and that pass moves the marker, as it did when the
+    // pass still waited a few milliseconds for discovery.
+    it("a later marker move applies on its consuming pass once discovery had time to run", async () => {
+        const f = twoMoveFixture();
+        try {
+            f.publish(1, "u1");
+            // A warm process: discovery for the first move has already finished.
+            expect(await prepareCompactionMarkerCandidates(f.sessionId)).toBe(true);
+            await f.consumingPass(1, "u1");
+            expect(getPersistedCompactionMarkerState(db, f.sessionId)?.boundaryMessageId).toBe(
+                "u1",
+            );
+            expect(getPendingCompactionMarkerState(db, f.sessionId)).toBeNull();
+
+            f.publish(2, "u2");
+            await f.ordinaryPass();
+            // This store is scanned in milliseconds; allow background discovery
+            // up to 3 s to finish before the next history rebuild.
+            const deadline = Date.now() + 3_000;
+            while (
+                getPreparedCompactionMarkerSummaryIds(f.sessionId) === undefined &&
+                Date.now() < deadline
+            )
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            await f.consumingPass(2, "u2");
+            expect(getPersistedCompactionMarkerState(db, f.sessionId)?.boundaryMessageId).toBe(
+                "u2",
+            );
+            expect(getPendingCompactionMarkerState(db, f.sessionId)).toBeNull();
+        } finally {
+            // Let a discovery the pass started finish before the store is removed.
+            await prepareCompactionMarkerCandidates(f.sessionId);
+        }
+    });
+
+    // While discovery is still preparing (here: it never succeeds), a Rust drain
+    // still runs the checks that need no discovery, so a target whose end
+    // message no longer exists is retired (stale-skip) rather than kept forever.
+    it("a Rust drain retires a stale pending target even while discovery cannot complete", () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        createOpenCodeDbWithoutMessages("rust-stale-no-discovery-");
+        const sessionId = "ses-rust-stale-no-discovery";
+        // The end message is absent from the host store, so validation calls it stale.
+        const pending = { ordinal: 5, endMessageId: "gone", publishedAt: 1 };
+        setPendingCompactionMarkerState(db, sessionId, pending);
+        const prepare = spyOn(markerCandidates, "prepareMarkerCandidateBasis").mockResolvedValue(
+            false,
+        );
+        try {
+            applyRustModeDeferredCompactionMarker({
+                db,
+                sessionId,
+                cacheBustingPass: true,
+                admissionProven: true,
+                consumedBoundary: { rowVersion: 1, ordinal: 5, endMessageId: "gone" },
+            });
+            expect(getPendingCompactionMarkerState(db, sessionId)).toBeNull();
+        } finally {
+            prepare.mockRestore();
+        }
+    });
+
+    // A staged publication intent makes an ordinary deferral report an uncertain
+    // cut, which refuses the pass. When the part references need a new discovery,
+    // nothing is locked or written, so the drain must still defer cleanly.
+    it("a staged intent with missing part references defers the move and serves the pass", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        createOpenCodeDbWithoutMessages("postprocess-staged-intent-no-seed-");
+        const sessionId = "ses-marker-staged-intent-no-seed";
+        const hostPath = join(process.env.XDG_DATA_HOME!, "opencode", "opencode.db");
+        const host = new Database(hostPath);
+        host.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+            "u1",
+            sessionId,
+            1,
+            1,
+            JSON.stringify({ role: "user" }),
+        );
+        const latest = ["prt_latest_0", "prt_latest_1", "prt_latest_2"];
+        for (const id of latest)
+            host.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)").run(
+                id,
+                "u1",
+                sessionId,
+                1,
+                1,
+                JSON.stringify({ type: "text", text: id }),
+            );
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "u1",
+                endMessageId: "u1",
+                startBlockIndex: 0,
+                endBlockIndex: 0,
+                title: "history",
+                content: "history",
+            },
+        ]);
+        const pending = { ordinal: 1, endMessageId: "u1", publishedAt: 1 };
+        setPendingCompactionMarkerState(db, sessionId, pending);
+        expect(await prepareCompactionMarkerCandidates(sessionId)).toBe(true);
+        // Every recorded part frontier row disappears, so the move would need a
+        // new discovery before it could read part references.
+        for (const id of latest) host.prepare("DELETE FROM part WHERE id = ?").run(id);
+        const hostRows = () => ({
+            messages: host.prepare("SELECT * FROM message ORDER BY id").all(),
+            parts: host.prepare("SELECT * FROM part ORDER BY id").all(),
+        });
+        const before = hostRows();
+        const intent = {
+            boundaryMessageId: "u1",
+            summaryMessageId: "msg_staged_summary",
+            compactionPartId: "prt_staged_compaction",
+            summaryPartId: "prt_staged_summary",
+            boundaryOrdinal: 1,
+            targetEndMessageId: "u1",
+        };
+        replayStorage.compareAndSetCompactionMarkerPublicationState(
+            db,
+            sessionId,
+            replayStorage.getCompactionMarkerPublicationState(db, sessionId).raw,
+            null,
+            intent,
+        );
+        const deferredHistoryRefreshSessions = new Set([sessionId]);
+        const passOutcome = createPassOutcome();
+        const messages = [
+            {
+                info: { id: "fresh", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "fresh rebuilt turn" }],
+            },
+        ] as MessageLike[];
+        const logs = spyOn(loggerModule, "sessionLog");
+        try {
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    fullFeatureMode: false,
+                    passOutcome,
+                    historyRebuiltThisPass: true,
+                    canConsumeDeferredLate: true,
+                    deferredHistoryWasPendingAtPassStart: true,
+                    readLastServedMessages: servedBeforeHistoryRefresh,
+                    deferredHistoryRefreshSessions,
+                    pendingCompartmentInjection: {
+                        compartmentEndMessage: 1,
+                        compartmentEndMessageId: "u1",
+                        compartmentCount: 1,
+                        renderedText: "rebuilt history",
+                        skippedVisibleMessages: 0,
+                    } as PostTransformArgs["pendingCompartmentInjection"],
+                }),
+            );
+            expect(passOutcome.degradations).toEqual([]);
+            expect(JSON.stringify(messages)).toContain("fresh rebuilt turn");
+            expect(
+                logs.mock.calls.some(([, line]) =>
+                    String(line).includes(
+                        "compaction-marker drain: candidate preparation deferred",
+                    ),
+                ),
+            ).toBe(true);
+            expect(getPendingCompactionMarkerState(db, sessionId)).toEqual(pending);
+            expect(
+                replayStorage.getCompactionMarkerPublicationState(db, sessionId).pending
+                    ?.summaryMessageId,
+            ).toBe(intent.summaryMessageId);
+            // The pending marker alone carries the retry; the served history's
+            // refresh signal is released.
+            expect(deferredHistoryRefreshSessions.has(sessionId)).toBe(false);
+            expect(hostRows()).toEqual(before);
+        } finally {
+            logs.mockRestore();
+            // The deferral restarted discovery; let it finish before the store goes.
+            await waitForMarkerDiscovery(sessionId);
+            host.close();
+        }
     });
 });

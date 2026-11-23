@@ -26,6 +26,7 @@
  */
 
 import { MEMORY_MURAL_BLOCK } from "@magic-context/core/agents/magic-context-prompt";
+import { CACHED_TRIM_PARTIAL_SQL } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	getMaxMemoryIdForProjects,
 	getMemoriesByProject,
@@ -50,8 +51,10 @@ import {
 	getOrCreateSessionMeta,
 	getProjectState,
 	persistCachedM0,
+	queueAutoSearchHintDecisionRetirement,
 	readProjectDocsCanonical,
 } from "@magic-context/core/features/magic-context/storage";
+import { readSessionMeta } from "@magic-context/core/features/magic-context/storage-meta-session";
 import {
 	getActiveUserMemories,
 	type UserMemory,
@@ -68,6 +71,11 @@ import {
 	decodeCachedM0UpgradeIdentity,
 	encodeCachedM0UpgradeIdentity,
 	MEMORY_RENDER_FORMAT_EPOCH,
+	readCachedM0MemoryIds,
+	renderBudgetIdentityChanged,
+	renderedBudgetShrinkReason,
+	renderedBudgetSnapshot,
+	withCachedM0MemoryIds,
 } from "@magic-context/core/hooks/magic-context/compartment-render-epoch";
 import {
 	DEFAULT_HISTORY_BUDGET_TOKENS,
@@ -87,11 +95,19 @@ import {
 	trimWorkspaceMemoriesToBudgetV2,
 	type WorkspaceRenderContext,
 } from "@magic-context/core/hooks/magic-context/inject-compartments";
-
+import {
+	hasRawMessageProvider,
+	readRawSessionMessages,
+} from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
+import { renderUserProfileContent } from "@magic-context/core/hooks/magic-context/user-profile-render";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { sessionLog as logSession } from "@magic-context/core/shared/logger";
-import { logSlowWriteTransaction } from "@magic-context/core/shared/write-transaction-timing";
+import {
+	logSlowWriteTransaction,
+	WriteTransactionSteps,
+} from "@magic-context/core/shared/write-transaction-timing";
+import { planPiHistoryCut } from "./pi-history-cut";
 import { resolvePiStableId, SYNTH_USER_ID_PREFIX } from "./read-session-pi";
 import {
 	isPiSystemEntry,
@@ -138,7 +154,10 @@ function resolveStableId(
 
 /**
  * Mutate `piMessages` in place: remove non-system messages whose synthesized
- * id appears at or before the cutoff. Preserve all system entries and the tail.
+ * id appears at or before the cutoff. Preserve all system entries, the prompt
+ * of a turn the boundary ends inside (pi-history-cut.ts), and the tail. A
+ * boundary missing from the array is
+ * placed by branch position (placeCutByBranchPosition) and cut the same way.
  *
  * Mirrors the `messages.splice(0, cutoffIndex+1)` behavior the shared
  * `prepareCompartmentInjection` does on its (OpenCode) MessageLike[].
@@ -167,8 +186,13 @@ function trimPiMessagesToBoundary(
 	cutoffMessageId: string,
 	trimMutableEntryIds = false,
 	sessionId?: string,
+	preserveBoundary = false,
+	retireDecisions?: (messageIds: ReadonlySet<string>) => void,
 ): number {
-	if (cutoffMessageId.length === 0) return 0;
+	// Pi tool calls and results occupy separate entries. If only part of the
+	// boundary message was summarized, keep the prefix: removing an earlier call
+	// could make orphan cleanup also delete its still-needed result.
+	if (cutoffMessageId.length === 0 || preserveBoundary) return 0;
 	// Resolve a synthetic-user (folded toolResult) cutoff to the real entry id
 	// of the underlying toolResult, which is what the live message carries.
 	const effectiveCutoffId = cutoffMessageId.startsWith(SYNTH_USER_ID_PREFIX)
@@ -183,86 +207,74 @@ function trimPiMessagesToBoundary(
 			break;
 		}
 	}
+	let promptReachesBoundary: ((eventIndex: number) => boolean) | undefined;
+	if (cutoffIndex >= 0) {
+		idCutBoundaryByMessages.set(piMessages, cutoffMessageId);
+	} else if (
+		sessionId &&
+		piMessages.length > 0 &&
+		hasRawMessageProvider(sessionId)
+	) {
+		// The active branch can still place a boundary omitted from event.messages.
+		// Never infer that position from the shortened live-array indices.
+		let placement: BranchCutPlacement;
+		try {
+			placement = placeCutByBranchPosition(
+				piMessages,
+				entryIds,
+				cutoffMessageId,
+				sessionId,
+			);
+		} catch (error) {
+			placement = {
+				placed: false,
+				reason: `the branch could not be read (${error instanceof Error ? error.message : String(error)})`,
+				firstUnplacedRole: "unknown",
+			};
+		}
+		if (!placement.placed) {
+			// An earlier trim of this same array (the early trim to the cached
+			// boundary) already cut at this boundary by id, which is why the id is
+			// gone now; nothing is missing from the request.
+			if (idCutBoundaryByMessages.get(piMessages) !== cutoffMessageId)
+				logUnplacedCut(
+					sessionId,
+					cutoffMessageId,
+					piMessages.length,
+					placement.reason,
+					placement.firstUnplacedRole,
+				);
+			return 0;
+		}
+		cutoffIndex = placement.cutoffIndex;
+		promptReachesBoundary = placement.promptReachesBoundary;
+	}
 	if (cutoffIndex < 0) return 0;
 
-	// Start with the same prefix trim as the shared OpenCode projection, then
-	// repeatedly sweep both directions across Pi's split tool-call shape. The
-	// sweep is intentionally scoped by the owning assistant message index, not by
-	// bare callId: Pi/OpenCode may reuse callIds across turns, and a global callId
-	// match can delete a valid kept-tail pair from a later turn. Pair ownership is
-	// inferred from the nearest assistant carrying that callId (backward first,
-	// then forward for legacy/test shapes where a result precedes its call). This
-	// preserves the non-contiguous same-turn cleanup while avoiding cross-turn
-	// over-removal.
-	const remove = new Set<number>();
-	let preserved = 0;
-	for (let i = 0; i <= cutoffIndex; i++) {
-		if (isPiSystemEntry(piMessages[i])) preserved++;
-		else remove.add(i);
-	}
+	// The same cut the Pi compaction marker uses for its first kept entry
+	// (pi-history-cut.ts), so the marker never hides a message kept here.
+	const preserved = piMessages
+		.slice(0, cutoffIndex + 1)
+		.filter((message) => isPiSystemEntry(message)).length;
 	if (preserved > 0)
 		logSession(
 			sessionId ?? "unknown",
 			`pi system entries preserved across fold: ${preserved}`,
 		);
+	const remove = planPiHistoryCut(
+		piMessages,
+		cutoffIndex,
+		promptReachesBoundary,
+	);
 
-	let changed = true;
-	while (changed) {
-		changed = false;
-		const removedCallKeys = new Set<string>();
-		const removedResultKeys = new Set<string>();
-
+	const retiredIds = new Set<string>();
+	if (retireDecisions) {
 		for (const index of remove) {
-			const msg = piMessages[index];
-			if (!msg) continue;
-			if (msg.role === "assistant") {
-				for (const callId of getPiToolCallIds(msg)) {
-					removedCallKeys.add(toolPairKey(callId, index));
-				}
-			} else if (msg.role === "toolResult") {
-				const callId = getPiToolResultCallId(msg);
-				const ownerIndex = callId
-					? findToolResultOwnerAssistantIndex(piMessages, index, callId)
-					: null;
-				if (callId && ownerIndex !== null) {
-					removedResultKeys.add(toolPairKey(callId, ownerIndex));
-				}
-			}
-		}
-
-		for (let i = 0; i < piMessages.length; i++) {
-			if (remove.has(i)) continue;
-			const msg = piMessages[i];
-			if (!msg) continue;
-			if (msg.role === "toolResult") {
-				const callId = getPiToolResultCallId(msg);
-				const ownerIndex = callId
-					? findToolResultOwnerAssistantIndex(piMessages, i, callId)
-					: null;
-				if (
-					callId &&
-					ownerIndex !== null &&
-					removedCallKeys.has(toolPairKey(callId, ownerIndex))
-				) {
-					remove.add(i);
-					changed = true;
-				}
-				continue;
-			}
-			if (msg.role === "assistant") {
-				const callIds = getPiToolCallIds(msg);
-				if (
-					callIds.some((callId) =>
-						removedResultKeys.has(toolPairKey(callId, i)),
-					)
-				) {
-					remove.add(i);
-					changed = true;
-				}
-			}
+			if (index > cutoffIndex) continue;
+			const id = resolveStableId(piMessages[index], index, entryIds);
+			if (id) retiredIds.add(id);
 		}
 	}
-
 	const kept = piMessages.filter((_, index) => !remove.has(index));
 	const removed = piMessages.length - kept.length;
 	piMessages.splice(0, piMessages.length, ...kept);
@@ -270,58 +282,178 @@ function trimPiMessagesToBoundary(
 		const keptIds = entryIds.filter((_, index) => !remove.has(index));
 		entryIds.splice(0, entryIds.length, ...keptIds);
 	}
+	// These IDs belong to the summarized prefix just removed, not to missing branch
+	// entries or tool-pair cleanup beyond the boundary. Saved search hints (or no-hint
+	// omissions) can go: restoring raw history before this summary boundary requires
+	// a full rebuild of the cached request prefix, so a new hint adds no extra cache miss.
+	retireDecisions?.(retiredIds);
 	return removed;
 }
 
-function toolPairKey(callId: string, assistantIndex: number): string {
-	return `${callId}\0${assistantIndex}`;
-}
+type BranchCutPlacement =
+	| {
+			placed: true;
+			/** Last event index whose branch position is at or before the boundary, or -1. */
+			cutoffIndex: number;
+			/**
+			 * Whether no other user prompt lies on the branch between the event
+			 * message at this index and the boundary.
+			 */
+			promptReachesBoundary: (eventIndex: number) => boolean;
+	  }
+	| {
+			placed: false;
+			/** Why the boundary could not be placed, worded to follow "and". */
+			reason: string;
+			/** Role of the first event message with no branch position, or "none". */
+			firstUnplacedRole: string;
+	  };
 
-function findToolResultOwnerAssistantIndex(
-	messages: readonly PiAgentMessage[],
-	resultIndex: number,
-	callId: string,
-): number | null {
-	for (let i = resultIndex - 1; i >= 0; i--) {
-		const msg = messages[i];
-		if (msg?.role === "assistant" && getPiToolCallIds(msg).includes(callId)) {
-			return i;
-		}
+/**
+ * Place a cut whose boundary message is not among the context event's
+ * messages, using positions in the session's raw branch (the numbering the
+ * summarizer recorded when it wrote the summary). The boundary is missing when Pi hides
+ * it (a failed reply that a `context_edit` omits before Pi retries) or when its
+ * entry id does not resolve.
+ *
+ * The cut point is the last event message whose branch position is at or
+ * before the boundary. trimPiMessagesToBoundary then cuts exactly as it does for
+ * a boundary it finds by id: every event message up to and including the cut
+ * point goes, including messages with no branch position (a host compaction's
+ * `compactionSummary`, branch summaries, custom messages, and tool results
+ * folded into another raw message), and the same prompt stays kept.
+ * Messages with no branch position after the cut point stay. So the early trim
+ * to the cached boundary, the head's own trim and a later pass that cannot find
+ * the boundary serve the same messages, and a boundary that one pass finds by id
+ * and another cannot find keeps its bytes. Stopping at the first message with no
+ * branch position would leave the whole summarized window, images included, on
+ * the wire on every pass.
+ *
+ * Cache: only sessions whose boundary is missing from the event come here. One
+ * that this fallback could not cut before sent its summarized window again on
+ * every pass; the next pass that renders the history head cuts it, rewriting
+ * the cached request once, and later passes replay that cut.
+ */
+function placeCutByBranchPosition(
+	piMessages: readonly PiAgentMessage[],
+	entryIds: readonly (string | undefined)[] | undefined,
+	cutoffMessageId: string,
+	sessionId: string,
+): BranchCutPlacement {
+	const branch = readRawSessionMessages(sessionId);
+	const positions = new Map(
+		branch.map((message, index) => [message.id, index]),
+	);
+	const eventPositions = new Map<number, number>();
+	let firstUnplacedRole: string | undefined;
+	let contentMessages = 0;
+	for (const [index, message] of piMessages.entries()) {
+		if (isPiSystemEntry(message)) continue;
+		contentMessages++;
+		const id = resolveStableId(message, index, entryIds);
+		const position =
+			positions.get(id) ?? positions.get(`${SYNTH_USER_ID_PREFIX}${id}`);
+		if (position === undefined) firstUnplacedRole ??= String(message.role);
+		else eventPositions.set(index, position);
 	}
-	for (let i = resultIndex + 1; i < messages.length; i++) {
-		const msg = messages[i];
-		if (msg?.role === "assistant" && getPiToolCallIds(msg).includes(callId)) {
-			return i;
-		}
+	const unplacedRole = firstUnplacedRole ?? "none";
+	const boundaryPosition = positions.get(cutoffMessageId);
+	if (boundaryPosition === undefined)
+		return {
+			placed: false,
+			reason: "it is not on the active branch either",
+			firstUnplacedRole: unplacedRole,
+		};
+	// Typically the event's entry ids did not resolve: nothing can be compared
+	// with the boundary, so the cut would silently remove nothing.
+	if (contentMessages > 0 && eventPositions.size === 0)
+		return {
+			placed: false,
+			reason: "none of them has a branch position",
+			firstUnplacedRole: unplacedRole,
+		};
+	let cutoffIndex = -1;
+	let previous = -1;
+	for (const [index, position] of eventPositions) {
+		// Pi builds the context in branch order. An event that is not cannot be
+		// cut by branch position without removing messages after the boundary.
+		if (position <= previous)
+			return {
+				placed: false,
+				reason: "the context messages are not in branch order",
+				firstUnplacedRole: unplacedRole,
+			};
+		previous = position;
+		if (position <= boundaryPosition) cutoffIndex = index;
 	}
-	return null;
+	return {
+		placed: true,
+		cutoffIndex,
+		// A prompt with no branch position is judged by the event alone, as the
+		// id lookup judges every prompt.
+		promptReachesBoundary: (eventIndex) => {
+			const promptPosition = eventPositions.get(eventIndex);
+			if (promptPosition === undefined) return true;
+			for (let p = promptPosition + 1; p <= boundaryPosition; p++) {
+				const message = branch[p];
+				if (
+					message?.role === "user" &&
+					!message.id.startsWith(SYNTH_USER_ID_PREFIX)
+				)
+					return false;
+			}
+			return true;
+		},
+	};
 }
 
-function getPiToolCallIds(message: PiAssistantMessage): string[] {
-	if (!Array.isArray(message.content)) return [];
-	const ids: string[] = [];
-	for (const part of message.content) {
-		if (
-			part &&
-			typeof part === "object" &&
-			(part as Record<string, unknown>).type === "toolCall" &&
-			typeof (part as Record<string, unknown>).id === "string"
-		) {
-			ids.push((part as Record<string, unknown>).id as string);
-		}
-	}
-	return ids;
+/**
+ * The boundary each message array was last cut at by id. The early trim to the
+ * cached boundary removes the boundary message from the pass's array, so the
+ * head's own trim to the same boundary cannot find it by id and falls back to
+ * branch positions; when those cannot place it either, the cut already happened
+ * and there is nothing to report.
+ */
+const idCutBoundaryByMessages = new WeakMap<object, string>();
+
+/**
+ * Sessions whose unplaceable cut was already logged in the current pass. One
+ * pass can try the same cut several times (the early trim to the cached
+ * boundary, the head's own trim, an outgoing-fit rerun); the context handler
+ * clears the session's entry when a pass starts.
+ */
+const unplacedCutLoggedSessions = new Set<string>();
+
+/**
+ * Let the next unplaceable cut for this session log again. The context handler
+ * calls it when a pass starts and when it forgets a session.
+ */
+export function resetPiUnplacedCutLog(sessionId: string): void {
+	unplacedCutLoggedSessions.delete(sessionId);
 }
 
-function getPiToolResultCallId(message: PiToolResultMessage): string | null {
-	const callId = (message as Record<string, unknown>).toolCallId;
-	return typeof callId === "string" && callId.length > 0 ? callId : null;
+// Without the warning written here, a cut that silently fails looks like a
+// session whose summaries cover nothing: the request keeps every message.
+function logUnplacedCut(
+	sessionId: string,
+	boundaryMessageId: string,
+	eventLength: number,
+	reason: string,
+	firstUnplacedRole: string,
+): void {
+	if (unplacedCutLoggedSessions.has(sessionId)) return;
+	unplacedCutLoggedSessions.add(sessionId);
+	logSession(
+		sessionId,
+		`pi history cut not placed: boundary ${boundaryMessageId} is not among the ${eventLength} context messages and ${reason}; first message without a branch position: ${firstUnplacedRole}; nothing was cut at this boundary`,
+	);
 }
-
 export const __test = {
 	trimPiMessagesToBoundary,
 	renderFreshM0PiNonPersisted,
 	clearPiMuralProcessCache,
+	hasMuralProcessCache: (sessionId: string) =>
+		cachedMuralBySession.has(sessionId),
 	setProjectDocsReadObserverForTests(
 		observer: (() => void) | undefined,
 	): () => void {
@@ -385,6 +517,18 @@ function safeGetActiveUserMemoriesPi(db: ContextDatabase): UserMemory[] {
 }
 
 export interface PiM0M1State {
+	/** Test hook before writer admission, before any m[1] render reads. */
+	beforeCacheCommitForTest?: () => void;
+	/**
+	 * Lets the caller save state that must commit or roll back with a fold.
+	 * Called once per fold attempt before the writer is taken, so it may read
+	 * outside the lock. The callback it returns runs inside the fold's
+	 * transaction just before COMMIT, with the head the fold will serve; a throw
+	 * from it rolls the fold back. It must not await.
+	 */
+	onFoldPrepare?: () =>
+		| ((db: ContextDatabase, head: PiFoldHead) => void)
+		| undefined;
 	/** These delivery fields are scoped to one context pass, never persisted. */
 	freezePrefixForPass?: boolean;
 	allowFreshContentionFallback?: boolean;
@@ -392,6 +536,7 @@ export interface PiM0M1State {
 		result: PiM0M1InjectionResult;
 		messages: PiAgentMessage[];
 		trimBoundaryId: string | null;
+		trimBoundaryPartial: boolean;
 	};
 	sessionId: string;
 	projectIdentity: string;
@@ -409,7 +554,8 @@ export interface PiM0M1State {
 	 *  Distinct from injectionBudgetTokens — using the memory budget here would
 	 *  over-demote every compartment. */
 	historyBudgetTokens?: number;
-	/** User-profile block budget (~4K). The m[1] new-user-profile delta is
+	historyBudgetPolicyIdentity?: string;
+	/** User-profile block budget (default 0). The m[1] new-user-profile delta is
 	 *  trimmed to 25% of this (matches OpenCode renderM1). Defaults when unset. */
 	userProfileBudgetTokens?: number;
 	/** Provider-side cache-eviction signals for HARD-bust detection. */
@@ -424,6 +570,15 @@ export interface PiM0M1State {
 	mural?: MuralWireOptions;
 	/** Keeps memory/docs injection while suppressing compartment history rendering and trimming. */
 	compactionOff?: boolean;
+}
+
+/** The head a committed fold serves, as `injectM0M1Pi` puts it on the wire. */
+export interface PiFoldHead {
+	/** m[0]'s text; its mural block is left out when the fold resolved no mural. */
+	m0Text: string;
+	m1Text: string;
+	/** The mural image sent after m[0]'s text, as a data URL, or null for none. */
+	muralDataUrl: string | null;
 }
 
 const EMPTY_PI_PROJECT_DOCS: PiProjectDocsRender = {
@@ -546,6 +701,7 @@ export interface PiM0SnapshotMarkers {
 	/** Records the renderer used by cached bytes; written on a natural HARD but never triggers one. */
 	memoryRenderEpoch: string | null;
 	lastBaselineEndMessageId: string | null;
+	lastBaselineEndPartial: boolean;
 	// HARD-bust markers (parity with OpenCode M0SnapshotMarkers) are captured
 	// from PiM0HardSignals. Pi has no tool-set hash because it has no equivalent
 	// tool-definition hook.
@@ -556,6 +712,8 @@ export interface PiM0SnapshotMarkers {
 	projectIdentity: string | null;
 	muralEnabled: boolean;
 	renderBudgetIdentity: string;
+	/** Numeric allowances used by the cached render; absent on older baselines. */
+	renderedBudgets?: string | null;
 }
 
 /**
@@ -563,6 +721,8 @@ export interface PiM0SnapshotMarkers {
  * (parity with OpenCode M0HardSignals). systemHash + cacheExpired derive from
  * session_meta; modelKey comes from the volatile liveModelBySession map in
  * context-handler. toolSetHash is always "" on Pi (no tool.definition hook).
+ * cacheExpired is recorded for logs only and never triggers a fold: resending
+ * the same bytes after an idle expiry keeps signed thinking valid.
  */
 export interface PiM0HardSignals {
 	systemHash: string;
@@ -579,7 +739,7 @@ const EMPTY_PI_HARD_SIGNALS: PiM0HardSignals = {
 };
 
 function renderBudgetIdentityPi(state: PiM0M1State): string {
-	return `m${state.injectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS}-h${state.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS}`;
+	return `m${state.injectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS}-h${state.historyBudgetPolicyIdentity ?? state.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS}`;
 }
 
 export interface PiMaterializeMismatch {
@@ -624,7 +784,7 @@ interface CachedPiMural {
 
 const cachedMuralBySession = new Map<string, CachedPiMural>();
 
-function clearPiMuralProcessCache(sessionId?: string): void {
+export function clearPiMuralProcessCache(sessionId?: string): void {
 	if (sessionId) cachedMuralBySession.delete(sessionId);
 	else cachedMuralBySession.clear();
 }
@@ -669,6 +829,9 @@ function piImageFromDataUrl(dataUrl: string): PiImageContent | null {
 	return { type: "image", mimeType: match[1], data: match[2] };
 }
 
+/** Whether {@link piImageFromDataUrl} accepts a URL, without copying its payload. */
+const PI_IMAGE_DATA_URL_PREFIX = /^data:image\/[a-zA-Z0-9.+-]+;base64,[\s\S]/;
+
 /**
  * Resolve mural wire options for a HARD fold. Explicit test `state.mural` wins;
  * otherwise gate on `muralEnabled` + vision capability via resolveMuralWire.
@@ -679,6 +842,7 @@ function resolveMuralForM0Pi(
 	db: ContextDatabase,
 	modelKey: string,
 	budgetTokens: number,
+	mode: "persist" | "read-only" = "persist",
 ): MuralWireOptions | undefined {
 	if (state.memoryEnabled === false) return undefined;
 	if (state.mural) return state.mural;
@@ -689,6 +853,7 @@ function resolveMuralForM0Pi(
 		modelKey,
 		true,
 		budgetTokens,
+		mode,
 	);
 }
 
@@ -838,7 +1003,17 @@ export function trimPiMessagesToCachedBoundary(
 		(compartment) => compartment.endMessageId === boundary,
 	);
 	if (!boundaryIsLive) return 0;
-	return trimPiMessagesToBoundary(piMessages, entryIds, boundary, true);
+	return trimPiMessagesToBoundary(
+		piMessages,
+		entryIds,
+		boundary,
+		true,
+		sessionId,
+		compartments.some(
+			(c) => c.endMessageId === boundary && c.endBlockIndex != null,
+		),
+		(ids) => queueAutoSearchHintDecisionRetirement(db, sessionId, ids),
+	);
 }
 
 function setCachedBoundary(
@@ -925,11 +1100,13 @@ function getCachedMarkers(
 		// The boundary that was persisted WITH these cached m[0] bytes (may be
 		// null for a legitimately-boundaryless baseline — see the guard above).
 		lastBaselineEndMessageId: cachedBoundary,
+		lastBaselineEndPartial: cachedRowOverride?.cached_trim_partial === 1,
 		systemHash: meta.cachedM0SystemHash ?? "",
 		modelKey: meta.cachedM0ModelKey ?? "",
 		projectIdentity: meta.cachedM0ProjectIdentity ?? null,
 		muralEnabled: cachedUpgradeIdentity.muralEnabled ?? false,
 		renderBudgetIdentity: cachedUpgradeIdentity.renderBudgetIdentity ?? "",
+		renderedBudgets: cachedUpgradeIdentity.renderedBudgets,
 	};
 }
 
@@ -940,6 +1117,18 @@ function lastBaselineEndMessageId(
 	return last?.endMessageId && last.endMessageId.length > 0
 		? last.endMessageId
 		: null;
+}
+
+function isPartialBoundary(
+	compartments: readonly PiCompartment[],
+	id: string | null,
+): boolean {
+	return (
+		id !== null &&
+		compartments.some(
+			(row) => row.endMessageId === id && row.endBlockIndex != null,
+		)
+	);
 }
 
 function readCurrentMarkers(
@@ -1018,6 +1207,10 @@ function readCurrentMarkersFromCompartments(
 		compartmentRenderEpoch: COMPARTMENT_RENDER_EPOCH,
 		memoryRenderEpoch: MEMORY_RENDER_FORMAT_EPOCH,
 		lastBaselineEndMessageId: lastBaselineEndMessageId(compartments),
+		lastBaselineEndPartial: isPartialBoundary(
+			compartments,
+			lastBaselineEndMessageId(compartments),
+		),
 		systemHash: (state.hardSignals ?? EMPTY_PI_HARD_SIGNALS).systemHash,
 		modelKey: piModelRefToCanonical(
 			(state.hardSignals ?? EMPTY_PI_HARD_SIGNALS).modelKey,
@@ -1025,6 +1218,10 @@ function readCurrentMarkersFromCompartments(
 		projectIdentity: state.projectIdentity,
 		muralEnabled: state.muralEnabled === true,
 		renderBudgetIdentity: renderBudgetIdentityPi(state),
+		renderedBudgets: renderedBudgetSnapshot(
+			state.injectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS,
+			state.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
+		),
 	};
 }
 
@@ -1084,18 +1281,35 @@ export function mustMaterializePi(
 	}
 	if (cached.muralEnabled !== current.muralEnabled) {
 		return piMaterializeMismatch(
-			"render_config",
+			`render_config:mural(${cached.muralEnabled}→${current.muralEnabled})`,
 			"muralEnabled",
 			cached.muralEnabled,
 			current.muralEnabled,
 		);
 	}
-	if (cached.renderBudgetIdentity !== current.renderBudgetIdentity) {
+	if (
+		renderBudgetIdentityChanged(
+			cached.renderBudgetIdentity,
+			current.renderBudgetIdentity,
+		)
+	) {
 		return piMaterializeMismatch(
-			"render_config",
+			`render_config:budget(${cached.renderBudgetIdentity}→${current.renderBudgetIdentity})`,
 			"renderBudgetIdentity",
 			cached.renderBudgetIdentity,
 			current.renderBudgetIdentity,
+		);
+	}
+	const budgetShrinkReason = renderedBudgetShrinkReason(
+		cached.renderedBudgets,
+		current.renderedBudgets,
+	);
+	if (budgetShrinkReason) {
+		return piMaterializeMismatch(
+			budgetShrinkReason,
+			"renderedBudgets",
+			cached.renderedBudgets ?? null,
+			current.renderedBudgets ?? null,
 		);
 	}
 	// ── HARD: provider-side cache eviction (the cache was already dead) ──
@@ -1144,23 +1358,9 @@ export function mustMaterializePi(
 			state.projectIdentity,
 		);
 	}
-	// Idle > TTL: self-consuming guard via cachedM0MaterializedAt (parity with
-	// OpenCode). cacheExpired stays true every pass until lastResponseTime
-	// updates, so fold only when the last response is newer than the last
-	// materialization; the fold sets materializedAt = now, so the rest of the
-	// turn skips. Next idle-after-response re-arms.
-	if (
-		hard.cacheExpired &&
-		hard.lastResponseTime > 0 &&
-		hard.lastResponseTime > (meta.cachedM0MaterializedAt ?? 0)
-	) {
-		return piMaterializeMismatch(
-			"ttl_idle",
-			"lastResponseTimeAfterMaterialization",
-			meta.cachedM0MaterializedAt ?? 0,
-			hard.lastResponseTime,
-		);
-	}
+	// An idle expiry (cacheExpired) is deliberately not a trigger (parity with
+	// OpenCode): when only the provider forgot the cache, resending the same
+	// bytes keeps every signed thinking block valid and costs the same re-read.
 
 	// ── HARD: genuine m[0] CONTENT change ──
 	if (cached.upgradeState !== current.upgradeState) {
@@ -1235,7 +1435,10 @@ function renderUserProfileBlock(
 	const memories = memoriesOverride ?? safeGetActiveUserMemoriesPi(db);
 	if (memories.length === 0) return "";
 	return `<${wrapper}>\n${memories
-		.map((memory) => `- ${escapeXmlContent(memory.content)}`)
+		.map(
+			(memory) =>
+				`- ${escapeXmlContent(renderUserProfileContent(memory.content))}`,
+		)
 		.join("\n")}\n</${wrapper}>`;
 }
 
@@ -1507,6 +1710,10 @@ function readFrozenM0InputsPi(
 			compartmentRenderEpoch: COMPARTMENT_RENDER_EPOCH,
 			memoryRenderEpoch: MEMORY_RENDER_FORMAT_EPOCH,
 			lastBaselineEndMessageId: lastBaselineEndMessageId(compartments),
+			lastBaselineEndPartial: isPartialBoundary(
+				compartments,
+				lastBaselineEndMessageId(compartments),
+			),
 			systemHash: (state.hardSignals ?? EMPTY_PI_HARD_SIGNALS).systemHash,
 			modelKey: piModelRefToCanonical(
 				(state.hardSignals ?? EMPTY_PI_HARD_SIGNALS).modelKey,
@@ -1515,6 +1722,10 @@ function readFrozenM0InputsPi(
 			muralEnabled:
 				state.memoryEnabled !== false && state.muralEnabled === true,
 			renderBudgetIdentity: renderBudgetIdentityPi(state),
+			renderedBudgets: renderedBudgetSnapshot(
+				state.injectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS,
+				state.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
+			),
 		};
 		return { docs, markers, compartments, memories, userProfile, workspace };
 	});
@@ -1531,7 +1742,7 @@ function renderFreshM0PiNonPersisted(
 } {
 	const docs = readProjectDocsForPiM0(state);
 	const cachedMaterializedAt =
-		getOrCreateSessionMeta(db, state.sessionId).cachedM0MaterializedAt ?? 0;
+		readSessionMeta(db, state.sessionId).cachedM0MaterializedAt ?? 0;
 	const frozen = readFrozenM0InputsPi(state, db, docs, cachedMaterializedAt);
 	// CACHE STABILITY: materializedAt feeds the m[1] expiry cutoff. It must be
 	// stable across consecutive fallback passes, so reuse the last persisted value
@@ -1543,13 +1754,15 @@ function renderFreshM0PiNonPersisted(
 	);
 	const memoryBudget =
 		state.injectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS;
-	// Fresh fallback is a last-resort HARD-equivalent render: resolve mural once
-	// so the non-persisted pair still carries the image when the feature is on.
+	// Render the same mural image a full history rebuild would, so the bytes match
+	// what the next saved rebuild serves, but without saving it: this fallback runs
+	// only because another process holds the database write lock.
 	const mural = resolveMuralForM0Pi(
 		state,
 		db,
 		frozen.markers.modelKey,
 		memoryBudget,
+		"read-only",
 	);
 	rememberPiMural(state.sessionId, mural);
 	let dpm = 1;
@@ -1606,8 +1819,8 @@ export function materializeM0Pi(
 	snapshotMarkers: PiM0SnapshotMarkers;
 	renderedMemoryIds: number[];
 } {
-	// Phase 1 (no lock): read markers + render. Rendering can be slow, so we do
-	// it OUTSIDE the write lock to keep the BEGIN IMMEDIATE critical section tiny.
+	// Phase 1 (no lock): freeze and render m[0]. The m[1] delta is read and
+	// rendered under the writer so its selection and history match the commit.
 	const docs = passSnapshot?.projectDocs ?? readProjectDocsForPiM0(state);
 	if (passSnapshot && passSnapshot.projectDocs === undefined) {
 		passSnapshot.projectDocs = docs;
@@ -1688,11 +1901,23 @@ export function materializeM0Pi(
 	}
 	const m0Bytes = Buffer.from(m0, "utf8");
 
-	// Phase 2 + 3 (locked): re-read markers under BEGIN IMMEDIATE; if anything
-	// changed since Phase 1, the rendered bytes are stale — roll back and let the
-	// caller retry. m[1] is rendered and persisted INSIDE the same transaction as
-	// m[0] so cached_m0_bytes/cached_m1_bytes/markers/memory_block_ids stay paired.
-	const transactionStartedAt = performance.now();
+	const steps = new WriteTransactionSteps();
+	snapshotMarkers.materializedAt = foldMaterializedAt;
+	const upgradeIdentity = withCachedM0MemoryIds(
+		encodeCachedM0UpgradeIdentity(
+			snapshotMarkers.upgradeState,
+			snapshotMarkers.compartmentRenderEpoch,
+			snapshotMarkers.muralEnabled,
+			snapshotMarkers.renderBudgetIdentity,
+			snapshotMarkers.memoryRenderEpoch,
+			snapshotMarkers.renderedBudgets ?? null,
+		),
+		renderedMemoryIds,
+	);
+	steps.mark("pre_metadata");
+	state.beforeCacheCommitForTest?.();
+	const commitFold = state.onFoldPrepare?.();
+	// Validate the m[0] snapshot, render m[1], and persist the pair atomically.
 	try {
 		db.exec("BEGIN IMMEDIATE");
 	} catch (error) {
@@ -1701,6 +1926,8 @@ export function materializeM0Pi(
 		}
 		throw error;
 	}
+	const transactionStartedAt = performance.now();
+	steps.reset();
 	try {
 		// The lock-time marker check must describe the bytes rendered above. Reusing
 		// that HARD-fold document snapshot avoids a second stat/read pair and prevents
@@ -1734,8 +1961,7 @@ export function materializeM0Pi(
 			db.exec("ROLLBACK");
 			throw new PiMaterializeContentionError("snapshot changed before persist");
 		}
-		snapshotMarkers.materializedAt = foldMaterializedAt;
-
+		steps.mark("staleCheck");
 		const m1Render = renderM1PiWithMetadata(
 			state,
 			db,
@@ -1743,7 +1969,11 @@ export function materializeM0Pi(
 			renderedMemoryIds,
 		);
 		const m1Bytes = Buffer.from(m1Render.text, "utf8");
-
+		const visibleMemoryIds = [
+			...new Set([...renderedMemoryIds, ...m1Render.renderedMemoryIds]),
+		];
+		const visibleIdsJson = JSON.stringify(visibleMemoryIds);
+		steps.mark("m1Render");
 		persistCachedM0(db, state.sessionId, {
 			m0Bytes,
 			muralDataUrl: frozenMuralDataUrl,
@@ -1759,17 +1989,12 @@ export function materializeM0Pi(
 			projectDocsHash: snapshotMarkers.projectDocsHash,
 			materializedAt: snapshotMarkers.materializedAt,
 			sessionFactsVersion: snapshotMarkers.sessionFactsVersion,
-			upgradeState: encodeCachedM0UpgradeIdentity(
-				snapshotMarkers.upgradeState,
-				snapshotMarkers.compartmentRenderEpoch,
-				snapshotMarkers.muralEnabled,
-				snapshotMarkers.renderBudgetIdentity,
-				snapshotMarkers.memoryRenderEpoch,
-			),
+			upgradeState: upgradeIdentity,
 			systemHash: snapshotMarkers.systemHash,
 			modelKey: snapshotMarkers.modelKey,
 			projectIdentity: snapshotMarkers.projectIdentity,
 		});
+		steps.mark("persistCachedM0");
 		// Persist the rendered-memory identity in the SAME transaction as the m[0]
 		// snapshot (parity with OpenCode materializeM0). `memory_block_ids` /
 		// `memory_block_count` are otherwise written only by the dead legacy v1
@@ -1777,10 +2002,11 @@ export function materializeM0Pi(
 		// "Injected" count AND a stale ctx_search hide-already-visible filter after
 		// any memory change (e.g. migration delete+reinserts with new ids).
 		db.prepare(
-			"UPDATE session_meta SET memory_block_count = ?, memory_block_ids = ? WHERE session_id = ?",
+			"UPDATE session_meta SET memory_block_count = ?, memory_block_ids = ?, cached_m0_last_baseline_end_message_id = ? WHERE session_id = ?",
 		).run(
-			renderedMemoryIds.length,
-			JSON.stringify(renderedMemoryIds),
+			visibleMemoryIds.length,
+			visibleIdsJson,
+			snapshotMarkers.lastBaselineEndMessageId,
 			state.sessionId,
 		);
 
@@ -1789,14 +2015,33 @@ export function materializeM0Pi(
 		// fresh m[0]/maxCompartmentSeq paired with a stale (or null) boundary, so
 		// the next pass trims against the wrong point (under/over-trim). Atomic
 		// with the m[0] bytes + markers + m[1] bytes is the only correct placement.
-		setCachedBoundary(
-			db,
-			state.sessionId,
-			snapshotMarkers.lastBaselineEndMessageId,
-		);
-
+		steps.mark("sessionMeta");
+		if (commitFold) {
+			// As injectM0M1Pi serves it: m[0] keeps its mural block only when the fold
+			// resolved a mural, and the image goes with it when its URL parses.
+			const muralWire =
+				m0.includes("<memory-mural>") && frozenMuralDataUrl
+					? frozenMuralDataUrl
+					: null;
+			commitFold(db, {
+				m0Text: muralWire ? m0 : stripMemoryMuralBlock(m0),
+				m1Text: m1Render.text,
+				muralDataUrl:
+					muralWire && PI_IMAGE_DATA_URL_PREFIX.test(muralWire)
+						? muralWire
+						: null,
+			});
+			steps.mark("onFoldCommit");
+		}
 		db.exec("COMMIT");
-		logSlowWriteTransaction("pi_materialize_cache", transactionStartedAt);
+		steps.mark("commit");
+		logSlowWriteTransaction(
+			"pi_materialize_cache",
+			transactionStartedAt,
+			undefined,
+			performance.now(),
+			steps.durations,
+		);
 		rememberPiMuralPayload(
 			state.sessionId,
 			frozenMuralDataUrl,
@@ -1947,6 +2192,7 @@ function renderMemoryUpdatesBlockPi(args: {
 interface RenderM1PiResult {
 	text: string;
 	memoryUpdateCount: number;
+	renderedMemoryIds: number[];
 }
 
 function renderM1PiWithMetadata(
@@ -2053,15 +2299,16 @@ function renderM1PiWithMetadata(
 	// <new-user-profile> wrapper so freshly promoted user memories reach the agent
 	// in m[1] before the next m[0] materialization folds them into the baseline.
 	// Trimmed to 25% of the user-profile budget (matches OpenCode renderM1).
+	const profileBudget =
+		state.userProfileBudgetTokens ?? DEFAULT_USER_PROFILE_BUDGET_TOKENS;
 	const currentUserProfileVersion =
 		getProjectState(db, GLOBAL_USER_PROFILE_PROJECT_PATH)
 			?.projectUserProfileVersion ?? 0;
 	if (
+		profileBudget > 0 &&
 		state.memoryEnabled !== false &&
 		currentUserProfileVersion !== markers.projectUserProfileVersion
 	) {
-		const profileBudget =
-			state.userProfileBudgetTokens ?? DEFAULT_USER_PROFILE_BUDGET_TOKENS;
 		const trimmedProfile = trimUserMemoriesToBudget(
 			safeGetActiveUserMemoriesPi(db),
 			Math.max(1, Math.floor(profileBudget * 0.25)),
@@ -2078,6 +2325,7 @@ function renderM1PiWithMetadata(
 		return {
 			text: PI_M1_PLACEHOLDER,
 			memoryUpdateCount: memoryUpdates.count,
+			renderedMemoryIds: [],
 		};
 	}
 	// Join with "\n" (single newline) to match OpenCode renderM1 exactly — the
@@ -2087,6 +2335,9 @@ function renderM1PiWithMetadata(
 			? `<knowledge-updates>\n${sections.join("\n")}\n</knowledge-updates>`
 			: `<session-history-since>\n${sections.join("\n")}\n</session-history-since>`,
 		memoryUpdateCount: memoryUpdates.count,
+		renderedMemoryIds: newMemoriesBlock
+			? deltaMemories.map((memory) => memory.id)
+			: [],
 	};
 }
 
@@ -2119,6 +2370,7 @@ export interface CachedPiM0M1Row {
 	cached_m0_model_key: string | null;
 	cached_m0_project_identity: string | null;
 	cached_m0_last_baseline_end_message_id: string | null;
+	cached_trim_partial: number;
 	memory_block_ids: string | null;
 }
 
@@ -2170,6 +2422,7 @@ function readCachedPiM0M1Row(
 					cached_m0_model_key,
 					cached_m0_project_identity,
 					cached_m0_last_baseline_end_message_id,
+					${CACHED_TRIM_PARTIAL_SQL} AS cached_trim_partial,
 					memory_block_ids
 			   FROM session_meta
 			  WHERE session_id = ?`,
@@ -2200,8 +2453,7 @@ export function createPiM0M1PassSnapshot(args: {
 			? [...args.compartments]
 			: getCompartments(args.db, args.sessionId);
 	return {
-		sessionMeta:
-			args.sessionMeta ?? getOrCreateSessionMeta(args.db, args.sessionId),
+		sessionMeta: args.sessionMeta ?? readSessionMeta(args.db, args.sessionId),
 		compartments,
 		projectDocs: args.projectDocs,
 		cachedRow: readCachedPiM0M1Row(args.db, args.sessionId),
@@ -2249,11 +2501,13 @@ function markersFromCachedPiRow(
 			row.cached_m0_last_baseline_end_message_id.length > 0
 				? row.cached_m0_last_baseline_end_message_id
 				: null,
+		lastBaselineEndPartial: row.cached_trim_partial === 1,
 		systemHash: row.cached_m0_system_hash ?? "",
 		modelKey: row.cached_m0_model_key ?? "",
 		projectIdentity: row.cached_m0_project_identity ?? null,
 		muralEnabled: cachedUpgradeIdentity.muralEnabled ?? false,
 		renderBudgetIdentity: cachedUpgradeIdentity.renderBudgetIdentity ?? "",
+		renderedBudgets: cachedUpgradeIdentity.renderedBudgets,
 	};
 }
 
@@ -2307,6 +2561,9 @@ function adoptCachedPiProjectIdentity(
 	db: ContextDatabase,
 	state: PiM0M1State,
 ): void {
+	// A fully cached prefix outside a project must not acquire a writer just to
+	// replace its NULL identity with another NULL identity during defer replay.
+	if (state.projectIdentity == null) return;
 	db.prepare(
 		"UPDATE session_meta SET cached_m0_project_identity = ? WHERE session_id = ? AND cached_m0_project_identity IS NULL",
 	).run(state.projectIdentity, state.sessionId);
@@ -2379,8 +2636,11 @@ function softRefreshCachedM1Pi(args: {
 	memoryUpdateCount: number;
 	recomputed: boolean;
 } {
-	const transactionStartedAt = performance.now();
+	const steps = new WriteTransactionSteps();
+	args.state.beforeCacheCommitForTest?.();
 	args.db.exec("BEGIN IMMEDIATE");
+	const transactionStartedAt = performance.now();
+	steps.reset();
 	try {
 		const row = readCachedPiM0M1Row(args.db, args.state.sessionId);
 		if (
@@ -2414,53 +2674,75 @@ function softRefreshCachedM1Pi(args: {
 			};
 		}
 
+		steps.mark("staleCheck");
 		const markers = markersFromCachedPiRow(
 			row,
 			args.compartmentsForNormalization,
 		);
-		if (!markers) {
+		if (!markers)
 			throw new PiMaterializeContentionError(
 				`invalid cached m[0] markers for ${args.state.sessionId}`,
 			);
-		}
+		// Read the delta and its trim boundary together under the writer. A pass
+		// snapshot taken before admission may have stale in-place history ranges.
+		const compartments = getRenderableCompartmentsPi(args.db, args.state);
+		const renderedM0Ids = readCachedM0MemoryIds(
+			row.cached_m0_upgrade_state,
+			parseMemoryBlockIds(row.memory_block_ids),
+			markers.maxMemoryId,
+		);
 		const rendered = renderM1PiWithMetadata(
 			args.state,
 			args.db,
 			markers,
-			parseMemoryBlockIds(row.memory_block_ids),
-			// Render new compartments from the SAME snapshot the boundary advances
-			// from below, so a concurrent sibling publish can't put a compartment
-			// in m[1] while its raw messages stay in the tail.
-			args.compartmentsForNormalization,
+			renderedM0Ids,
+			compartments,
 		);
 		const m1Bytes = Buffer.from(rendered.text, "utf8");
-		// Advance the persisted trim boundary to the latest compartment now rendered
-		// in m[1]. renderM1 covers compartments seq > cachedM0Seq up to the current
-		// latest, so the visible-message trim must move with it — otherwise the newly
-		// summarized compartment's raw messages stay in the tail (duplication) on
-		// this and every subsequent replay pass. Persisted in the SAME transaction as
-		// cached_m1_bytes so replay passes (which read the boundary from this row)
-		// trim consistently. Mirrors OpenCode caching prepared.compartmentEndMessageId
-		// on each cache-busting pass. Boundary is NOT part of the m[0] CAS identity
-		// (cachedPiRowMatchesSnapshot excludes it), so advancing it cannot spuriously
-		// invalidate a sibling's cached m[0].
-		const latestCompartment = args.compartmentsForNormalization.at(-1);
+		const visibleMemoryIds = [
+			...new Set([...renderedM0Ids, ...rendered.renderedMemoryIds]),
+		];
+		const visibleIdsJson = JSON.stringify(visibleMemoryIds);
+		const latest = compartments.at(-1);
 		const advancedBoundary =
-			latestCompartment?.endMessageId &&
-			latestCompartment.endMessageId.length > 0
-				? latestCompartment.endMessageId
+			latest?.endMessageId && latest.endMessageId.length > 0
+				? latest.endMessageId
 				: markers.lastBaselineEndMessageId;
+		steps.mark("m1Render");
+
 		args.db
 			.prepare(
-				"UPDATE session_meta SET cached_m1_bytes = ?, cached_m0_last_baseline_end_message_id = ? WHERE session_id = ?",
+				`UPDATE session_meta SET cached_m1_bytes = ?, cached_m0_last_baseline_end_message_id = ?,
+				 memory_block_count = ?, memory_block_ids = ?, cached_m0_upgrade_state = ? WHERE session_id = ?`,
 			)
-			.run(m1Bytes, advancedBoundary, args.state.sessionId);
+			.run(
+				m1Bytes,
+				advancedBoundary,
+				visibleMemoryIds.length,
+				visibleIdsJson,
+				withCachedM0MemoryIds(row.cached_m0_upgrade_state, renderedM0Ids),
+				args.state.sessionId,
+			);
+		steps.mark("sessionMeta");
 		args.db.exec("COMMIT");
-		logSlowWriteTransaction("pi_soft_refresh_cache", transactionStartedAt);
+		steps.mark("commit");
+		logSlowWriteTransaction(
+			"pi_soft_refresh_cache",
+			transactionStartedAt,
+			undefined,
+			performance.now(),
+			steps.durations,
+		);
 		return {
 			m0: decodeCachedM0(row.cached_m0_bytes) ?? "",
 			m1: rendered.text,
-			markers: { ...markers, lastBaselineEndMessageId: advancedBoundary },
+			markers: {
+				...markers,
+				lastBaselineEndMessageId: advancedBoundary,
+				lastBaselineEndPartial: latest?.endMessageId
+					? isPartialBoundary(compartments, advancedBoundary)
+					: markers.lastBaselineEndPartial,
+			},
 			memoryUpdateCount: rendered.memoryUpdateCount,
 			recomputed: true,
 		};
@@ -2489,6 +2771,8 @@ function resolveRenderedCompartmentBoundary(
 	const boundary = compartments.find(
 		(compartment) => compartment.endMessageId === boundaryId,
 	);
+	if (boundary?.endBlockIndex != null)
+		return { endMessageId: null, ordinal: null };
 	return {
 		endMessageId: boundaryId,
 		ordinal:
@@ -2538,6 +2822,7 @@ function prependM0M1Messages(
 // Cached bytes and their boundary come from one row. Replaying them must not
 // depend on live marker validation or fresh rendering succeeding.
 function replayCompletePiPrefix(
+	db: ContextDatabase,
 	state: PiM0M1State,
 	row: CachedPiM0M1Row,
 	compartments: PiCompartment[],
@@ -2564,6 +2849,9 @@ function replayCompletePiPrefix(
 				trimBoundaryId,
 				false,
 				state.sessionId,
+				row.cached_trim_partial === 1,
+				(ids) =>
+					queueAutoSearchHintDecisionRetirement(db, state.sessionId, ids),
 			)
 		: 0;
 	const head: PiAgentMessage[] = [];
@@ -2589,7 +2877,12 @@ function replayCompletePiPrefix(
 		syntheticLeadingCount: insertionIndex + 2,
 	};
 	if (state.freezePrefixForPass)
-		state.preparedPrefix = { result, messages: head, trimBoundaryId };
+		state.preparedPrefix = {
+			result,
+			messages: head,
+			trimBoundaryId,
+			trimBoundaryPartial: row.cached_trim_partial === 1,
+		};
 	return result;
 }
 
@@ -2608,7 +2901,7 @@ export function prepareCachedM0M1PiReplay(
 		freezePrefixForPass: true,
 		preparedPrefix: undefined,
 	};
-	replayCompletePiPrefix(snapshot, cached, [], [], undefined, "cache_hit");
+	replayCompletePiPrefix(db, snapshot, cached, [], [], undefined, "cache_hit");
 	return snapshot.preparedPrefix;
 }
 
@@ -2629,6 +2922,9 @@ export function injectM0M1Pi(
 					prepared.trimBoundaryId,
 					false,
 					state.sessionId,
+					prepared.trimBoundaryPartial,
+					(ids) =>
+						queueAutoSearchHintDecisionRetirement(db, state.sessionId, ids),
 				)
 			: 0;
 		const head = structuredClone(prepared.messages);
@@ -2701,6 +2997,7 @@ export function injectM0M1Pi(
 				: snapshot.cachedRow;
 			if (cached?.cached_m0_bytes && cached.cached_m1_bytes) {
 				return replayCompletePiPrefix(
+					db,
 					state,
 					cached,
 					currentCompartments,
@@ -2746,6 +3043,7 @@ export function injectM0M1Pi(
 					: snapshot.cachedRow;
 				if (cached?.cached_m0_bytes && cached.cached_m1_bytes) {
 					return replayCompletePiPrefix(
+						db,
 						state,
 						cached,
 						currentCompartments,
@@ -2919,7 +3217,8 @@ export function injectM0M1Pi(
 		if (
 			latestM1Compartment &&
 			latestM1Compartment.sequence > markers.maxCompartmentSeq &&
-			latestM1Compartment.endMessageId.length > 0
+			latestM1Compartment.endMessageId.length > 0 &&
+			latestM1Compartment.endBlockIndex == null
 		) {
 			m1RenderedCoverage = {
 				endMessageId: latestM1Compartment.endMessageId,
@@ -2930,6 +3229,7 @@ export function injectM0M1Pi(
 			};
 		}
 	}
+	const trimBoundaryPartial = markers.lastBaselineEndPartial;
 	const skippedVisibleMessages = trimBoundaryId
 		? trimPiMessagesToBoundary(
 				piMessages,
@@ -2937,6 +3237,9 @@ export function injectM0M1Pi(
 				trimBoundaryId,
 				false,
 				state.sessionId,
+				trimBoundaryPartial,
+				(ids) =>
+					queueAutoSearchHintDecisionRetirement(db, state.sessionId, ids),
 			)
 		: 0;
 	const muralWire = m0.includes("<memory-mural>")
@@ -3011,6 +3314,7 @@ export function injectM0M1Pi(
 				piMessages.slice(insertionIndex, insertionIndex + 2),
 			),
 			trimBoundaryId,
+			trimBoundaryPartial,
 		};
 	return result;
 }

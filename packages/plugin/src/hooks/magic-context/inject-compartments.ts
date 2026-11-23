@@ -2,12 +2,14 @@ import { Buffer } from "node:buffer";
 import { MEMORY_MURAL_BLOCK } from "../../agents/magic-context-prompt";
 import {
     buildCompartmentBlock,
+    CACHED_TRIM_PARTIAL_SQL,
     type Compartment,
     type CompartmentDateRanges,
     escapeXmlAttr,
     escapeXmlContent,
     getCompartments,
     getLastCompartmentEndMessageId,
+    isPartialCompartmentEnd,
     type SessionFact,
 } from "../../features/magic-context/compartment-storage";
 import {
@@ -25,6 +27,10 @@ import { resolveMuralWire } from "../../features/magic-context/mural/render-trig
 import type { MuralWireOptions } from "../../features/magic-context/mural/resolve-mural";
 import { isNoContentCompartment } from "../../features/magic-context/no-content-compartment";
 import {
+    describeRequestToolDefinitionChange,
+    needsRequestToolIdentityAdoption,
+} from "../../features/magic-context/request-tool-definitions";
+import {
     GLOBAL_USER_PROFILE_PROJECT_PATH,
     getMaxM0MutationId,
     getMaxMemoryMutationId,
@@ -34,6 +40,7 @@ import {
     getProjectState,
     MEMORY_VISIBILITY_MUTATION_CATEGORY,
     persistCachedM0,
+    queueAutoSearchHintDecisionRetirement,
     readProjectDocsCanonical,
 } from "../../features/magic-context/storage";
 import {
@@ -53,7 +60,10 @@ import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { sessionLog } from "../../shared/logger";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
-import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+import {
+    logSlowWriteTransaction,
+    WriteTransactionSteps,
+} from "../../shared/write-transaction-timing";
 import {
     MARKER_SUMMARY_TEXT,
     reconcileForkOrphanedCompactionMarkers,
@@ -63,20 +73,29 @@ import {
     decodeCachedM0UpgradeIdentity,
     encodeCachedM0UpgradeIdentity,
     MEMORY_RENDER_FORMAT_EPOCH,
+    readCachedM0MemoryIds,
+    readCachedM0ToolDefinitionsHash,
+    renderBudgetIdentityChanged,
+    renderedBudgetShrinkReason,
+    renderedBudgetSnapshot,
+    withCachedM0MemoryIds,
+    withCachedM0ToolDefinitionsHash,
 } from "./compartment-render-epoch";
 import { extractM0Block, renderCompartmentAtTier, renderDecayedCompartments } from "./decay-render";
 import { historyLocalBudget } from "./decision-calibration";
-import { isHostRenderedSystemMessage } from "./host-served-rows";
+import { isHostRenderedSystemMessage, markCoveredInstructionRow } from "./host-served-rows";
 import { compareRawSessionMessageOrder, resolveHostServedBoundaryId } from "./read-session-chunk";
 import { getMessageTimesFromOpenCodeDb } from "./read-session-db";
 import { estimateTokens } from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
 import { formatDate } from "./temporal-awareness";
+import { renderUserProfileContent } from "./user-profile-render";
 
 export interface PreparedCompartmentInjection {
     block: string;
     compartmentEndMessage: number;
     compartmentEndMessageId: string | null;
+    compartmentEndMessagePartial?: boolean;
     compartmentCount: number;
     skippedVisibleMessages: number;
     factCount: number;
@@ -204,8 +223,8 @@ function findVisibleReanchorIndex(
 }
 
 /**
- * Return the set of memory ids currently rendered in the cached
- * <session-history> block for this session, if any. Used by ctx_search
+ * Return the set of project-memory ids currently rendered in the cached
+ * m[0]+m[1] prompt pair for this session, if any. Used by ctx_search
  * to hard-filter memories the agent already sees in context — retrieving
  * them from search wastes tokens and pushes high-signal raw-history hits
  * further down the ranking.
@@ -244,6 +263,23 @@ export interface CompartmentInjectionResult {
 
 export function renderMemoryBlock(memories: Memory[]): string | null {
     return renderMemoryBlockV2(memories) || null;
+}
+
+/**
+ * Return the memories `renderHistorianMemoryBlock` renders, in the order it
+ * renders them (by category priority, then input order). Rendering any prefix
+ * of this list reproduces the first lines of the full block, so a caller that
+ * must shrink the block to fit a model window can drop the lowest-priority
+ * lines by taking a shorter prefix.
+ */
+export function orderHistorianMemories(memories: Memory[]): Memory[] {
+    const ordered: Memory[] = [];
+    for (const category of CATEGORY_PRIORITY) {
+        for (const memory of memories) {
+            if (memory.category === category) ordered.push(memory);
+        }
+    }
+    return ordered;
 }
 
 /**
@@ -391,14 +427,41 @@ export function selectHiddenMessagesAtCompactionSeam(
     return markerBoundaryIndex < 0 ? [] : trimmed.slice(markerBoundaryIndex + 1);
 }
 
+/**
+ * Remove the first `count` messages, setting aside the id-less instruction rows
+ * among them (OpenCode 2 instruction updates). The caller decides later in the
+ * pass whether those are served; see storage-host-instruction-retention.ts.
+ */
+function cutCoveredPrefix(
+    messages: MessageLike[],
+    count: number,
+    coveredInstructions: MessageLike[],
+): void {
+    const removed = messages.splice(0, count);
+    for (const message of removed) {
+        if (!isHostRenderedSystemMessage(message)) continue;
+        // Marked like a restored covered row, so a request that serves it again
+        // can still be saved as the last-known-good copy (see lkg-replay.ts).
+        markCoveredInstructionRow(message.info);
+        coveredInstructions.push(message);
+    }
+}
+
 export function prepareCompartmentInjection(
     db: Database,
     sessionId: string,
     messages: MessageLike[],
     isCacheBusting: boolean,
+    /**
+     * Receives the covered id-less instruction rows this trim removes. Every
+     * caller in a pass must pass that pass's one list, or a row cut here is
+     * neither served nor set aside (see storage-host-instruction-retention.ts).
+     */
+    coveredInstructions: MessageLike[],
     projectPath?: string,
     injectionBudgetTokens?: number,
     temporalAwareness?: boolean,
+    frozenBaseline?: CachedBaselineBoundary,
 ): PreparedCompartmentInjection | null {
     // On defer (cache-safe) passes, replay the cached injection result so that
     // historian publications between passes do not bust the prompt-cache prefix.
@@ -416,7 +479,15 @@ export function prepareCompartmentInjection(
     }
     const usableCached = cached?.db === db ? cached : undefined;
 
-    if (!isCacheBusting && usableCached) {
+    if (
+        !isCacheBusting &&
+        usableCached &&
+        (!frozenBaseline?.hasCachedM0 ||
+            (usableCached.kind === "empty"
+                ? frozenBaseline.boundary === null
+                : usableCached.injection.compartmentEndMessageId ===
+                  (frozenBaseline.boundary ?? "")))
+    ) {
         if (usableCached.kind === "empty") {
             return null;
         }
@@ -435,8 +506,18 @@ export function prepareCompartmentInjection(
                     prepared.compartmentEndMessageId,
                 );
                 if (cutoffIndex >= 0) {
-                    const remaining = messages.slice(cutoffIndex + 1);
-                    messages.splice(0, messages.length, ...remaining);
+                    cutCoveredPrefix(
+                        messages,
+                        cutoffIndex +
+                            ((
+                                frozenBaseline?.hasCachedM0
+                                    ? frozenBaseline.partial
+                                    : prepared.compartmentEndMessagePartial
+                            )
+                                ? 0
+                                : 1),
+                        coveredInstructions,
+                    );
                 } else {
                     // Boundary message not in array — covered messages were already
                     // trimmed by OpenCode (compaction, old history not sent). The splice
@@ -574,14 +655,19 @@ export function prepareCompartmentInjection(
 
     const lastCompartment = compartments[compartments.length - 1];
     const lastEnd = lastCompartment.endMessage;
-    const lastEndMessageId = lastCompartment.endMessageId;
+    // A newest compartment without an end id cannot be placed; trim at the
+    // newest one that can (see lastCompartmentBoundaryId).
+    const lastEndMessageId = newestCompartmentEndId(compartments) ?? "";
 
     // Modern m0/m1 preparation keeps the persisted baseline boundary. Only final
     // delivery may advance it after prefix preflight, so contention cannot remove
     // raw history that the replayed summary does not cover. Legacy sessions with
     // no m0 baseline retain their existing latest-compartment trim behavior.
     let trimEndMessageId = lastEndMessageId;
-    const baseline = readCachedBaselineState(db, sessionId);
+    const baseline = frozenBaseline ?? readCachedBaselineState(db, sessionId);
+    let trimEndMessagePartial = compartments.some(
+        (row) => row.endMessageId === lastEndMessageId && row.endBlockIndex != null,
+    );
     if (!isCacheBusting || baseline.hasCachedM0) {
         // A modern prefix is only a candidate for refresh here. Keep its raw
         // boundary frozen until the off-wire renderer has actually chosen bytes.
@@ -590,6 +676,7 @@ export function prepareCompartmentInjection(
             // to what the replayed cached m[1] actually covers.
             if (baseline.boundary) {
                 trimEndMessageId = baseline.boundary;
+                trimEndMessagePartial = baseline.partial;
             } else {
                 // hasCachedM0 but null boundary: m[0]/m[1] was materialized BEFORE
                 // any compartment boundary existed (the common new-session case — a
@@ -634,24 +721,24 @@ export function prepareCompartmentInjection(
     let needsFreshMaterialization = false;
     let resultEndMessage: number = lastEnd;
     let resultEndMessageId: string | null = null;
+    let resultEndMessagePartial = false;
     const cutoffIndex = findBoundaryIndex(sessionId, messages, trimEndMessageId);
     if (cutoffIndex >= 0) {
         // Natural boundary is visible — normal splice, and any degraded-mode
         // bookkeeping from earlier passes is cleared.
         clearDegradedRebuild(sessionId);
-        skippedVisibleMessages = cutoffIndex + 1;
-        const remaining = messages.slice(cutoffIndex + 1);
-        messages.splice(0, messages.length, ...remaining);
+        skippedVisibleMessages = cutoffIndex + (trimEndMessagePartial ? 0 : 1);
+        cutCoveredPrefix(messages, skippedVisibleMessages, coveredInstructions);
         resultEndMessageId = trimEndMessageId;
+        resultEndMessagePartial = trimEndMessagePartial;
     } else {
         // Degraded: the natural boundary message is not in the visible window.
         const degradedCount = noteDegradedRebuild(sessionId);
-        // Layer A (#263): on the FIRST degraded detection of an episode, run the
-        // fork-orphan marker hygiene pass. If a foreign marker outranks ours this
-        // removes it, so the next pass's window stops at our marker and we
-        // recover. Gated to the degraded trigger so steady state pays nothing.
-        if (degradedCount === 1) {
-            reconcileForkOrphanedCompactionMarkers(db, sessionId);
+        // Remove fork-orphan markers only on a pass already rebuilding.
+        // A cold defer must neither change host rows nor consume the opportunity
+        // for a later rebuilding pass to repair the degraded window.
+        if (isCacheBusting) {
+            reconcileForkOrphanedCompactionMarkers(db, sessionId, isCacheBusting);
         }
 
         let reAnchored = false;
@@ -672,9 +759,13 @@ export function prepareCompartmentInjection(
                     reAnchorCompartment.endMessageId,
                 );
                 if (reAnchorCutoff >= 0) {
-                    skippedVisibleMessages = reAnchorCutoff + 1;
-                    const remaining = messages.slice(reAnchorCutoff + 1);
-                    messages.splice(0, messages.length, ...remaining);
+                    resultEndMessagePartial = compartments.some(
+                        (row) =>
+                            row.endMessageId === reAnchorCompartment.endMessageId &&
+                            row.endBlockIndex != null,
+                    );
+                    skippedVisibleMessages = reAnchorCutoff + (resultEndMessagePartial ? 0 : 1);
+                    cutCoveredPrefix(messages, skippedVisibleMessages, coveredInstructions);
                     resultEndMessage = reAnchorCompartment.endMessage;
                     resultEndMessageId = reAnchorCompartment.endMessageId;
                     reAnchored = true;
@@ -706,6 +797,7 @@ export function prepareCompartmentInjection(
         block,
         compartmentEndMessage: resultEndMessage,
         compartmentEndMessageId: resultEndMessageId,
+        compartmentEndMessagePartial: resultEndMessagePartial,
         compartmentCount: compartments.length,
         skippedVisibleMessages,
         factCount: facts.length,
@@ -733,19 +825,24 @@ export function prepareCompartmentInjection(
  * compartments), and treating it as "fall back to latest" reintroduced the very
  * history-loss the cold-rebuild trim exists to prevent.
  */
-function readCachedBaselineState(
-    db: Database,
-    sessionId: string,
-): { hasCachedM0: boolean; boundary: string | null } {
+interface CachedBaselineBoundary {
+    hasCachedM0: boolean;
+    boundary: string | null;
+    partial: boolean;
+}
+
+function readCachedBaselineState(db: Database, sessionId: string): CachedBaselineBoundary {
     const row = db
         .prepare(
-            "SELECT cached_m0_bytes AS m0, cached_m0_last_baseline_end_message_id AS boundary FROM session_meta WHERE session_id = ?",
+            `SELECT cached_m0_bytes AS m0, cached_m0_last_baseline_end_message_id AS boundary,
+                ${CACHED_TRIM_PARTIAL_SQL} AS partial FROM session_meta WHERE session_id = ?`,
         )
-        .get(sessionId) as { m0: unknown; boundary: string | null } | undefined;
+        .get(sessionId) as { m0: unknown; boundary: string | null; partial: number } | undefined;
     const boundary = row?.boundary;
     return {
         hasCachedM0: row?.m0 != null,
         boundary: boundary && boundary.length > 0 ? boundary : null,
+        partial: row?.partial === 1,
     };
 }
 
@@ -825,31 +922,41 @@ export interface M0SnapshotMarkers {
     memoryRenderEpoch: string | null;
     // HARD-bust markers are captured from runtime signals at the injectM0M1
     // call site (NOT a pure DB read), so readCurrentM0SnapshotMarkers takes
-    // them as inputs. The tool-set hash is retained for attribution only: its
-    // process-global scope makes it deliberately ineligible to trigger a fold.
+    // them as inputs. The names-only tool-set hash is attribution; the optional
+    // name/description identity comes only from OpenCode 2's context hook.
     systemHash: string;
     toolSetHash: string;
+    toolDefinitionsHash?: string | null;
     modelKey: string;
     projectIdentity?: string | null;
     /** Hash of the image identity folded into this m0 baseline. */
     muralHash?: string | null;
     muralEnabled: boolean | null;
     renderBudgetIdentity: string | null;
+    /** Numeric allowances used by the cached render; absent on older baselines. */
+    renderedBudgets?: string | null;
 }
 
 /**
  * Runtime cache-eviction signals threaded into the materialization decision.
  * These are NOT derived from durable DB state like the content markers — they
  * come from the current flight (system-prompt hash, tool-set fingerprint,
- * provider/model key) plus the TTL idle window. Tool-set changes are observed
- * for attribution only; they never request a materialization.
+ * provider/model key). Only the session context's
+ * name/description identity can trigger a tool change; the names-only hash is attribution.
  */
 export interface M0HardSignals {
     systemHash: string;
     /** Empty or absent means the provider tool set is not observable this pass. */
     toolSetHash?: string;
+    /** OpenCode 2 only: sorted names/descriptions observed by this session's context hook. */
+    toolDefinitionsHash?: string;
     modelKey: string;
-    /** True when the provider cache TTL has elapsed since lastResponseTime. */
+    /**
+     * True when the provider cache TTL has elapsed since lastResponseTime.
+     * Recorded for logs only: an expired cache never triggers a fold, because
+     * resending the same bytes keeps signed thinking valid and costs the same
+     * re-read as a rebuild.
+     */
     cacheExpired: boolean;
     /** Epoch ms of the last completed assistant response (end-of-turn). */
     lastResponseTime: number;
@@ -887,6 +994,8 @@ export interface M0M1State {
     isSubagent?: boolean;
     cachedM0Bytes: Buffer | null;
     cachedM1Bytes: Buffer | null;
+    cachedM0TrimBoundaryId?: string | null;
+    cachedM0TrimBoundaryPartial?: boolean;
     cachedM0ProjectMemoryEpoch: number | null;
     cachedM0WorkspaceFingerprint: string | null;
     cachedM0ProjectUserProfileVersion: number | null;
@@ -922,6 +1031,7 @@ export interface M0M1RenderOptions {
     memoryEnabled?: boolean;
     memoryInjectionBudgetTokens?: number;
     historyBudgetTokens?: number;
+    historyBudgetPolicyIdentity?: string;
     userProfileBudgetTokens?: number;
     temporalAwareness?: boolean;
     /** Experimental image injection. The caller resolves model capability from
@@ -958,18 +1068,23 @@ export interface M0M1RenderOptions {
     hardSignals?: M0HardSignals;
     workspaceIdentitySet?: WorkspaceIdentitySet;
     beforePhase3ForTest?: () => void;
+    /** Runs before writer admission, not between m[1] rendering and its writes. */
+    beforeCacheCommitForTest?: () => void;
     /**
-     * Runs inside the transaction that records a HARD fold, just before it
-     * commits (and again on each contention retry, whose earlier attempt rolled
-     * back). Writes that must land only together with an executed fold, such as
-     * converting legacy dropped-tool skeletons, go here. `rendered` carries the
-     * bytes this fold is about to persist, so the caller can tell whether the
-     * fold changes the served prefix or re-renders it byte-identically.
+     * Prepare wire-dependent fold side effects before writer admission, on every
+     * retry. The returned callback receives the locked render, validates its tag
+     * snapshot and persists writes atomically; it must not traverse the wire.
      */
-    onFoldCommit?: (
-        db: Database,
-        rendered: { m0Bytes: Buffer; m1Bytes: Buffer; muralDataUrl: string | null },
-    ) => void;
+    onFoldPrepare?: () =>
+        | ((
+              db: Database,
+              rendered: {
+                  m0Bytes: Buffer;
+                  m1Bytes: Buffer;
+                  muralDataUrl: string | null;
+              },
+          ) => void)
+        | undefined;
 }
 
 export interface MaterializeDecision {
@@ -989,6 +1104,7 @@ export interface MaterializeDecision {
      */
     m0ToolSetHashPrev?: string | null;
     m0ToolSetHashNew?: string | null;
+    toolDefinitionsChange?: ReturnType<typeof describeRequestToolDefinitionChange>;
 }
 
 export interface MaterializeM0Result {
@@ -1019,6 +1135,23 @@ export type PrefixTrimStatus =
     | "boundary-precedes-window"
     | "refused";
 
+/**
+ * Why a `refused` trim made no cut, in the terms a person can act on.
+ * - `boundary-not-in-request`: the boundary row is not in the request, and the
+ *   request starts at or before it in the host's order, so the rows it covers
+ *   cannot be told apart from the rows after it.
+ * - `boundary-unordered`: the boundary row is not in the request and the host
+ *   store could not order it against the messages that are, or the request
+ *   carries the boundary row more than once.
+ */
+export type PrefixTrimRefusal = "boundary-not-in-request" | "boundary-unordered";
+
+interface PrefixTrimOutcome {
+    status: PrefixTrimStatus;
+    /** Set only with status `refused`. */
+    refusal?: PrefixTrimRefusal;
+}
+
 export interface PrefixTrimSourceOrder {
     /** Stable IDs in the exact order supplied by the host before this transform mutates the array. */
     messageIds: readonly string[];
@@ -1037,7 +1170,9 @@ export interface InjectM0M1Result {
     m1Text: string | null;
     preparedMessages?: MessageLike[];
     preparedTrimBoundaryId?: string | null;
+    preparedTrimBoundaryPartial?: boolean;
     prefixTrimStatus?: PrefixTrimStatus;
+    prefixTrimRefusal?: PrefixTrimRefusal;
 }
 
 export class MaterializeContentionError extends Error {
@@ -1068,23 +1203,36 @@ type M0Compartment = Compartment & {
 
 /**
  * The boundary (OpenCode message id) covered by a compartment set rendered into
- * m[0]+m[1] — the highest-sequence compartment's end message id, or null when
- * there are none / the latest has no stored boundary (legacy rows). The input
- * is ordered `sequence ASC`, so the last element is the latest compartment.
+ * m[0]+m[1] — the end message id of the newest compartment that has one, or
+ * null when none does. Newer compartments without an end id (legacy rows, or
+ * rows carried into a forked session) cannot be placed, so the rows after the
+ * boundary stay raw rather than the whole window. The input is ordered
+ * `sequence ASC`.
  */
 function lastCompartmentBoundaryId(compartments: readonly M0Compartment[]): string | null {
-    const last = compartments.at(-1);
-    return last?.endMessageId && last.endMessageId.length > 0 ? last.endMessageId : null;
+    return newestCompartmentEndId(compartments);
+}
+
+function newestCompartmentEndId(compartments: readonly Compartment[]): string | null {
+    for (let index = compartments.length - 1; index >= 0; index -= 1) {
+        const id = compartments[index]?.endMessageId;
+        if (typeof id === "string" && id.length > 0) return id;
+    }
+    return null;
 }
 
 const DEFAULT_HISTORY_BUDGET_TOKENS = 60_000;
 export const DEFAULT_MEMORY_BUDGET_TOKENS = 8_000;
 
-function renderBudgetIdentity(memoryBudget?: number, historyBudget?: number): string {
-    return `m${memoryBudget ?? DEFAULT_MEMORY_BUDGET_TOKENS}-h${historyBudget ?? DEFAULT_HISTORY_BUDGET_TOKENS}`;
+function renderBudgetIdentity(
+    memoryBudget?: number,
+    historyBudget?: number,
+    historyPolicy?: string,
+): string {
+    return `m${memoryBudget ?? DEFAULT_MEMORY_BUDGET_TOKENS}-h${historyPolicy ?? historyBudget ?? DEFAULT_HISTORY_BUDGET_TOKENS}`;
 }
 
-export const DEFAULT_USER_PROFILE_BUDGET_TOKENS = 4_000;
+export const DEFAULT_USER_PROFILE_BUDGET_TOKENS = 0;
 const MAX_FORCED_MEMORIES_PER_DELTA = 10;
 const M0_EMPTY_BODY = "<session-history></session-history>";
 const M1_EMPTY_PLACEHOLDER =
@@ -1113,7 +1261,7 @@ export interface MemoryRenderOptions {
     sourceNameByMemoryId?: ReadonlyMap<number, string>;
 }
 
-function resolveWorkspaceRenderContext(args: {
+export function resolveWorkspaceRenderContext(args: {
     db: Database;
     projectPath?: string;
     workspaceIdentitySet?: WorkspaceIdentitySet;
@@ -1156,7 +1304,7 @@ function resolveWorkspaceRenderContext(args: {
     };
 }
 
-function sourceNamesForMemories(args: {
+export function sourceNamesForMemories(args: {
     memories: readonly Memory[];
     projectPath?: string;
     workspace: WorkspaceRenderContext;
@@ -1174,6 +1322,24 @@ function sourceNamesForMemories(args: {
         if (source) names.set(memory.id, source);
     }
     return names.size > 0 ? names : undefined;
+}
+
+export function readM0ProjectMemories(
+    db: Database,
+    projectPath: string,
+    workspace: WorkspaceRenderContext,
+    at = Date.now(),
+): Memory[] {
+    return workspace.isWorkspaced
+        ? getMemoriesByProjects(
+              db,
+              workspace.expandedIdentities,
+              ["active", "permanent"],
+              at,
+              workspace.ownIdentities,
+              workspace.shareCategories,
+          )
+        : getMemoriesByProject(db, projectPath, ["active", "permanent"], at);
 }
 
 function memoryCanonicalIdentity(memory: Memory, workspace: WorkspaceRenderContext): string | null {
@@ -1266,7 +1432,7 @@ function getMaxMemoryId(
 // rendered bytes no longer depend on session_facts. (Avoids wasted rebuilds.)
 // session_facts is a retired table (facts are promoted memories now); this
 // branch is kept inert-safe but never fires. Do NOT rewire facts through here.
-// See docs/AUDIT-KNOWN-ISSUES.md A14 (vestigial table, drop gated on min TUI).
+// The retired table remains for older TUI readers; remove it only when those readers are unsupported.
 function getSessionFactsVersion(_db: Database, _sessionId: string): number {
     return 0;
 }
@@ -1300,6 +1466,7 @@ interface M0SnapshotMarkerReadArgs {
     muralEnabled?: boolean;
     memoryInjectionBudgetTokens?: number;
     historyBudgetTokens?: number;
+    historyBudgetPolicyIdentity?: string;
     hardSignals?: M0HardSignals;
     workspaceIdentitySet?: WorkspaceIdentitySet;
 }
@@ -1539,12 +1706,18 @@ function readCurrentM0SnapshotMarkersUncached(args: M0SnapshotMarkerReadArgs): {
             memoryRenderEpoch: MEMORY_RENDER_FORMAT_EPOCH,
             systemHash: hard.systemHash,
             toolSetHash: hard.toolSetHash ?? "",
+            toolDefinitionsHash: hard.toolDefinitionsHash ?? null,
             modelKey: piModelRefToCanonical(hard.modelKey),
             projectIdentity: args.projectPath ?? null,
             muralEnabled: args.memoryEnabled !== false && args.muralEnabled === true,
             renderBudgetIdentity: renderBudgetIdentity(
                 args.memoryInjectionBudgetTokens,
                 args.historyBudgetTokens,
+                args.historyBudgetPolicyIdentity,
+            ),
+            renderedBudgets: renderedBudgetSnapshot(
+                args.memoryInjectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS,
+                args.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
             ),
         },
     };
@@ -1560,12 +1733,18 @@ function refreshVolatileMarkerInputs(
         materializedAt: Date.now(),
         systemHash: hard.systemHash,
         toolSetHash: hard.toolSetHash ?? "",
+        toolDefinitionsHash: hard.toolDefinitionsHash ?? null,
         modelKey: hard.modelKey,
         projectIdentity: args.projectPath ?? null,
         muralEnabled: args.memoryEnabled !== false && args.muralEnabled === true,
         renderBudgetIdentity: renderBudgetIdentity(
             args.memoryInjectionBudgetTokens,
             args.historyBudgetTokens,
+            args.historyBudgetPolicyIdentity,
+        ),
+        renderedBudgets: renderedBudgetSnapshot(
+            args.memoryInjectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS,
+            args.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
         ),
     };
 }
@@ -1646,11 +1825,13 @@ function snapshotMarkersFromCachedM0(state: M0M1State): M0SnapshotMarkers | null
         memoryRenderEpoch: cachedUpgradeIdentity.memoryRenderEpoch,
         systemHash: state.cachedM0SystemHash ?? "",
         toolSetHash: state.cachedM0ToolSetHash ?? "",
+        toolDefinitionsHash: readCachedM0ToolDefinitionsHash(state.cachedM0UpgradeState),
         modelKey: state.cachedM0ModelKey ?? "",
         projectIdentity: state.cachedM0ProjectIdentity ?? null,
         muralHash: state.cachedM0MuralHash ?? null,
         muralEnabled: cachedUpgradeIdentity.muralEnabled,
         renderBudgetIdentity: cachedUpgradeIdentity.renderBudgetIdentity,
+        renderedBudgets: cachedUpgradeIdentity.renderedBudgets,
     };
 }
 
@@ -1660,9 +1841,11 @@ function snapshotMarkersFromCachedM0(state: M0M1State): M0SnapshotMarkers | null
  *   SOFT+  — defer pass, nothing new: replay m[0] AND m[1] byte-identical.
  *   SOFT   — exec / deferred-consume pass: m[1] re-renders (new compartments,
  *            new memories, new user-profile ride the m[1] delta), m[0] stays.
- *   HARD   — the provider cache is already dead (idle>TTL, model/system/tools
- *            changed) OR a genuine m[0] *content* marker changed: fold m[1] into
- *            m[0], re-run decay, reset m[1].
+ *   HARD   — the bytes before the conversation changed (model, system prompt or
+ *            tools changed, a host compaction) OR a genuine m[0] *content*
+ *            marker changed: fold m[1] into m[0], re-run decay, reset m[1]. An
+ *            expired provider cache (idle past the TTL) is not HARD: the same
+ *            bytes are replayed, as on a warm cache.
  *
  * `mustMaterialize` returns true ONLY for HARD. New compartments and additive
  * user-profile/memory changes are deliberately NOT triggers — they are m[1]
@@ -1693,6 +1876,7 @@ export function mustMaterialize(args: {
     muralEnabled?: boolean;
     memoryInjectionBudgetTokens?: number;
     historyBudgetTokens?: number;
+    historyBudgetPolicyIdentity?: string;
 }): MaterializeDecision {
     if (!args.state.cachedM0Bytes) return { value: true, reason: "first_render" };
     if (!args.state.cachedM1Bytes) return { value: true, reason: "cached_m1_missing" };
@@ -1709,7 +1893,7 @@ export function mustMaterialize(args: {
     // The rendered bytes make this transition self-consuming without another
     // durable flag: once suppressed, the next pass finds no memory-derived block.
     if (args.memoryEnabled === false && cachedMemoryDerivedSurfacePresent(args.state)) {
-        return { value: true, reason: "render_config" };
+        return { value: true, reason: "render_config:memory_disabled" };
     }
 
     // Renderer-format changes must fold cached m[0] once before sanitized bytes can
@@ -1724,13 +1908,33 @@ export function mustMaterialize(args: {
     // rather than folding the whole fleet once at upgrade. Only a real change
     // against a RECORDED component triggers.
     if (
-        (cachedUpgradeIdentity.muralEnabled !== null &&
-            cachedUpgradeIdentity.muralEnabled !== current.muralEnabled) ||
-        (cachedUpgradeIdentity.renderBudgetIdentity !== null &&
-            cachedUpgradeIdentity.renderBudgetIdentity !== current.renderBudgetIdentity)
+        cachedUpgradeIdentity.muralEnabled !== null &&
+        cachedUpgradeIdentity.muralEnabled !== current.muralEnabled
     ) {
-        return { value: true, reason: "render_config" };
+        return {
+            value: true,
+            reason: `render_config:mural(${cachedUpgradeIdentity.muralEnabled}→${current.muralEnabled})`,
+        };
     }
+    if (
+        cachedUpgradeIdentity.renderBudgetIdentity !== null &&
+        current.renderBudgetIdentity != null &&
+        renderBudgetIdentityChanged(
+            cachedUpgradeIdentity.renderBudgetIdentity,
+            current.renderBudgetIdentity,
+        )
+    ) {
+        return {
+            value: true,
+            reason: `render_config:budget(${cachedUpgradeIdentity.renderBudgetIdentity}→${current.renderBudgetIdentity})`,
+        };
+    }
+
+    const budgetShrinkReason = renderedBudgetShrinkReason(
+        cachedUpgradeIdentity.renderedBudgets,
+        current.renderedBudgets,
+    );
+    if (budgetShrinkReason) return { value: true, reason: budgetShrinkReason };
 
     // ── HARD: provider-side cache eviction (the cache was already dead) ──
     // Folding m[1] into m[0] here is "free" — the prefix is being re-cached
@@ -1757,8 +1961,43 @@ export function mustMaterialize(args: {
             systemHashNew: hard.systemHash,
         };
     }
-    // Tool-set changes are deliberately not HARD-fold triggers: this signal is
-    // process-global, so folding on it would manufacture unrelated session busts.
+    const liveDefinitionsHash = hard.toolDefinitionsHash;
+    if (liveDefinitionsHash) {
+        const cachedDefinitionsHash = readCachedM0ToolDefinitionsHash(
+            args.state.cachedM0UpgradeState,
+        );
+        if (
+            !cachedDefinitionsHash ||
+            needsRequestToolIdentityAdoption(cachedDefinitionsHash, liveDefinitionsHash)
+        ) {
+            // Upgraded baselines cannot tell us what tools they served. Seed the
+            // comparison without rebuilding or changing a single served byte.
+            const previousIdentity = args.state.cachedM0UpgradeState;
+            const adoptedIdentity = withCachedM0ToolDefinitionsHash(
+                previousIdentity,
+                liveDefinitionsHash,
+            );
+            const adopted = args.db
+                .prepare(
+                    "UPDATE session_meta SET cached_m0_upgrade_state = ? WHERE session_id = ? AND cached_m0_upgrade_state IS ?",
+                )
+                .run(adoptedIdentity, args.sessionId, previousIdentity);
+            // A concurrent fold owns its whole snapshot. Never overwrite its
+            // renderer/budget/selection markers with an older adoption read.
+            if (adopted.changes > 0) args.state.cachedM0UpgradeState = adoptedIdentity;
+        } else if (cachedDefinitionsHash !== liveDefinitionsHash) {
+            return {
+                value: true,
+                reason: "tool_definitions",
+                toolDefinitionsChange: describeRequestToolDefinitionChange(
+                    cachedDefinitionsHash,
+                    liveDefinitionsHash,
+                ),
+            };
+        }
+    }
+    // The names-only hash can be process-global on OpenCode 1. It remains
+    // attribution only so unrelated sessions cannot trigger each other.
     // Preserve the actual operands from this decision site for a later query.
     const liveToolSetHash = hard.toolSetHash ?? "";
     const toolSetHashComparison =
@@ -1770,26 +2009,18 @@ export function mustMaterialize(args: {
             : null;
     const withToolSetHashComparison = (decision: MaterializeDecision): MaterializeDecision =>
         toolSetHashComparison ? { ...decision, ...toolSetHashComparison } : decision;
-    // Idle > TTL: the provider evicted the cache while the user was away. Guard
-    // for idempotence across a multi-pass "came back" turn: cacheExpired stays
-    // true on every pass until lastResponseTime updates at end-of-response, so
-    // fold only when the last completed response is newer than our last
-    // materialization. After the fold, materializedAt = Date.now() exceeds the
-    // pre-expiry lastResponseTime, so subsequent passes this turn skip; the next
-    // idle-after-response re-arms naturally. Self-consuming, no extra column.
-    if (
-        hard.cacheExpired &&
-        hard.lastResponseTime > 0 &&
-        hard.lastResponseTime > (args.state.cachedM0MaterializedAt ?? 0)
-    ) {
-        return withToolSetHashComparison({ value: true, reason: "ttl_idle" });
-    }
+    // An idle expiry (cacheExpired) is deliberately not a trigger. When only the
+    // provider forgot the cache, the bytes before the conversation are unchanged:
+    // resending them keeps every signed thinking block valid, and the provider
+    // re-reads the same prefix whether or not m[0] is re-rendered. Folding there
+    // would only cost the agent its reasoning and land drops early.
+    //
     // A native host compaction replaced the window after the last fold. The host
     // summary now stands in for the history before its retained tail, and the
     // stored baseline boundary still points at a row the host no longer serves.
     // The compaction already changed everything after the cached prefix, so the
-    // re-anchoring fold rides that change. Self-consuming like the idle expiry:
-    // after the fold, materializedAt is newer than the summary.
+    // re-anchoring fold rides that change. Self-consuming: after the fold,
+    // materializedAt is newer than the summary.
     const hostCompaction = hard.hostCompaction;
     if (
         hostCompaction !== undefined &&
@@ -1981,6 +2212,7 @@ export function trimUserMemoriesToBudget(
     memories: UserMemory[],
     budgetTokens: number,
 ): UserMemory[] {
+    if (budgetTokens <= 0) return [];
     const selected: UserMemory[] = [];
     let usedTokens = 0;
     for (const memory of memories) {
@@ -2029,12 +2261,14 @@ function withCompartmentDates(
         ordinals.add(compartment.startMessage);
         ordinals.add(compartment.endMessage);
     }
+    // Do not let the non-null time predicate select the session/time index:
+    // it would visit every timestamp in the session instead of these ordinals.
     const indexedRows = db
         .prepare(
             `SELECT message_ordinal AS ordinal, message_time_ms AS time
                FROM message_fts_rowid_map
               WHERE session_id = ?
-                AND message_time_ms IS NOT NULL
+                AND +message_time_ms IS NOT NULL
                 AND message_ordinal IN (SELECT value FROM json_each(?))`,
         )
         .all(sessionId, JSON.stringify([...ordinals])) as Array<{ ordinal: number; time: number }>;
@@ -2183,7 +2417,7 @@ function renderUserProfileBlock(memories: UserMemory[], wrapper = "user-profile"
     if (memories.length === 0) return "";
     const lines = [`<${wrapper}>`];
     for (const memory of memories) {
-        lines.push(`- ${escapeXmlContent(memory.content)}`);
+        lines.push(`- ${escapeXmlContent(renderUserProfileContent(memory.content))}`);
     }
     lines.push(`</${wrapper}>`);
     return lines.join("\n");
@@ -2217,6 +2451,23 @@ export function stripMemoryMuralBlock(m0Text: string): string {
         )
         .join("\n\n")
         .trim();
+}
+
+/**
+ * The m[0]/m[1] texts the injection serves from a saved pair, as they go out on
+ * the wire: a saved m[0] that names a mural it has no stored image for is served
+ * without that block (see the replay in injectM0M1). Null for a part that is
+ * not saved.
+ */
+export function servedHeadTexts(
+    state: Pick<M0M1State, "cachedM0Bytes" | "cachedM1Bytes" | "cachedM0MuralDataUrl">,
+): { m0Text: string | null; m1Text: string | null } {
+    const m0Text = decodeM0Bytes(state.cachedM0Bytes);
+    return {
+        m0Text:
+            m0Text !== null && !state.cachedM0MuralDataUrl ? stripMemoryMuralBlock(m0Text) : m0Text,
+        m1Text: decodeM0Bytes(state.cachedM1Bytes),
+    };
 }
 
 export function renderM0(args: {
@@ -2276,7 +2527,8 @@ function applyMarkersToState(
     state: M0M1State,
     m0Bytes: Buffer,
     markers: M0SnapshotMarkers,
-    m1Bytes?: Buffer,
+    m1Bytes: Buffer,
+    renderedM0Ids: readonly number[],
 ): void {
     state.cachedM0Bytes = m0Bytes;
     if (m1Bytes) state.cachedM1Bytes = m1Bytes;
@@ -2290,12 +2542,19 @@ function applyMarkersToState(
     state.cachedM0ProjectDocsHash = markers.projectDocsHash;
     state.cachedM0MaterializedAt = markers.materializedAt;
     state.cachedM0SessionFactsVersion = markers.sessionFactsVersion;
-    state.cachedM0UpgradeState = encodeCachedM0UpgradeIdentity(
-        markers.upgradeState,
-        markers.compartmentRenderEpoch,
-        markers.muralEnabled,
-        markers.renderBudgetIdentity,
-        markers.memoryRenderEpoch,
+    state.cachedM0UpgradeState = withCachedM0ToolDefinitionsHash(
+        withCachedM0MemoryIds(
+            encodeCachedM0UpgradeIdentity(
+                markers.upgradeState,
+                markers.compartmentRenderEpoch,
+                markers.muralEnabled,
+                markers.renderBudgetIdentity,
+                markers.memoryRenderEpoch,
+                markers.renderedBudgets ?? null,
+            ),
+            renderedM0Ids,
+        ),
+        markers.toolDefinitionsHash ?? null,
     );
     // Runtime markers must be mirrored into flat state because the next
     // mustMaterialize pass reads cachedM0SystemHash/ToolSetHash/ModelKey directly
@@ -2338,9 +2597,10 @@ function resolveMuralForM0(
     projectPath: string | undefined,
     modelKey: string,
     budgetTokens: number,
+    mode: "persist" | "read-only" = "persist",
 ): MuralWireOptions | undefined {
     if (options.memoryEnabled === false || !options.muralEnabled) return undefined;
-    return resolveMuralWire(options.db, projectPath, modelKey, true, budgetTokens);
+    return resolveMuralWire(options.db, projectPath, modelKey, true, budgetTokens, mode);
 }
 
 export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
@@ -2383,6 +2643,7 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
             muralEnabled: options.muralEnabled,
             memoryInjectionBudgetTokens: options.memoryInjectionBudgetTokens,
             historyBudgetTokens: options.historyBudgetTokens,
+            historyBudgetPolicyIdentity: options.historyBudgetPolicyIdentity,
             hardSignals: options.hardSignals,
             workspaceIdentitySet: {
                 identities: workspace.identities,
@@ -2404,21 +2665,7 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
         // block and no stale pre-v2 rows leak into m[0].
         facts = [];
         memories = projectPath
-            ? workspace.isWorkspaced
-                ? getMemoriesByProjects(
-                      options.db,
-                      workspace.expandedIdentities,
-                      ["active", "permanent"],
-                      foldMaterializedAt,
-                      workspace.ownIdentities,
-                      workspace.shareCategories,
-                  )
-                : getMemoriesByProject(
-                      options.db,
-                      projectPath,
-                      ["active", "permanent"],
-                      foldMaterializedAt,
-                  )
+            ? readM0ProjectMemories(options.db, projectPath, workspace, foldMaterializedAt)
             : [];
         userMemories = options.memoryEnabled === false ? [] : safeGetActiveUserMemories(options.db);
         options.db.exec("COMMIT");
@@ -2512,10 +2759,34 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
     const renderedMemoryIds = trimmed.renderOrder.map((m) => m.id);
     options.beforePhase3ForTest?.();
 
+    const steps = new WriteTransactionSteps();
+    const upgradeIdentity = withCachedM0ToolDefinitionsHash(
+        withCachedM0MemoryIds(
+            encodeCachedM0UpgradeIdentity(
+                snapshotMarkers.upgradeState,
+                snapshotMarkers.compartmentRenderEpoch,
+                snapshotMarkers.muralEnabled,
+                snapshotMarkers.renderBudgetIdentity,
+                snapshotMarkers.memoryRenderEpoch,
+                snapshotMarkers.renderedBudgets ?? null,
+            ),
+            renderedMemoryIds,
+        ),
+        snapshotMarkers.toolDefinitionsHash ?? null,
+    );
+    const baselineEndMessageId = lastCompartmentBoundaryId(compartments);
+    const baselineEndPartial = compartments.some(
+        (row) => row.endMessageId === baselineEndMessageId && row.endBlockIndex != null,
+    );
+    steps.mark("pre_metadata");
+    const commitFold = options.onFoldPrepare?.();
+    steps.mark("pre_onFoldPrepare");
     let m1Text = M1_EMPTY_PLACEHOLDER;
     let m1Bytes = Buffer.from(m1Text, "utf8");
-    const transactionStartedAt = performance.now();
+    options.beforeCacheCommitForTest?.();
     options.db.exec("BEGIN IMMEDIATE");
+    const transactionStartedAt = performance.now();
+    steps.reset();
     try {
         const currentWorkspace = resolveWorkspaceRenderContext({
             db: options.db,
@@ -2558,10 +2829,12 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
             // so carry the captured values and exclude them from the stale check.
             systemHash: snapshotMarkers.systemHash,
             toolSetHash: snapshotMarkers.toolSetHash,
+            toolDefinitionsHash: snapshotMarkers.toolDefinitionsHash,
             modelKey: snapshotMarkers.modelKey,
             projectIdentity: projectPath ?? null,
             muralEnabled: snapshotMarkers.muralEnabled,
             renderBudgetIdentity: snapshotMarkers.renderBudgetIdentity,
+            renderedBudgets: snapshotMarkers.renderedBudgets,
         };
         // NOTE: maxMemoryId is deliberately EXCLUDED from this stale-check.
         // Additive memory writes (write/promote) do not invalidate the rendered
@@ -2586,7 +2859,10 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
             throw new MaterializeContentionError({ reason: "snapshot changed before Phase 3" });
         }
 
-        const m1Render = renderM1WithMetadata(
+        steps.mark("staleCheck");
+        // Keep all delta reads under the writer: selection timestamps, in-place
+        // compartment rewrites and indexed dates are not covered by m[0]'s CAS.
+        const rendered = renderM1WithMetadata(
             {
                 ...options,
                 workspaceIdentitySet: {
@@ -2597,12 +2873,13 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
             snapshotMarkers,
             renderedMemoryIds,
         );
-        m1Text = m1Render.text;
+        m1Text = rendered.text;
         m1Bytes = Buffer.from(m1Text, "utf8");
         const visibleMemoryIds = [
-            ...new Set([...renderedMemoryIds, ...m1Render.renderedMemoryIds]),
+            ...new Set([...renderedMemoryIds, ...rendered.renderedMemoryIds]),
         ];
-
+        const visibleIdsJson = JSON.stringify(visibleMemoryIds);
+        steps.mark("m1Render");
         persistCachedM0(options.db, options.sessionId, {
             m0Bytes,
             muralDataUrl: frozenMuralDataUrl,
@@ -2618,19 +2895,14 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
             projectDocsHash: snapshotMarkers.projectDocsHash,
             materializedAt: snapshotMarkers.materializedAt,
             sessionFactsVersion: snapshotMarkers.sessionFactsVersion,
-            upgradeState: encodeCachedM0UpgradeIdentity(
-                snapshotMarkers.upgradeState,
-                snapshotMarkers.compartmentRenderEpoch,
-                snapshotMarkers.muralEnabled,
-                snapshotMarkers.renderBudgetIdentity,
-                snapshotMarkers.memoryRenderEpoch,
-            ),
+            upgradeState: upgradeIdentity,
             systemHash: snapshotMarkers.systemHash,
             toolSetHash: snapshotMarkers.toolSetHash,
             modelKey: snapshotMarkers.modelKey,
             projectIdentity: snapshotMarkers.projectIdentity,
         });
 
+        steps.mark("persistCachedM0");
         // v2 path persists the rendered-memory identity itself. `memory_block_ids`
         // / `memory_block_count` are otherwise written ONLY by the dead legacy v1
         // render path, so without this they stay frozen at whatever the last legacy
@@ -2642,9 +2914,9 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
         // bytes and their id manifest never diverge.
         options.db
             .prepare(
-                "UPDATE session_meta SET memory_block_count = ?, memory_block_ids = ? WHERE session_id = ?",
+                "UPDATE session_meta SET memory_block_count = ?, memory_block_ids = ?, cached_m0_last_baseline_end_message_id = ? WHERE session_id = ?",
             )
-            .run(visibleMemoryIds.length, JSON.stringify(visibleMemoryIds), options.sessionId);
+            .run(visibleMemoryIds.length, visibleIdsJson, baselineEndMessageId, options.sessionId);
 
         // Persist the boundary the freshly-rendered m[0]+m[1] cover (the latest
         // compartment's end message id). A cold post-restart pass reads this to
@@ -2652,23 +2924,23 @@ export function materializeM0(options: M0M1RenderOptions): MaterializeM0Result {
         // so a compartment published after this materialize keeps its raw
         // messages in the tail until an exec pass folds it into m[1]. Same
         // transaction as the m[0] snapshot so bytes and boundary never diverge.
-        const baselineEndMessageId = lastCompartmentBoundaryId(compartments);
-        options.db
-            .prepare(
-                "UPDATE session_meta SET cached_m0_last_baseline_end_message_id = ? WHERE session_id = ?",
-            )
-            .run(baselineEndMessageId, options.sessionId);
+        steps.mark("sessionMeta");
+        commitFold?.(options.db, { m0Bytes, m1Bytes, muralDataUrl: frozenMuralDataUrl });
 
-        options.onFoldCommit?.(options.db, {
-            m0Bytes,
-            m1Bytes,
-            muralDataUrl: frozenMuralDataUrl ?? null,
-        });
-
+        steps.mark("onFoldCommit");
         options.db.exec("COMMIT");
-        logSlowWriteTransaction("opencode_materialize_cache", transactionStartedAt);
+        steps.mark("commit");
+        logSlowWriteTransaction(
+            "opencode_materialize_cache",
+            transactionStartedAt,
+            undefined,
+            performance.now(),
+            steps.durations,
+        );
         options.state.cachedM0MuralDataUrl = frozenMuralDataUrl;
         options.state.cachedM0MuralHash = frozenMuralHash;
+        options.state.cachedM0TrimBoundaryId = baselineEndMessageId;
+        options.state.cachedM0TrimBoundaryPartial = baselineEndPartial;
     } catch (error) {
         try {
             options.db.exec("ROLLBACK");
@@ -2883,21 +3155,17 @@ function renderM1WithMetadata(
     );
     if (newMemoriesBlock) blocks.push(newMemoriesBlock);
 
+    const profileBudget = options.userProfileBudgetTokens ?? DEFAULT_USER_PROFILE_BUDGET_TOKENS;
     const currentUserProfileVersion = getGlobalUserProfileVersion(options.db);
     if (
+        profileBudget > 0 &&
         options.memoryEnabled !== false &&
         currentUserProfileVersion !== markers.projectUserProfileVersion
     ) {
         const profileBlock = renderUserProfileBlock(
             trimUserMemoriesToBudget(
                 safeGetActiveUserMemories(options.db),
-                Math.max(
-                    1,
-                    Math.floor(
-                        (options.userProfileBudgetTokens ?? DEFAULT_USER_PROFILE_BUDGET_TOKENS) *
-                            0.25,
-                    ),
-                ),
+                Math.max(1, Math.floor(profileBudget * 0.25)),
             ),
             "new-user-profile",
         );
@@ -2908,9 +3176,7 @@ function renderM1WithMetadata(
     // facts reach the agent as promoted memories via the new-memories block
     // above (maxMemoryId watermark), not via a <session_facts> delta here.
 
-    const renderedNewMemoryIds = newMemoriesBlock
-        ? trimmedNewMemories.map((memory) => memory.id)
-        : [];
+    const renderedNewMemoryIds = newMemoriesBlock ? deltaMemories.map((memory) => memory.id) : [];
     if (blocks.length === 0) {
         return {
             text: M1_EMPTY_PLACEHOLDER,
@@ -2959,6 +3225,7 @@ interface CachedM0M1Row {
     cached_m0_model_key: string | null;
     cached_m0_project_identity: string | null;
     cached_m0_last_baseline_end_message_id: string | null;
+    cached_trim_partial?: number;
     memory_block_ids: string | null;
 }
 
@@ -3002,7 +3269,11 @@ export function hydrateCachedM0Mural(db: Database, sessionId: string, state: M0M
     }
 }
 
-function readCachedM0M1Row(db: Database, sessionId: string): CachedM0M1Row | null {
+function readCachedM0M1Row(
+    db: Database,
+    sessionId: string,
+    includePartialBoundary = false,
+): CachedM0M1Row | null {
     return db
         .prepare(
             `SELECT cached_m0_bytes, cached_m0_mural_data_url,
@@ -3019,11 +3290,11 @@ function readCachedM0M1Row(db: Database, sessionId: string): CachedM0M1Row | nul
                     cached_m0_session_facts_version,
                      cached_m0_upgrade_state,
                      cached_m0_system_hash,
-                     cached_m0_tool_set_hash,
+                      cached_m0_tool_set_hash,
                      cached_m0_model_key,
                      cached_m0_project_identity,
                      cached_m0_last_baseline_end_message_id,
-                     memory_block_ids
+                      memory_block_ids${includePartialBoundary ? `, ${CACHED_TRIM_PARTIAL_SQL} AS cached_trim_partial` : ""}
                FROM session_meta
               WHERE session_id = ?`,
         )
@@ -3056,11 +3327,13 @@ function markersFromCachedRow(row: CachedM0M1Row): M0SnapshotMarkers | null {
         memoryRenderEpoch: cachedUpgradeIdentity.memoryRenderEpoch,
         systemHash: row.cached_m0_system_hash ?? "",
         toolSetHash: row.cached_m0_tool_set_hash ?? "",
+        toolDefinitionsHash: readCachedM0ToolDefinitionsHash(row.cached_m0_upgrade_state),
         modelKey: row.cached_m0_model_key ?? "",
         projectIdentity: row.cached_m0_project_identity ?? null,
         muralHash: row.cached_m0_mural_hash ?? null,
         muralEnabled: cachedUpgradeIdentity.muralEnabled,
         renderBudgetIdentity: cachedUpgradeIdentity.renderBudgetIdentity,
+        renderedBudgets: cachedUpgradeIdentity.renderedBudgets,
     };
 }
 
@@ -3100,6 +3373,8 @@ function applyCachedRowToState(state: M0M1State, row: CachedM0M1Row): void {
     state.cachedM0MuralDataUrl = row.cached_m0_mural_data_url ?? null;
     state.cachedM0MuralHash = row.cached_m0_mural_hash ?? null;
     state.cachedM1Bytes = toBuffer(row.cached_m1_bytes);
+    state.cachedM0TrimBoundaryId = row.cached_m0_last_baseline_end_message_id || null;
+    state.cachedM0TrimBoundaryPartial = row.cached_trim_partial === 1;
     state.cachedM0ProjectMemoryEpoch = markers.projectMemoryEpoch;
     state.cachedM0WorkspaceFingerprint = markers.workspaceFingerprint;
     state.cachedM0ProjectUserProfileVersion = markers.projectUserProfileVersion;
@@ -3110,12 +3385,16 @@ function applyCachedRowToState(state: M0M1State, row: CachedM0M1Row): void {
     state.cachedM0ProjectDocsHash = markers.projectDocsHash;
     state.cachedM0MaterializedAt = markers.materializedAt;
     state.cachedM0SessionFactsVersion = markers.sessionFactsVersion;
-    state.cachedM0UpgradeState = encodeCachedM0UpgradeIdentity(
-        markers.upgradeState,
-        markers.compartmentRenderEpoch,
-        markers.muralEnabled,
-        markers.renderBudgetIdentity,
-        markers.memoryRenderEpoch,
+    state.cachedM0UpgradeState = withCachedM0ToolDefinitionsHash(
+        encodeCachedM0UpgradeIdentity(
+            markers.upgradeState,
+            markers.compartmentRenderEpoch,
+            markers.muralEnabled,
+            markers.renderBudgetIdentity,
+            markers.memoryRenderEpoch,
+            markers.renderedBudgets ?? null,
+        ),
+        markers.toolDefinitionsHash ?? null,
     );
     state.cachedM0SystemHash = markers.systemHash;
     state.cachedM0ToolSetHash = markers.toolSetHash;
@@ -3132,8 +3411,11 @@ function replayCachedM1(state: M0M1State): string {
 }
 
 function softRefreshCachedM1(options: M0M1RenderOptions): RenderM1Result {
-    const transactionStartedAt = performance.now();
+    const steps = new WriteTransactionSteps();
+    options.beforeCacheCommitForTest?.();
     options.db.exec("BEGIN IMMEDIATE");
+    const transactionStartedAt = performance.now();
+    steps.reset();
     try {
         const row = readCachedM0M1Row(options.db, options.sessionId);
         if (!row || !cachedRowMatchesState(row, options.state)) {
@@ -3146,7 +3428,7 @@ function softRefreshCachedM1(options: M0M1RenderOptions): RenderM1Result {
             // (still self-consistent) row, which is correct. Wrapping a single
             // SELECT in BEGIN/COMMIT would add write-lock contention on this hot
             // path (every cache-busting pass) for zero consistency gain.
-            const sibling = readCachedM0M1Row(options.db, options.sessionId);
+            const sibling = readCachedM0M1Row(options.db, options.sessionId, true);
             if (!sibling) throw new RenderM1InvalidMarkersError(options.sessionId);
             applyCachedRowToState(options.state, sibling);
             return {
@@ -3156,39 +3438,59 @@ function softRefreshCachedM1(options: M0M1RenderOptions): RenderM1Result {
             };
         }
 
+        steps.mark("staleCheck");
         const markers = markersFromCachedRow(row);
         if (!markers) throw new RenderM1InvalidMarkersError(options.sessionId);
-        const persistedVisibleIds = parseMemoryBlockIds(row.memory_block_ids);
-        // The snapshot watermark separates m[0] ids from post-snapshot m[1] ids,
-        // allowing each soft refresh to replace (rather than accumulate) m[1].
-        const renderedM0Ids = persistedVisibleIds.filter((id) => id <= markers.maxMemoryId);
-        const rendered = renderM1WithMetadata({ ...options }, markers, renderedM0Ids);
+        const renderedM0Ids = readCachedM0MemoryIds(
+            row.cached_m0_upgrade_state,
+            parseMemoryBlockIds(row.memory_block_ids),
+            markers.maxMemoryId,
+        );
+        const rendered = renderM1WithMetadata(options, markers, renderedM0Ids);
         const visibleMemoryIds = [...new Set([...renderedM0Ids, ...rendered.renderedMemoryIds])];
         const m1Bytes = Buffer.from(rendered.text, "utf8");
-        // Advance the persisted baseline boundary too: soft-refresh re-renders
-        // m[1] to cover every compartment up to the latest, so the boundary the
-        // cached summary covers moves forward with it. Keeping it in sync here is
-        // what lets a later cold post-restart defer pass trim correctly.
+        const visibleIdsJson = JSON.stringify(visibleMemoryIds);
         const baselineEndMessageId = getLastCompartmentEndMessageId(options.db, options.sessionId);
+        const baselineEndPartial =
+            baselineEndMessageId != null &&
+            isPartialCompartmentEnd(options.db, options.sessionId, baselineEndMessageId);
+        steps.mark("m1Render");
+
         options.db
             .prepare(
                 `UPDATE session_meta
                     SET cached_m1_bytes = ?,
                         cached_m0_last_baseline_end_message_id = ?,
                         memory_block_count = ?,
-                        memory_block_ids = ?
+                        memory_block_ids = ?,
+                        cached_m0_upgrade_state = ?
                   WHERE session_id = ?`,
             )
             .run(
                 m1Bytes,
                 baselineEndMessageId,
                 visibleMemoryIds.length,
-                JSON.stringify(visibleMemoryIds),
+                visibleIdsJson,
+                withCachedM0MemoryIds(row.cached_m0_upgrade_state, renderedM0Ids),
                 options.sessionId,
             );
+        steps.mark("sessionMeta");
         options.db.exec("COMMIT");
-        logSlowWriteTransaction("opencode_soft_refresh_cache", transactionStartedAt);
+        steps.mark("commit");
+        logSlowWriteTransaction(
+            "opencode_soft_refresh_cache",
+            transactionStartedAt,
+            undefined,
+            performance.now(),
+            steps.durations,
+        );
         options.state.cachedM1Bytes = m1Bytes;
+        options.state.cachedM0TrimBoundaryId = baselineEndMessageId;
+        options.state.cachedM0TrimBoundaryPartial = baselineEndPartial;
+        options.state.cachedM0UpgradeState = withCachedM0MemoryIds(
+            row.cached_m0_upgrade_state,
+            renderedM0Ids,
+        );
         options.state.snapshotMarkers = markers;
         return rendered;
     } catch (error) {
@@ -3276,6 +3578,7 @@ function renderFreshM0NonPersisted(options: M0M1RenderOptions): {
         muralEnabled: options.muralEnabled,
         memoryInjectionBudgetTokens: options.memoryInjectionBudgetTokens,
         historyBudgetTokens: options.historyBudgetTokens,
+        historyBudgetPolicyIdentity: options.historyBudgetPolicyIdentity,
         hardSignals: options.hardSignals,
         workspaceIdentitySet: {
             identities: workspace.identities,
@@ -3348,7 +3651,13 @@ function renderFreshM0NonPersisted(options: M0M1RenderOptions): {
         options.memoryEnabled === false
             ? undefined
             : (options.mural ??
-              resolveMuralForM0(options, projectPath, snapshotMarkers.modelKey, memoryBudget));
+              resolveMuralForM0(
+                  options,
+                  projectPath,
+                  snapshotMarkers.modelKey,
+                  memoryBudget,
+                  "read-only",
+              ));
     let decayPressureMultiplier = 1;
     let m0Text = renderM0({
         projectDocs: docs.renderedBlock,
@@ -3444,7 +3753,7 @@ const absentBoundaryEpisodeBySession = new BoundedSessionMap<AbsentBoundaryEpiso
 const precedesVerdictBySession = new BoundedSessionMap<{
     boundary: string;
     firstLiveId: string;
-    precedes: boolean;
+    verdict: BoundaryWindowOrder;
 }>(INJECTION_CACHE_MAX);
 /**
  * Boundary already logged as sitting before the live window, so the "nothing to
@@ -3543,10 +3852,21 @@ export function findHostCompactionWindow(
     };
 }
 
-function boundaryPrecedesWindow(sessionId: string, boundary: string, firstLiveId: string): boolean {
+/**
+ * Where the boundary sorts against the first persisted live row: before it
+ * (the window starts after the boundary), not before it, or unknown when the
+ * store cannot order the two.
+ */
+type BoundaryWindowOrder = "precedes" | "not-before" | "unknown";
+
+function boundaryOrderAgainstWindow(
+    sessionId: string,
+    boundary: string,
+    firstLiveId: string,
+): BoundaryWindowOrder {
     const cached = precedesVerdictBySession.get(sessionId);
     if (cached && cached.boundary === boundary && cached.firstLiveId === firstLiveId) {
-        return cached.precedes;
+        return cached.verdict;
     }
     let order: number | null = null;
     try {
@@ -3559,9 +3879,32 @@ function boundaryPrecedesWindow(sessionId: string, boundary: string, firstLiveId
         sessionLog(sessionId, `prefix trim: placing boundary ${boundary} failed:`, error);
         order = null;
     }
-    const precedes = order !== null && order < 0;
-    precedesVerdictBySession.set(sessionId, { boundary, firstLiveId, precedes });
-    return precedes;
+    const verdict: BoundaryWindowOrder =
+        order === null || !Number.isFinite(order)
+            ? "unknown"
+            : order < 0
+              ? "precedes"
+              : "not-before";
+    precedesVerdictBySession.set(sessionId, { boundary, firstLiveId, verdict });
+    return verdict;
+}
+
+function logBoundaryPrecedesWindow(
+    options: M0M1RenderOptions,
+    boundary: string,
+    firstLiveId: string,
+): void {
+    const { sessionId } = options;
+    absentBoundaryEpisodeBySession.delete(sessionId);
+    if (precedesWindowLoggedBySession.get(sessionId) === boundary) return;
+    precedesWindowLoggedBySession.set(sessionId, boundary);
+    // Earlier in the same pass, compartment injection may have cut through the
+    // boundary and reduction may have removed empty tool-only steps after it.
+    // Do not imply that the host omitted those rows from its window.
+    sessionLog(
+        sessionId,
+        `prefix trim: boundary ${boundary} precedes the first remaining message ${firstLiveId}; rows between were cut with the summarized history or removed by reduction this pass; pass=${options.isCacheBustingPass ? "priced" : "defer"}; nothing to cut`,
+    );
 }
 
 /** Classify and log a boundary missing from the live array. Never mutates messages. */
@@ -3569,26 +3912,17 @@ function classifyAbsentBoundary(
     options: M0M1RenderOptions,
     messages: readonly MessageLike[],
     boundary: string,
-): PrefixTrimStatus {
+): PrefixTrimOutcome {
     const { sessionId } = options;
     const pass = options.isCacheBustingPass ? "priced" : "defer";
     const firstLiveId = firstPersistedLiveId(messages);
-    if (firstLiveId !== null && boundaryPrecedesWindow(sessionId, boundary, firstLiveId)) {
-        absentBoundaryEpisodeBySession.delete(sessionId);
-        if (precedesWindowLoggedBySession.get(sessionId) !== boundary) {
-            precedesWindowLoggedBySession.set(sessionId, boundary);
-            // Earlier in the same pass, compartment injection may already have cut
-            // the window through the boundary, and reduction may have removed
-            // messages after it (a message whose only tool calls were dropped
-            // is left empty and removed). A boundary before the first remaining
-            // message therefore does not by itself mean the host's window
-            // started after it, and the line is worded not to suggest that.
-            sessionLog(
-                sessionId,
-                `prefix trim: boundary ${boundary} precedes the first remaining message ${firstLiveId}; rows between were cut with the summarized history or removed by reduction this pass; pass=${pass}; nothing to cut`,
-            );
-        }
-        return "boundary-precedes-window";
+    const order =
+        firstLiveId === null
+            ? "unknown"
+            : boundaryOrderAgainstWindow(sessionId, boundary, firstLiveId);
+    if (firstLiveId !== null && order === "precedes") {
+        logBoundaryPrecedesWindow(options, boundary, firstLiveId);
+        return { status: "boundary-precedes-window" };
     }
     precedesWindowLoggedBySession.delete(sessionId);
 
@@ -3605,7 +3939,10 @@ function classifyAbsentBoundary(
             `prefix trim: boundary ${boundary} absent from current messages; pass=${pass}; no in-pass trim applied (degraded pass ${episode.passes}; ${firstLiveId === null ? "no persisted live message to compare with" : `boundary does not sort before the first live message ${firstLiveId}`}; whole window served until a cache-busting pass moves the boundary into the window)`,
         );
     }
-    return "refused";
+    return {
+        status: "refused",
+        refusal: order === "not-before" ? "boundary-not-in-request" : "boundary-unordered",
+    };
 }
 
 function isSyntheticPrefixHead(message: MessageLike): boolean {
@@ -3632,19 +3969,19 @@ export function capturePrefixTrimSourceOrder(
     let sawPersistedRow = false;
     let invalidReason: string | null = null;
 
-    for (const [index, message] of messages.entries()) {
+    for (const message of messages) {
         const id = message.info.id;
         // OpenCode 2 renders instruction-update rows as id-less system messages
-        // anywhere in history. They carry no row identity to order, and the trim
-        // places them by their persisted neighbours.
+        // anywhere in history. They carry no row identity to order, so both
+        // visible-boundary and persisted-order trimming preserve them.
         if (isHostRenderedSystemMessage(message)) continue;
         if (typeof id !== "string" || id.length === 0) {
-            if (!sawPersistedRow && isSyntheticPrefixHead(message)) {
-                syntheticHeadCount += 1;
-                continue;
-            }
-            invalidReason = `source message at index ${index} has no stable id outside the synthetic head`;
-            break;
+            if (!sawPersistedRow && isSyntheticPrefixHead(message)) syntheticHeadCount += 1;
+            // Any other message without an id (one another plugin's hook adds,
+            // the host's step-limit notice, a provider-native checkpoint) has
+            // no row in the store to order either. It is left out of the order,
+            // and the trim places it by the identified rows after it.
+            continue;
         }
         sawPersistedRow = true;
         if (seen.has(id)) {
@@ -3662,31 +3999,151 @@ export function capturePrefixTrimSourceOrder(
     });
 }
 
+/**
+ * Use persisted order to place a missing boundary in the captured host ID list.
+ * This is evidence only: no missing message body is restored. A missing lookup,
+ * duplicate or reordered window cannot prove a cut and keeps the refusal path.
+ * On a cache-preserving pass, this removes the same identified covered rows as
+ * visible-boundary trimming and keeps every ID-less system row. Hiding only a
+ * fully covered boundary leaves request bytes unchanged, even on the first replay.
+ * No new cache-bust permission or change to the prepared prefix is needed.
+ */
+function reanchorStoredBoundary(
+    options: M0M1RenderOptions,
+    boundary: string,
+): PrefixTrimSourceOrder | undefined {
+    if (!options.messages) return undefined;
+    const source = options.prefixTrimSourceOrder ?? capturePrefixTrimSourceOrder(options.messages);
+    if (source.invalidReason) return undefined;
+    try {
+        if (compareRawSessionMessageOrder(options.sessionId, boundary, boundary) !== 0)
+            return undefined;
+        const messageIds = [...source.messageIds];
+        let previous: string | undefined;
+        let insertion = messageIds.length;
+        for (const [index, id] of messageIds.entries()) {
+            if (previous) {
+                const increasing = compareRawSessionMessageOrder(options.sessionId, previous, id);
+                if (increasing === null || !Number.isFinite(increasing) || increasing >= 0)
+                    return undefined;
+            }
+            const order = compareRawSessionMessageOrder(options.sessionId, boundary, id);
+            if (order === null || !Number.isFinite(order) || order === 0) return undefined;
+            if (order < 0 && insertion === messageIds.length) insertion = index;
+            previous = id;
+        }
+        messageIds.splice(insertion, 0, boundary);
+        return { ...source, messageIds };
+    } catch {
+        return undefined;
+    }
+}
+
 function trimToPreparedPrefix(
     options: M0M1RenderOptions,
     prepared: Pick<
         InjectM0M1Result,
         | "preparedTrimBoundaryId"
+        | "preparedTrimBoundaryPartial"
         | "m0RematerializedThisPass"
         | "materializationContentionRetryExhausted"
     >,
-): PrefixTrimStatus {
-    if (options.compactionOff || !options.messages) return "not-attempted";
+): PrefixTrimOutcome {
+    if (options.compactionOff || !options.messages) return { status: "not-attempted" };
+    const messages = options.messages;
     const boundary = prepared.preparedTrimBoundaryId;
-    let status: PrefixTrimStatus = "not-required";
+    let outcome: PrefixTrimOutcome = { status: "not-required" };
 
     if (boundary) {
+        const preserveBoundary =
+            prepared.preparedTrimBoundaryPartial ??
+            isPartialCompartmentEnd(options.db, options.sessionId, boundary);
+        const retireDecisions = (messageIds: readonly string[]) => {
+            // These messages were just removed because the injected history summary
+            // covers them. Their saved search hints (or no-hint omissions) can go:
+            // restoring raw history before this summary boundary requires a full rebuild
+            // of the cached request prefix, so a new hint adds no extra cache miss.
+            // A message hidden only by a branch switch must keep its saved decision.
+            // Replaying a cached prefix must not write to SQLite. Record the covered
+            // IDs in memory; postprocessing flushes them only when the host permits
+            // a prefix rebuild, possibly on a later pass.
+            queueAutoSearchHintDecisionRetirement(
+                options.db,
+                options.sessionId,
+                new Set(messageIds),
+            );
+        };
+        // Cut through the boundary where it sits in the live array. This is the
+        // trim every host used before the source order existed, and the one Pi
+        // uses on every pass. `reanchor` places a boundary missing from the
+        // array by the store's order; a caller that already found the source
+        // order unusable passes false, since re-anchoring needs that order.
+        const trimAtVisibleBoundary = (reanchor: boolean): PrefixTrimOutcome => {
+            const index = findBoundaryIndex(options.sessionId, messages, boundary);
+            if (index >= 0) {
+                const cut = index + (preserveBoundary ? 0 : 1);
+                // Match source-order trimming: a summary is not proof that an
+                // ID-less host instruction is dispensable. Retaining it here too
+                // keeps request bytes unchanged if the host later hides only the
+                // boundary on a cache-preserving pass.
+                const unplaced = messages.slice(0, cut).filter(isHostRenderedSystemMessage);
+                const removed = messages.splice(0, cut, ...unplaced);
+                retireDecisions(
+                    removed
+                        .map((message) => message.info.id)
+                        .filter((id): id is string => typeof id === "string"),
+                );
+                resetPrefixTrimFallbackState(options.sessionId);
+                return { status: "applied" };
+            }
+            if (reanchor) {
+                const reanchored = reanchorStoredBoundary(options, boundary);
+                if (reanchored && reanchored.messageIds[0] !== boundary) {
+                    return trimToPreparedPrefix(
+                        { ...options, prefixTrimSourceOrder: reanchored },
+                        prepared,
+                    );
+                }
+            }
+            return classifyAbsentBoundary(options, messages, boundary);
+        };
         const sourceOrder = options.prefixTrimSourceOrder;
         if (sourceOrder) {
-            const refuse = (reason: string): PrefixTrimStatus => {
+            const pass = options.isCacheBustingPass ? "priced" : "defer";
+            const refuse = (reason: string, refusal: PrefixTrimRefusal): PrefixTrimOutcome => {
                 sessionLog(
                     options.sessionId,
-                    `prefix trim: boundary ${boundary}; pass=${options.isCacheBustingPass ? "priced" : "defer"}; no in-pass trim applied (${reason})`,
+                    `prefix trim: boundary ${boundary}; pass=${pass}; no in-pass trim applied (${reason})`,
                 );
-                return "refused";
+                return { status: "refused", refusal };
+            };
+            // The source order is only a better witness than the live array
+            // itself. When it cannot be used (a repeated id, or a live array
+            // that does not follow it), the boundary is placed the way it was
+            // before the source order existed: by its position in the live
+            // array, or, when it is not there, by whether the live window
+            // starts after it. A boundary id that appears more than once in
+            // the live array proves no cut: the copy after the first would
+            // still be served next to its summary. Only a boundary that still
+            // cannot be placed is refused.
+            const placeWithoutSourceOrder = (reason: string): PrefixTrimOutcome => {
+                sessionLog(
+                    options.sessionId,
+                    `prefix trim: boundary ${boundary}; pass=${pass}; source order not usable (${reason}); placing the boundary by the live messages`,
+                );
+                const served = resolveHostServedBoundaryId(options.sessionId, boundary);
+                const copies = messages.filter(
+                    (message) => message.info.id === boundary || message.info.id === served,
+                ).length;
+                if (copies > 1)
+                    return refuse(
+                        `boundary ${boundary} appears ${copies} times in the live messages`,
+                        "boundary-unordered",
+                    );
+                return trimAtVisibleBoundary(false);
             };
             if (sourceOrder.invalidReason) {
-                status = refuse(sourceOrder.invalidReason);
+                outcome = placeWithoutSourceOrder(sourceOrder.invalidReason);
             } else {
                 const sourcePosition = new Map<string, number>();
                 sourceOrder.messageIds.forEach((id, index) => {
@@ -3696,25 +4153,66 @@ function trimToPreparedPrefix(
                     sourcePosition.get(boundary) ??
                     sourcePosition.get(resolveHostServedBoundaryId(options.sessionId, boundary));
                 if (boundaryPosition === undefined) {
-                    status = refuse("boundary absent from immutable source order");
+                    const reanchored = reanchorStoredBoundary(options, boundary);
+                    outcome = reanchored
+                        ? trimToPreparedPrefix(
+                              { ...options, prefixTrimSourceOrder: reanchored },
+                              prepared,
+                          )
+                        : refuse(
+                              "boundary absent from immutable source order",
+                              "boundary-unordered",
+                          );
                 } else {
                     let lastSourcePosition = -1;
                     let sawPersistedRow = false;
+                    let firstLivePosition: number | undefined;
+                    let firstLiveId: string | undefined;
                     let liveOrderError: string | null = null;
                     const retained: MessageLike[] = [];
-                    for (const [index, message] of options.messages.entries()) {
+                    // A message without an id has no row in the store, so the
+                    // store cannot order it against the boundary. Its place is
+                    // taken from the identified rows after it: it is cut if and
+                    // only if a later identified live message sits at or before
+                    // the boundary (a partial compartment end counts as at the
+                    // boundary, although that row itself is kept). Otherwise,
+                    // including when nothing identified follows it, it is kept.
+                    // This matches the visible-boundary cut and the compartment
+                    // injection, which cut everything before a visible boundary,
+                    // and keeps a trailing notice on every pass. Host system
+                    // rows met while such a message waits are queued with it, so
+                    // the order of what is kept never changes.
+                    let unplaced: MessageLike[] = [];
+                    const placeUnplaced = (cut: boolean) => {
+                        for (const message of unplaced) {
+                            if (!cut || isHostRenderedSystemMessage(message))
+                                retained.push(message);
+                        }
+                        unplaced = [];
+                    };
+                    for (const message of options.messages) {
                         const id = message.info.id;
                         if (isHostRenderedSystemMessage(message)) {
-                            // Belongs to the rows around its persisted neighbours:
-                            // kept exactly when the row before it is kept or is the
-                            // boundary, the same cut the id-lookup trim makes.
-                            if (lastSourcePosition >= boundaryPosition) retained.push(message);
+                            if (unplaced.length > 0) {
+                                unplaced.push(message);
+                                continue;
+                            }
+                            // Unplaced means a host system/instruction row without
+                            // its own stable ID, not the injected synthetic user head. A
+                            // neighbour cannot prove its coverage; even a covered
+                            // instruction need not survive in a compartment summary.
+                            // Retain it whether the boundary is visible or missing,
+                            // so hiding the boundary on a cache-preserving pass
+                            // cannot change the already-served request bytes.
+                            // An identified location notice uses its own persisted
+                            // order (OpenCode 2 seq), even with no raw-message ordinal.
+                            retained.push(message);
                             continue;
                         }
                         if (typeof id !== "string" || id.length === 0) {
                             if (!sawPersistedRow && isSyntheticPrefixHead(message)) continue;
-                            liveOrderError = `live message at index ${index} has no stable id outside the synthetic head`;
-                            break;
+                            unplaced.push(message);
+                            continue;
                         }
                         sawPersistedRow = true;
                         const position = sourcePosition.get(id);
@@ -3726,25 +4224,45 @@ function trimToPreparedPrefix(
                             liveOrderError = `live message ${id} violates immutable source order`;
                             break;
                         }
+                        if (firstLivePosition === undefined) {
+                            firstLivePosition = position;
+                            firstLiveId = id;
+                        }
                         lastSourcePosition = position;
-                        if (position > boundaryPosition) retained.push(message);
+                        placeUnplaced(position <= boundaryPosition);
+                        if (
+                            position > boundaryPosition ||
+                            (position === boundaryPosition && preserveBoundary)
+                        )
+                            retained.push(message);
                     }
-                    if (liveOrderError) status = refuse(liveOrderError);
-                    else {
+                    placeUnplaced(false);
+                    if (liveOrderError) {
+                        outcome = placeWithoutSourceOrder(liveOrderError);
+                    } else {
+                        // Frozen source order proves the seam even when preparation or
+                        // reduction already removed it. Keep the diagnostic on that
+                        // same pass without falling back to mutable-array classification.
+                        if (
+                            firstLiveId &&
+                            firstLivePosition !== undefined &&
+                            firstLivePosition > boundaryPosition
+                        ) {
+                            logBoundaryPrecedesWindow(options, boundary, firstLiveId);
+                        }
                         options.messages.splice(0, options.messages.length, ...retained);
-                        status = "applied";
+                        retireDecisions(
+                            sourceOrder.messageIds.slice(
+                                0,
+                                boundaryPosition + (preserveBoundary ? 0 : 1),
+                            ),
+                        );
+                        outcome = { status: "applied" };
                     }
                 }
             }
         } else {
-            const index = findBoundaryIndex(options.sessionId, options.messages, boundary);
-            if (index >= 0) {
-                options.messages.splice(0, index + 1);
-                resetPrefixTrimFallbackState(options.sessionId);
-                status = "applied";
-            } else {
-                status = classifyAbsentBoundary(options, options.messages, boundary);
-            }
+            outcome = trimAtVisibleBoundary(true);
         }
     }
     if (
@@ -3752,7 +4270,7 @@ function trimToPreparedPrefix(
         (options.isCacheBustingPass && !prepared.materializationContentionRetryExhausted)
     )
         clearInjectionCache(options.sessionId);
-    return status;
+    return outcome;
 }
 
 /** Capture a complete persisted pair and its boundary before a fallible preflight. */
@@ -3760,7 +4278,7 @@ export function prepareCachedM0M1Replay(
     db: Database,
     sessionId: string,
 ): InjectM0M1Result | undefined {
-    const row = readCachedM0M1Row(db, sessionId);
+    const row = readCachedM0M1Row(db, sessionId, true);
     if (!row?.cached_m0_bytes || !row.cached_m1_bytes) return undefined;
     const m0Bytes = toBuffer(row.cached_m0_bytes);
     const m1Text = toBuffer(row.cached_m1_bytes).toString("utf8");
@@ -3782,7 +4300,60 @@ export function prepareCachedM0M1Replay(
         m1Text,
         preparedMessages,
         preparedTrimBoundaryId: row.cached_m0_last_baseline_end_message_id,
+        preparedTrimBoundaryPartial: row.cached_trim_partial === 1,
     };
+}
+
+/**
+ * The m[0]/m[1] messages a pass will put at the head of its request, so the
+ * request can be sized before the postprocess phase injects them. Nothing is
+ * persisted and `options.state` is left unchanged.
+ *
+ * A pass that folds (`folds`) re-renders m[0] from current state at its own
+ * render budgets and resets m[1], so its head is rendered here the same way the
+ * non-persisting fallback renders it, with the empty m[1] a fresh
+ * materialization serves. So is the head of a session without a complete
+ * persisted pair, which is about to render its first. Any other pass serves the
+ * persisted pair; a history refresh later in the same pass may re-render m[1],
+ * usually at a similar size.
+ */
+export function headMessagesForSizing(options: M0M1RenderOptions, folds = false): MessageLike[] {
+    if (!folds) {
+        const cached = prepareCachedM0M1Replay(options.db, options.sessionId);
+        if (cached?.preparedMessages) return cached.preparedMessages;
+    }
+    // The fallback render records the mural it chose on the state it is given.
+    const state: M0M1State = { ...options.state };
+    const fresh = renderFreshM0NonPersisted({ ...options, state });
+    const head: MessageLike[] = [];
+    prependM0M1Messages(
+        options.sessionId,
+        head,
+        fresh.m0Bytes.toString("utf8"),
+        M1_EMPTY_PLACEHOLDER,
+        state.cachedM0MuralDataUrl
+            ? { enabled: true, supportsVision: true, dataUrl: state.cachedM0MuralDataUrl }
+            : undefined,
+    );
+    return head;
+}
+
+/**
+ * The messages a fold on this pass would keep raw: everything after the end of
+ * the newest compartment that has an end id, the same cut the fold makes. When
+ * that row is not in the array (the host already cut it away, or no compartment
+ * has an end id), the whole array is returned. For counting only.
+ */
+export function rawTailAfterNewestCompartment(
+    db: Database,
+    sessionId: string,
+    messages: readonly MessageLike[],
+): readonly MessageLike[] {
+    const boundary = newestCompartmentEndId(getCompartments(db, sessionId));
+    if (!boundary) return messages;
+    const index = findBoundaryIndex(sessionId, messages, boundary);
+    if (index < 0) return messages;
+    return messages.slice(index + (isPartialCompartmentEnd(db, sessionId, boundary) ? 0 : 1));
 }
 
 export function hasCompleteCachedM0M1(db: Database, sessionId: string): boolean {
@@ -3798,15 +4369,16 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
     const prepared = options.preparedPrefix;
     if (prepared?.preparedMessages) {
         const head = prepared.preparedMessages;
-        let prefixTrimStatus: PrefixTrimStatus = "not-attempted";
+        let prefixTrim: PrefixTrimOutcome = { status: "not-attempted" };
         if (options.messages) {
-            prefixTrimStatus = trimToPreparedPrefix(options, prepared);
+            prefixTrim = trimToPreparedPrefix(options, prepared);
             options.messages.unshift(...structuredClone(head));
         }
         return {
             ...prepared,
             prependedMessageCount: options.messages ? head.length : 0,
-            prefixTrimStatus,
+            prefixTrimStatus: prefixTrim.status,
+            prefixTrimRefusal: prefixTrim.refusal,
         };
     }
     hydrateCachedM0Mural(options.db, options.sessionId, options.state);
@@ -3829,7 +4401,6 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
 
     const completePairAtEntry =
         options.state.cachedM0Bytes != null && options.state.cachedM1Bytes != null;
-    let contentionReplayBoundary = options.contentionFallbackPrefix?.preparedTrimBoundaryId ?? null;
 
     const decision = mustMaterialize({
         db: options.db,
@@ -3844,6 +4415,7 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
         muralEnabled: options.muralEnabled,
         memoryInjectionBudgetTokens: options.memoryInjectionBudgetTokens,
         historyBudgetTokens: options.historyBudgetTokens,
+        historyBudgetPolicyIdentity: options.historyBudgetPolicyIdentity,
     });
     let rematerialized = false;
     let contentionExhausted = false;
@@ -3858,6 +4430,7 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
                 materialized.m0Bytes,
                 materialized.snapshotMarkers,
                 materialized.m1Bytes,
+                materialized.renderedMemoryIds,
             );
             m1Render = {
                 text: materialized.m1Text,
@@ -3877,11 +4450,13 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
                 if (captured?.m0Bytes && captured.m1Text !== null) {
                     options.state.cachedM0Bytes = Buffer.from(captured.m0Bytes);
                     options.state.cachedM1Bytes = Buffer.from(captured.m1Text, "utf8");
+                    options.state.cachedM0TrimBoundaryId = captured.preparedTrimBoundaryId ?? null;
+                    options.state.cachedM0TrimBoundaryPartial =
+                        captured.preparedTrimBoundaryPartial;
                 } else {
-                    const persisted = readCachedM0M1Row(options.db, options.sessionId);
+                    const persisted = readCachedM0M1Row(options.db, options.sessionId, true);
                     if (persisted?.cached_m0_bytes && persisted.cached_m1_bytes) {
                         applyCachedRowToState(options.state, persisted);
-                        contentionReplayBoundary = persisted.cached_m0_last_baseline_end_message_id;
                     }
                 }
             }
@@ -3980,7 +4555,7 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
     }
 
     // Pressure backstop refold: the "or we have to due to pressures" half of the
-    // m[0]/m[1] contract. When NO HARD bust (TTL/system/tools/model) has arrived
+    // m[0]/m[1] contract. When NO HARD bust (system/tools/model change) has arrived
     // but the volatile m[1] delta has grown large, fold it into m[0] (re-run
     // decay, reset m[1]) so a marathon active session can't grow m[1] unbounded.
     // Runs only on cache-busting passes where m[1] was freshly recomputed; defer
@@ -4006,21 +4581,20 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
     // ~15% of m[0] tokens". XML-heavy / non-Latin content makes char length
     // diverge sharply from token count, so the ratio must compare tokens on both
     // sides. Computed once; this branch is rare (cache-busting + m1Recomputed).
-    const m1HasContent = m1Text !== M1_EMPTY_PLACEHOLDER;
-    const m1Tokens = m1HasContent ? estimateTokens(m1Text) : 0;
-    const m0Tokens = estimateTokens(m0Text);
-    const m1OverAbsoluteCap = m1HasContent && m1Tokens > m1AbsoluteBudget;
-    if (
-        !rematerialized &&
-        !contentionExhausted &&
-        m1Recomputed &&
-        options.isCacheBustingPass &&
-        (memoryUpdateCount > 40 ||
-            m1OverAbsoluteCap ||
-            (m1HasContent &&
-                m0Tokens >= M0_DRIFT_RATIO_FLOOR_TOKENS &&
-                m1Tokens > m0Tokens * M1_DRIFT_RATIO))
-    ) {
+    let driftNeedsRefold = false;
+    if (!rematerialized && !contentionExhausted && m1Recomputed && options.isCacheBustingPass) {
+        driftNeedsRefold = memoryUpdateCount > 40;
+        if (!driftNeedsRefold && m1Text !== M1_EMPTY_PLACEHOLDER) {
+            const m1Tokens = estimateTokens(m1Text);
+            driftNeedsRefold = m1Tokens > m1AbsoluteBudget;
+            if (!driftNeedsRefold) {
+                const m0Tokens = estimateTokens(m0Text);
+                driftNeedsRefold =
+                    m0Tokens >= M0_DRIFT_RATIO_FLOOR_TOKENS && m1Tokens > m0Tokens * M1_DRIFT_RATIO;
+            }
+        }
+    }
+    if (driftNeedsRefold) {
         try {
             const refolded = materializeWithRetry(options);
             applyMarkersToState(
@@ -4028,6 +4602,7 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
                 refolded.m0Bytes,
                 refolded.snapshotMarkers,
                 refolded.m1Bytes,
+                refolded.renderedMemoryIds,
             );
             rematerialized = true;
             m0Text = decodeM0Bytes(options.state.cachedM0Bytes) ?? M0_EMPTY_BODY;
@@ -4046,9 +4621,17 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
         m0Text = stripMemoryMuralBlock(m0Text);
     }
 
+    const freshContentionFallback = contentionExhausted && freshFallbackRenderedMemoryIds !== null;
+    const persistedBoundary =
+        !options.compactionOff &&
+        !freshContentionFallback &&
+        !contentionExhausted &&
+        options.state.cachedM0TrimBoundaryId === undefined
+            ? readCachedBaselineState(options.db, options.sessionId)
+            : undefined;
     const preparedTrimBoundaryId = options.compactionOff
         ? null
-        : contentionExhausted && freshFallbackRenderedMemoryIds !== null
+        : freshContentionFallback
           ? ((
                 options.db
                     .prepare(
@@ -4058,9 +4641,22 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
                     end_message_id: string;
                 } | null
             )?.end_message_id ?? null)
-          : contentionExhausted
-            ? contentionReplayBoundary
-            : readCachedBaselineState(options.db, options.sessionId).boundary;
+          : options.state.cachedM0TrimBoundaryId !== undefined
+            ? options.state.cachedM0TrimBoundaryId
+            : contentionExhausted
+              ? (options.contentionFallbackPrefix?.preparedTrimBoundaryId ?? null)
+              : (persistedBoundary?.boundary ?? null);
+    // A rendered summary can be installed later in the pass. Carry its trim
+    // decision so replacing a compartment meanwhile cannot remove a suffix
+    // that the prepared summary did not cover.
+    const preparedTrimBoundaryPartial = preparedTrimBoundaryId
+        ? freshContentionFallback
+            ? isPartialCompartmentEnd(options.db, options.sessionId, preparedTrimBoundaryId)
+            : (options.state.cachedM0TrimBoundaryPartial ??
+              persistedBoundary?.partial ??
+              options.contentionFallbackPrefix?.preparedTrimBoundaryPartial ??
+              true)
+        : false;
     const preparedMessages: MessageLike[] = [];
     const muralForWire = options.state.cachedM0MuralDataUrl
         ? {
@@ -4077,12 +4673,13 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
         m1Text,
         muralForWire,
     );
-    let prefixTrimStatus: PrefixTrimStatus = "not-attempted";
+    let prefixTrim: PrefixTrimOutcome = { status: "not-attempted" };
     if (options.messages) {
-        prefixTrimStatus = trimToPreparedPrefix(options, {
+        prefixTrim = trimToPreparedPrefix(options, {
             m0RematerializedThisPass: rematerialized,
             materializationContentionRetryExhausted: contentionExhausted,
             preparedTrimBoundaryId,
+            preparedTrimBoundaryPartial,
         });
         options.messages.unshift(...structuredClone(preparedMessages));
     } else prependedMessageCount = 0;
@@ -4097,6 +4694,8 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
         m1Text,
         preparedMessages,
         preparedTrimBoundaryId,
-        prefixTrimStatus,
+        preparedTrimBoundaryPartial,
+        prefixTrimStatus: prefixTrim.status,
+        ...(prefixTrim.refusal ? { prefixTrimRefusal: prefixTrim.refusal } : {}),
     };
 }

@@ -49,7 +49,13 @@ A historian run publishes a new compartment without immediately rebuilding all o
 
 Summary quality comes from the **historian model**, not the main model answering your coding request. A smaller or less instruction-following historian can produce vague titles, miss decisions, or write confusing paraphrases even when the main model is strong.
 
-Configure the historian independently for each harness. There is no built-in provider-agnostic fallback list: Magic Context tries your explicit `fallback_models`, then can fall back to the live session model. Named user profiles can switch historian model selections as a group; a project may select a profile but cannot define one. See the [generated historian reference](/reference/configuration/#historian) and [model profiles](/reference/configuration/#model-profiles) for the exact schema.
+Configure the historian independently for each harness. A configured historian uses **only its model and its explicit `fallback_models`, in order**. Retries stay on those models; if the chain is exhausted, summarization reports a failure instead of silently using the active session model. This applies to automatic summarization, `/ctx-wrapup`, `/ctx-recomp`, and their staging and compression passes. No extra setting is needed.
+
+With no historian model configured, OpenCode inherits the session model; Pi and Oh My Pi do not summarize. A model is configured when the selected harness block has a non-empty `model` entry, either a string or an object with `model`. Metadata, reasoning settings, and schema defaults do not configure a model. Oh My Pi selects `historian.omp` when present, otherwise `historian.pi`; an explicit OMP block without a model does not inherit Pi's model. `historian.disable: true` stops the historian on every host.
+
+Named user profiles can switch historian model selections as a group; a project may select a profile but cannot define one. See the [generated historian reference](/reference/configuration/#historian) and [model profiles](/reference/configuration/#model-profiles) for the exact schema.
+
+In Rust mode, the module consumes the host-resolved historian chain unchanged and skips summarization when the host supplies no chain or an empty chain.
 
 <Tabs>
   <TabItem label="OpenCode">
@@ -61,6 +67,30 @@ Configure the historian independently for each harness. There is no built-in pro
 </Tabs>
 
 If your compartments read badly, first choose a stronger historian model or reasoning setting. `historian.two_pass` can add a second cleanup call for models that need help removing low-signal lines and duplicates, at additional cost.
+
+## Expand meaningful tool calls
+
+`historian.expand_tools` makes selected tool calls readable to the historian, including their inputs and results. Built-in templates cover notes, memories, todos, questions, tasks, and fleet communication (`ask`, `peer_send`, `board`, `room`, `work`, `knowhow`). Other tools keep their compact `TC: name(arg)` behavior. Expanded calls remain visible alongside assistant text, in original part order.
+
+```jsonc
+{
+  "historian": {
+    "expand_tools": {
+      "ask": "Asked: ${input.question.truncate(200)} → ${output}",
+      "peer_send": "PM to ${input.agent}: ${input.message.truncate(300)}",
+      "board": false
+    }
+  }
+}
+```
+
+Keys are exact tool names from the host, not aliases. User and project entries override built-ins; project entries override matching user entries. `false` disables an expansion, restoring the compact summary. This option changes only future historian/recomp input and verbose `ctx_expand` previews: it does not rewrite compartments, stored history, permissions, or the provider wire. The default `ctx_expand` transcript deliberately stays compact.
+
+Templates support `${input.path}` and `${output.path}` with dotted fields. Bare `${output}` is the original result text; field access parses JSON object results. Missing fields and pending results are empty. Non-string values use compact JSON with sorted object keys. Newlines become spaces.
+
+For arrays, use `[N]` for an index, `[*].field` for projection, `.each("${field}")` for a relative element template (`${.}` means the element), `.join("separator")`, or `.count`. Lists default to comma-separated projections or semicolon-separated `.each` results. For example, `${input.todos.each("${status}: ${content}").join(" | ").truncate(250)}`. Only one `.each` level is allowed. There are no expressions, conditions, or other functions; invalid templates are config errors.
+
+Each placeholder defaults to 300 characters; optional `.truncate(N)` must come last. Lists show at most 10 elements, then `… +N more`, and the complete expansion is capped at 1,000 characters (with `…` marking a cut). Expansions count toward the chunk token budget, while call/result boundary rules remain unchanged. Keep templates short when a tool carries long prompts or board updates.
 
 ## Compare automatic folds with /ctx-wrapup
 

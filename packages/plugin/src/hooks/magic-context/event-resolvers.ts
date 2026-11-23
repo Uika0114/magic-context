@@ -13,6 +13,7 @@ import {
     isSaneLimit,
 } from "../../shared/models-dev-cache";
 import { applyProvenInputFloor, hasTrustedAbsoluteWall } from "../../shared/window-geometry";
+import { resolveOpenCodeProvenInputFloor } from "./opencode-proven-floor";
 
 export { escalationBands, MAX_EXECUTE_THRESHOLD };
 export const DEFAULT_CONTEXT_LIMIT = 200_000;
@@ -24,6 +25,7 @@ function modelMatchedPersistedUsage(
 ): NonNullable<ReturnType<typeof loadPersistedUsage>> | undefined {
     if (!db || !sessionID || !modelKey) return undefined;
     try {
+        resolveOpenCodeProvenInputFloor(db, sessionID, modelKey);
         const persisted = loadPersistedUsage(db, sessionID);
         if (
             persisted !== null &&
@@ -43,22 +45,26 @@ function modelMatchedProvenContextLimit(
     sessionID: string | undefined,
     modelKey: string | undefined,
 ): number | undefined {
-    const persisted = modelMatchedPersistedUsage(db, sessionID, modelKey);
-    return isSaneLimit(persisted?.observedSafeInputTokens)
-        ? persisted.observedSafeInputTokens
-        : undefined;
+    if (!db || !sessionID || !modelKey) return undefined;
+    try {
+        // Reload clears stale pressure, not the model's accepted-input proof.
+        // Read the floor independently of loadPersistedUsage's zero-usage gate.
+        const provenLimit = resolveOpenCodeProvenInputFloor(db, sessionID, modelKey);
+        return isSaneLimit(provenLimit) ? provenLimit : undefined;
+    } catch {
+        // Floor resolution is best-effort; catalog and overflow limits still apply.
+        return undefined;
+    }
 }
 
 function applySessionProvenFloor(
     geometry: NonNullable<ReturnType<typeof getSdkWindowGeometry>>,
-    persisted: NonNullable<ReturnType<typeof modelMatchedPersistedUsage>> | undefined,
+    provenLimit: number | undefined,
     ctx?: { db?: ContextDatabase; sessionID?: string },
 ) {
-    const provenLimit = isSaneLimit(persisted?.observedSafeInputTokens)
-        ? persisted.observedSafeInputTokens
-        : undefined;
     const result = applyProvenInputFloor(geometry, provenLimit);
     if (result.refused && ctx?.db && ctx.sessionID) {
+        const persisted = loadPersistedUsage(ctx.db, ctx.sessionID);
         const impossiblePressure = persisted?.usage.inputTokens
             ? persisted.usage.inputTokens > result.refused.absoluteWall
             : false;
@@ -104,7 +110,7 @@ export function resolveContextWindowGeometry(
     if (!geometry || detected !== undefined) return geometry;
     return applySessionProvenFloor(
         geometry,
-        modelMatchedPersistedUsage(ctx?.db, ctx?.sessionID, modelKey),
+        modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey),
         ctx,
     );
 }
@@ -521,4 +527,29 @@ export function resolveSessionId(
     }
 
     return undefined;
+}
+
+/**
+ * Identify the configured history fraction and selected execute threshold used
+ * to size history. Catalog refreshes and accepted-input measurements can change
+ * the available window without a user config edit, so they must not invalidate
+ * the cached m[0] prefix. Actual rendering still budgets against that live window.
+ */
+export function historyBudgetPolicyIdentity(
+    historyBudgetPercentage: number | undefined,
+    executeThresholdPercentage: ExecuteThresholdConfig | undefined,
+    modelKey: string | undefined,
+    executeThresholdTokens?: ExecuteThresholdTokensConfig,
+): string {
+    if (!historyBudgetPercentage) return "pdefault";
+    // Select the configured token override with the existing per-model lookup,
+    // but avoid the resolver's window-dependent cap in this config identity.
+    // History rendering and pressure checks apply that cap using the real limit.
+    const threshold = resolveExecuteThresholdDetail(
+        executeThresholdPercentage ?? 65,
+        modelKey,
+        65,
+        { tokensConfig: executeThresholdTokens, contextLimit: Number.MAX_SAFE_INTEGER },
+    );
+    return `p${historyBudgetPercentage}:${threshold.mode}:${threshold.absoluteTokens ?? threshold.percentage}`;
 }

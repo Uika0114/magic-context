@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -18,7 +18,7 @@ import {
 	gaDatabasePath,
 	V2StoreReader,
 } from "../../../plugin/src/v2/store-reader";
-import { spawnOpencode2, waitForPluginActive } from '../../src/opencode2-runner/spawn';
+import { spawnOpencode2, waitForPluginActive, waitForPluginLog } from '../../src/opencode2-runner/spawn';
 
 const sha = (value: unknown) =>
 	createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -295,7 +295,7 @@ test("I9b hook_never_throws on deterministic storage failure; interrupt returns 
 			{ sessionID: session.id },
 			{ signal: AbortSignal.timeout(20000) },
 		);
-		const db = new Database(
+		const db = openTestDb(
 			join(host.env.XDG_DATA_HOME!, "cortexkit/magic-context/context.db"),
 		);
 		db.exec("PRAGMA busy_timeout = 5000");
@@ -363,7 +363,9 @@ test("I9b hook_never_throws on a poisoned shared draft", async () => {
 				.filter((request) => request.body.model === "mock-model"),
 		).toHaveLength(1);
 		expect(host.stderr()).not.toContain("Failed to drain Session");
-		expect(host.stderr()).toContain("v2 context unavailable");
+		expect(await waitForPluginLog(host.env, "v2 context unavailable")).toContain(
+			"v2 context unavailable",
+		);
 	} finally {
 		await host.stop();
 	}
@@ -478,7 +480,7 @@ test("I15 channel2_via_synthetic uses a recorded admission id at the tool batch 
 			{ sessionID: session.id },
 			{ signal: AbortSignal.timeout(45000) },
 		);
-		const mc = new Database(
+		const mc = openTestDb(
 			join(host.env.XDG_DATA_HOME!, "cortexkit/magic-context/context.db"),
 		);
         mc.exec("PRAGMA busy_timeout = 5000");
@@ -723,7 +725,7 @@ test("I16a tool_argument_surfaces_v2 preserve edit regions and share supersessio
 			state: { input: Record<string, unknown> };
 		}>;
 		expect(parts).toHaveLength(2);
-		const db = new Database(
+		const db = openTestDb(
 			join(host.env.XDG_DATA_HOME!, "cortexkit/magic-context/context.db"),
 		);
 		try {
@@ -744,12 +746,10 @@ test("I16a tool_argument_surfaces_v2 preserve edit regions and share supersessio
 					},
 				]),
 			);
-			const selected = buildEditSupersessionReclaim({
-				db: db as never,
+			const selected = buildEditSupersessionReclaim({ watermark: Number.MAX_SAFE_INTEGER, db: db as never,
 				sessionId: session.id,
 				targets,
-				recentMessageIds: new Set(),
-			});
+				recentMessageIds: new Set(), });
 			expect([...selected.editMarkerTagIds]).toEqual([tags[0].tag_number]);
 			for (const [index, part] of parts.entries()) {
 				applyEditMarkerToInput(part.state.input);

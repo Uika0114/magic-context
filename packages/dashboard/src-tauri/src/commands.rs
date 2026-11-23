@@ -30,18 +30,20 @@ pub fn get_memories(
     status: Option<String>,
     category: Option<String>,
     search: Option<String>,
+    exclude_archived: Option<bool>,
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<Vec<db::Memory>, String> {
     let path = state.get_db_path()?;
     let conn = db::open_readonly(&path).map_err(|e| e.to_string())?;
-    db::get_memories(
+    db::get_memories_filtered(
         &conn,
         project.as_deref(),
         workspace_id,
         status.as_deref(),
         category.as_deref(),
         search.as_deref(),
+        exclude_archived.unwrap_or(false),
         limit.unwrap_or(100),
         offset.unwrap_or(0),
     )
@@ -53,10 +55,23 @@ pub fn get_memory_stats(
     state: State<'_, AppState>,
     project: Option<String>,
     workspace_id: Option<i64>,
+    status: Option<String>,
+    search: Option<String>,
+    include_archived: Option<bool>,
 ) -> Result<db::MemoryStats, String> {
     let path = state.get_db_path()?;
     let conn = db::open_readonly(&path).map_err(|e| e.to_string())?;
-    db::get_memory_stats(&conn, project.as_deref(), workspace_id).map_err(|e| e.to_string())
+    db::get_memory_stats_scoped(
+        &conn,
+        db::MemoryStatsScope {
+            project: project.as_deref(),
+            workspace_id,
+            status: status.as_deref().filter(|value| !value.is_empty()),
+            search: search.as_deref().filter(|value| !value.trim().is_empty()),
+            include_archived: include_archived.unwrap_or(false),
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -147,7 +162,7 @@ pub fn apply_workspace_changes(
     add_members: Vec<crate::workspaces::WorkspaceMemberChange>,
     remove_members: Vec<String>,
     set_display_names: Vec<crate::workspaces::WorkspaceDisplayNameChange>,
-    share_categories: Vec<String>,
+    share_categories: Option<Vec<String>>,
 ) -> Result<(), String> {
     let path = state.get_db_path()?;
     let mut conn = db::open_readwrite(&path).map_err(|e| e.to_string())?;
@@ -577,7 +592,7 @@ pub fn save_config(source: String, content: String) -> Result<(), String> {
 
 #[tauri::command(async)]
 pub fn get_project_configs(state: State<'_, AppState>) -> Vec<config::ProjectConfigEntry> {
-    let db_path = state.db_path.lock().ok().and_then(|guard| guard.clone());
+    let db_path = state.get_db_path().ok();
     config::discover_project_configs_with_db(
         db_path.as_ref(),
         &db::data_home(),
@@ -947,6 +962,52 @@ pub struct ModelCatalogs {
     pub omp: Vec<String>,
     #[serde(rename = "opencodeError", skip_serializing_if = "Option::is_none")]
     pub opencode_error: Option<String>,
+    #[serde(
+        rename = "opencodeVariants",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub opencode_variants: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Default, Debug)]
+struct OpencodeCatalog {
+    models: Vec<String>,
+    variants: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// OpenCode 1's verbose listing emits an ID followed by a pretty JSON model.
+/// A plain listing (including versions without verbose metadata) keeps variants unknown.
+fn parse_opencode_catalog(text: &str) -> OpencodeCatalog {
+    let mut catalog = OpencodeCatalog {
+        models: parse_opencode_models_output(text),
+        ..Default::default()
+    };
+    let mut id = None;
+    let mut block = String::new();
+    for line in text.lines() {
+        if block.is_empty() {
+            if let Some(model) = catalog_model_id(line) {
+                id = Some(model);
+            }
+            if !line.trim_start().starts_with('{') {
+                continue;
+            }
+        }
+        block.push_str(line);
+        block.push('\n');
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&block) {
+            if let (Some(model), Some(variants)) = (
+                &id,
+                value.get("variants").and_then(serde_json::Value::as_object),
+            ) {
+                catalog
+                    .variants
+                    .insert(model.clone(), variants.keys().cloned().collect());
+            }
+            block.clear();
+        }
+    }
+    catalog
 }
 
 fn catalog_model_id(value: &str) -> Option<String> {
@@ -976,19 +1037,18 @@ pub fn parse_opencode_models_output(text: &str) -> Vec<String> {
 // than the short probe used for install-state detection.
 const MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
-async fn probe_opencode_models(
+async fn probe_opencode_catalog(
     bin: &str,
     timeout: std::time::Duration,
-) -> Result<Vec<String>, String> {
-    let output = tokio::time::timeout(
-        timeout,
-        tokio::process::Command::new(bin)
-            .arg("models")
-            .no_window()
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
+    verbose: bool,
+) -> Result<OpencodeCatalog, String> {
+    let mut command = tokio::process::Command::new(bin);
+    command.arg("models");
+    if verbose {
+        command.arg("--verbose");
+    }
+    let output =
+        tokio::time::timeout(timeout, command.no_window().kill_on_drop(true).output()).await;
     match output {
         Err(_) => Err(format!(
             "Couldn't load models from OpenCode (timed out after {}s)",
@@ -999,21 +1059,31 @@ async fn probe_opencode_models(
             Err(format!("OpenCode models exited with {}", output.status))
         }
         Ok(Ok(output)) => {
-            let models = parse_opencode_models_output(&String::from_utf8_lossy(&output.stdout));
-            if models.is_empty() {
+            let catalog = parse_opencode_catalog(&String::from_utf8_lossy(&output.stdout));
+            if catalog.models.is_empty() {
                 Err("OpenCode returned no models; try again after it finishes starting".to_string())
             } else {
-                Ok(models)
+                Ok(catalog)
             }
         }
     }
 }
 
-async fn discover_opencode_models() -> Result<Vec<String>, String> {
+#[cfg(test)]
+async fn probe_opencode_models(
+    bin: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<String>, String> {
+    probe_opencode_catalog(bin, timeout, false)
+        .await
+        .map(|catalog| catalog.models)
+}
+
+async fn discover_opencode_models() -> Result<OpencodeCatalog, String> {
     let candidates = opencode_cli_candidates();
     let mut failure = None;
 
-    // Use the plain `opencode models` command, NOT `--pure`. `--pure` skips all
+    // Use `opencode models` with provider loading, NOT `--pure`. `--pure` skips all
     // external plugins, including the auth/provider plugins that register the
     // user's configured providers (e.g. anthropic, google), so under `--pure`
     // the dropdowns silently omit exactly the models the user set up. The plain
@@ -1021,7 +1091,15 @@ async fn discover_opencode_models() -> Result<Vec<String>, String> {
     // start background work only on a tool call (rather than at plugin load) are
     // not triggered by a model listing.
     for bin in &candidates {
-        match probe_opencode_models(bin, MODEL_PROBE_TIMEOUT).await {
+        // Older/newer hosts may not expose verbose model metadata. IDs remain usable.
+        let catalog = match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true).await {
+            Ok(catalog) => Ok(catalog),
+            Err(error) if error.contains("timed out") || error.contains("Couldn't run") => {
+                Err(error)
+            }
+            Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false).await,
+        };
+        match catalog {
             Ok(models) => return Ok(models),
             Err(err) if !err.contains("Couldn't run OpenCode models:") => failure = Some(err),
             Err(_) => {}
@@ -1030,7 +1108,7 @@ async fn discover_opencode_models() -> Result<Vec<String>, String> {
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
-            if let Ok(models) = probe_opencode_models(&bin, MODEL_PROBE_TIMEOUT).await {
+            if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false).await {
                 return Ok(models);
             }
         }
@@ -1041,7 +1119,10 @@ async fn discover_opencode_models() -> Result<Vec<String>, String> {
     if let Some(text) = run_via_login_shell("opencode models".to_string()).await {
         let models = parse_opencode_models_output(&text);
         if !models.is_empty() {
-            return Ok(models);
+            return Ok(OpencodeCatalog {
+                models,
+                ..Default::default()
+            });
         }
     }
 
@@ -1057,11 +1138,16 @@ pub async fn get_model_catalogs() -> ModelCatalogs {
         discover_pi_models(),
         get_available_omp_models()
     );
+    let (catalog, error) = match opencode {
+        Ok(catalog) => (catalog, None),
+        Err(error) => (OpencodeCatalog::default(), Some(error)),
+    };
     ModelCatalogs {
-        opencode: opencode.as_ref().cloned().unwrap_or_default(),
+        opencode: catalog.models,
         pi,
         omp,
-        opencode_error: opencode.err(),
+        opencode_error: error,
+        opencode_variants: catalog.variants,
     }
 }
 
@@ -1336,6 +1422,7 @@ pub(crate) fn prepare_embedding_probe_options(
     api_key: Option<String>,
     input_type: Option<String>,
     truncate: Option<String>,
+    dimensions: Option<u32>,
     source: Option<String>,
 ) -> Result<EmbeddingProbeOptions, EmbeddingProbeOutcome> {
     // TRUST BOUNDARY. Token expansion + contacting the endpoint is only safe for
@@ -1382,6 +1469,7 @@ pub(crate) fn prepare_embedding_probe_options(
         api_key,
         input_type,
         truncate,
+        dimensions: dimensions.filter(|d| *d > 0),
         timeout_ms: 10_000,
     })
 }
@@ -1393,12 +1481,14 @@ pub async fn test_embedding_endpoint(
     api_key: Option<String>,
     input_type: Option<String>,
     truncate: Option<String>,
+    // Matryoshka output width; sent so the probe tests the configured space.
+    dimensions: Option<u32>,
     // "user" (the only scope that expands tokens + probes) or "project"
     // (refused). Absent = user, for the existing user-config caller.
     source: Option<String>,
 ) -> EmbeddingProbeOutcome {
     let options = match prepare_embedding_probe_options(
-        endpoint, model, api_key, input_type, truncate, source,
+        endpoint, model, api_key, input_type, truncate, dimensions, source,
     ) {
         Ok(options) => options,
         Err(outcome) => return outcome,
@@ -1432,6 +1522,13 @@ pub fn dismiss_user_memory(state: State<'_, AppState>, id: i64) -> Result<(), St
     let path = state.get_db_path()?;
     let mut conn = db::open_readwrite(&path).map_err(|e| e.to_string())?;
     db::dismiss_user_memory(&mut conn, id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub fn restore_user_memory(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let path = state.get_db_path()?;
+    let mut conn = db::open_readwrite(&path).map_err(|e| e.to_string())?;
+    db::restore_user_memory(&mut conn, id).map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1778,6 +1875,7 @@ mod tests {
             ],
             omp: vec!["opencode-zen/gpt-5".to_string(), "shared/model".to_string()],
             opencode_error: None,
+            opencode_variants: Default::default(),
         })
         .expect("catalogs serialize");
 
@@ -1794,12 +1892,44 @@ mod tests {
             pi: vec![],
             omp: vec![],
             opencode_error: Some("Couldn't load models from OpenCode (timed out after 45s)".into()),
+            opencode_variants: Default::default(),
         };
         let value = serde_json::to_value(&unavailable).expect("failure serializes");
         assert_eq!(
             value["opencodeError"].as_str(),
             unavailable.opencode_error.as_deref()
         );
+    }
+
+    #[test]
+    fn verbose_catalog_preserves_exact_variant_support() {
+        let catalog = super::parse_opencode_catalog("openai/gpt-5\n{\n  \"variants\": {\"high\": {}, \"low\": {}}\n}\ncustom/model\n{\"variants\": {}}\nunknown/model\n");
+        assert_eq!(catalog.variants["openai/gpt-5"], vec!["high", "low"]);
+        assert!(catalog.variants["custom/model"].is_empty());
+        assert!(!catalog.variants.contains_key("unknown/model"));
+        assert_eq!(
+            catalog.models,
+            vec!["custom/model", "openai/gpt-5", "unknown/model"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verbose_probe_requests_metadata_from_the_host() {
+        let bin = crate::test_bin::write_test_executable(
+            "opencode-catalog",
+            "#!/bin/sh\nprintf 'mock/model\\n'\nif [ \"$2\" = \"--verbose\" ]; then printf '{\"variants\": {\"operator-defined\": {}}}\\n'; fi\n",
+            "",
+        );
+        let catalog = super::probe_opencode_catalog(
+            bin.to_str().unwrap(),
+            std::time::Duration::from_secs(2),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog.models, vec!["mock/model"]);
+        assert_eq!(catalog.variants["mock/model"], vec!["operator-defined"]);
     }
 
     #[test]
@@ -1908,6 +2038,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("resolvable file token should expand, not error");
 
@@ -1927,6 +2058,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("resolvable env token should expand, not error");
         env.remove("MC_DASHBOARD_TEST_MODEL");
@@ -1942,6 +2074,7 @@ mod tests {
             "https://example.com/v1".to_string(),
             "text-embedding-3-small".to_string(),
             Some("{env:MC_DASHBOARD_UNSET_TEST_VAR}".to_string()),
+            None,
             None,
             None,
             None,
@@ -1970,6 +2103,7 @@ mod tests {
             Some("{env:MC_DASHBOARD_PROJECT_SECRET}".to_string()),
             None,
             None,
+            None,
             Some("project".to_string()),
         )
         .expect_err("project scope must be refused");
@@ -1988,6 +2122,7 @@ mod tests {
         let options = prepare_embedding_probe_options(
             "https://example.com/v1".to_string(),
             "{env:MC_DASHBOARD_USER_SCOPE_MODEL}".to_string(),
+            None,
             None,
             None,
             None,

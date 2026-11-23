@@ -1,8 +1,12 @@
+import { isMainThread } from "node:worker_threads";
 import { extractTiersFromInner } from "../../hooks/magic-context/compartment-parser";
 import { log } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+import { splitLkgSlotPrefixes, splitReplayDecisions } from "./migration-v94-write-split";
+import { installV95PerfSchema } from "./migration-v95-perf-indexes";
 import { repairOpenCode2HarnessLabels } from "./opencode2-relabel";
+import { installCompartmentHistoryVersions } from "./storage-compartment-history-version";
 import { ensureColumn, healAllNullColumns } from "./storage-schema-helpers";
 import { bumpEpochsForWorkspaceMemberSet } from "./workspaces";
 
@@ -2336,18 +2340,21 @@ export const MIGRATIONS: Migration[] = [
         version: 55,
         description: "make managed-write privilege connection-local",
         up(db: Database): void {
-            // Guard triggers must never consult a persistent flag: a crashed or second
-            // connection must not inherit permission to write module-owned rows.
+            // The privilege flag the guards read is only ever enabled inside a
+            // privileged writer's own BEGIN IMMEDIATE transaction, so a crashed or
+            // second connection cannot inherit permission to write module-owned rows.
             const memoriesPresent = tableExists(db, "memories");
             const notesPresent = tableExists(db, "notes");
-            const native = db as unknown as {
-                function?: unknown;
-                createFunction?: unknown;
-            };
-            const privilegeCheck =
-                typeof native.function === "function" || typeof native.createFunction === "function"
-                    ? "mc_privileged_writer() = 0"
-                    : "COALESCE((SELECT enabled FROM context_privilege_state WHERE id = 1), 0) = 0";
+            // This migration used to bake `mc_privileged_writer() = 0` into the guards
+            // whenever the migrating runtime could register scalar functions
+            // (`db.function` / `db.createFunction`). Nothing registers that function any
+            // more, and Bun 1.4.4 and node:sqlite both expose `db.function`, so an
+            // upgrade crossing v55 on those runtimes left guards that failed every
+            // memories/notes write with `no such function` until v71 rebuilt them. A
+            // stopped upgrade (or any step that writes those tables before v71) would
+            // hit that. Always emit the durable state-table predicate, which every
+            // connection can evaluate; see authorityPrivilegeCheck.
+            const privilegeCheck = authorityPrivilegeCheck();
             if (memoriesPresent) {
                 db.exec(`
                     DROP TRIGGER IF EXISTS memories_authority_guard_insert;
@@ -3156,6 +3163,57 @@ export const MIGRATIONS: Migration[] = [
             `);
         },
     },
+    {
+        version: 92,
+        description: "store-level offline single-store state and canonical compartment boundaries",
+        up(db: Database): void {
+            // A summary rebuild stages retained compartments before replacing them;
+            // its staging rows must preserve the block indices as well.
+            for (const table of ["compartments", "recomp_compartments"]) {
+                if (!tableExists(db, table)) continue;
+                ensureColumn(db, table, "start_block_index", "INTEGER");
+                ensureColumn(db, table, "end_block_index", "INTEGER");
+            }
+            db.exec(`
+                CREATE TABLE IF NOT EXISTS single_store_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    state TEXT NOT NULL CHECK (state IN ('required', 'migrated')),
+                    migrated_at INTEGER,
+                    migrated_by TEXT,
+                    backup_dir TEXT,
+                    report_json TEXT
+                );
+                INSERT OR IGNORE INTO single_store_state(id, state) VALUES (1, 'required');
+            `);
+        },
+    },
+    {
+        version: 93,
+        description: "per-session compartment history revision for shared readers",
+        up(db: Database): void {
+            installCompartmentHistoryVersions(db);
+        },
+    },
+    {
+        version: 94,
+        description:
+            "store LKG prefixes as slices and replay decisions as rows instead of growing records",
+        up(db: Database): void {
+            // The LKG slot's prefix and the replay document in session_meta grew
+            // on every pass, and SQLite rewrote each whole record every time; see
+            // migration-v94-write-split.ts.
+            splitLkgSlotPrefixes(db);
+            splitReplayDecisions(db);
+        },
+    },
+    {
+        version: 95,
+        description:
+            "cover cleanup and retention reads, index git FTS rowids and store temporal replay decisions",
+        up(db: Database): void {
+            installV95PerfSchema(db, true);
+        },
+    },
 ];
 
 /**
@@ -3190,6 +3248,36 @@ function getCurrentVersion(db: Database): number {
 
 function isMigrationApplied(db: Database, version: number): boolean {
     return db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?").get(version) != null;
+}
+
+/**
+ * Whether `runMigrations` would apply anything to this database. Read-only: it
+ * creates no bookkeeping table and takes no write lock, so a startup that has
+ * nothing to migrate can skip the migration worker entirely.
+ */
+export function hasPendingMigrations(db: Database): boolean {
+    const bookkeeping = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
+        .get();
+    if (bookkeeping == null) return true;
+    const currentVersion = getCurrentVersion(db);
+    return MIGRATIONS.some(
+        (candidate) =>
+            candidate.version > currentVersion && !isMigrationApplied(db, candidate.version),
+    );
+}
+
+// Counts migration bodies applied on the process's main thread. Startup applies
+// them on a worker thread so the host keeps answering requests; a test reads this
+// to prove a startup open never fell back to running them here.
+let mainThreadMigrationBodies = 0;
+
+export function __getMainThreadMigrationBodyCountForTests(): number {
+    return getMainThreadMigrationBodyCount();
+}
+
+export function getMainThreadMigrationBodyCount(): number {
+    return mainThreadMigrationBodies;
 }
 
 /**
@@ -3272,9 +3360,10 @@ export function runMigrations(db: Database): void {
             // retryable MigrationLockBusyError classification below.
             migration = undefined;
 
-            const transactionStartedAt = performance.now();
+            let transactionStartedAt = 0;
             const applied = db
                 .transaction(() => {
+                    transactionStartedAt = performance.now();
                     currentVersion = getCurrentVersion(db);
                     // Keep the append-only version boundary for legacy databases whose
                     // bookkeeping contains only a current-version row. Within the pending
@@ -3301,6 +3390,7 @@ export function runMigrations(db: Database): void {
                         loggedPlan = true;
                     }
 
+                    if (isMainThread) mainThreadMigrationBodies += 1;
                     migration.up(db);
                     db.prepare(
                         "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
@@ -3346,8 +3436,11 @@ export function runMigrations(db: Database): void {
 
     if (touchedLegacyAuthorityBatch) {
         try {
-            const transactionStartedAt = performance.now();
-            db.transaction(() => installLatestAuthorityTriggers(db)).immediate();
+            let transactionStartedAt = 0;
+            db.transaction(() => {
+                transactionStartedAt = performance.now();
+                installLatestAuthorityTriggers(db);
+            }).immediate();
             logSlowWriteTransaction("migration-runner", transactionStartedAt);
         } catch (error) {
             throw new Error(

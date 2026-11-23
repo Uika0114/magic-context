@@ -23,6 +23,7 @@
  */
 
 import { Database } from "bun:sqlite";
+import { openTestDb } from "./test-db";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { MockProvider, type MockResponse } from "./mock-provider/server";
@@ -41,6 +42,8 @@ import {
 } from "./rust-runner/hermetic-subc";
 
 export interface RustTestHarnessOptions {
+    /** Preallocated throwaway paths for database-copy drills. dispose() removes dataDir's parent. */
+    existingEnv?: IsolatedEnv;
     /** magic-context USER-tier config overrides (thresholds, memory, etc.). */
     magicContextConfig?: Record<string, unknown>;
     /** Extra opencode.json config. Merged onto test defaults. */
@@ -113,6 +116,7 @@ export interface SdkClient {
             path: { id: string };
             body: { messageID: string; partID?: string };
         }) => Promise<{ data?: unknown }>;
+        get: (opts: { path: { id: string } }) => Promise<{ data?: unknown }>;
         messages: (opts: {
             path: { id: string };
         }) => Promise<{ data?: unknown }>;
@@ -222,8 +226,8 @@ export class RustTestHarness {
 
     /**
      * Preflight the lane. Cheap and never throws — call it in a describe-level
-     * guard so a machine without cargo / the subconscious sibling / a supported
-     * platform SKIPs with a printed reason instead of failing or hanging.
+     * guard so a machine without Cargo, without a lock-pinned daemon source or
+     * prebuilt binaries, or on an unsupported platform SKIPs with a printed reason.
      */
     static detectPrereqs(): RustModePrereqs {
         return detectRustModePrereqs();
@@ -231,7 +235,7 @@ export class RustTestHarness {
 
     static async create(options: RustTestHarnessOptions = {}): Promise<RustTestHarness> {
         const prereqs = detectRustModePrereqs();
-        if (!prereqs.ok || !prereqs.subconsciousRoot) {
+        if (!prereqs.ok) {
             throw new Error(
                 `RustTestHarness prerequisites unmet: ${prereqs.skipReason ?? "unknown"}. ` +
                     "Guard the suite with RustTestHarness.detectPrereqs() and skip instead of creating.",
@@ -250,7 +254,7 @@ export class RustTestHarness {
         // Env first: the daemon must write its connection file into
         // <dataDir>/cortexkit/run/ before opencode boots and the plugin's Rust
         // client connects on the first transform.
-        const env = createIsolatedEnv();
+        const env = options.existingEnv ?? createIsolatedEnv();
         if (options.seedModuleStorePath) {
             const moduleStoreDir = join(env.dataDir, "cortexkit", "magic-context");
             mkdirSync(moduleStoreDir, { recursive: true });
@@ -258,7 +262,7 @@ export class RustTestHarness {
             copyFileSync(options.seedModuleStorePath, moduleStorePath);
             // The copied database retains the source writer's fence epoch, while the isolated
             // lease starts at epoch one. Reset only lease metadata so ck-mc can claim the copy.
-            const seededStore = new Database(moduleStorePath);
+            const seededStore = openTestDb(moduleStorePath);
             try {
                 seededStore.run("UPDATE cortexkit_fence SET epoch = 0 WHERE id = 0");
             } finally {
@@ -412,7 +416,11 @@ export class RustTestHarness {
      * project transform_mode (ts↔rust) — the cold-start-drop-seed scenario builds
      * TS-mode state then restarts in Rust to prove drop-tag state seeds correctly.
      */
-    async restart(opts: { rust?: boolean; magicContextConfig?: Record<string, unknown> } = {}): Promise<void> {
+    async restart(opts: {
+        rust?: boolean;
+        magicContextConfig?: Record<string, unknown>;
+        openCodeConfigExtra?: Record<string, unknown>;
+    } = {}): Promise<void> {
         if (this.contextDbCached) {
             try {
                 this.contextDbCached.close();
@@ -421,7 +429,7 @@ export class RustTestHarness {
             }
             this.contextDbCached = null;
         }
-        await this.opencodeInstance.kill();
+        await this.opencodeInstance.kill({ root: "keep" });
         this.opencodeInstance = await RustTestHarness.spawnServe({
             env: this.env,
             mockURL: this.mockBaseURL,
@@ -431,6 +439,7 @@ export class RustTestHarness {
                 modelContextLimit: this.modelContextLimit,
                 historianModelContextLimit: this.historianModelContextLimit,
                 magicContextConfig: opts.magicContextConfig,
+                openCodeConfigExtra: opts.openCodeConfigExtra,
                 startHistorianProducer: this.historianProducerAvailable,
                 historianRunner: this.historianRunner,
                 providerID: this.providerID,
@@ -762,7 +771,8 @@ export class RustTestHarness {
             throw new Error(
                 `sendPrompt did not complete within ${timeoutMs}ms. stderr:\n${this.opencodeInstance
                     .stderr()
-                    .slice(-2000)}\nmodule log:\n${this.subc.moduleLog().slice(-2000)}`,
+                    .slice(-2000)}\nmodule log:\n${this.subc.moduleLog().slice(-2000)}\n` +
+                    `plugin log:\n${await this.flushedPluginLogTail()}`,
             );
         }
         if (result.data === undefined) {
@@ -770,7 +780,8 @@ export class RustTestHarness {
                 `sendPrompt returned without session data: ${JSON.stringify(result.error ?? null)}\n` +
                     `stdout:\n${this.opencodeInstance.stdout().slice(-2000)}\n` +
                     `stderr:\n${this.opencodeInstance.stderr().slice(-2000)}\n` +
-                    `module log:\n${this.subc.moduleLog().slice(-2000)}`,
+                    `module log:\n${this.subc.moduleLog().slice(-2000)}\n` +
+                    `plugin log:\n${await this.flushedPluginLogTail()}`,
             );
         }
         return result;
@@ -877,6 +888,17 @@ export class RustTestHarness {
         );
     }
 
+    /**
+     * The end of the plugin's log, for a failure message. The plugin writes its
+     * diagnostics (a refused pass among them) to this file rather than to the
+     * host's stderr, and buffers them for up to half a second, so wait out one
+     * buffer interval before reading. Only failure reporting calls this.
+     */
+    private async flushedPluginLogTail(): Promise<string> {
+        await Bun.sleep(1_000);
+        return this.diagnosticLog().slice(-4000);
+    }
+
     /** Read the subprocess diagnostic log for assertions about the active lineage. */
     diagnosticLog(): string {
         if (!existsSync(this.logPath)) return "";
@@ -948,7 +970,7 @@ export class RustTestHarness {
         if (!existsSync(dbPath)) {
             throw new Error(`context.db not found at ${dbPath} — plugin may not have initialized yet.`);
         }
-        this.contextDbCached = new Database(dbPath, { readonly: true });
+        this.contextDbCached = openTestDb(dbPath, { readonly: true });
         return this.contextDbCached;
     }
 
@@ -985,6 +1007,13 @@ export class RustTestHarness {
         const dbPath = this.contextDbPath();
         const db = new Database(dbPath);
         try {
+            // The plugin keeps writing context.db as a turn settles: it records the
+            // finished reply's token usage from OpenCode's message.updated event,
+            // which can arrive just after the prompt call returns. Each write holds
+            // the lock for about a millisecond, but bun:sqlite gives up at once on a
+            // held lock by default. Wait for the writer, as the other write
+            // helpers here do.
+            db.exec("PRAGMA busy_timeout = 30000");
             const result = db
                 .prepare("UPDATE session_meta SET cache_ttl = ? WHERE session_id = ?")
                 .run(cacheTtl, sessionId) as { changes?: number };
@@ -1012,7 +1041,7 @@ export class RustTestHarness {
         }
         // Kill order: opencode (holds the plugin's subc client) → module → daemon.
         try {
-            await this.opencodeInstance.kill();
+            await this.opencodeInstance.kill({ root: "remove" });
         } catch {
             // ignore
         }

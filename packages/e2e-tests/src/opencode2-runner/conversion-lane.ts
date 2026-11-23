@@ -257,6 +257,7 @@ export async function spawnOpencode1(
 	const env: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH,
 		HOME: fixture.env.HOME,
+		CFFIXED_USER_HOME: fixture.env.HOME,
 		XDG_CONFIG_HOME: configHome,
 		XDG_DATA_HOME: fixture.env.XDG_DATA_HOME,
 		XDG_STATE_HOME: fixture.env.XDG_STATE_HOME,
@@ -270,6 +271,7 @@ export async function spawnOpencode1(
 		OPENCODE_DISABLE_AUTOUPDATE: "true",
 		MAGIC_CONTEXT_STORAGE_DIR: fixture.storageDir,
 		MAGIC_CONTEXT_LOG_PATH: fixture.logPath(options.logLabel ?? "v1"),
+		MAGIC_CONTEXT_LOG_SYNC: "1",
 		ANTHROPIC_API_KEY: "mock-key-not-real",
 	};
 	// Same environment guard the v2 runner applies, against the same root.
@@ -322,8 +324,10 @@ export async function spawnOpencode1(
 			2,
 		),
 	);
+	const magicContextConfigDir = join(configHome, "cortexkit");
+	mkdirSync(magicContextConfigDir, { recursive: true });
 	writeFileSync(
-		join(openCodeConfigDir, "magic-context.jsonc"),
+		join(magicContextConfigDir, "magic-context.jsonc"),
 		JSON.stringify(
 			{
 				auto_update: false,

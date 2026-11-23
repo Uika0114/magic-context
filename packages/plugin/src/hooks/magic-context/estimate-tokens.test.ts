@@ -1,8 +1,8 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { createRequire } from "node:module";
 import { Tokenizer } from "ai-tokenizer";
 import * as claudeEncoding from "ai-tokenizer/encoding/claude";
 import { estimateTokens } from "./read-session-formatting";
+import * as exactCounter from "./token-count-exact";
 
 // The real Claude tokenizer throws "Text contains disallowed special token"
 // when content includes a literal special-token string (e.g. an `<EOT>` or
@@ -34,10 +34,6 @@ describe("estimateTokens — special-token safety", () => {
 });
 
 describe("G1 bounded tokenizer input coverage", () => {
-    // The lazy production loader selects the require branch, not the ESM constructor.
-    const installedTokenizer = createRequire(import.meta.url)("ai-tokenizer");
-    const ProductionTokenizer: typeof Tokenizer =
-        installedTokenizer.default ?? installedTokenizer.Tokenizer;
     for (const text of [
         "",
         "hello 中文 <EOT>",
@@ -47,11 +43,10 @@ describe("G1 bounded tokenizer input coverage", () => {
     ]) {
         it(`preserves every code unit in bounded calls for length ${text.length}`, () => {
             const chunks: string[] = [];
-            const encode = spyOn(ProductionTokenizer.prototype, "encode").mockImplementation(
-                (chunk, allowedSpecial) => {
-                    expect(allowedSpecial).toBe("all");
+            const encode = spyOn(exactCounter, "countTokensExactly").mockImplementation(
+                (_tokenizer, chunk) => {
                     chunks.push(chunk);
-                    return new Array(Array.from(chunk).length).fill(0);
+                    return Array.from(chunk).length;
                 },
             );
             try {

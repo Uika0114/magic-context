@@ -11,7 +11,6 @@ import { EventEmitter } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -21,6 +20,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
 import {
 	closeDatabase,
 	openDatabase,
@@ -32,10 +32,22 @@ import {
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import type { SubagentRunOptions } from "@magic-context/core/shared/subagent-runner";
-import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { __temperatureTest } from "@magic-context/core/shared/subagent-temperature";
+import {
+	createTestTempDir,
+	createTestTempDirFromPath,
+} from "@magic-context/core/shared/test-temp-dir";
 
-import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
-import { __test, PiSubagentRunner } from "./subagent-runner";
+import {
+	__setPiHarnessKindForTesting,
+	resolvePiHarnessKind,
+} from "./pi-harness-kind";
+import {
+	__test,
+	configurePiSubagentHostTools,
+	HIDDEN_CHILD_OUTPUT_CEILING,
+	PiSubagentRunner,
+} from "./subagent-runner";
 
 const baseOptions: SubagentRunOptions = {
 	agent: "historian",
@@ -67,6 +79,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	__setPiHarnessKindForTesting(undefined);
+	__test.resetHostToolState();
 	closeDatabase();
 	__resetSchemaFenceStateForTests();
 });
@@ -162,6 +175,7 @@ function runnerWith(
 		platform,
 		extraArgs,
 		subagentExtensions,
+		getHostToolNames,
 	}: {
 		piBinary?: string;
 		invocation?: {
@@ -173,6 +187,7 @@ function runnerWith(
 		platform?: NodeJS.Platform;
 		extraArgs?: readonly string[];
 		subagentExtensions?: readonly string[];
+		getHostToolNames?: () => readonly string[] | undefined;
 	} = {},
 ) {
 	const remainingChildren = Array.isArray(childOrChildren)
@@ -190,6 +205,7 @@ function runnerWith(
 		platform,
 		extraArgs,
 		subagentExtensions,
+		getHostToolNames,
 		spawnImpl: spawnImpl as never,
 	});
 	return { runner, spawnImpl };
@@ -201,7 +217,11 @@ function buildArgsForTest(
 ) {
 	return __test.buildArgs(options, {
 		systemPromptPath: TEST_SYSTEM_PROMPT_PATH,
-		historianCalibrationEntryPath: null,
+		ompToolConfigPath: "/tmp/omp-child-tools.yml",
+		historianCalibrationEntryPath:
+			(opts?.targetHarness ?? resolvePiHarnessKind()) === "omp"
+				? "/tmp/historian-calibration.js"
+				: null,
 		...opts,
 	});
 }
@@ -220,7 +240,7 @@ function nextTick() {
 }
 
 function writePiCliFixture(bin: string, useBinShim = false) {
-	const root = mkdtempSync(join(tmpdir(), "mc-pi-cli-layout-"));
+	const root = createTestTempDirFromPath(join(tmpdir(), "mc-pi-cli-layout-"));
 	const packageRoot = join(
 		root,
 		"node_modules",
@@ -256,7 +276,7 @@ function writePiCliFixture(bin: string, useBinShim = false) {
 // without a standalone `pi` on PATH still spawns its own CLI instead of the
 // bare `pi` fallback (which ENOENTs).
 function writeOmpCliFixture(bin: string, useBinShim = false) {
-	const root = mkdtempSync(join(tmpdir(), "mc-omp-cli-layout-"));
+	const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-cli-layout-"));
 	const packageRoot = join(
 		root,
 		"node_modules",
@@ -361,6 +381,61 @@ describe("subagent-runner pure helpers", () => {
 		}
 	});
 
+	it("uses Node for a bundled Pi CLI in an Electron extension host", () => {
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		try {
+			const invocation = __test.resolvePiInvocation({
+				execPath: "/ide/code/code",
+				argv1: "/ide/code/extensionHostProcess.js",
+				resolvePackageJson: () => join(fixture.packageRoot, "package.json"),
+			});
+			expect(invocation).toEqual({
+				command: "node",
+				prefixArgs: [realpathSync(fixture.cliPath)],
+				targetHarness: "pi",
+			});
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("falls back to PATH Pi instead of launching an Electron editor", () => {
+		const invocation = __test.resolvePiInvocation({
+			execPath: "/ide/code/code",
+			argv1: "/ide/code/extensionHostProcess.js",
+			platform: "linux",
+			resolvePackageJson: () => null,
+		});
+		expect(invocation.command).toBe("pi");
+		expect(invocation.prefixArgs).toEqual([]);
+	});
+
+	it.each([
+		"pi",
+		"omp",
+	] as const)("keeps a packaged %s executable", (harness) => {
+		const invocation = __test.resolvePiInvocation({
+			execPath: `/standalone/${harness}`,
+			argv1: "/$bunfs/root/cli.js",
+			resolvePackageJson: () => null,
+		});
+		expect(invocation).toEqual({
+			command: `/standalone/${harness}`,
+			prefixArgs: [],
+			targetHarness: harness,
+		});
+	});
+
+	it("keeps a renamed Bun-compiled Pi executable with a virtual entry", () => {
+		const invocation = __test.resolvePiInvocation({
+			execPath: "/standalone/custom-agent",
+			argv1: "/$bunfs/root/cli.js",
+			resolvePackageJson: () => null,
+		});
+		expect(invocation.command).toBe("/standalone/custom-agent");
+		expect(invocation.prefixArgs).toEqual([]);
+	});
+
 	it("resolves a bin-shim symlink to the package-declared Pi CLI", () => {
 		const fixture = writePiCliFixture("dist/bundle/cli.js", true);
 		try {
@@ -463,7 +538,7 @@ describe("subagent-runner pure helpers", () => {
 	});
 
 	it("still resolves a string bin (no object map)", () => {
-		const root = mkdtempSync(join(tmpdir(), "mc-pi-string-bin-"));
+		const root = createTestTempDirFromPath(join(tmpdir(), "mc-pi-string-bin-"));
 		const packageRoot = join(
 			root,
 			"node_modules",
@@ -497,7 +572,7 @@ describe("subagent-runner pure helpers", () => {
 	});
 
 	it("falls through to the bare pi fallback when the manifest has neither bin.pi nor bin.omp", () => {
-		const root = mkdtempSync(join(tmpdir(), "mc-pi-no-bin-"));
+		const root = createTestTempDirFromPath(join(tmpdir(), "mc-pi-no-bin-"));
 		const packageRoot = join(
 			root,
 			"node_modules",
@@ -620,8 +695,7 @@ describe("subagent-runner pure helpers", () => {
 			"--no-skills",
 			"--no-prompt-templates",
 			"--no-context-files",
-			"--tools",
-			"read,grep,find,ls,aft_search",
+			"--no-tools",
 			"--system-prompt",
 			TEST_SYSTEM_PROMPT_PATH,
 			"--model",
@@ -722,6 +796,84 @@ describe("subagent-runner pure helpers", () => {
 		expect(args).toContain("--no-extensions");
 	});
 
+	it.each([
+		"pi",
+		"omp",
+	] as const)("applies host extension-source and path rules for %s child sessions", (targetHarness) => {
+		const previous = {
+			agentDir: process.env.PI_CODING_AGENT_DIR,
+			configDir: process.env.PI_CONFIG_DIR,
+			ompProfile: process.env.OMP_PROFILE,
+			piProfile: process.env.PI_PROFILE,
+		};
+		const agentDir =
+			targetHarness === "omp"
+				? join(tmpdir(), "omp-extension-entry-agent")
+				: join(homedir(), ".pi", "agent");
+		if (targetHarness === "omp") {
+			process.env.PI_CODING_AGENT_DIR = agentDir;
+			delete process.env.PI_CONFIG_DIR;
+			delete process.env.OMP_PROFILE;
+			delete process.env.PI_PROFILE;
+		}
+
+		const sourceEntries = [
+			"npm:provider-package",
+			"git:https://example.com/provider.git",
+			"github:owner/provider",
+			"http://example.com/provider.ts",
+			"https://example.com/provider.ts",
+			"ssh://git@example.com/provider.git",
+			"builtin:provider",
+		];
+		const absoluteEntry = `${tmpdir()}/absolute/../provider.ts`;
+		const fileEntry = join(tmpdir(), "file-url-provider.ts");
+		const entries = [
+			...sourceEntries,
+			"~/provider.ts",
+			pathToFileURL(fileEntry).href,
+			"./relative-provider.ts",
+			absoluteEntry,
+		];
+		try {
+			const args = buildArgsForTest(
+				{ ...baseOptions, model: "anthropic/claude-sonnet" },
+				{ targetHarness, subagentExtensions: entries },
+			);
+			const resolvedEntries: string[] = [];
+			for (let index = 0; index < args.length; index += 1) {
+				if (args[index] === "--extension") {
+					const extension = args[index + 1];
+					if (extension !== undefined) resolvedEntries.push(extension);
+				}
+			}
+			const expectedSourceEntries =
+				targetHarness === "pi"
+					? sourceEntries
+					: [
+							...sourceEntries.slice(0, 1),
+							...sourceEntries.slice(1).map((entry) => join(agentDir, entry)),
+						];
+			expect(resolvedEntries.slice(0, entries.length)).toEqual([
+				...expectedSourceEntries,
+				join(homedir(), "provider.ts"),
+				fileEntry,
+				join(agentDir, "relative-provider.ts"),
+				absoluteEntry,
+			]);
+		} finally {
+			for (const [key, value] of [
+				["PI_CODING_AGENT_DIR", previous.agentDir],
+				["PI_CONFIG_DIR", previous.configDir],
+				["OMP_PROFILE", previous.ompProfile],
+				["PI_PROFILE", previous.piProfile],
+			] as const) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	});
+
 	it("keeps plain Pi relative allowlist entries rooted at the stock agent dir", () => {
 		const previous = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = "/tmp/plain-pi-custom-agent";
@@ -743,7 +895,9 @@ describe("subagent-runner pure helpers", () => {
 
 	it("uses PI_CODING_AGENT_DIR only for a positively identified OMP host", () => {
 		__setPiHarnessKindForTesting("omp");
-		const root = mkdtempSync(join(homedir(), ".mc-omp-host-test-"));
+		const root = createTestTempDirFromPath(
+			join(homedir(), ".mc-omp-host-test-"),
+		);
 		const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 		const previousPackageDir = process.env.PI_PACKAGE_DIR;
 		writeFileSync(
@@ -774,7 +928,9 @@ describe("subagent-runner pure helpers", () => {
 
 	it("uses the OMP default agent dir when PI_CODING_AGENT_DIR is unset", () => {
 		__setPiHarnessKindForTesting("omp");
-		const root = mkdtempSync(join(homedir(), ".mc-omp-default-host-test-"));
+		const root = createTestTempDirFromPath(
+			join(homedir(), ".mc-omp-default-host-test-"),
+		);
 		const previous = {
 			agentDir: process.env.PI_CODING_AGENT_DIR,
 			packageDir: process.env.PI_PACKAGE_DIR,
@@ -818,7 +974,9 @@ describe("subagent-runner pure helpers", () => {
 
 	it("gives a named OMP profile precedence over a stale agent-dir override", () => {
 		__setPiHarnessKindForTesting("omp");
-		const root = mkdtempSync(join(homedir(), ".mc-omp-profile-host-test-"));
+		const root = createTestTempDirFromPath(
+			join(homedir(), ".mc-omp-profile-host-test-"),
+		);
 		const previous = {
 			agentDir: process.env.PI_CODING_AGENT_DIR,
 			packageDir: process.env.PI_PACKAGE_DIR,
@@ -878,13 +1036,15 @@ describe("subagent-runner pure helpers", () => {
 
 		expect(args).toContain("--no-context-files");
 		expect(args.indexOf("--no-context-files")).toBeLessThan(
-			args.indexOf("--tools"),
+			args.indexOf("--no-tools"),
 		);
 	});
 
 	it("emits only OMP-supported startup flags and tool names on an OMP host", () => {
 		__setPiHarnessKindForTesting("omp");
-		const root = mkdtempSync(join(homedir(), ".mc-omp-argv-test-"));
+		const root = createTestTempDirFromPath(
+			join(homedir(), ".mc-omp-argv-test-"),
+		);
 		const previousPackageDir = process.env.PI_PACKAGE_DIR;
 		writeFileSync(
 			join(root, "package.json"),
@@ -899,9 +1059,7 @@ describe("subagent-runner pure helpers", () => {
 			expect(historianArgs).toContain("--no-rules");
 			expect(historianArgs).not.toContain("--no-prompt-templates");
 			expect(historianArgs).not.toContain("--no-context-files");
-			expect(historianArgs).toEqual(
-				expect.arrayContaining(["--tools", "read,grep,glob"]),
-			);
+			expect(historianArgs).toEqual(expect.arrayContaining(["--no-tools"]));
 
 			const dreamerArgs = buildArgsForTest({
 				...baseOptions,
@@ -994,14 +1152,19 @@ describe("subagent-runner pure helpers", () => {
 		expect(args).not.toContain("--no-tools");
 	});
 
-	it("locks historian to an explicit read-only allow-list", () => {
-		const historianArgs = buildArgsForTest({
-			...baseOptions,
-			agent: "historian",
-		});
-		expect(historianArgs).toEqual(
-			expect.arrayContaining(["--tools", "read,grep,find,ls,aft_search"]),
-		);
+	it("locks every historian variant to zero tools even with discovered extensions", () => {
+		for (const agent of [
+			"magic-context-historian",
+			"historian",
+			"historian-recomp",
+			"historian-editor",
+		]) {
+			const args = buildArgsForTest({ ...baseOptions, agent });
+			expect(args).toContain("--no-tools");
+			expect(args).not.toContain("--tools");
+			expect(args).not.toContain("--no-extensions");
+			expect(__test.STRICT_TOOL_ALLOWLIST.get(agent)).toEqual([]);
+		}
 	});
 
 	it("translates every strict Pi allow-list into valid OMP built-ins", () => {
@@ -1028,6 +1191,33 @@ describe("subagent-runner pure helpers", () => {
 			}
 			expect(new Set(resolved).size, agent).toBe(resolved.length);
 		}
+	});
+
+	it("intersects OMP built-ins with the host registry when grep or glob is disabled", () => {
+		const readOnlyTools = ["read", "grep", "find", "ls"];
+		expect(
+			__test.resolveHostToolAllowlist(readOnlyTools, true, ["read", "glob"]),
+		).toEqual(["read", "glob"]);
+		expect(
+			__test.resolveHostToolAllowlist(readOnlyTools, true, ["read", "grep"]),
+		).toEqual(["read", "grep"]);
+		expect(
+			__test.resolveHostToolAllowlist(readOnlyTools, false, [
+				"read",
+				"find",
+				"ls",
+			]),
+		).toEqual(["read", "find", "ls"]);
+		expect(__test.resolveHostToolAllowlist(readOnlyTools, true, [])).toEqual(
+			[],
+		);
+
+		const args = buildArgsForTest(
+			{ ...baseOptions, agent: "dreamer-memory-mapper" },
+			{ targetHarness: "omp", hostToolNames: [] },
+		);
+		expect(args).toContain("--no-tools");
+		expect(args).not.toContain("--tools");
 	});
 
 	it("locks base dreamer (curate) to the two memory tools, stripping all built-ins", () => {
@@ -1105,6 +1295,60 @@ describe("subagent-runner pure helpers", () => {
 		expect(args).not.toContain("--tools");
 	});
 
+	it("selects exact OMP active tools without disabling discovered provider extensions", () => {
+		for (const [agent, tools] of __test.STRICT_TOOL_ALLOWLIST) {
+			const args = buildArgsForTest(
+				{ ...baseOptions, agent },
+				{ targetHarness: "omp" },
+			);
+			const index = args.indexOf("--magic-context-tool-allowlist");
+			const expected = [
+				...new Set(
+					tools.map((tool) =>
+						tool === "find" || tool === "ls" ? "glob" : tool,
+					),
+				),
+			];
+			expect(JSON.parse(args[index + 1])).toEqual(expected);
+			expect(args).not.toContain("--no-extensions");
+			expect(args).toContain("/tmp/historian-calibration.js");
+		}
+		const unknown = buildArgsForTest(
+			{ ...baseOptions, agent: "future-check" },
+			{ targetHarness: "omp" },
+		);
+		expect(unknown[unknown.indexOf("--magic-context-tool-allowlist") + 1]).toBe(
+			"[]",
+		);
+		const filtered = buildArgsForTest(
+			{ ...baseOptions, agent: "dreamer-primer-investigator" },
+			{ targetHarness: "omp", hostToolNames: ["read"] },
+		);
+		expect(
+			JSON.parse(
+				filtered[filtered.indexOf("--magic-context-tool-allowlist") + 1],
+			),
+		).toEqual(["read", "aft_outline", "aft_zoom", "aft_search", "ctx_search"]);
+	});
+
+	it("refuses an OMP child without the startup tool boundary entry", () => {
+		expect(() =>
+			buildArgsForTest(baseOptions, {
+				targetHarness: "omp",
+				historianCalibrationEntryPath: null,
+			}),
+		).toThrow("tool-boundary startup extension");
+	});
+
+	it("refuses an OMP child without its private tool config overlay", () => {
+		expect(() =>
+			buildArgsForTest(baseOptions, {
+				targetHarness: "omp",
+				ompToolConfigPath: undefined,
+			}),
+		).toThrow("tool-boundary config overlay");
+	});
+
 	it("locks dreamer-docs to read-only file tools and optional AFT reads", () => {
 		const args = buildArgsForTest({
 			...baseOptions,
@@ -1179,9 +1423,7 @@ describe("subagent-runner pure helpers", () => {
 			"historian-editor",
 		]) {
 			const tools = toolListFor(agent);
-			expect(tools).toContain("aft_search");
-			expect(tools).not.toContain("aft_outline");
-			expect(tools).not.toContain("aft_zoom");
+			expect(tools).toEqual([]);
 		}
 
 		for (const agent of [
@@ -1288,7 +1530,201 @@ describe("subagent-runner pure helpers", () => {
 });
 
 describe("PiSubagentRunner spawn lifecycle", () => {
-	it("records OMP message_end usage in subagent_invocations", async () => {
+	for (const harness of ["omp", "pi"] as const) {
+		for (const delivery of ["argv", "windows-stdin", "large-stdin"] as const) {
+			it(`${harness} ${delivery} keeps transcript mentions literal only on OMP`, async () => {
+				const child = createMockChild();
+				const { runner, spawnImpl } = runnerWith(child, {
+					invocation: {
+						command: "host-test",
+						prefixArgs: [],
+						targetHarness: harness,
+					},
+					platform: delivery === "windows-stdin" ? "win32" : "linux",
+				});
+				const text = `see @skill://name @"some file" a@b.com${delivery === "large-stdin" ? " ".repeat(100_000) : ""}`;
+				const pending = runner.run({ ...baseOptions, userMessage: text });
+				await nextTick();
+				const args = spawnImpl.mock.calls[0]?.[1] as unknown as string[];
+				const delivered = delivery === "argv" ? args.at(-1) : child.stdinText;
+				expect(delivered).toBe(
+					harness === "omp" ? text.replaceAll(" @", " \u2060@") : text,
+				);
+				const reply = {
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					stopReason: "stop",
+				};
+				child.writeStdoutLine(agentEnd([reply]));
+				child.emitClose();
+				expect(await pending).toMatchObject({
+					ok: true,
+					assistantText: "done",
+				});
+			});
+		}
+	}
+
+	it("keeps an OMP token-budget child on print mode with a neutralized prompt", async () => {
+		const child = createMockChild();
+		const { runner, spawnImpl } = runnerWith(child, {
+			invocation: { command: "omp-test", prefixArgs: [], targetHarness: "omp" },
+		});
+		const pending = runner.run({
+			...baseOptions,
+			userMessage: "see @skill://name",
+			tokenBudget: 1_000,
+		});
+		await nextTick();
+		const args = spawnImpl.mock.calls[0]?.[1] as unknown as string[];
+		expect(args).toContain("--print");
+		expect(args).not.toContain("rpc");
+		const prompt = "see \u2060@skill://name";
+		expect(process.platform === "win32" ? child.stdinText : args.at(-1)).toBe(
+			prompt,
+		);
+		if (process.platform === "win32") expect(args).not.toContain(prompt);
+		else expect(child.stdinText).toBe("");
+		const configPath = args[args.indexOf("--config") + 1];
+		expect(readFileSync(configPath, "utf8")).toBe(
+			"tools:\n  xdev: false\nplan:\n  enabled: false\n  defaultOnStartup: false\n",
+		);
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		child.emitClose();
+		expect(await pending).toMatchObject({ ok: true, assistantText: "done" });
+		expect(existsSync(configPath)).toBe(false);
+	});
+
+	it("restores OMP output before streaming or returning nested summary, facts and memory text", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child, {
+			invocation: { command: "omp-test", prefixArgs: [], targetHarness: "omp" },
+		});
+		const events: unknown[] = [];
+		const pending = runner.run({
+			...baseOptions,
+			onProgress: (event) => {
+				if (event.type === "raw_event") events.push(event.event);
+			},
+		});
+		await nextTick();
+		const reply = {
+			role: "assistant",
+			content: [
+				{
+					type: "text",
+					text: '{"summary":"\u2060@skill://name","facts":["\u2060@agent://foo"],"memory":"\u2060@proc://bg_1"}',
+				},
+			],
+			stopReason: "stop",
+		};
+		// JSON escapes are decoded before restoration, not edited as raw bytes.
+		child.writeRawStdoutLine(
+			JSON.stringify(agentEnd([reply])).replaceAll("\u2060", "\\u2060"),
+		);
+		child.emitClose();
+		expect(await pending).toMatchObject({
+			ok: true,
+			assistantText:
+				'{"summary":"@skill://name","facts":["@agent://foo"],"memory":"@proc://bg_1"}',
+		});
+		expect(JSON.stringify(events)).not.toContain("\u2060");
+	});
+
+	it("leaves Pi output markers and unmarked OMP output byte-identical", () => {
+		for (const harness of ["pi", "omp"] as const) {
+			const text =
+				harness === "pi"
+					? "\u2060@skill://name"
+					: "@skill://name a@b.com 中文\nunchanged";
+			const event = agentEnd([
+				{ role: "assistant", content: [{ type: "text", text }] },
+			]);
+			expect(__test.parsePiEventLine(JSON.stringify(event), harness)).toEqual({
+				ok: true,
+				event,
+			});
+		}
+	});
+
+	for (const targetHarness of ["pi", "omp"] as const) {
+		it(`${targetHarness} records a refused model without an assistant reply`, async () => {
+			__setPiHarnessKindForTesting(targetHarness);
+			const child = createMockChild();
+			const { runner } = runnerWith(child, {
+				invocation: { command: targetHarness, prefixArgs: [], targetHarness },
+			});
+			const testDataDir = createTestTempDirFromPath(
+				join(tmpdir(), `mc-${targetHarness}-model-refusal-`),
+			);
+			const previousTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+			const previousXdgDataHome = process.env.XDG_DATA_HOME;
+			process.env.MAGIC_CONTEXT_TEST_DATA_DIR = testDataDir;
+			process.env.XDG_DATA_HOME = testDataDir;
+			closeDatabase();
+			try {
+				const model = "unknown-provider/model-not-installed";
+				const suggestion = "unknown-provider/model-available";
+				const resultPromise = runner.run({
+					...baseOptions,
+					model,
+					accountingSessionId: `${targetHarness}-model-refusal`,
+					accountingSubagent: "historian",
+					accountingModelConfigKey: `historian.${targetHarness}.model`,
+				});
+				const errorMessage = `ProviderModelNotFoundError: Model not found: ${model}. Did you mean: ${suggestion}?`;
+				const assistant = {
+					role: "assistant",
+					content: [],
+					stopReason: "error",
+					errorMessage,
+				};
+				child.writeStdoutLine({ type: "message_end", message: assistant });
+				child.writeStdoutLine(agentEnd([assistant]));
+				child.emitClose(0);
+
+				await expect(resultPromise).resolves.toMatchObject({
+					ok: false,
+					reason: "model_failed",
+					error: errorMessage,
+				});
+				const db = openDatabase();
+				if (!db) throw new Error("accounting test database did not open");
+				const [row] = getSubagentInvocations(
+					db,
+					`${targetHarness}-model-refusal`,
+				);
+				expect(row).toMatchObject({
+					harness: targetHarness,
+					providerId: "unknown-provider",
+					modelId: "model-not-installed",
+					status: "failed",
+				});
+				expect(row?.error).toContain(
+					`${targetHarness === "omp" ? "Oh My Pi" : "Pi"} refused the model`,
+				);
+				expect(row?.error).toContain(suggestion);
+			} finally {
+				closeDatabase();
+				if (previousTestDataDir === undefined)
+					delete process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+				else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previousTestDataDir;
+				if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+				else process.env.XDG_DATA_HOME = previousXdgDataHome;
+				rmSync(testDataDir, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("records OMP usage and message provider for an unqualified model ref", async () => {
 		__setPiHarnessKindForTesting("omp");
 		const child = createMockChild();
 		const { runner } = runnerWith(child, {
@@ -1306,7 +1742,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		try {
 			const resultPromise = runner.run({
 				...baseOptions,
-				model: "anthropic/claude-sonnet",
+				model: "gpt-6.1-sol",
 				accountingSessionId: "omp-accounting-session",
 				accountingSubagent: "historian",
 			});
@@ -1333,6 +1769,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 				type: "message_end",
 				message: {
 					role: "assistant",
+					providerID: "openai",
+					modelID: "gpt-6.1-sol",
 					content: [{ type: "text", text: "done" }],
 					stopReason: "stop",
 					usage: {
@@ -1357,6 +1795,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			const [row] = getSubagentInvocations(db, "omp-accounting-session");
 			expect(row).toMatchObject({
 				harness: "omp",
+				providerId: "openai",
+				modelId: "gpt-6.1-sol",
 				inputTokens: 1_600,
 				outputTokens: 110,
 				cacheReadTokens: 400,
@@ -1502,6 +1942,243 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			meta: { stderr: undefined },
 		});
 	});
+
+	it.each([
+		"pi",
+		"omp",
+	] as const)("preserves %s stop text without agent_end through drain SIGTERM and two aborted events", async (targetHarness) => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child, {
+			invocation: { command: targetHarness, prefixArgs: [], targetHarness },
+		});
+		const text = "s".repeat(6103);
+		const timeline: string[] = [];
+		const terminals: Array<{ stopReason?: string; textLength: number }> = [];
+		// The shutdown events must come from the runner's actual drain signal,
+		// not an independently scheduled close that could bypass the timer.
+		child.kill.mockImplementation((signal) => {
+			timeline.push(String(signal));
+			for (let i = 0; i < 2; i++) {
+				child.writeStdoutLine({
+					type: "message_end",
+					message: {
+						role: "assistant",
+						content: [],
+						stopReason: "aborted",
+						errorMessage: "Cloud Code Assist API error (400)",
+					},
+				});
+			}
+			child.emitClose(null, "SIGTERM");
+			return true;
+		});
+		const resultPromise = runner.run({
+			...baseOptions,
+			timeoutMs: 10_000,
+			onProgress: (event) => {
+				if (event.type === "terminal") terminals.push(event);
+				if (event.type === "raw_event" && event.eventType === "message_end") {
+					const message = (event.event as { message: { stopReason: string } })
+						.message;
+					timeline.push(message.stopReason);
+				}
+			},
+		});
+		child.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text }],
+				stopReason: "stop",
+			},
+		});
+
+		expect(await resultPromise).toMatchObject({
+			ok: true,
+			assistantText: text,
+		});
+		expect(timeline).toEqual(["stop", "SIGTERM", "aborted", "aborted"]);
+		expect(terminals).toEqual([
+			expect.objectContaining({ stopReason: "stop", textLength: 6103 }),
+		]);
+	}, 15_000);
+
+	it.each([
+		"message_end",
+		"agent_end",
+	] as const)("preserves a drained stop result against a later aborted %s", async (eventType) => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run(baseOptions);
+		child.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "completed summary" }],
+				stopReason: "stop",
+			},
+		});
+		const aborted = {
+			role: "assistant",
+			content: [{ type: "text", text: "shutdown partial" }],
+			stopReason: "aborted",
+			errorMessage: "stale error",
+		};
+		child.writeStdoutLine(
+			eventType === "agent_end"
+				? agentEnd([aborted])
+				: { type: "message_end", message: aborted },
+		);
+		child.emitClose(null, "SIGTERM");
+		expect(await resultPromise).toMatchObject({
+			ok: true,
+			assistantText: "completed summary",
+		});
+	});
+
+	it("drains a standalone agent_end and preserves its terminal text", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		child.kill.mockImplementation((signal) => {
+			expect(signal).toBe("SIGTERM");
+			child.writeStdoutLine(
+				agentEnd([{ role: "assistant", content: [], stopReason: "aborted" }]),
+			);
+			child.emitClose(null, "SIGTERM");
+			return true;
+		});
+		const resultPromise = runner.run({ ...baseOptions, timeoutMs: 10_000 });
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "agent_end summary" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		expect(await resultPromise).toMatchObject({
+			ok: true,
+			assistantText: "agent_end summary",
+		});
+	}, 15_000);
+
+	it.each([
+		"auto_retry_start",
+		"agent_end",
+	] as const)("allows a new successful attempt after %s resets terminal capture", async (retryType) => {
+		for (const stopReason of ["error", "stop"]) {
+			const child = createMockChild();
+			const { runner } = runnerWith(child);
+			const resultPromise = runner.run(baseOptions);
+			const first = {
+				role: "assistant",
+				content: [{ type: "text", text: "first attempt" }],
+				stopReason,
+			};
+			child.writeStdoutLine({ type: "message_end", message: first });
+			child.writeStdoutLine(
+				retryType === "agent_end"
+					? { ...agentEnd([first]), willRetry: true }
+					: { type: "auto_retry_start" },
+			);
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "second attempt" }],
+					stopReason: "stop",
+				},
+			});
+			child.emitClose(0);
+			expect(await resultPromise).toMatchObject({
+				ok: true,
+				assistantText: "second attempt",
+			});
+		}
+	});
+
+	it("preserves length as truncated rather than a shutdown abort", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run(baseOptions);
+		child.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "partial summary" }],
+				stopReason: "length",
+			},
+		});
+		child.writeStdoutLine({
+			type: "message_end",
+			message: { role: "assistant", content: [], stopReason: "aborted" },
+		});
+		child.emitClose(null, "SIGTERM");
+		expect(await resultPromise).toMatchObject({
+			ok: false,
+			reason: "truncated",
+			error: expect.stringContaining(
+				'pi assistant stopped with reason "length"',
+			),
+		});
+	});
+
+	it.each([
+		"error",
+		"aborted",
+	] as const)("still fails when the first terminal is an empty %s", async (stopReason) => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run(baseOptions);
+		child.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				content: [],
+				stopReason,
+				errorMessage: "provider failed",
+			},
+		});
+		child.emitClose(0);
+		expect(await resultPromise).toMatchObject({
+			ok: false,
+			reason: "model_failed",
+			error: "provider failed",
+		});
+	});
+
+	it("does not preserve agent_end text with a pending tool call", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run(baseOptions);
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [
+						{ type: "text", text: "still investigating" },
+						{ type: "toolCall", id: "read-1", name: "read", arguments: {} },
+					],
+					stopReason: "stop",
+				},
+			]),
+		);
+		child.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "provider failure" }],
+				stopReason: "error",
+			},
+		});
+		child.emitClose(0);
+		expect(await resultPromise).toMatchObject({
+			ok: false,
+			reason: "model_failed",
+		});
+	});
+
 	it("counts toolCall content parts from assistant message_end into toolCallCount (grounding gate)", async () => {
 		// The grounding gate (refresh-primers) treats toolCallCount === 0 as a
 		// closed-book paraphrase and refuses to commit. The count is derived from
@@ -1635,6 +2312,78 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		if (!result.ok) expect(result.reason).toBe("no_assistant");
 	});
 
+	it("only gives registered historian children the per-call cache-marker flag", async () => {
+		const previous = process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL;
+		process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL = "skip";
+		try {
+			for (const [agent, accountingSubagent, cacheTail, expected] of [
+				["historian", "historian", "skip", "skip"],
+				["historian", "historian", "write", "write"],
+				["historian", "historian_editor", "skip", undefined],
+				["magic-context-dreamer", "dreamer", "skip", undefined],
+				["historian", "historian", undefined, undefined],
+			] as const) {
+				const child = createMockChild();
+				const { runner, spawnImpl } = runnerWith(child);
+				const resultPromise = runner.run({
+					...baseOptions,
+					agent,
+					accountingSubagent,
+					cacheTail,
+				});
+				child.writeStdoutLine(
+					agentEnd([
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "done" }],
+							stopReason: "stop",
+						},
+					]),
+				);
+				child.emitClose(0);
+				await resultPromise;
+				const env = spawnImpl.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv;
+				expect(env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL).toBe(expected);
+			}
+		} finally {
+			if (previous === undefined)
+				delete process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL;
+			else process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL = previous;
+		}
+	});
+
+	it("forces Auto-QA off only in OMP child processes", async () => {
+		const previous = process.env.PI_AUTO_QA;
+		process.env.PI_AUTO_QA = "1";
+		try {
+			for (const targetHarness of ["omp", "pi"] as const) {
+				const child = createMockChild();
+				const { runner, spawnImpl } = runnerWith(child, {
+					invocation: { command: targetHarness, prefixArgs: [], targetHarness },
+				});
+				const resultPromise = runner.run(baseOptions);
+				await nextTick();
+				child.writeStdoutLine(
+					agentEnd([
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "done" }],
+							stopReason: "stop",
+						},
+					]),
+				);
+				child.emitClose(0);
+				expect((await resultPromise).ok).toBe(true);
+				const env = spawnImpl.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv;
+				expect(env.PI_AUTO_QA).toBe(targetHarness === "omp" ? "0" : "1");
+				expect(process.env.PI_AUTO_QA).toBe("1");
+			}
+		} finally {
+			if (previous === undefined) delete process.env.PI_AUTO_QA;
+			else process.env.PI_AUTO_QA = previous;
+		}
+	});
+
 	it("spawns pi, parses stdout, trims assistant text, and captures stderr", async () => {
 		const child = createMockChild();
 		const { runner, spawnImpl } = runnerWith(child, {
@@ -1687,6 +2436,123 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		});
 	});
 
+	it("caps the output tokens a Pi dreamer child sends to its provider", async () => {
+		const { default: extension } = await import(
+			"./historian-calibration-extension"
+		);
+		// Run the runner for a dreamer child, then load the child extension with
+		// exactly the environment that child receives and replay a provider request.
+		const providerRequest = async (maxOutputTokens?: number) => {
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child);
+			const resultPromise = runner.run({
+				...baseOptions,
+				agent: "magic-context-dreamer",
+				...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+			});
+			child.writeStdoutLine(
+				agentEnd([
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "<verify></verify>" }],
+						stopReason: "stop",
+					},
+				]),
+			);
+			child.emitClose(0);
+			await resultPromise;
+			const childEnv = (
+				spawnImpl.mock.calls[0] as unknown as [
+					string,
+					string[],
+					{ env: Record<string, string | undefined> },
+				]
+			)[2].env;
+			const keys = [
+				"MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY",
+				"MAGIC_CONTEXT_HISTORIAN_TEMPERATURE",
+				"MAGIC_CONTEXT_HISTORIAN_MAX_OUTPUT_TOKENS",
+				"MAGIC_CONTEXT_SUBAGENT_OUTPUT_CEILING",
+			];
+			const previous = keys.map((key) => process.env[key]);
+			const previousPromptFile = process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE;
+			const hooks = new Map<string, (event: { payload: unknown }) => unknown>();
+			try {
+				for (const key of keys) {
+					if (childEnv[key] === undefined) delete process.env[key];
+					else process.env[key] = childEnv[key];
+				}
+				// The runner has already removed its prompt file; provenance
+				// observation is not under test here.
+				delete process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE;
+				extension({
+					registerFlag: () => {},
+					on: (
+						name: string,
+						handler: (event: { payload: unknown }) => unknown,
+					) => hooks.set(name, handler),
+				} as never);
+			} finally {
+				keys.forEach((key, index) => {
+					if (previous[index] === undefined) delete process.env[key];
+					else process.env[key] = previous[index];
+				});
+				if (previousPromptFile === undefined)
+					delete process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE;
+				else
+					process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE = previousPromptFile;
+			}
+			expect(childEnv.MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY).toBe("1");
+			// Pi's request for a 1M-window OpenRouter model with no cap: the
+			// model's output limit, clamped only by the context window.
+			return hooks.get("before_provider_request")?.({
+				payload: {
+					model: "meta/muse-spark",
+					max_tokens: 936_066,
+					temperature: 0.7,
+				},
+			});
+		};
+
+		expect(await providerRequest()).toEqual({
+			model: "meta/muse-spark",
+			max_tokens: HIDDEN_CHILD_OUTPUT_CEILING,
+			temperature: 0.7,
+		});
+		expect(HIDDEN_CHILD_OUTPUT_CEILING).toBe(32_000);
+		// A configured dreamer.maxTokens is sent exactly, and dreamer sampling
+		// is never recalibrated.
+		expect(await providerRequest(4_096)).toEqual({
+			model: "meta/muse-spark",
+			max_tokens: 4_096,
+			temperature: 0.7,
+		});
+	});
+
+	it("keeps a multibyte stderr character intact when it spans two chunks", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const progressChunks: string[] = [];
+
+		const resultPromise = runner.run({
+			...baseOptions,
+			onProgress: (event) => {
+				if (event.type === "stderr") progressChunks.push(event.chunk);
+			},
+		});
+		// "é" is 0xC3 0xA9 in UTF-8; a pipe may deliver the two bytes apart.
+		const bytes = Buffer.from("café — failed\n", "utf8");
+		child.stderr.write(bytes.subarray(0, 4));
+		child.stderr.write(bytes.subarray(4));
+		child.emitClose(1);
+
+		const result = await resultPromise;
+
+		expect(result.ok).toBe(false);
+		expect(result.meta?.stderr).toBe("café — failed\n");
+		expect(progressChunks.join("")).toBe("café — failed\n");
+	});
+
 	it("preserves an explicit zero historian temperature in the child environment", async () => {
 		const child = createMockChild();
 		const { runner, spawnImpl } = runnerWith(child, { piBinary: "custom-pi" });
@@ -1716,9 +2582,14 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		expect(spawnOptions.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE).toBe("0");
 	});
 
-	it("omits historian temperature from the spawned child environment when unspecified", async () => {
+	it.each([
+		undefined,
+		"0.8",
+	])("omits historian temperature from the spawned child environment when unspecified (inherited %s)", async (inherited) => {
 		const previousTemperature = process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
-		delete process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
+		if (inherited === undefined)
+			delete process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
+		else process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE = inherited;
 		try {
 			const child = createMockChild();
 			const { runner, spawnImpl } = runnerWith(child, {
@@ -1761,7 +2632,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		// Default resolution must NOT spawn a bare "pi" (which ENOENTs on Windows
 		// because npm installs a pi.cmd shim, not a literal pi). It re-invokes the
 		// exact host CLI: process.execPath + process.argv[1], with no shell.
-		const root = mkdtempSync(join(tmpdir(), "mc-pi-cli-"));
+		const root = createTestTempDirFromPath(join(tmpdir(), "mc-pi-cli-"));
 		const distDir = join(
 			root,
 			"node_modules",
@@ -2136,6 +3007,42 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		child.emitClose(0);
 		await resultPromise;
 	});
+
+	for (const pipe of ["stdout", "stderr"] as const) {
+		it(`startup failure on ${pipe} overrides a successful terminal turn and exit zero`, async () => {
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child);
+			const resultPromise = runner.run(baseOptions);
+			const event = {
+				type: "magic_context_startup_error",
+				error: "storage open failed: fixture",
+			};
+			if (pipe === "stdout") child.writeStdoutLine(event);
+			else {
+				const line = `${JSON.stringify(event)}\n`;
+				child.writeStderr(line.slice(0, 13));
+				child.writeStderr(line.slice(13));
+			}
+			child.writeStdoutLine(
+				agentEnd([
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "not a valid success" }],
+						stopReason: "stop",
+					},
+				]),
+			);
+			child.emitClose(0);
+			const result = await resultPromise;
+			expect(result.ok).toBe(false);
+			if (!result.ok) {
+				expect(result.reason).toBe("spawn_failed");
+				expect(result.error).toBe("storage open failed: fixture");
+			}
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+			expect(child.killSignals).toContain("SIGTERM");
+		});
+	}
 
 	it("returns spawn_failed when the child emits an error", async () => {
 		const child = createMockChild();
@@ -3057,8 +3964,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			"--no-skills",
 			"--no-prompt-templates",
 			"--no-context-files",
-			"--tools",
-			"read,grep,find,ls,aft_search",
+			"--no-tools",
 			"--system-prompt",
 			expect.stringMatching(/system-prompt\.txt$/),
 			"--model",
@@ -3186,6 +4092,127 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		);
 	});
 
+	it("plain Pi never reads a loading-phase host tool registry", async () => {
+		const getTools = mock(() => {
+			throw new Error(
+				"Extension runtime not initialized. Action methods cannot be called during extension loading.",
+			);
+		});
+		configurePiSubagentHostTools(getTools);
+		for (const agent of [
+			"historian",
+			"historian-recomp",
+			"dreamer-memory-mapper",
+		]) {
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child, {
+				invocation: { command: "pi-test", prefixArgs: [], targetHarness: "pi" },
+				getHostToolNames: getTools,
+			});
+			const result = runner.run({ ...baseOptions, agent });
+			child.writeStdoutLine(
+				agentEnd([
+					{ role: "assistant", content: [{ type: "text", text: "done" }] },
+				]),
+			);
+			child.emitClose(0);
+			expect((await result).ok).toBe(true);
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+			if (agent === "dreamer-memory-mapper") {
+				const args = spawnImpl.mock.calls[0]?.[1] as string[];
+				expect(args[args.indexOf("--tools") + 1]).toBe(
+					"read,grep,find,ls,aft_outline,aft_zoom,aft_search",
+				);
+			}
+		}
+		expect(getTools).not.toHaveBeenCalled();
+	});
+
+	it("OMP launches with its normal tools when the host registry is not initialized", async () => {
+		configurePiSubagentHostTools(() => {
+			throw new Error(
+				"Extension runtime not initialized. Action methods cannot be called during extension loading.",
+			);
+		});
+		const child = createMockChild();
+		const { runner, spawnImpl } = runnerWith(child, {
+			invocation: { command: "omp-test", prefixArgs: [], targetHarness: "omp" },
+		});
+		const result = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+		});
+		child.writeStdoutLine(
+			agentEnd([
+				{ role: "assistant", content: [{ type: "text", text: "done" }] },
+			]),
+		);
+		child.emitClose(0);
+		expect((await result).ok).toBe(true);
+		const args = spawnImpl.mock.calls[0]?.[1] as string[];
+		expect(args[args.indexOf("--tools") + 1]).toBe("read,grep,glob");
+	});
+
+	it("applies the host tool intersection to fallback child invocations", async () => {
+		const first = createMockChild();
+		const second = createMockChild();
+		let spawnCount = 0;
+		const spawnImpl = mock(() => {
+			spawnCount += 1;
+			return (spawnCount === 1 ? first : second) as never;
+		});
+		const runner = new PiSubagentRunner({
+			invocation: {
+				command: "omp-test",
+				prefixArgs: [],
+				targetHarness: "omp",
+			},
+			getHostToolNames: () => ["read", "glob"],
+			spawnImpl: spawnImpl as never,
+		});
+
+		const resultPromise = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+			model: "anthropic/primary",
+			fallbackModels: ["openai/fallback"],
+		});
+		first.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "primary failed" }],
+					stopReason: "error",
+				},
+			]),
+		);
+		first.emitClose(0);
+		await nextTick();
+		second.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "fallback succeeded" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		second.emitClose(0);
+
+		expect(await resultPromise).toMatchObject({
+			ok: true,
+			assistantText: "fallback succeeded",
+		});
+		expect(spawnImpl).toHaveBeenCalledTimes(2);
+		for (const [, argv] of spawnImpl.mock.calls) {
+			const args = argv as string[];
+			const toolsIndex = args.indexOf("--tools");
+			expect(toolsIndex).toBeGreaterThanOrEqual(0);
+			expect(args[toolsIndex + 1]).toBe("read,glob");
+			expect(args[toolsIndex + 1]).not.toContain("grep");
+		}
+	});
+
 	it("retries fallback models after empty assistant text", async () => {
 		const first = createMockChild();
 		const second = createMockChild();
@@ -3291,6 +4318,60 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		}
 		expect(child.kill).toHaveBeenCalledWith("SIGTERM");
 		expect(child.killSignals).toEqual(["SIGTERM"]);
+	});
+
+	it("preserves mapping decisions from intermediate turns on abort", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const controller = new AbortController();
+		const resultPromise = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+			signal: controller.signal,
+		});
+		const message = {
+			role: "assistant",
+			stopReason: "toolUse",
+			content: [
+				{
+					type: "text",
+					text: '<mappings><memory id="1" files="src/fact.ts"/>',
+				},
+				{
+					type: "toolCall",
+					id: "read-1",
+					name: "read",
+					arguments: { path: "src/next.ts" },
+				},
+			],
+		};
+		child.writeStdoutLine({ type: "message_end", message });
+		controller.abort();
+		const result = await resultPromise;
+		expect(result.ok).toBe(false);
+		expect(result.meta?.mappingMessages).toEqual([message]);
+	});
+
+	it("preserves the mapping emitted on the token-stop turn", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+			tokenBudget: 10,
+		});
+		const message = {
+			role: "assistant",
+			stopReason: "toolUse",
+			usage: { input: 100 },
+			content: [
+				{ type: "text", text: '<mappings><memory id="1" independent="true"/>' },
+			],
+		};
+		child.writeStdoutLine({ type: "message_end", message });
+		const result = await resultPromise;
+		expect(!result.ok && result.reason).toBe("token_budget");
+		expect(result.meta?.mappingMessages).toEqual([message]);
 	});
 
 	it("does not send SIGKILL when child exits after SIGTERM before escalation timeout", async () => {
@@ -3545,7 +4626,7 @@ describe("Pi dreamer prompt-token budget", () => {
 		prefixArgs: [],
 		targetHarness: "pi" as const,
 	};
-	async function started() {
+	async function started(tokenBudget = 100) {
 		const child = createMockChild();
 		const { runner, spawnImpl } = runnerWith(child, {
 			invocation,
@@ -3554,7 +4635,7 @@ describe("Pi dreamer prompt-token budget", () => {
 		const run = runner.run({
 			...baseOptions,
 			agent: "dreamer-memory-mapper",
-			tokenBudget: 100,
+			tokenBudget,
 		});
 		for (
 			let i = 0;
@@ -3566,6 +4647,106 @@ describe("Pi dreamer prompt-token budget", () => {
 		expect(spawnImpl.mock.calls[0]?.[1]).toContain("rpc");
 		return { child, run, spawnImpl };
 	}
+
+	// A dreamer child runs Pi in RPC mode, where a missing key fails the
+	// `prompt` command itself: the runner reports `model_failed` with Pi's
+	// message in `error` and nothing on stderr.
+	async function promptRefused(error: string, children: number) {
+		const kids = Array.from({ length: children }, () => createMockChild());
+		const { runner, spawnImpl } = runnerWith(kids, {
+			invocation,
+			subagentExtensions: ["subagent-entry.js"],
+		});
+		const run = runner.run({
+			...baseOptions,
+			model: "openai/gpt-5.5",
+			agent: "dreamer-memory-mapper",
+			tokenBudget: 100,
+		});
+		for (
+			let i = 0;
+			i < 100 && !kids[0]?.stdinText.includes("dreamer-initial");
+			i++
+		)
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		kids[0]?.writeStdoutLine({
+			type: "response",
+			command: "prompt",
+			success: false,
+			error,
+		});
+		return { kids, run, spawnImpl };
+	}
+
+	it("retries the canonical provider when the RPC prompt fails for a missing key", async () => {
+		const { kids, run, spawnImpl } = await promptRefused(
+			"No API key found for openai-codex.",
+			2,
+		);
+		for (let i = 0; i < 100 && spawnImpl.mock.calls.length < 2; i++)
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		kids[1]?.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				usage: { input: 1 },
+				stopReason: "stop",
+				content: [{ type: "text", text: "direct API success" }],
+			},
+		});
+		kids[1]?.emitClose();
+		expect(await run).toMatchObject({ ok: true });
+		expect(spawnImpl).toHaveBeenCalledTimes(2);
+		expect(spawnImpl.mock.calls[0]?.[1]).toEqual(
+			expect.arrayContaining(["--model", "openai-codex/gpt-5.5"]),
+		);
+		expect(spawnImpl.mock.calls[1]?.[1]).toEqual(
+			expect.arrayContaining(["--model", "openai/gpt-5.5"]),
+		);
+	});
+
+	it("does not retry the canonical provider when the RPC prompt fails otherwise", async () => {
+		const { run, spawnImpl } = await promptRefused("model overloaded", 1);
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "model_failed",
+			error: "model overloaded",
+		});
+		expect(spawnImpl).toHaveBeenCalledTimes(1);
+	});
+
+	it("finalizes the mapper before its step cap and retains a partial manifest below token budget", async () => {
+		const { child, run } = await started(3_000_000);
+		for (let step = 1; step <= 58; step++)
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					usage: { input: 1 },
+					stopReason: "toolUse",
+					content: [{ type: "toolCall", id: `read-${step}`, name: "read" }],
+				},
+			});
+		const steered = child.stdinText.includes("dreamer-finalize");
+		child.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				usage: { input: 1 },
+				stopReason: "stop",
+				content: [
+					{ type: "text", text: '<verify><verified id="1"/></verify>' },
+				],
+			},
+		});
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: true,
+			meta: { tokenBudget: { spent: 59, finalizeFired: true } },
+		});
+		expect(steered).toBe(true);
+		expect(child.stdinText.match(/dreamer-finalize/g)).toHaveLength(1);
+	});
 
 	it("does not steer a completed under-budget child", async () => {
 		const { child, run } = await started();
@@ -3804,7 +4985,9 @@ describe("G1 embedded host CLI resolution", () => {
 		],
 	] as const) {
 		it(`resolves ${packageName}/${bin} without a metadata subpath export`, () => {
-			const root = mkdtempSync(join(tmpdir(), "mc-g1-embedded-cli-"));
+			const root = createTestTempDirFromPath(
+				join(tmpdir(), "mc-g1-embedded-cli-"),
+			);
 			try {
 				const host = join(root, "embedded", "server", "start.js");
 				const packageRoot = join(root, "node_modules", packageName);
@@ -3842,7 +5025,9 @@ describe("G1 embedded host CLI resolution", () => {
 	}
 
 	it("prefers the embedded host's nearer SDK over an ancestor installation", () => {
-		const root = mkdtempSync(join(tmpdir(), "mc-g1-nearest-cli-"));
+		const root = createTestTempDirFromPath(
+			join(tmpdir(), "mc-g1-nearest-cli-"),
+		);
 		try {
 			const hostRoot = join(root, "embedded");
 			const host = join(hostRoot, "server", "start.js");
@@ -3886,7 +5071,9 @@ describe("G1 embedded host CLI resolution", () => {
 	});
 
 	it("still rejects an embedded package bin escaping its physical package root", () => {
-		const root = mkdtempSync(join(tmpdir(), "mc-g1-embedded-escape-"));
+		const root = createTestTempDirFromPath(
+			join(tmpdir(), "mc-g1-embedded-escape-"),
+		);
 		try {
 			const host = join(root, "embedded", "start.js");
 			const packageRoot = join(
@@ -3923,3 +5110,179 @@ describe("G1 embedded host CLI resolution", () => {
 		}
 	});
 });
+
+it.each([
+	"stdout",
+	"stderr",
+] as const)("forwards child temperature decisions from %s once per model", async (channel) => {
+	__temperatureTest.reset();
+	const logged = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+	try {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const result = runner.run({
+			...baseOptions,
+			accountingSessionId: "sampling-session",
+		});
+		const notices = [
+			{
+				type: "mc_temperature",
+				model: "openai-codex/gpt-6.1-sol",
+				supported: null,
+				source: "none",
+			},
+			{
+				type: "mc_temperature",
+				model: "openrouter/google/gemini-3.8-flash",
+				supported: true,
+				source: "catalog",
+				entry: "openrouter/google/gemini-3.8-flash",
+			},
+			// Malformed notices are ignored rather than logged.
+			{
+				type: "mc_temperature",
+				model: "x/y",
+				supported: "yes",
+				source: "host",
+			},
+			{
+				type: "mc_temperature",
+				model: "x/z",
+				supported: true,
+				source: "guess",
+			},
+		];
+		for (let count = 0; count < 2; count++) {
+			for (const notice of notices) {
+				if (channel === "stdout") child.writeStdoutLine(notice);
+				else child.writeStderr(`${JSON.stringify(notice)}\n`);
+			}
+		}
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "ok" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		child.emitClose(0);
+		expect((await result).ok).toBe(true);
+		const decisions = logged.mock.calls.filter(([, message]) =>
+			String(message).startsWith("Subagent temperature"),
+		);
+		expect(decisions).toEqual([
+			[
+				"sampling-session",
+				"Subagent temperature omitted for openai-codex/gpt-6.1-sol: no host or models.dev metadata",
+			],
+			[
+				"sampling-session",
+				"Subagent temperature sent for openrouter/google/gemini-3.8-flash: models.dev cache entry openrouter/google/gemini-3.8-flash says yes",
+			],
+		]);
+	} finally {
+		logged.mockRestore();
+		__temperatureTest.reset();
+	}
+});
+
+for (const targetHarness of ["pi", "omp"] as const) {
+	for (const agent of [
+		"magic-context-historian",
+		"dreamer-classifier",
+		"dreamer-memory-mapper",
+	]) {
+		it(`${targetHarness} classifies Zen free-tier ${agent} failure without retaining the body`, async () => {
+			__setPiHarnessKindForTesting(targetHarness);
+			const root = createTestTempDirFromPath(join(tmpdir(), "mc-zen-refusal-"));
+			const previous = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+			process.env.MAGIC_CONTEXT_TEST_DATA_DIR = root;
+			closeDatabase();
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child, {
+				invocation: { command: targetHarness, prefixArgs: [], targetHarness },
+			});
+			const progress: unknown[] = [];
+			const logs = spyOn(loggerModule, "sessionLog").mockImplementation(
+				() => {},
+			);
+			const raw = `403 {"type":"FreeTierError","message":"OpenCode's free tier can only be used from within OpenCode.","private":"PRIVATE_BODY_SENTINEL"}`;
+			try {
+				const pending = runner.run({
+					...baseOptions,
+					agent,
+					model: "opencode/free",
+					accountingSessionId: "zen-refusal",
+					onProgress: (event) => progress.push(event),
+				});
+				const args = (spawnImpl.mock.calls as unknown[][])[0]?.[1] as string[];
+				expect(args.includes("--no-tools")).toBe(
+					agent !== "dreamer-memory-mapper",
+				);
+				expect(
+					readFileSync(
+						requirePromptPath(args[args.indexOf("--system-prompt") + 1]),
+						"utf8",
+					),
+				).toBe(baseOptions.systemPrompt);
+				child.writeStderr(raw.slice(0, 18));
+				child.writeStderr(raw.slice(18));
+				child.writeStdoutLine({
+					type: "message_end",
+					message: {
+						role: "assistant",
+						content: [],
+						stopReason: "error",
+						errorMessage: raw,
+					},
+				});
+				child.writeStdoutLine(
+					agentEnd([
+						{
+							role: "assistant",
+							content: [],
+							stopReason: "error",
+							errorMessage: raw,
+						},
+					]),
+				);
+				child.emitClose(0);
+				const result = await pending;
+				expect(result).toMatchObject({
+					ok: false,
+					meta: {
+						failureClass: "opencode_zen_free_tier",
+						errorClass: "FreeTierError",
+					},
+				});
+				if (result.ok) throw new Error("expected refused invocation");
+				expect(result.error).toContain(
+					`choose another ${agent.includes("historian") ? "historian" : "dreamer"} model for ${targetHarness === "omp" ? "Oh My Pi" : "Pi"}`,
+				);
+				const db = openDatabase();
+				if (!db)
+					throw new Error("Zen refusal accounting database did not open");
+				const [row] = getSubagentInvocations(db, "zen-refusal");
+				expect(row?.error).toBe(result.error);
+				expect(row?.status).toBe("failed");
+				expect(
+					JSON.stringify({ result, progress, logs: logs.mock.calls, row }),
+				).not.toContain("PRIVATE_BODY_SENTINEL");
+				expect(
+					logs.mock.calls.some((call) =>
+						String(call[1]).includes("opencode_zen_free_tier"),
+					),
+				).toBe(true);
+			} finally {
+				logs.mockRestore();
+				closeDatabase();
+				if (previous === undefined)
+					delete process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+				else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previous;
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+	}
+}

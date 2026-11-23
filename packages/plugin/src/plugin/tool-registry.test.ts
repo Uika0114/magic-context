@@ -1,10 +1,14 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import {
+    measureAgentSurface,
+    measurePromptSurfaceText,
+} from "../../scripts/prompt-surface-measurement";
 import type { MagicContextPluginConfig } from "../config";
 import { closeDatabase, openDatabase } from "../features/magic-context/storage";
 import { resetCtxReduceRegisteredGloballyForTest } from "../hooks/magic-context/ctx-reduce-availability";
@@ -20,6 +24,13 @@ import {
     createPromptSurfaceRuntime,
     LIGHT_TOOL_DESCRIPTIONS,
 } from "../shared/prompt-surface-runtime";
+import { createTestTempDirFromPath } from "../shared/test-temp-dir";
+import {
+    SESSION_ID,
+    seedTsEraTagsThenRustHistory,
+    TS_ERA_TEXT,
+} from "../tools/ctx-expand/rust-mode-tag.test-support";
+import { CTX_EXPAND_RUST_TAG_REFUSAL } from "../tools/ctx-expand/tools";
 import {
     FULL_PARAMETER_DESCRIPTIONS,
     LIGHT_PARAMETER_DESCRIPTIONS,
@@ -50,14 +61,21 @@ afterEach(() => {
 });
 
 function isolateDb(): void {
-    const dir = mkdtempSync(join(tmpdir(), "tool-registry-"));
+    const dir = createTestTempDirFromPath(join(tmpdir(), "tool-registry-"));
     tempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
+    // The host opens storage asynchronously before registration; this fixture
+    // uses the explicitly synchronous test opener to establish that ready state.
+    expect(openDatabase()).not.toBeNull();
 }
 
 // createToolRegistry only reads ctx.directory; the rest of PluginContext is
 // unused, so a minimal stub is sufficient.
 const ctx = { directory: process.cwd() } as unknown as PluginContext;
+
+// ctx_note advertises smart notes only with a runnable dreamer, which evaluates
+// them; the golden and field-list tests describe that full surface.
+const RUNNABLE_DREAMER = { dreamer: {} } as Partial<MagicContextPluginConfig>;
 
 function buildRegistry(
     config: Partial<MagicContextPluginConfig>,
@@ -79,10 +97,10 @@ function buildRegistry(
 describe("createToolRegistry — memory gating", () => {
     it("advertises only real ctx_* fields", () => {
         isolateDb();
-        const tools = buildRegistry({});
+        const tools = buildRegistry(RUNNABLE_DREAMER);
         const expectedFields: Record<string, string[]> = {
             ctx_reduce: ["drop"],
-            ctx_expand: ["start", "end", "verbose", "message"],
+            ctx_expand: ["start", "end", "verbose", "message", "tag"],
             ctx_note: [
                 "action",
                 "content",
@@ -93,7 +111,9 @@ describe("createToolRegistry — memory gating", () => {
                 "note_ids",
             ],
             ctx_search: ["query", "limit", "from", "to", "sources"],
-            ctx_memory: ["action", "content", "category", "ids", "limit", "reason"],
+            // No `limit`: it only sized the dreamer-only list action, which now
+            // lives on ctx_memory_list (issue 575).
+            ctx_memory: ["action", "content", "category", "ids", "reason"],
         };
 
         for (const [name, fields] of Object.entries(expectedFields)) {
@@ -106,6 +126,15 @@ describe("createToolRegistry — memory gating", () => {
             expect(jsonSchema.properties).not.toHaveProperty("reduced");
             expect(jsonSchema.properties).not.toHaveProperty("summary");
         }
+
+        // Without a dreamer block smart notes cannot run, so ctx_note drops surface_condition.
+        isolateDb();
+        const noDreamer = tool.schema.toJSONSchema(
+            tool.schema.object(buildRegistry({}).ctx_note?.args ?? {}),
+        ) as { properties?: Record<string, unknown> };
+        expect(Object.keys(noDreamer.properties ?? {}).sort()).toEqual(
+            expectedFields.ctx_note!.filter((field) => field !== "surface_condition").sort(),
+        );
     });
 
     it("keeps the primary memory surface free of the dreamer-only list tool and action", () => {
@@ -238,8 +267,7 @@ describe("createToolRegistry — compaction-off mode (#266 S4)", () => {
 
 type GoldenTool = { description: string; parameters: Record<string, unknown> };
 
-function readA1GoldenTools(): Record<string, GoldenTool> {
-    const document = readA1GoldenDocument();
+function readA1GoldenTools(document = readA1GoldenDocument()): Record<string, GoldenTool> {
     const toolSection = document.slice(
         a1GoldenSectionOffset(document, A1_TOOL_SECTION_HEADING),
         a1GoldenSectionOffset(document, A1_HASH_BASELINE_HEADING),
@@ -290,6 +318,35 @@ function providerParameters(definition: ToolDefinition): Record<string, unknown>
 }
 
 describe("createToolRegistry — prompt-surface registration", () => {
+    it("surface generators serialize the registered parameter descriptions", () => {
+        isolateDb();
+        const registered = buildRegistry(RUNNABLE_DREAMER);
+        const dir = createTestTempDirFromPath(join(tmpdir(), "agent-surface-export-"));
+        tempDirs.push(dir);
+        const output = join(dir, "surface.md");
+        const exported = Bun.spawnSync({
+            cmd: [
+                process.execPath,
+                join(import.meta.dir, "../../scripts/export-agent-surface.ts"),
+                output,
+            ],
+            env: process.env,
+            windowsHide: true,
+        });
+        expect(exported.exitCode).toBe(0);
+        const tools = readA1GoldenTools(readFileSync(output, "utf8"));
+        const measured = measureAgentSurface();
+        for (const id of ACTIVE_TOOL_IDS) {
+            const definition = registered[id];
+            if (!definition) throw new Error(`Missing registered tool ${id}`);
+            const parameters = providerParameters(definition);
+            expect(tools[id]?.parameters).toEqual(parameters);
+            expect(measured.tools[id].serializedParameterSchema).toEqual(
+                measurePromptSurfaceText(JSON.stringify(parameters)),
+            );
+        }
+    });
+
     it("links canonical prompt-surface IDs to light descriptions and registration", () => {
         isolateDb();
         const registeredCtxToolIds = Object.keys(buildRegistry({})).filter((id) =>
@@ -319,11 +376,14 @@ describe("createToolRegistry — prompt-surface registration", () => {
     it("matches the A1 golden for no config and explicit full", () => {
         const golden = readA1GoldenTools();
         isolateDb();
-        const implicit = buildRegistry({});
+        const implicit = buildRegistry(RUNNABLE_DREAMER);
         isolateDb();
         const explicit = buildRegistry({
+            ...RUNNABLE_DREAMER,
             prompt_surface: { default: "full" },
         } as Partial<MagicContextPluginConfig>);
+        isolateDb();
+        const noDreamer = buildRegistry({});
 
         expect(Object.keys(implicit).sort()).toEqual(Object.keys(golden).sort());
         expect(Object.keys(explicit).sort()).toEqual(Object.keys(golden).sort());
@@ -332,6 +392,16 @@ describe("createToolRegistry — prompt-surface registration", () => {
             expect(explicit[toolId]?.description).toBe(expected.description);
             expect(providerParameters(implicit[toolId])).toEqual(expected.parameters);
             expect(providerParameters(explicit[toolId])).toEqual(expected.parameters);
+            // Without a dreamer only ctx_note differs: it loses its smart-note text.
+            if (toolId === "ctx_note") {
+                expect(noDreamer[toolId]?.description).not.toBe(expected.description);
+                expect(JSON.stringify(providerParameters(noDreamer[toolId]))).not.toContain(
+                    "surface_condition",
+                );
+            } else {
+                expect(noDreamer[toolId]?.description).toBe(expected.description);
+                expect(providerParameters(noDreamer[toolId])).toEqual(expected.parameters);
+            }
         }
     });
 
@@ -373,10 +443,13 @@ describe("createToolRegistry — prompt-surface registration", () => {
             warn: (warning) => warnings.push(warning),
         });
         isolateDb();
-        const full = buildRegistry({});
+        const full = buildRegistry(RUNNABLE_DREAMER);
         isolateDb();
         const light = buildRegistry(
-            { prompt_surface: { default: "light" } } as Partial<MagicContextPluginConfig>,
+            {
+                ...RUNNABLE_DREAMER,
+                prompt_surface: { default: "light" },
+            } as Partial<MagicContextPluginConfig>,
             undefined,
             runtime,
         );
@@ -433,5 +506,37 @@ describe("createToolRegistry — user-owned registration default", () => {
 
         expect(registry.ctx_search.description).toBe("User-owned search description");
         expect(warnings).toEqual([]);
+    });
+});
+
+describe("createToolRegistry — ctx_expand tag lookup and the transform mode", () => {
+    // The registry must hand the resolved transform mode to ctx_expand: in Rust mode
+    // the visible tag numbers come from the module, and context.db's leftover rows
+    // from the TypeScript era reuse them.
+    async function expandTag(transformMode: "ts" | "rust"): Promise<unknown> {
+        const root = join(tmpdir(), "magic-context", "expand-tag");
+        mkdirSync(root, { recursive: true });
+        const dir = createTestTempDirFromPath(join(root, "registry-"));
+        tempDirs.push(dir);
+        process.env.XDG_DATA_HOME = dir;
+        const db = openDatabase();
+        if (!db) throw new Error("test database unavailable");
+        const cleanup = seedTsEraTagsThenRustHistory(db);
+        try {
+            const tools = buildRegistry({ transform_mode: transformMode });
+            return await tools.ctx_expand!.execute({ tag: 75386 }, {
+                sessionID: SESSION_ID,
+            } as never);
+        } finally {
+            cleanup();
+        }
+    }
+
+    it("refuses tag lookup when the process runs the Rust transform", async () => {
+        expect(await expandTag("rust")).toBe(CTX_EXPAND_RUST_TAG_REFUSAL);
+    });
+
+    it("keeps tag lookup for the TypeScript transform", async () => {
+        expect(await expandTag("ts")).toContain(TS_ERA_TEXT);
     });
 });

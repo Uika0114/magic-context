@@ -20,6 +20,7 @@ import {
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
+import { withQueryEmbeddingDeadline } from "@magic-context/core/features/magic-context/memory/embedding-query-deadline";
 import {
 	directoryHasGitMetadata,
 	resolveProjectIdentityForSession,
@@ -77,7 +78,7 @@ const ParamsSchema = Type.Object(
 				]),
 				{
 					description:
-						"Restrict to these sources; omit for all. [] searches none.",
+						"Restrict to these sources; omitting it or passing [] searches every source.",
 				},
 			),
 		),
@@ -109,6 +110,8 @@ export interface CtxSearchToolDeps {
 	memoryEnabled?: boolean;
 	embeddingEnabled?: boolean;
 	gitCommitsEnabled?: boolean;
+	rerankConnectionFile?: string;
+	rerankConfig?: import("@magic-context/core/config/schema/magic-context").RerankConfig;
 	/** Resolve a directory's project identity, allowing home only when user-level configuration enables it. */
 	resolveProjectIdentity?: (directory: string) => string | undefined;
 }
@@ -126,7 +129,7 @@ export function createCtxSearchTool(
 		async execute(
 			_toolCallId,
 			params: CtxSearchParams,
-			_signal,
+			signal,
 			_onUpdate,
 			ctx,
 		) {
@@ -244,6 +247,7 @@ export function createCtxSearchTool(
 				}
 			}
 
+			let rerankSkipped = "";
 			const results = await unifiedSearch(
 				deps.db,
 				sessionId,
@@ -254,11 +258,15 @@ export function createCtxSearchTool(
 					memoryEnabled,
 					embeddingEnabled,
 					embedQuery: async (text, signal) => {
-						const result = await embedTextForProject(
-							projectIdentity,
-							text,
+						const result = await withQueryEmbeddingDeadline(
+							(embeddingSignal) =>
+								embedTextForProject(
+									projectIdentity,
+									text,
+									embeddingSignal,
+									"query",
+								),
 							signal,
-							"query",
 						);
 						return result?.vector ?? null;
 					},
@@ -273,6 +281,14 @@ export function createCtxSearchTool(
 					// (parity with OpenCode's ctx_search). Pi auto-search leaves
 					// this off to protect its latency budget.
 					explicitSearch: true,
+					rerankConnectionFile: deps.rerankConnectionFile,
+					rerankConfig: deps.rerankConfig,
+					// A cancelled call stops building the history-chunk pool
+					// between batches instead of finishing it for nobody.
+					signal,
+					onRerankSkipped: (line) => {
+						rerankSkipped = line;
+					},
 					...dateRange,
 				},
 			);
@@ -281,7 +297,9 @@ export function createCtxSearchTool(
 				content: [
 					{
 						type: "text",
-						text: formatSearchResults(query, results, sessionId, diagnostics),
+						text:
+							formatSearchResults(query, results, sessionId, diagnostics) +
+							(rerankSkipped ? `\n${rerankSkipped}` : ""),
 					},
 				],
 				details: undefined,

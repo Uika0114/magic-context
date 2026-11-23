@@ -25,20 +25,15 @@
  * for Pi and Pi's own path is used.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ContextLimitProvenance } from "./context-limit-provenance";
 import { getMagicContextStorageDir } from "./data-path";
 import { getHarness } from "./harness";
 import { modelRefLookupOrder } from "./harness-provider-map";
 import { sessionLog } from "./logger";
-import { shouldEnforcePrivateStoragePermissions } from "./storage-permissions";
-import {
-    deriveWindowGeometry,
-    getWindowOverlay,
-    resolveWindowOverlayFacts,
-    type WindowGeometryResult,
-} from "./window-geometry";
+import { writeStorageFileAtomicSync } from "./storage-permissions";
+import { deriveWindowGeometry, type WindowGeometryResult } from "./window-geometry";
 
 interface OpencodeClientLike {
     config: {
@@ -86,7 +81,13 @@ interface CachedModelMetadata {
 
 // Proven-separate allowlist only. Unknown providers reserve by default because
 // wasting some input capacity is safer than a shared-window hard rejection.
-const SEPARATE_OUTPUT_QUOTA_PROVIDERS = new Set(["google", "google-antigravity"]);
+// `antigravity-cli` is Oh My Pi's driver for Google's Antigravity CLI, serving
+// the same models with the same limits as `google-antigravity`.
+const SEPARATE_OUTPUT_QUOTA_PROVIDERS = new Set([
+    "google",
+    "google-antigravity",
+    "antigravity-cli",
+]);
 const MIN_PLAUSIBLE_CONTEXT_LIMIT = 1024;
 const OUTPUT_RESERVE_CAP_RATIO = 0.25;
 let outputReserveConfig: OutputReserveConfig | undefined;
@@ -182,16 +183,8 @@ function persistApiCache(): void {
         }
     }
     try {
-        const dir = getMagicContextStorageDir();
-        mkdirSync(dir, { recursive: true });
         const target = persistFilePath();
-        const tmp = `${target}.${process.pid}.tmp`;
-        if (shouldEnforcePrivateStoragePermissions()) {
-            writeFileSync(tmp, JSON.stringify(obj), { encoding: "utf-8", mode: 0o600 });
-        } else {
-            writeFileSync(tmp, JSON.stringify(obj), { encoding: "utf-8" });
-        }
-        renameSync(tmp, target);
+        writeStorageFileAtomicSync(target, JSON.stringify(obj));
     } catch {
         // best-effort — a failed persist only loses cold-start warmth, not correctness
     }
@@ -523,7 +516,6 @@ export function getSdkWindowGeometry(
             output: metadata.outputLimit,
         },
         {
-            overlay: resolveWindowOverlayFacts(providerID, modelID, getWindowOverlay()),
             outputReserveOverride: resolveOutputReserve(providerID, modelID),
             harness: options?.harness ?? "opencode",
             contextCap:
@@ -533,7 +525,11 @@ export function getSdkWindowGeometry(
         },
     );
     if (!result || promptOnlyDetected === undefined) return result;
-    const usableSoft = promptOnlyDetected;
+    // A declared input cap bounds the prompt wall; without one the wall is
+    // already pre-carved and may exceed the catalog-derived window.
+    const usableSoft = isFinitePositive(metadata.inputLimit)
+        ? Math.min(promptOnlyDetected, result.usableSoft)
+        : promptOnlyDetected;
     return {
         ...result,
         usableSoft,

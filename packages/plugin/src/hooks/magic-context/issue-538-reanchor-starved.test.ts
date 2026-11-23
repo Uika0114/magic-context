@@ -1,4 +1,5 @@
 /// <reference types="bun-types" />
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 
 /**
  * Reproductions for the issue 538 follow-up report: a warm-cache session whose
@@ -26,7 +27,7 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -69,7 +70,7 @@ const roleOf = (index: number): "user" | "assistant" => (index % 2 === 1 ? "user
 
 /** Persist rows 1..count in a throwaway OpenCode message table, in canonical order. */
 function seedOpenCodeSession(count: number): void {
-    const dir = mkdtempSync(join(tmpdir(), "mc-issue538-"));
+    const dir = createTestTempDirFromPath(join(tmpdir(), "mc-issue538-"));
     tempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
     const path = join(dir, "opencode", "opencode.db");
@@ -155,13 +156,19 @@ describe("issue 538 claim 3: the two paths read one array in sequence", () => {
     it("injection finds the baseline boundary and cuts; the prefix trim then sees it before the window", () => {
         seedOpenCodeSession(20);
         const db = contextDb();
-        const projectDirectory = mkdtempSync(join(tmpdir(), "mc-issue538-project-"));
+        const projectDirectory = createTestTempDirFromPath(join(tmpdir(), "mc-issue538-project-"));
         tempDirs.push(projectDirectory);
 
         // One transform pass in production order: injection preparation first,
         // then m[0]/m[1] delivery on the same, already-cut array.
         const pass = (messages: MessageLike[], isCacheBusting: boolean) => {
-            const prepared = prepareCompartmentInjection(db, SESSION_ID, messages, isCacheBusting);
+            const prepared = prepareCompartmentInjection(
+                db,
+                SESSION_ID,
+                messages,
+                isCacheBusting,
+                [],
+            );
             const delivered = injectM0M1({
                 db,
                 sessionId: SESSION_ID,
@@ -269,15 +276,19 @@ describe("issue 538 claim 1: the degraded-pass count that gates the re-anchor", 
 
     it("control: two back-to-back busting preparations re-anchor on the second", () => {
         const db = seedDegraded();
-        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), true))).toBe(false);
-        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), true))).toBe(true);
+        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), true, []))).toBe(
+            false,
+        );
+        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), true, []))).toBe(
+            true,
+        );
     });
 
     it("the busting delivery's cache clear resets the count, so consecutive busting passes never re-anchor", () => {
         const db = seedDegraded();
         for (let pass = 0; pass < 3; pass += 1) {
             const live = window();
-            const prepared = prepareCompartmentInjection(db, SESSION_ID, live, true);
+            const prepared = prepareCompartmentInjection(db, SESSION_ID, live, true, []);
             expect(reanchored(prepared)).toBe(false);
             bustingDelivery(db, live);
         }
@@ -286,7 +297,7 @@ describe("issue 538 claim 1: the degraded-pass count that gates the re-anchor", 
     it("defer passes advance the count while the boundary is absent, so the next busting pass re-anchors", () => {
         const db = seedDegraded();
         const busting = window();
-        prepareCompartmentInjection(db, SESSION_ID, busting, true);
+        prepareCompartmentInjection(db, SESSION_ID, busting, true, []);
         bustingDelivery(db, busting);
 
         // Warm-cache defer passes: a rebuild that cannot find the boundary
@@ -294,15 +305,17 @@ describe("issue 538 claim 1: the degraded-pass count that gates the re-anchor", 
         // makes the next defer pass rebuild instead of replaying, which counts
         // again. They
         // never re-anchor themselves (that would change bytes on a defer pass).
-        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), false))).toBe(
+        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), false, []))).toBe(
             false,
         );
-        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), false))).toBe(
+        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), false, []))).toBe(
             false,
         );
 
         // The next busting preparation runs before that pass's cache clear and
         // sees a count of 3.
-        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), true))).toBe(true);
+        expect(reanchored(prepareCompartmentInjection(db, SESSION_ID, window(), true, []))).toBe(
+            true,
+        );
     });
 });

@@ -13,11 +13,16 @@ import {
 } from "../../../config/schema/magic-context";
 import { createChildSessionWithFence } from "../../../hooks/magic-context/child-session-spawn";
 import {
+    type HiddenCompletion,
     type HiddenCompletionExecutor,
     HiddenCompletionRefusal,
     type HiddenRunHandle,
 } from "../../../hooks/magic-context/compartment-runner-types";
 import type { RawMessageProvider } from "../../../hooks/magic-context/read-session-chunk";
+import {
+    projectNeedsSingleStoreMigration,
+    renderSingleStoreMigrationRequiredRefusal,
+} from "../../../hooks/magic-context/single-store-refusal";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
@@ -36,7 +41,6 @@ import {
 import type { Database } from "../../../shared/sqlite";
 import { dreamFailureCode, userFacingFailureCode } from "../../../shared/user-facing-codes";
 import { getCompartmentEvents } from "../compartment-events";
-import { getAuthorityManagedMarker } from "../context-authority";
 import {
     getMemoriesByProject,
     getMemoryCountsByStatus,
@@ -45,7 +49,11 @@ import {
 } from "../memory";
 import { runCompressCues } from "../mural/compress-cues";
 import { detectOverflow } from "../overflow-detection";
-import { recordChildInvocation } from "../subagent-token-capture";
+import {
+    emptyTokenTotals,
+    failedInvocationStatus,
+    recordChildInvocation,
+} from "../subagent-token-capture";
 import { reviewUserMemories } from "../user-memory/review-user-memories";
 import { type ClassifyModuleClient, runClassify } from "./classify";
 import {
@@ -59,6 +67,7 @@ import {
     docsBaseHashes,
     docsChangeSet,
     hasCurrentDocsProposal,
+    parseDocsProposalOutput,
     writeDocsProposal,
 } from "./docs-proposals";
 import { evaluateSmartNotes } from "./evaluate-smart-notes";
@@ -76,7 +85,6 @@ import { mapMemories } from "./map-memories";
 import {
     DreamerModuleFailureError,
     type DreamerModuleRoute,
-    logDreamerNotOwnerOnce,
     resolveDreamerModuleRoute,
 } from "./module-apply";
 import { promotePrimers } from "./promote-primers";
@@ -129,13 +137,22 @@ import type {
     TaskExecutorContext,
 } from "./task-scheduler";
 import { DreamTokenBudgetExceeded } from "./token-budget";
-import { runVerify } from "./verify";
+import { runVerify, VERIFY_RUN_TOKEN_BUDGET } from "./verify";
 
 export interface DreamTaskExecutorDeps {
     client?: PluginContext["client"];
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
     /** Existing user session used by a completion-only host. */
     parentSessionId?: string;
+    /**
+     * Finds a parent session when none was handed in. OpenCode 2's schedule
+     * timer uses it: a timer run has no triggering session, and a hidden child
+     * created without a parent would show up as a top-level session in the
+     * user's session list. When this is set and finds nothing, every task that
+     * needs a child session is skipped (not failed); database-only tasks and
+     * smart-note evaluation still run.
+     */
+    findParentSessionId?: () => Promise<string | undefined> | string | undefined;
     /** Filesystem directory of the project this drain owns (NOT the identity). */
     sessionDirectory: string;
     /** Opens the OpenCode DB read-only (for the key-files candidate scan). The
@@ -161,9 +178,10 @@ export interface DreamTaskExecutorDeps {
     /** Resolved project transform mode; an explicit TS mode always stays on TS. */
     transformMode?: "ts" | "rust";
     /** Rust-mode module transport; classify uses it only after MODULE authority is confirmed. */
-    mural?: { enabled: boolean; model?: string };
+    mural?: { enabled: boolean };
     memoryInjectionBudgetTokens?: number;
     retinaHandoff?: boolean;
+    smartNotesEnabled?: boolean;
     /** Process-local progress callback for user-facing status displays; it never reads from or writes to the prompt/result cache. */
     onProgress?: (progress: DreamTaskProgress | null, completedTask?: DreamTaskName) => void;
     /** Pi's process runner reports usage after each child exits rather than through session.messages. */
@@ -195,6 +213,7 @@ function dreamRunFailureDetail(error: unknown): DreamRunFailureDetail {
             provider_error: prompt.providerError,
             timeout_ms: prompt.timeoutMs,
             child_session_id: prompt.childSessionId,
+            ...(prompt.refusalReason ? { refusal_reason: prompt.refusalReason } : {}),
         };
     }
 
@@ -220,21 +239,40 @@ function dreamRunFailureDetail(error: unknown): DreamRunFailureDetail {
             child_session_id: null,
         };
     }
+    const localRefusal =
+        error instanceof HiddenCompletionRefusal || error instanceof DreamerModuleFailureError;
     const providerFailure =
-        error instanceof HiddenCompletionRefusal ||
-        (error instanceof Error && error.name === "DreamerProviderOutputFailureError");
+        error instanceof Error && error.name === "DreamerProviderOutputFailureError";
     return {
-        failure_class: providerFailure
-            ? "provider_error"
-            : /no models?|model chain is empty/i.test(message)
-              ? "no_models"
-              : "unknown",
+        failure_class: localRefusal
+            ? "local_refusal"
+            : providerFailure
+              ? "provider_error"
+              : /lease_(?:lost|expired)|Dream lease (?:lost|unavailable)/i.test(message)
+                ? "child_aborted"
+                : /no models?|model chain is empty/i.test(message)
+                  ? "no_models"
+                  : "unknown",
         model_attempted: null,
         models_tried: [],
         provider_error: providerFailure ? sanitizeDiagnosticText(message).slice(0, 500) : null,
         timeout_ms: null,
         child_session_id: null,
+        ...(localRefusal
+            ? {
+                  refusal_reason: sanitizeDiagnosticText(error.message).slice(0, 500),
+              }
+            : {}),
     };
+}
+
+/** Handled incomplete work still has a known cause even without a thrown prompt error. */
+function incompleteFailure(
+    error: unknown,
+    fallback: DreamRunFailureDetail["failure_class"] = "parse_failed",
+): DreamRunFailureDetail {
+    const detail = dreamRunFailureDetail(error);
+    return detail.failure_class === "unknown" ? { ...detail, failure_class: fallback } : detail;
 }
 
 function classifyFailure(error: unknown): { transient: boolean; brief: string } {
@@ -253,6 +291,21 @@ function classifyFailure(error: unknown): { transient: boolean; brief: string } 
             combined,
         );
     return { transient, brief };
+}
+
+function sumCompletionUsages(usages: HiddenCompletion["usage"][]): HiddenCompletion["usage"] {
+    return usages.reduce<HiddenCompletion["usage"]>(
+        (total, usage) => ({
+            input: total.input + usage.input,
+            output: total.output + usage.output,
+            cacheRead: total.cacheRead + usage.cacheRead,
+            cacheWrite: total.cacheWrite + usage.cacheWrite,
+            ...(total.reasoning !== undefined || usage.reasoning !== undefined
+                ? { reasoning: (total.reasoning ?? 0) + (usage.reasoning ?? 0) }
+                : {}),
+        }),
+        emptyTokenTotals(),
+    );
 }
 
 /** Ids present in `afterIds` but not in `beforeIds` (set difference). */
@@ -319,7 +372,7 @@ interface CurateValidatedOutput {
     memoryOperations: CurateMemoryOperationSummary;
 }
 
-function inspectCurateMemoryOperations(messages: unknown): CurateMemoryOperationSummary {
+export function inspectCurateMemoryOperations(messages: unknown): CurateMemoryOperationSummary {
     const summary: CurateMemoryOperationSummary = { totalCalls: 0, completedActions: [] };
     if (!Array.isArray(messages)) return summary;
 
@@ -397,6 +450,12 @@ function requireDreamTransport(deps: DreamTaskExecutorDeps): {
  * if the lease is lost, and writes one per-task dream_runs telemetry row.
  */
 export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecutor {
+    const backgroundSessionsAreHidden =
+        (
+            deps.client as
+                | (PluginContext["client"] & { backgroundSessionsAreHidden?: boolean })
+                | undefined
+        )?.backgroundSessionsAreHidden === true;
     // Memoize the PROMISE, not a flag+value. Domain groups run concurrently
     // (task-scheduler runs them under Promise.all), so several tasks call this at
     // once. A flag-then-await memo set the "resolved" flag BEFORE the session.list
@@ -407,24 +466,76 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
     // single shared promise makes every caller await the same populated result.
     let parentSessionIdPromise: Promise<string | undefined> | undefined;
 
-    const resolveParentSessionId = (): Promise<string | undefined> => {
-        if (deps.hiddenCompletionExecutor) return Promise.resolve(deps.parentSessionId);
+    const resolveParentSessionId = (deadline: number): Promise<string | undefined> => {
+        if (deps.parentSessionId) return Promise.resolve(deps.parentSessionId);
+        const findParentSessionId = deps.findParentSessionId;
+        if (findParentSessionId) {
+            parentSessionIdPromise ??= (async () => {
+                try {
+                    return await findParentSessionId();
+                } catch (error) {
+                    log(
+                        `[dreamer] parent lookup failed for ${deps.sessionDirectory}: ${describeError(error).brief}`,
+                    );
+                    return undefined;
+                }
+            })().then((parent) => {
+                // A session can be opened in this directory after the lookup.
+                if (!parent) parentSessionIdPromise = undefined;
+                return parent;
+            });
+            return parentSessionIdPromise;
+        }
+        if (deps.hiddenCompletionExecutor || backgroundSessionsAreHidden)
+            return Promise.resolve(deps.parentSessionId);
         if (!parentSessionIdPromise) {
             parentSessionIdPromise = (async () => {
                 try {
-                    const listResponse = await requireDreamClient(deps.client).session.list({
-                        query: { directory: deps.sessionDirectory },
-                    });
-                    const sessions = shared.normalizeSDKResponse(
-                        listResponse,
-                        [] as { id?: string }[],
-                        { preferResponseOnMissingData: true },
+                    // OpenCode limits session.list to the 100 most recent rows.
+                    // Filter children on the host, before that limit, and search
+                    // the project: a timer's checkout may have no conversations
+                    // while a sibling worktree has the project's ordinary root.
+                    // Older leaked Magic Context roots still need client-side
+                    // filtering. Grow the prefix until it includes a real parent
+                    // or exhausts the roots; /session has no cursor pagination.
+                    for (let limit = 100; Date.now() < deadline; limit *= 2) {
+                        const query = {
+                            directory: deps.sessionDirectory,
+                            scope: "project",
+                            roots: true,
+                            limit,
+                        };
+                        const listResponse = await requireDreamClient(deps.client).session.list({
+                            query,
+                        });
+                        const sessions = shared.normalizeSDKResponse(
+                            listResponse,
+                            null as { id?: string; title?: string; parentID?: string }[] | null,
+                        );
+                        if (!Array.isArray(sessions)) {
+                            throw new Error("session.list did not return a session array");
+                        }
+                        const parent = sessions.find(
+                            (s) =>
+                                typeof s?.id === "string" &&
+                                !s.parentID &&
+                                !s.title?.startsWith("magic-context-"),
+                        )?.id;
+                        if (parent || sessions.length < limit) return parent;
+                    }
+                    log(`[dreamer] parent lookup timed out for ${deps.sessionDirectory}`);
+                    return undefined;
+                } catch (error) {
+                    log(
+                        `[dreamer] parent lookup failed for ${deps.sessionDirectory}: ${describeError(error).brief}`,
                     );
-                    return sessions?.find((s) => typeof s?.id === "string")?.id;
-                } catch {
                     return undefined;
                 }
-            })();
+            })().then((parent) => {
+                // A project can acquire its first ordinary session after boot.
+                if (!parent) parentSessionIdPromise = undefined;
+                return parent;
+            });
         }
         return parentSessionIdPromise;
     };
@@ -440,6 +551,10 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 | undefined
         )?.resetDreamTokenBudget?.(config.task);
         const startedAt = Date.now();
+        const effectiveTokenBudget =
+            config.task === "verify" || config.task === "verify-broad"
+                ? Math.min(config.tokenBudget ?? VERIFY_RUN_TOKEN_BUDGET, VERIFY_RUN_TOKEN_BUDGET)
+                : config.tokenBudget;
         const leaseAcquisition: LeaseAcquisition =
             ctx.leaseAcquisition ??
             acquireLeaseWithAcquisition(db, holderId, leaseKey) ??
@@ -459,25 +574,22 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             });
         };
         reportProgress(0);
-        if (config.modelChainUnavailable) {
-            return {
-                status: "completed",
-                detail: "skipped: Pi model chain is empty (no configured model resolves in Pi)",
-            };
-        }
         const incompleteMessage = (remaining: number): string => {
             const processed = processedDreamTaskItems(backlogAtStart.pending, remaining);
             return `${config.task} incomplete: ${remaining} remain (was ${backlogAtStart.pending} at run start; processed ${processed} this run)`;
         };
+        const migrationRequired = projectNeedsSingleStoreMigration(db, projectIdentity);
         let moduleRoute: Awaited<ReturnType<typeof resolveDreamerModuleRoute>>;
         if (
-            config.task === "curate" ||
-            config.task === "map-memories" ||
-            config.task === "compress-cues" ||
-            config.task === "classify-memories" ||
-            config.task === "verify" ||
-            config.task === "verify-broad" ||
-            config.task === "retrospective"
+            !migrationRequired &&
+            !config.modelChainUnavailable &&
+            (config.task === "curate" ||
+                config.task === "map-memories" ||
+                config.task === "compress-cues" ||
+                config.task === "classify-memories" ||
+                config.task === "verify" ||
+                config.task === "verify-broad" ||
+                config.task === "retrospective")
         ) {
             try {
                 moduleRoute = await resolveDreamerModuleRoute({
@@ -489,28 +601,13 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     commandId: `${startedAt}:${holderId}:${config.task}`,
                 });
             } catch (error) {
-                throw new DreamerModuleFailureError("authority.status", error);
+                throw new DreamerModuleFailureError("store admission", error);
             }
         }
-        if (
-            !moduleRoute &&
-            getAuthorityManagedMarker(db, projectIdentity) &&
-            (
-                [
-                    "curate",
-                    "map-memories",
-                    "compress-cues",
-                    "classify-memories",
-                    "verify",
-                    "verify-broad",
-                    "retrospective",
-                ] as DreamTaskName[]
-            ).includes(config.task)
-        ) {
-            logDreamerNotOwnerOnce(projectIdentity);
-            return { status: "completed", detail: "skipped: module-managed memory; not owner" };
-        }
-        const parent = await resolveParentSessionId();
+        const parent =
+            migrationRequired || config.modelChainUnavailable
+                ? deps.parentSessionId
+                : await resolveParentSessionId(deadline);
         if (!leaseOwnershipMatches(db, holderId, leaseAcquisition.generation, leaseKey)) {
             throw new Error("Dream lease lost during executor setup");
         }
@@ -526,12 +623,12 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             if (state.sessionId) {
                 const previous = childSpending.get(state.sessionId) ?? 0;
                 budgetSpent += Math.max(0, state.spent - previous);
-                childSpending.set(state.sessionId, state.spent);
+                childSpending.set(state.sessionId, Math.max(previous, state.spent));
             } else budgetSpent = Math.max(budgetSpent, state.spent);
             budgetFinalized ||= state.finalizeFired;
         };
         const recordRun = (
-            status: "completed" | "failed",
+            status: "completed" | "failed" | "skipped",
             error: string | null,
             extra?: {
                 memoryChanges?: ReturnType<typeof computeMemoryDelta>;
@@ -570,6 +667,8 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                             name: config.task,
                             durationMs: Date.now() - startedAt,
                             resultChars: 0,
+                            status,
+                            ...(status === "skipped" && error ? { skipReason: error } : {}),
                             ...(status === "failed" && error ? { error } : {}),
                             ...(status === "failed"
                                 ? {
@@ -579,10 +678,20 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                                   }
                                 : {}),
                             ...(extra?.progress ? { progress: extra.progress } : {}),
-                            ...(config.tokenBudget
+                            ...(childSpending.size
+                                ? {
+                                      children: [...childSpending].map(
+                                          ([sessionId, promptTokens]) => ({
+                                              sessionId,
+                                              promptTokens,
+                                          }),
+                                      ),
+                                  }
+                                : {}),
+                            ...(effectiveTokenBudget
                                 ? {
                                       tokenBudget: {
-                                          budget: config.tokenBudget,
+                                          budget: effectiveTokenBudget,
                                           spent: budgetSpent,
                                           finalizeFired: budgetFinalized,
                                           banked:
@@ -660,6 +769,39 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
         }
 
         try {
+            const skip = (reason: string): TaskExecOutcome => {
+                log(`[dreamer] ${config.task}: skipped (${reason})`);
+                recordRun("skipped", reason);
+                return { status: "skipped", detail: reason };
+            };
+            if (config.modelChainUnavailable)
+                return skip("Pi model chain is empty (no configured model resolves in Pi)");
+            if (migrationRequired) return skip(renderSingleStoreMigrationRequiredRefusal());
+            // A visible host must not create a background root. Skip the whole
+            // scheduled task before opening batches or advancing task cursors;
+            // the scheduler moves skipped work to its next cron without retries.
+            // Hidden carriers and Pi's process-local sessions need no parent.
+            // Tasks that may finish without any child session keep running:
+            // host-only database work, and smart-note evaluation, whose compiled
+            // checks run in the local sandbox (or defer to the wake plane).
+            // A host that supplies its own parent lookup (OpenCode 2's timer)
+            // needs that parent for the same reason, carrier or not.
+            const parentRequired =
+                deps.findParentSessionId !== undefined ||
+                (deps.client !== undefined &&
+                    !deps.hiddenCompletionExecutor &&
+                    !backgroundSessionsAreHidden);
+            if (
+                parentRequired &&
+                !parent &&
+                DREAM_TASK_CAPABILITIES[config.task].transport !== "host-only" &&
+                config.task !== "evaluate-smart-notes"
+            )
+                return skip(
+                    deps.findParentSessionId
+                        ? "no session in this directory to hold the run's child session; it runs once one exists"
+                        : "no ordinary parent session is available on this host",
+                );
             if (
                 deps.hiddenCompletionExecutor?.capabilities.tools === false &&
                 DREAM_TASK_CAPABILITIES[config.task].requiresTools
@@ -678,16 +820,10 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             }
             if (config.task === "compress-cues") {
                 if (deps.mural?.enabled !== true) {
-                    // Config-gated no-op, but say so: a silent "completed" here
-                    // reads as a successful run in /ctx-dream summaries and would
-                    // otherwise mask a wiring gap.
-                    log("[dreamer] compress-cues: skipped (mural is not enabled)");
-                    recordRun("completed", null);
-                    return { status: "completed" };
+                    return skip("mural is not enabled");
                 }
-                // `config.model` is already resolved by task-config using the
-                // executing harness's task-specific, mural/project-level,
-                // then default model settings.
+                // `config.model` is already resolved by task-config from the
+                // executing harness's task-specific, then default model settings.
                 const result = await runCompressCues({
                     db,
                     client: deps.client,
@@ -708,8 +844,20 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     `[dreamer] compress-cues: compressed=${result.compressed} skipped=${result.skipped} chunks=${result.chunks} remaining=${result.remaining}`,
                 );
                 if (!result.complete) {
-                    const error = incompleteMessage(result.remaining);
-                    recordRun("failed", error);
+                    if (result.stopReason === "deadline" && result.chunks === 0)
+                        return skip("compress-cues: insufficient time to start a chunk");
+                    const error = `${incompleteMessage(result.remaining)}; ${result.failureStage ? `${result.failureStage}: ` : ""}${result.failure ? describeError(result.failure).brief : `${result.skipped} cues rejected by validation`}`;
+                    recordRun("failed", error, {
+                        banked: result.compressed,
+                        failure: incompleteFailure(
+                            result.failure,
+                            result.failureStage === "child-start"
+                                ? "local_refusal"
+                                : result.stopReason === "timeout-circuit-breaker"
+                                  ? "provider_timeout"
+                                  : "parse_failed",
+                        ),
+                    });
                     return { status: "failed", transient: true, error };
                 }
                 recordRun("completed", null);
@@ -765,26 +913,40 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     `[dreamer] map-memories: committed=${result.mapped + result.independent} mapped=${result.mapped} independent=${result.independent} batches=${result.batches} remaining=${result.remaining} complete=${result.complete}${result.stopReason ? ` stop_reason=${result.stopReason}` : ""}`,
                 );
                 if (!result.complete) {
+                    if (result.deferred)
+                        return skip(
+                            "map-memories: all pending mappings are in content-keyed retry backoff; no child started",
+                        );
+                    if (result.stopReason === "deadline" && result.batches === 0 && !result.failure)
+                        return skip("map-memories: insufficient time to start a batch");
                     if (result.stopReason === "timeout-circuit-breaker") {
-                        // A repeated timeout is a model-capacity starvation signal, not
-                        // a normal deadline remainder. Keep its failed status loud so
-                        // /ctx-dream and dreamer history expose why it stopped.
+                        // The mapper stopped after two timed-out batches committed
+                        // nothing, rather than simply running out of overall time.
+                        // Record a failure so /ctx-dream and history show that distinction.
                         const error = `map-memories starvation: timeout circuit breaker stopped the run with ${result.remaining} remain`;
-                        recordRun("failed", error);
+                        recordRun("failed", error, {
+                            failure: incompleteFailure(result.failure, "provider_timeout"),
+                        });
                         return { status: "failed", transient: true, error };
                     }
                     const processed = result.mapped + result.independent;
-                    if (processed > 0) {
-                        // Mappings are persisted one completed host batch at a time.
-                        // Like a resumable verify-broad cycle, bank real progress as a
-                        // completed scheduled run so lastRunAt advances, while the
-                        // remaining gate set drives the next scheduled run.
+                    if (processed > 0 || result.failure === undefined) {
+                        // Bank committed progress or a valid answer with no confirmed
+                        // mappings. Uncertain ids remain unmapped for the mapper's
+                        // retry/backoff policy rather than becoming a parse failure.
                         const progress = `map-memories: committed ${processed} mapping(s) (mapped ${result.mapped}, independent ${result.independent}); ${result.remaining} remain`;
                         recordRun("completed", null, { progress });
                         return { status: "completed" };
                     }
-                    const error = incompleteMessage(result.remaining);
-                    recordRun("failed", error);
+                    const error = `${incompleteMessage(result.remaining)}; ${result.failureStage ? `${result.failureStage}: ` : ""}${result.failure ? describeError(result.failure).brief : "manifest returned no accepted mapping decisions"}`;
+                    recordRun("failed", error, {
+                        failure: incompleteFailure(
+                            result.failure,
+                            result.failureStage === "child-start"
+                                ? "local_refusal"
+                                : "parse_failed",
+                        ),
+                    });
                     return { status: "failed", transient: true, error };
                 }
                 recordRun("completed", null);
@@ -820,25 +982,24 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     result.skipped +
                     result.refused;
                 const verificationProgress = `${config.task}${config.task === "verify-broad" ? ` cycle ${result.broadCycleStartAt ?? "open"}` : ""}: processed ${processed} (verified ${result.verified}, updated ${result.updated}, archived ${result.archived}, skipped ${result.skipped}, refused ${result.refused}); ${result.remaining} remain`;
-                const broadProgress = config.task === "verify-broad" ? verificationProgress : null;
                 const backlogAfter =
                     config.task === "verify-broad"
                         ? { pending: result.remaining, total: backlogAtStart.total }
                         : undefined;
                 if (!result.complete) {
-                    // A broad cycle is intentionally resumable: ordinary progress
-                    // is a successful scheduled run, even though this deadline did
-                    // not drain the complete cycle. Only a zero-progress broad run
-                    // is a failure that should raise the dashboard's red status.
-                    if (broadProgress && processed > 0) {
+                    // Incremental verify and verify-broad resume from per-memory stamps; a bounded run that
+                    // banked decisions is useful work, not an incomplete-run failure.
+                    if (processed > 0) {
                         recordRun("completed", null, {
-                            progress: broadProgress,
+                            progress: verificationProgress,
                             memoryChanges: computeMemoryDelta(memoryBefore),
                             backlogAfter,
                             banked: result.verified + result.updated + result.archived,
                         });
                         return { status: "completed" };
                     }
+                    if (result.stopReason === "deadline")
+                        return skip(`${config.task}: insufficient time to start a batch`);
                     const batchTimedOut = result.stopReason === "batch-timeout";
                     const error = batchTimedOut
                         ? `${config.task}: a batch timed out within its time slice; ${result.remaining} remain`
@@ -848,6 +1009,14 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                         memoryChanges: computeMemoryDelta(memoryBefore),
                         backlogAfter,
                         banked: result.verified + result.updated + result.archived,
+                        failure: incompleteFailure(
+                            error,
+                            batchTimedOut
+                                ? "provider_timeout"
+                                : result.stopReason === "token-budget"
+                                  ? "token_budget"
+                                  : "parse_failed",
+                        ),
                     });
                     // A hot retry would split the deadline the same way and time out
                     // again, so a batch timeout waits for the next scheduled run.
@@ -871,8 +1040,6 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                           | "moduleClient"
                           | "moduleSessionId"
                           | "moduleProjectRoot"
-                          | "moduleContextStoreUuid"
-                          | "moduleAuthorityGeneration"
                           | "moduleCommandId"
                       >
                     | undefined;
@@ -881,8 +1048,6 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                         moduleClient: moduleRoute.moduleClient,
                         moduleSessionId: moduleRoute.moduleSessionId,
                         moduleProjectRoot: moduleRoute.moduleProjectRoot,
-                        moduleContextStoreUuid: moduleRoute.moduleContextStoreUuid,
-                        moduleAuthorityGeneration: moduleRoute.moduleAuthorityGeneration,
                         moduleCommandId: moduleRoute.moduleCommandId,
                     };
                 }
@@ -982,6 +1147,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     model: config.model,
                     fallbackModels: config.fallbackModels,
                     retinaHandoff: deps.retinaHandoff,
+                    smartNotesEnabled: deps.smartNotesEnabled,
                 });
                 recordRun("completed", null, {
                     smartNotesSurfaced: result.surfaced,
@@ -1000,7 +1166,9 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     invocationStartedAt: startedAt,
                     moduleRoute,
                 });
+                if (retro.skipReason) return skip(retro.skipReason);
                 recordRun("completed", null, {
+                    progress: retro.noOpReason,
                     memoryChanges: computeMemoryDelta(memoryBefore),
                     backlogAfter:
                         retro.retrospectiveWatermarkMs == null
@@ -1013,6 +1181,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 // runs) so the next run only scans newer messages.
                 return {
                     status: "completed",
+                    ...(retro.noOpReason ? { detail: retro.noOpReason } : {}),
                     schedulePatch:
                         retro.retrospectiveWatermarkMs != null || retro.taskStateJson !== undefined
                             ? {
@@ -1310,13 +1479,17 @@ async function runRetrospectiveTask(
 ): Promise<{
     retrospectiveWatermarkMs: number | null;
     taskStateJson?: string;
+    skipReason?: string;
+    noOpReason?: string;
 }> {
     const { db, projectIdentity, holderId, leaseKey } = ctx;
     const { deps, deadline, parent, onBudgetUpdate } = helpers;
     const provider = resolveRetrospectiveProvider(deps, db, projectIdentity);
     if (!provider) {
-        log("[dreamer] retrospective: no raw provider available — clean no-op");
-        return { retrospectiveWatermarkMs: null };
+        return {
+            retrospectiveWatermarkMs: null,
+            skipReason: "no raw-history provider is available",
+        };
     }
 
     // Content watermark (max message ts actually scanned) — NOT lastRunAt, which
@@ -1345,27 +1518,49 @@ async function runRetrospectiveTask(
         : undefined;
     const completedWindow = (
         retrospectiveWatermarkMs: number | null,
-    ): { retrospectiveWatermarkMs: number | null; taskStateJson?: string } => ({
+        noOpReason?: string,
+    ): {
+        retrospectiveWatermarkMs: number | null;
+        taskStateJson?: string;
+        noOpReason?: string;
+    } => ({
         retrospectiveWatermarkMs,
         ...(clearedTaskStateJson ? { taskStateJson: clearedTaskStateJson } : {}),
+        ...(noOpReason ? { noOpReason } : {}),
     });
     const messages = withGlobalOrdinals(scan.messages);
-    const userMessages = messages.filter((message) => message.role === "user");
+    const userMessages = messages.filter(
+        (message) => message.role === "user" && message.text.trim().length > 0,
+    );
     if (userMessages.length === 0) {
-        log("[dreamer] retrospective: no user messages in window");
-        return completedWindow(scan.maxScannedTs);
+        const noOpReason = "no reply-following user lines";
+        log(`[dreamer] retrospective: ${noOpReason}`);
+        return completedWindow(scan.maxScannedTs, noOpReason);
     }
 
     // Only POST-watermark user lines are genuinely new; the rest are the overlap
     // re-read. If nothing is new, the window was already handled last run.
-    const postWatermarkOrdinals = new Set(
+    const newUserOrdinals = new Set(
         userMessages
             .filter((message) => message.ts > watermarkMs)
             .map((message) => message.ordinal),
     );
-    if (postWatermarkOrdinals.size === 0) {
+    if (newUserOrdinals.size === 0) {
         log("[dreamer] retrospective: only overlap lines, nothing new");
-        return completedWindow(scan.maxScannedTs);
+        return completedWindow(scan.maxScannedTs, "only overlap lines, nothing new");
+    }
+
+    // First user messages cannot show a correction to an assistant response.
+    // Hosts retain this source-history fact without exposing assistant text.
+    const postWatermarkOrdinals = new Set(
+        userMessages
+            .filter((message) => message.ts > watermarkMs && message.followsAssistantReply === true)
+            .map((message) => message.ordinal),
+    );
+    if (postWatermarkOrdinals.size === 0) {
+        const noOpReason = "no reply-following user lines";
+        log(`[dreamer] retrospective: ${noOpReason}`);
+        return completedWindow(scan.maxScannedTs, noOpReason);
     }
 
     const abortController = new AbortController();
@@ -1383,7 +1578,35 @@ async function runRetrospectiveTask(
 
     let childSessionId: string | null = null;
     let hiddenHandle: HiddenRunHandle | null = null;
+    const hiddenUsages: HiddenCompletion["usage"][] = [];
     let promptSettled = false;
+    let invocationRecorded = false;
+    const recordInvocation = (
+        status: ReturnType<typeof failedInvocationStatus> | "completed",
+        messages?: unknown[],
+        error?: unknown,
+    ): void => {
+        if (!parent || !childSessionId || invocationRecorded) return;
+        invocationRecorded = true;
+        recordChildInvocation({
+            db,
+            parentSessionId: parent,
+            harness: deps.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
+            subagent: "dreamer",
+            task: config.task,
+            startedAt: helpers.invocationStartedAt,
+            status,
+            messages,
+            tokens:
+                deps.hiddenCompletionExecutor?.capabilities.harness === "opencode2" &&
+                hiddenUsages.length
+                    ? sumCompletionUsages(hiddenUsages)
+                    : undefined,
+            attemptedModel: config.model,
+            configuredModels: config.fallbackModels,
+            error,
+        });
+    };
     try {
         if (deps.hiddenCompletionExecutor) {
             hiddenHandle = await deps.hiddenCompletionExecutor.open({
@@ -1493,6 +1716,7 @@ async function runRetrospectiveTask(
                 },
             );
             promptSettled = true;
+            if (hiddenHandle) hiddenUsages.push((run.output as HiddenCompletion).usage);
             const output: unknown[] = hiddenHandle
                 ? ((run.output as { messages?: unknown[] }).messages ?? [])
                 : (run.output as unknown[]);
@@ -1503,18 +1727,7 @@ async function runRetrospectiveTask(
             run: { output: unknown[] } | null,
             watermark: number | null,
         ): { retrospectiveWatermarkMs: number | null; taskStateJson?: string } => {
-            if (parent && run) {
-                recordChildInvocation({
-                    db,
-                    parentSessionId: parent,
-                    harness: "opencode",
-                    subagent: "dreamer",
-                    task: config.task,
-                    startedAt: helpers.invocationStartedAt,
-                    status: "completed",
-                    messages: run.output,
-                });
-            }
+            if (run) recordInvocation("completed", run.output);
             return completedWindow(watermark);
         };
 
@@ -1651,6 +1864,11 @@ async function runRetrospectiveTask(
         );
         return finish(deepenRun, scan.maxScannedTs);
     } catch (error) {
+        recordInvocation(
+            abortController.signal.aborted ? "aborted" : failedInvocationStatus(error),
+            undefined,
+            error,
+        );
         if (!detectOverflow(error).isOverflow) throw error;
 
         const failures = (activeOverflow?.failures ?? 0) + 1;
@@ -1789,6 +2007,34 @@ async function runAgenticTask(
     let childSessionId: string | null = null;
     let promptSettled = false;
     let expiredArchived = 0;
+    const hiddenUsages: HiddenCompletion["usage"][] = [];
+    let invocationRecorded = false;
+    const recordInvocation = (
+        status: ReturnType<typeof failedInvocationStatus> | "completed",
+        messages?: unknown[],
+        error?: unknown,
+    ): void => {
+        if (!parent || !childSessionId || invocationRecorded) return;
+        invocationRecorded = true;
+        recordChildInvocation({
+            db,
+            parentSessionId: parent,
+            harness: deps.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
+            subagent: "dreamer",
+            task,
+            startedAt: invocationStartedAt,
+            status,
+            messages,
+            tokens:
+                deps.hiddenCompletionExecutor?.capabilities.harness === "opencode2" &&
+                hiddenUsages.length
+                    ? sumCompletionUsages(hiddenUsages)
+                    : undefined,
+            attemptedModel: config.model,
+            configuredModels: config.fallbackModels,
+            error,
+        });
+    };
     try {
         // Curate owns the TTL lifecycle transition. It runs after the memory-domain
         // lease heartbeat starts and uses the same authority-specific archive path
@@ -1919,6 +2165,9 @@ async function runAgenticTask(
                     callContext: `dreamer:${task}`,
                     metadata: { tokenBudget: config.tokenBudget, onBudgetUpdate },
                     allowEmpty: task === "curate",
+                    onOpened: (sessionId) => {
+                        childSessionId = sessionId;
+                    },
                     model: config.model,
                     fallbackModels: config.fallbackModels,
                     language: task === "curate" ? (config.language ?? deps.language) : undefined,
@@ -1928,6 +2177,7 @@ async function runAgenticTask(
                     ),
                     signal: abortController.signal,
                     parse: (text, completion): string | CurateValidatedOutput => {
+                        if (task === "maintain-docs") parseDocsProposalOutput(text);
                         if (task !== "curate") return text;
                         const memoryOperations = inspectCurateMemoryOperations(completion.messages);
                         if (text) validateCurateAssistantText(text);
@@ -1942,6 +2192,7 @@ async function runAgenticTask(
                     },
                 });
                 childSessionId = hidden.childSessionId;
+                hiddenUsages.push(hidden.completion.usage);
                 run = { output: hidden.completion.messages ?? [], validated: hidden.validated };
                 promptSettled = true;
             } else {
@@ -2016,6 +2267,7 @@ async function runAgenticTask(
                             const text = extractLatestAssistantText(messages);
                             if (task !== "curate") {
                                 if (!text) throw new Error("Dreamer returned no assistant output.");
+                                if (task === "maintain-docs") parseDocsProposalOutput(text);
                                 return text;
                             }
 
@@ -2068,40 +2320,25 @@ async function runAgenticTask(
             log(`[dreamer] curate safety summary: refused=${curateRefused}`);
         }
 
-        if (parent) {
-            recordChildInvocation({
-                db,
-                parentSessionId: parent,
-                harness: "opencode",
-                subagent: "dreamer",
-                task,
-                startedAt: invocationStartedAt,
-                status: "completed",
-                messages: run.output,
-            });
-        }
+        recordInvocation("completed", run.output);
 
         if (task === "maintain-docs" && docsHashes && changes) {
             try {
-                if (run.validated === "[]") {
-                    helpers.recordRun("completed", null, { progress: "no corrections proposed" });
-                    return {
-                        status: "completed",
-                        detail: "no corrections proposed",
-                        schedulePatch: { taskStateJson: JSON.stringify({ head: changes.head }) },
-                    };
-                }
-                const path = writeDocsProposal(
+                const { path, dropped } = writeDocsProposal(
                     docsDir,
                     String(run.validated),
                     config.docsMaxTokens ?? 12000,
                     docsHashes,
                     changes.head,
                 );
-                helpers.recordRun("completed", null, { progress: `proposal: ${path}` });
+                const outcome = path ? `proposal: ${path}` : "no corrections proposed";
+                const detail = dropped.length
+                    ? `${outcome}; dropped ${dropped.map(({ index, reason }) => `entry ${index + 1}: ${reason}`).join("; ")}`
+                    : outcome;
+                helpers.recordRun("completed", null, { progress: detail });
                 return {
                     status: "completed",
-                    detail: `proposal: ${path}`,
+                    detail,
                     schedulePatch: { taskStateJson: JSON.stringify({ head: changes.head }) },
                 };
             } catch (error) {
@@ -2164,6 +2401,13 @@ async function runAgenticTask(
                   }
                 : {}),
         };
+    } catch (error) {
+        recordInvocation(
+            abortController.signal.aborted ? "aborted" : failedInvocationStatus(error),
+            undefined,
+            error,
+        );
+        throw error;
     } finally {
         heartbeat.stop();
         if (childSessionId) takeCurateSafetyRefusalCount(childSessionId);

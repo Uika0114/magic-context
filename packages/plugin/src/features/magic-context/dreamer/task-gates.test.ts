@@ -1,8 +1,13 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { _resetHarnessForTesting, setHarness } from "../../../shared/harness";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import {
     getMemoriesByProject,
     getUnclassifiedMemoryIds,
@@ -10,15 +15,25 @@ import {
     recordMemoryVerifications,
     setMemoryClassification,
 } from "../memory";
+import { indexSingleMessage } from "../message-index";
 import { runMigrations } from "../migrations";
 import { advanceSessionActivity } from "../session-activity";
+import { recordSessionProjectIdentity } from "../session-project-storage";
 import { initializeDatabase } from "../storage-db";
-import { evaluateTaskGate, getDreamTaskBacklog } from "./task-gates";
+import {
+    evaluateTaskGate,
+    getDreamTaskBacklog,
+    getDreamTaskBacklogs,
+    identityHasProjectInput,
+    SCHEDULE_ACTIVITY_WINDOW_MS,
+    taskHasSchedulableInput,
+} from "./task-gates";
 import { formatDreamTaskBacklogs, processedDreamTaskItems } from "./task-registry";
 
 let db: Database | null = null;
 
 afterEach(() => {
+    _resetHarnessForTesting();
     if (db) closeQuietly(db);
     db = null;
 });
@@ -30,7 +45,201 @@ function freshDb(): Database {
     return database;
 }
 
+function indexedSession(
+    database: Database,
+    sessionId: string,
+    harness: string,
+    project: string,
+    indexedAt: number,
+): void {
+    database
+        .prepare(
+            "INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, ?, ?, ?)",
+        )
+        .run(sessionId, harness, project, 1);
+    database
+        .prepare(
+            "INSERT INTO message_history_index (session_id, harness, last_indexed_ordinal, updated_at) VALUES (?, ?, ?, ?)",
+        )
+        .run(sessionId, harness, 1, indexedAt);
+}
+
 describe("dream task backlog probes", () => {
+    test.each([
+        "opencode",
+        "opencode2",
+        "pi",
+        "omp",
+    ] as const)("retrospective counts only active-harness roots for %s, before and after a watermark", (harness) => {
+        setHarness(harness);
+        db = freshDb();
+        const project = "git:root-scope";
+        indexedSession(db, "root-ledger", harness, project, 100);
+        indexedSession(db, "root-index", harness, project, 400);
+        indexedSession(db, "child", harness, project, 900);
+        indexedSession(db, "foreign", harness === "opencode" ? "pi" : "opencode", project, 900);
+        db.prepare(
+            "INSERT INTO session_meta (session_id, harness, is_subagent) VALUES (?, ?, ?)",
+        ).run("root-ledger", harness, 0);
+        db.prepare(
+            "INSERT INTO session_meta (session_id, harness, is_subagent) VALUES (?, ?, ?)",
+        ).run("child", harness, 1);
+        advanceSessionActivity(db, "root-ledger", 300);
+        advanceSessionActivity(db, "child", 900);
+        for (const watermark of [null, 200]) {
+            expect(
+                getDreamTaskBacklog(db, project, "retrospective", {
+                    retrospectiveWatermarkMs: watermark,
+                }),
+            ).toEqual({ pending: 2, total: 2 });
+            expect(
+                getDreamTaskBacklogs(db, project, ["retrospective"], {
+                    retrospectiveWatermarkMs: watermark,
+                }).retrospective,
+            ).toEqual({ pending: 2, total: 2 });
+            expect(
+                evaluateTaskGate("retrospective", {
+                    db,
+                    projectIdentity: project,
+                    lastRunAt: null,
+                    retrospectiveWatermarkMs: watermark,
+                    promotionThreshold: 3,
+                }),
+            ).toBe(true);
+        }
+        db.prepare(
+            "DELETE FROM session_projects WHERE session_id IN ('root-ledger', 'root-index')",
+        ).run();
+        for (const watermark of [null, 200]) {
+            expect(
+                getDreamTaskBacklog(db, project, "retrospective", {
+                    retrospectiveWatermarkMs: watermark,
+                }),
+            ).toEqual({ pending: 0, total: 0 });
+            expect(
+                evaluateTaskGate("retrospective", {
+                    db,
+                    projectIdentity: project,
+                    lastRunAt: null,
+                    retrospectiveWatermarkMs: watermark,
+                    promotionThreshold: 3,
+                }),
+            ).toBe(false);
+        }
+    });
+
+    test("display polls reuse counts across unrelated writes and expire within sixty seconds", () => {
+        db = freshDb();
+        const project = "git:display-backlog";
+        indexedSession(db, "display-session", "opencode", project, 1);
+        const clock = spyOn(Date, "now").mockReturnValue(100_000);
+        const prepare = spyOn(db, "prepare");
+        const read = (display = true) =>
+            getDreamTaskBacklogs(db!, project, ["maintain-docs", "retrospective"], { display });
+        const countQueries = () =>
+            prepare.mock.calls.filter(([sql]) =>
+                /SELECT COUNT\(\*\) AS cnt\s+FROM (compartments c|session_projects)/.test(sql),
+            ).length;
+        try {
+            expect(read()["maintain-docs"]?.total).toBe(0);
+            for (let poll = 0; poll < 10; poll++) {
+                db.prepare(
+                    "INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('unrelated', ?)",
+                ).run(String(poll));
+                clock.mockReturnValue(100_000 + poll * 1_000);
+                expect(read()["maintain-docs"]?.total).toBe(0);
+            }
+            expect(countQueries()).toBe(3);
+            db.prepare(
+                "INSERT INTO compartments (session_id, sequence, start_message, end_message, title, content, created_at) VALUES (?, 1, 1, 1, 'new', 'summary', 1)",
+            ).run("display-session");
+            // Scheduling is exact even while a display snapshot is still fresh.
+            expect(read(false)["maintain-docs"]?.total).toBe(1);
+            clock.mockReturnValue(159_999);
+            const snapshot = read();
+            expect(snapshot["maintain-docs"]?.total).toBe(0);
+            snapshot["maintain-docs"]!.total = 999;
+            expect(read()["maintain-docs"]?.total).toBe(0);
+            clock.mockReturnValue(160_000);
+            expect(read()["maintain-docs"]?.total).toBe(1);
+            expect(countQueries()).toBe(9);
+        } finally {
+            prepare.mockRestore();
+            clock.mockRestore();
+        }
+    });
+
+    test("an empty task registry returns without requiring memory tables", () => {
+        db = new Database(":memory:");
+        expect(getDreamTaskBacklogs(db, "empty", [])).toEqual({});
+    });
+
+    test("backlog memo distinguishes non-finite watermarks from null", () => {
+        db = freshDb();
+        db.prepare(
+            "INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, ?, ?, ?)",
+        ).run("watermark-session", "opencode", "watermark-project", 1);
+        for (const value of [Number.POSITIVE_INFINITY, Number.NaN, null]) {
+            const options = { retrospectiveWatermarkMs: value };
+            expect(
+                getDreamTaskBacklogs(db, "watermark-project", ["retrospective"], options)
+                    .retrospective,
+            ).toEqual(getDreamTaskBacklog(db, "watermark-project", "retrospective", options));
+        }
+    });
+    test("backlog memo observes own and external writes, isolates handles and does not retain caller mutations", () => {
+        const dir = createTestTempDirFromPath(join(tmpdir(), "backlog-cache-"));
+        const reader = new Database(join(dir, "copy.db"));
+        initializeDatabase(reader);
+        runMigrations(reader);
+        const writer = new Database(join(dir, "copy.db"));
+        const other = freshDb();
+        const project = "git:backlog-cache";
+        const read = (database: Database) =>
+            getDreamTaskBacklogs(database, project, ["map-memories"]);
+        const add = (database: Database, content: string) =>
+            insertMemory(database, { projectPath: project, category: "ARCHITECTURE", content });
+        try {
+            add(reader, "first");
+            const first = read(reader);
+            expect(first["map-memories"]).toEqual({ pending: 1, total: 1 });
+            if (first["map-memories"]) first["map-memories"].total = 999;
+            expect(read(reader)["map-memories"]).toEqual({ pending: 1, total: 1 });
+            add(reader, "second");
+            expect(read(reader)["map-memories"]).toEqual({ pending: 2, total: 2 });
+            add(writer, "third");
+            expect(read(reader)["map-memories"]).toEqual({ pending: 3, total: 3 });
+            expect(read(other)["map-memories"]).toEqual({ pending: 0, total: 0 });
+        } finally {
+            reader.close();
+            writer.close();
+            other.close();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test("backlog memo bypasses expiring pools even when no database write occurs", () => {
+        db = freshDb();
+        const originalNow = Date.now;
+        try {
+            Date.now = () => 1000;
+            insertMemory(db, {
+                projectPath: "git:expiry-cache",
+                category: "ARCHITECTURE",
+                content: "expires",
+                expiresAt: 2000,
+            });
+            expect(
+                getDreamTaskBacklogs(db, "git:expiry-cache", ["map-memories"])["map-memories"],
+            ).toEqual({ pending: 1, total: 1 });
+            Date.now = () => 2000;
+            expect(
+                getDreamTaskBacklogs(db, "git:expiry-cache", ["map-memories"])["map-memories"],
+            ).toEqual({ pending: 0, total: 0 });
+        } finally {
+            Date.now = originalNow;
+        }
+    });
     test("map and classify probes match seeded candidate counts", () => {
         db = freshDb();
         const projectIdentity = "/repo/project";
@@ -224,6 +433,62 @@ describe("dream task backlog probes", () => {
         );
     });
 
+    test("SDK retrospective backlog uses indexed activity without a ledger", () => {
+        db = freshDb();
+        const project = "git:bridge-backlog";
+        indexedSession(db, "old", "opencode", project, 100);
+        indexedSession(db, "at-watermark", "opencode", project, 200);
+        indexedSession(db, "fresh", "opencode", project, 300);
+        indexedSession(db, "newest", "opencode", project, 400);
+        indexedSession(db, "foreign", "opencode", "git:other", 500);
+        // Binding changes without messages are not session activity.
+        db.prepare(
+            "INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, ?, ?, ?)",
+        ).run("unindexed", "opencode", project, 9999);
+        db.prepare(
+            "INSERT INTO task_schedule_state (project_path, task, retrospective_watermark_ms) VALUES (?, ?, ?)",
+        ).run(project, "retrospective", 200);
+
+        expect(getDreamTaskBacklog(db, project, "retrospective")).toEqual({ pending: 2, total: 2 });
+        expect(getDreamTaskBacklogs(db, project, ["retrospective"]).retrospective).toEqual({
+            pending: 2,
+            total: 2,
+        });
+        // A bounded scan must leave the later session pending, rather than report zero.
+        expect(
+            getDreamTaskBacklog(db, project, "retrospective", {
+                retrospectiveWatermarkMs: 300,
+            }),
+        ).toEqual({ pending: 1, total: 1 });
+        expect(
+            getDreamTaskBacklog(db, project, "retrospective", {
+                retrospectiveWatermarkMs: 400,
+            }),
+        ).toEqual({ pending: 0, total: 0 });
+    });
+
+    test("Pi retrospective backlog keeps ledger precision with mixed indexed sessions", () => {
+        setHarness("pi");
+        db = freshDb();
+        const project = "git:pi-backlog";
+        indexedSession(db, "idle-pi", "pi", project, 9999);
+        indexedSession(db, "active-pi", "pi", project, 100);
+        indexedSession(db, "bridge", "hermes", project, 300);
+        advanceSessionActivity(db, "idle-pi", 200);
+        advanceSessionActivity(db, "active-pi", 300);
+
+        expect(
+            getDreamTaskBacklog(db, project, "retrospective", {
+                retrospectiveWatermarkMs: 200,
+            }),
+        ).toEqual({ pending: 1, total: 1 });
+        expect(
+            getDreamTaskBacklog(db, project, "retrospective", {
+                retrospectiveWatermarkMs: 300,
+            }),
+        ).toEqual({ pending: 0, total: 0 });
+    });
+
     test("processed count is the start-to-end backlog reduction", () => {
         expect(processedDreamTaskItems(17, 5)).toBe(12);
         expect(processedDreamTaskItems(5, 7)).toBe(0);
@@ -231,6 +496,93 @@ describe("dream task backlog probes", () => {
 });
 
 describe("evaluateTaskGate", () => {
+    test("SDK retrospective scheduling retains old bindings with fresh indexed activity", () => {
+        db = freshDb();
+        const project = "git:bridge-schedule";
+        const now = SCHEDULE_ACTIVITY_WINDOW_MS + 200;
+        indexedSession(db, "bridge", "opencode", project, 200);
+        expect(taskHasSchedulableInput("retrospective", db, project, now)).toBe(false);
+        expect(identityHasProjectInput(db, project, now)).toBe(false);
+        db.prepare("UPDATE message_history_index SET updated_at = 300 WHERE session_id = ?").run(
+            "bridge",
+        );
+        expect(taskHasSchedulableInput("retrospective", db, project, now)).toBe(true);
+        expect(identityHasProjectInput(db, project, now)).toBe(true);
+    });
+
+    test("SDK retrospective gate reopens on indexed turns without host events", () => {
+        db = freshDb();
+        const projectIdentity = "git:bridge-gate";
+        const originalNow = Date.now;
+        const context = {
+            db,
+            projectIdentity,
+            lastRunAt: 9999,
+            retrospectiveWatermarkMs: 200,
+            promotionThreshold: 3,
+        };
+        try {
+            Date.now = () => 100;
+            recordSessionProjectIdentity(db, "bridge", projectIdentity);
+            Date.now = () => 300;
+            recordSessionProjectIdentity(db, "bridge", projectIdentity);
+            indexSingleMessage(db, "bridge", {
+                id: "first",
+                ordinal: 1,
+                role: "user",
+                parts: [{ type: "text", text: "First turn" }],
+                createdAt: 300,
+            });
+            expect(
+                db
+                    .prepare("SELECT updated_at FROM session_projects WHERE session_id = ?")
+                    .get("bridge"),
+            ).toEqual({ updated_at: 100 });
+            expect(
+                db
+                    .prepare(
+                        "SELECT 1 FROM schema_migrations_meta WHERE key LIKE 'retrospective_activity:%'",
+                    )
+                    .get(),
+            ).toBeNull();
+            expect(evaluateTaskGate("retrospective", context)).toBe(true);
+            context.retrospectiveWatermarkMs = 300;
+            expect(evaluateTaskGate("retrospective", context)).toBe(false);
+
+            Date.now = () => 400;
+            indexSingleMessage(db, "bridge", {
+                id: "second",
+                ordinal: 2,
+                role: "user",
+                parts: [{ type: "text", text: "Second turn" }],
+                createdAt: 400,
+            });
+            expect(evaluateTaskGate("retrospective", context)).toBe(true);
+        } finally {
+            Date.now = originalNow;
+        }
+    });
+
+    test("Pi retrospective gate prefers ledger timestamps over index maintenance", () => {
+        setHarness("pi");
+        db = freshDb();
+        const projectIdentity = "git:pi-gate";
+        indexedSession(db, "pi-session", "pi", projectIdentity, 9999);
+        advanceSessionActivity(db, "pi-session", 200);
+        const context = {
+            db,
+            projectIdentity,
+            lastRunAt: 9999,
+            retrospectiveWatermarkMs: 200,
+            promotionThreshold: 3,
+        };
+        expect(evaluateTaskGate("retrospective", context)).toBe(false);
+        advanceSessionActivity(db, "pi-session", 201);
+        expect(evaluateTaskGate("retrospective", context)).toBe(true);
+        context.retrospectiveWatermarkMs = 201;
+        expect(evaluateTaskGate("retrospective", context)).toBe(false);
+    });
+
     test("classify-memories runs when active memories exist", () => {
         db = freshDb();
         const projectIdentity = "/repo/project";

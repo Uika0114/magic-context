@@ -6,7 +6,7 @@ import { closeQuietly } from "../../../shared/sqlite-helpers";
 import { insertMemory } from "../memory/storage-memory";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
-import { acquireLease, releaseLease } from "./lease";
+import { acquireLease, getLeaseGeneration, getLeaseHolder, releaseLease } from "./lease";
 import { setDreamState } from "./storage-dream-state";
 import {
     deleteTaskScheduleRowsForProject,
@@ -122,6 +122,8 @@ describe("task-scheduler — manual lease wait", () => {
 describe("task-scheduler — planDueTasks", () => {
     it("first-seed does NOT fire immediately (next_due in the future)", () => {
         db = freshDb();
+        // An active memory gives verify its input; without one it gets no row.
+        seedActiveMemory(db);
         const now = Date.UTC(2026, 0, 1, 12, 0); // midday
         const due = planDueTasks(db, PROJECT, [cfg("verify", "0 3 * * *")], now);
         expect(due).toHaveLength(0);
@@ -133,6 +135,7 @@ describe("task-scheduler — planDueTasks", () => {
 
     it("seeds last_run_at from legacy last_dream_at (no full historical pass)", () => {
         db = freshDb();
+        seedActiveMemory(db);
         setDreamState(db, `last_dream_at:${PROJECT}`, "555000");
         planDueTasks(db, PROJECT, [cfg("verify", "0 3 * * *")], Date.now());
         expect(getTaskScheduleState(db, PROJECT, "verify")?.lastRunAt).toBe(555000);
@@ -140,6 +143,9 @@ describe("task-scheduler — planDueTasks", () => {
 
     it("prunes retired task rows not in the canonical config set", () => {
         db = freshDb();
+        // An active memory gives verify and curate their input, and keeps the
+        // project from being pruned as idle while retired rows are checked.
+        seedActiveMemory(db);
         // Simulate stale rows from old scheduler configurations so pruning can
         // remove task names that are no longer canonical.
         for (const task of ["improve", "consolidate", "archive-stale", "render-mural"] as const) {
@@ -173,6 +179,7 @@ describe("task-scheduler — planDueTasks", () => {
 
     it("prunes against the canonical set, not the caller's filtered list", () => {
         db = freshDb();
+        seedActiveMemory(db);
         const nextDueAt = Date.now() + 60_000;
         // A canonical task omitted by a host capability filter must retain its
         // durable schedule coordinates and incremental watermarks.
@@ -203,6 +210,8 @@ describe("task-scheduler — planDueTasks", () => {
     it("deleteTaskScheduleRowsForProject removes ALL rows for an orphaned project only", () => {
         db = freshDb();
         const orphan = "dir:deadworktree";
+        seedActiveMemory(db, orphan);
+        seedActiveMemory(db);
         planDueTasks(
             db,
             orphan,
@@ -263,13 +272,16 @@ describe("task-scheduler — planDueTasks", () => {
 
     it("enabling a previously disabled task seeds a future slot", () => {
         db = freshDb();
+        // An active memory gives verify its input, so only the schedule decides
+        // whether its row is seeded.
+        seedActiveMemory(db);
         const now = Date.UTC(2026, 0, 1, 12, 0);
         // Disabled registration leaves no shared row.
-        planDueTasks(db, PROJECT, [cfg("maintain-docs", "")], now);
-        expect(getTaskScheduleState(db, PROJECT, "maintain-docs")).toBeNull();
+        planDueTasks(db, PROJECT, [cfg("verify", "")], now);
+        expect(getTaskScheduleState(db, PROJECT, "verify")).toBeNull();
         // Now enable it: a fresh next_due is computed (future, not immediate).
-        planDueTasks(db, PROJECT, [cfg("maintain-docs", "0 3 * * *")], now);
-        const state = getTaskScheduleState(db, PROJECT, "maintain-docs");
+        planDueTasks(db, PROJECT, [cfg("verify", "0 3 * * *")], now);
+        const state = getTaskScheduleState(db, PROJECT, "verify");
         expect(state?.nextDueAt).not.toBeNull();
         expect(state?.nextDueAt).toBeGreaterThan(now);
         expect(state?.schedule).toBe("0 3 * * *");
@@ -277,6 +289,7 @@ describe("task-scheduler — planDueTasks", () => {
 
     it("changing the cron recomputes next_due_at from the new schedule", () => {
         db = freshDb();
+        seedActiveMemory(db);
         const now = Date.UTC(2026, 0, 1, 12, 0);
         planDueTasks(db, PROJECT, [cfg("verify", "0 3 * * *")], now);
         const before = getTaskScheduleState(db, PROJECT, "verify")?.nextDueAt;
@@ -290,6 +303,7 @@ describe("task-scheduler — planDueTasks", () => {
 
     it("schedule edits keep an armed earlier slot without replaying old successful runs", () => {
         db = freshDb();
+        seedActiveMemory(db);
         const now = Date.UTC(2026, 0, 1, 12, 0);
         planDueTasks(db, PROJECT, [cfg("verify", "0 * * * *")], now);
         const before = getTaskScheduleState(db, PROJECT, "verify");
@@ -301,6 +315,7 @@ describe("task-scheduler — planDueTasks", () => {
 
     it("legacy row (schedule IS NULL) with a live next_due is backfilled, not recomputed", () => {
         db = freshDb();
+        seedActiveMemory(db);
         const now = Date.now();
         const due = now - 1000;
         // Simulate a pre-column row: live next_due in the past, schedule NULL.
@@ -683,6 +698,42 @@ describe("task-scheduler — runDueTasksForProject", () => {
 });
 
 describe("task-scheduler — runManualDream", () => {
+    // Only project-memory tasks are refused with memory off; maintain-docs and the
+    // other tasks that serve different settings stay runnable (task-settings-gate.test.ts).
+    it("memory-off refuses even forced memory and classifier tasks before any store read", async () => {
+        const unreadable = {
+            prepare() {
+                throw new Error("memory-off store read");
+            },
+        } as unknown as Database;
+        let executed = 0;
+        const executor = async (): Promise<TaskExecOutcome> => {
+            executed += 1;
+            return { status: "completed" };
+        };
+        for (const task of [
+            "curate",
+            "classify-memories",
+            "map-memories",
+            "refresh-primers",
+        ] as const) {
+            const tasks = [cfg(task, "0 3 * * *")];
+            const deps = {
+                db: unreadable,
+                projectIdentity: PROJECT,
+                tasks,
+                executor,
+                projectMemoryEnabled: false,
+            };
+            const result = await runManualDream({ ...deps, task });
+            expect(result.ran).toEqual([]);
+            expect(result.backlogBefore).toEqual({});
+            expect((await runManualDream(deps)).ran).toEqual([]);
+            expect(await runDueTasksForProject(deps)).toBe(0);
+        }
+        expect(executed).toBe(0);
+    });
+
     it("no task arg runs ALL enabled tasks regardless of schedule (not due)", async () => {
         db = freshDb();
         seedActiveMemory(db);
@@ -806,5 +857,188 @@ describe("task-scheduler — runManualDream", () => {
             task: "not-a-task" as never,
         });
         expect(result.ran).toEqual([]);
+    });
+});
+
+describe("task-scheduler — batch cancellation", () => {
+    it("pre-cancelled scheduled and manual batches do not write schedules, gates or leases", async () => {
+        db = freshDb();
+        const now = Date.now();
+        forceDue(db, "verify", now); // No memories: this row would be advanced as a gate skip.
+        const stale = getTaskScheduleState(db, PROJECT, "verify");
+        if (!stale) throw new Error("missing verify fixture");
+        writeTaskScheduleState(db, { ...stale, task: "retired-task", retryCount: 2 });
+        const before = db.prepare("SELECT total_changes() AS writes").get();
+        const signal = AbortSignal.abort();
+        const executor = async (): Promise<TaskExecOutcome> => {
+            throw new Error("pre-cancelled batch started an executor");
+        };
+        const deps = {
+            db,
+            projectIdentity: PROJECT,
+            tasks: [cfg("verify", "0 4 * * 0")],
+            executor,
+            signal,
+        };
+
+        expect(await runDueTasksForProject({ ...deps, now })).toBe(0);
+        const manual = await runManualDream({ ...deps, task: "verify" });
+
+        expect(manual.ran).toEqual([]);
+        expect(manual.failed).toEqual([]);
+        expect(manual.deferredBusy).toEqual([]);
+        expect(db.prepare("SELECT total_changes() AS writes").get()).toEqual(before);
+    });
+
+    it.each([
+        false,
+        true,
+    ])("wakes immediately without touching the external lease generation (release races: %s)", async (releaseRaces) => {
+        const database = freshDb();
+        db = database;
+        const now = Date.now();
+        forceDue(database, "curate", now);
+        const leaseKey = leaseKeyFor("curate", PROJECT);
+        const otherHolder = "another-process";
+        expect(acquireLease(database, otherHolder, leaseKey)).toBe(true);
+        const generation = getLeaseGeneration(database, leaseKey);
+        const before = getTaskScheduleState(database, PROJECT, "curate");
+        const controller = new AbortController();
+        let calls = 0;
+        const executor = async (): Promise<TaskExecOutcome> => {
+            calls += 1;
+            return { status: "completed" };
+        };
+
+        const started = performance.now();
+        const pending = runManualDream({
+            db: database,
+            projectIdentity: PROJECT,
+            tasks: [cfg("curate", "0 3 * * *")],
+            task: "curate",
+            signal: controller.signal,
+            executor,
+        });
+        // A hung waiter should fail this test after its next poll, not hold the lease
+        // or leave background work until the production 60-second timeout.
+        const fallbackRelease = setTimeout(
+            () => releaseLease(database, otherHolder, leaseKey),
+            1000,
+        );
+        try {
+            if (releaseRaces) releaseLease(database, otherHolder, leaseKey);
+            controller.abort();
+            const result = await pending;
+            expect(performance.now() - started).toBeLessThan(1500);
+            expect(calls).toBe(0);
+            expect(result.deferredBusy).toEqual([]);
+            expect(getLeaseHolder(database, leaseKey)).toBe(releaseRaces ? null : otherHolder);
+            expect(getLeaseGeneration(database, leaseKey)).toBe(generation);
+            expect(getTaskScheduleState(database, PROJECT, "curate")).toEqual(before);
+        } finally {
+            clearTimeout(fallbackRelease);
+        }
+    });
+
+    it("awaits executor cleanup under its lease and does not charge an abort rejection", async () => {
+        const database = freshDb();
+        db = database;
+        seedActiveMemory(database);
+        const now = Date.now();
+        const tasks = [cfg("verify", "0 3 * * *"), cfg("curate", "0 3 * * *")];
+        forceDue(database, "verify", now);
+        forceDue(database, "curate", now);
+        const verify = getTaskScheduleState(database, PROJECT, "verify");
+        const curate = getTaskScheduleState(database, PROJECT, "curate");
+        const leaseKey = leaseKeyFor("verify", PROJECT);
+        const controller = new AbortController();
+        const ran: string[] = [];
+        let releaseCleanup!: () => void;
+        const cleanup = new Promise<void>((resolve) => {
+            releaseCleanup = resolve;
+        });
+        const pending = runDueTasksForProject({
+            db: database,
+            projectIdentity: PROJECT,
+            tasks,
+            now,
+            signal: controller.signal,
+            executor: async (task, ctx) => {
+                ran.push(task.task);
+                expect(ctx.signal).toBe(controller.signal);
+                await cleanup;
+                ctx.signal?.throwIfAborted();
+                return { status: "completed" };
+            },
+        });
+        const holder = getLeaseHolder(database, leaseKey);
+        try {
+            expect(ran).toEqual(["verify"]);
+            expect(holder).not.toBeNull();
+            controller.abort();
+            await Promise.resolve();
+            expect(getLeaseHolder(database, leaseKey)).toBe(holder);
+            expect(acquireLease(database, "other-owner", leaseKey)).toBe(false);
+        } finally {
+            releaseCleanup();
+            await pending;
+        }
+        expect(ran).toEqual(["verify"]);
+        expect(getTaskScheduleState(database, PROJECT, "verify")).toEqual(verify);
+        expect(getTaskScheduleState(database, PROJECT, "curate")).toEqual(curate);
+        expect(getLeaseHolder(database, leaseKey)).toBeNull();
+    });
+
+    it.each([
+        "cancelled-skip",
+        "independent-abort-error",
+        "completed",
+    ] as const)("settles only the appropriate manual outcome after an abort: %s", async (outcome) => {
+        db = freshDb();
+        const now = Date.now();
+        forceDue(db, "curate", now);
+        const before = getTaskScheduleState(db, PROJECT, "curate");
+        const controller = new AbortController();
+        const result = await runManualDream({
+            db,
+            projectIdentity: PROJECT,
+            tasks: [cfg("curate", "0 3 * * *")],
+            signal: controller.signal,
+            task: "curate",
+            executor: async () => {
+                controller.abort();
+                if (outcome === "cancelled-skip") {
+                    return { status: "skipped", cancelled: true, detail: "batch cancelled" };
+                }
+                if (outcome === "independent-abort-error") {
+                    throw new DOMException("provider timeout", "AbortError");
+                }
+                return {
+                    status: "completed",
+                    detail: "persisted",
+                    schedulePatch: { taskStateJson: '{"done":true}' },
+                };
+            },
+        });
+        const state = getTaskScheduleState(db, PROJECT, "curate");
+        expect(getLeaseHolder(db, leaseKeyFor("curate", PROJECT))).toBeNull();
+        if (outcome === "cancelled-skip") {
+            expect(result.ran).toEqual([]);
+            expect(result.failed).toEqual([]);
+            expect(result.skipped).toBeUndefined();
+            expect(state).toEqual(before);
+        } else if (outcome === "independent-abort-error") {
+            expect(result.failed).toEqual(["curate"]);
+            expect(state?.lastStatus).toBe("failed");
+            expect(state?.lastError).toContain("provider timeout");
+            expect(state?.retryCount).toBe(1);
+            expect(state?.nextDueAt).toBe(before?.nextDueAt);
+        } else {
+            expect(result.ran).toEqual(["curate"]);
+            expect(result.details).toEqual(["persisted"]);
+            expect(state?.lastStatus).toBe("completed");
+            expect(state?.nextDueAt).toBeGreaterThan(now);
+            expect(state?.taskStateJson).toBe('{"done":true}');
+        }
     });
 });

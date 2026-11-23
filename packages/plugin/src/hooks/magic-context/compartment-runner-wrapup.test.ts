@@ -1,7 +1,7 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, it, mock, spyOn } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,12 +18,15 @@ import { getMemoriesByProject } from "../../features/magic-context/memory/storag
 import { runMigrations } from "../../features/magic-context/migrations";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { reserveProtectedTailDrainTokens } from "../../features/magic-context/storage-meta-persisted";
+import { getPendingOps } from "../../features/magic-context/storage-ops";
 import { getPrimerCandidatesForProject } from "../../features/magic-context/storage-primers";
+import { insertTag } from "../../features/magic-context/storage-tags";
 import { getUserMemoryCandidates } from "../../features/magic-context/user-memory/storage-user-memory";
 import type { PluginContext } from "../../plugin/types";
 import * as loggerModule from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { createV2RawMessageProvider, createV2RawMessageReader } from "../../v2/hooks/store";
 import {
     getV2StoreReaderDebugCounters,
@@ -269,6 +272,76 @@ async function runWithLease(args: {
 }
 
 describe("runCompartmentAgent wrapup controls", () => {
+    it("OpenCode publish reads only new IDs inside the writer and prepares drops outside it", async () => {
+        const db = createDb();
+        const sessionId = "ses-publish-lock-scope";
+        insertTag(db, sessionId, "m-1:p0", "message", 10, 1);
+        const scanStates: boolean[] = [];
+        const queueStates: boolean[] = [];
+        const rawReadStates: boolean[] = [];
+        const lockedCompartmentReads: string[] = [];
+        const prepare = db.prepare.bind(db);
+        const prepareSpy = spyOn(db, "prepare").mockImplementation((sql) => {
+            if (
+                db.inTransaction &&
+                /FROM compartments WHERE session_id = \? ORDER BY sequence/.test(sql)
+            ) {
+                lockedCompartmentReads.push(sql);
+            }
+            const statement = prepare(sql);
+            if (
+                sql.startsWith("SELECT") &&
+                sql.includes("FROM tags") &&
+                sql.includes("status = 'active'")
+            ) {
+                const all = statement.all.bind(statement);
+                spyOn(statement, "all").mockImplementation((...params) => {
+                    scanStates.push(db.inTransaction);
+                    return all(...params);
+                });
+            }
+            if (sql.startsWith("INSERT INTO pending_ops")) {
+                const run = statement.run.bind(statement);
+                spyOn(statement, "run").mockImplementation((...params) => {
+                    queueStates.push(db.inTransaction);
+                    return run(...params);
+                });
+            }
+            return statement;
+        });
+        const unregister = setRawMessageProvider(sessionId, {
+            readMessages: () => {
+                rawReadStates.push(db.inTransaction);
+                return rawMessages(3);
+            },
+            getMessageCount: () => 3,
+        });
+        try {
+            await runWithLease({
+                db,
+                sessionId,
+                snapshot: wrapupSnapshot(db, sessionId),
+                forceKeepLastCompartment: true,
+                forceDrainQuota: true,
+                memoryEnabled: false,
+            });
+            expect(getCompartments(db, sessionId)).toHaveLength(1);
+            expect(getPendingOps(db, sessionId).map((op) => op.tagId)).toEqual([1]);
+            expect(scanStates.length).toBeGreaterThan(0);
+            expect(scanStates.every((inTransaction) => !inTransaction)).toBe(true);
+            expect(rawReadStates.length).toBeGreaterThan(0);
+            expect(rawReadStates.every((inTransaction) => !inTransaction)).toBe(true);
+            expect(queueStates).toEqual([true]);
+            expect(lockedCompartmentReads).toEqual([
+                "SELECT id FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT ?",
+            ]);
+        } finally {
+            unregister();
+            prepareSpy.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
     it("persists a forced final compartment but skips facts, user observations, and primers", async () => {
         const project = resolveProjectIdentity("/tmp/wrapup-runner");
         for (const forceKeepLastCompartment of [true, false]) {
@@ -400,6 +473,7 @@ describe("runCompartmentAgent wrapup controls", () => {
                     eligibleEndMessageId: "m-8",
                     rawRangeFingerprint: "",
                     trueRawEligibleTokens: 1_000,
+                    summaryRemovedEligibleTokens: 1_000,
                 };
                 const chunk = readSessionChunk(sessionId, 220, 1, snapshot.eligibleEndOrdinal);
                 expect(chunk.hasMore).toBe(true);
@@ -444,6 +518,7 @@ describe("runCompartmentAgent wrapup controls", () => {
                     eligibleEndMessageId: "m-4",
                     rawRangeFingerprint: "",
                     trueRawEligibleTokens: 1_000,
+                    summaryRemovedEligibleTokens: 1_000,
                 };
                 const chunk = readSessionChunk(sessionId, 10_000, 1, 5);
                 expect(chunk.completedToolArcs).toEqual([{ start: 2, end: 3 }]);
@@ -505,7 +580,7 @@ describe("runCompartmentAgent wrapup controls", () => {
     it("keeps a 10K-row v2 post-historian publish bounded and closes every reader", async () => {
         const db = createDb();
         const sessionId = "ses-v2-post-historian";
-        const root = mkdtempSync(join(tmpdir(), "mc-v2-post-historian-"));
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-v2-post-historian-"));
         const storePath = join(root, "opencode.db");
         const store = new Database(storePath);
         const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
@@ -581,6 +656,7 @@ describe("runCompartmentAgent wrapup controls", () => {
                 createdAt: Date.now(),
                 rawRangeFingerprint: "",
                 trueRawEligibleTokens: 10_000,
+                summaryRemovedEligibleTokens: 10_000,
                 oversizeAtomicUnit: false,
                 boundaryReason: "test",
             };
@@ -652,6 +728,7 @@ describe("runCompartmentAgent wrapup controls", () => {
                     ...rawTypes,
                     9_899,
                     sessionId,
+                    sessionId,
                     ...rawTypes,
                     9_949,
                     Number.MAX_SAFE_INTEGER,
@@ -672,6 +749,30 @@ describe("runCompartmentAgent wrapup controls", () => {
             closeQuietly(store);
             closeQuietly(db);
             rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    it("keeps the manual quota override when a stale force-band head refreshes below the minimum", async () => {
+        const db = createDb();
+        const sessionId = "ses-refresh-small-manual-boundary";
+        try {
+            await withProvider(sessionId, 3, async () => {
+                const fresh = {
+                    ...wrapupSnapshot(db, sessionId, 87),
+                    mode: "incremental-runner" as const,
+                    summaryRemovedEligibleTokens: 0,
+                };
+                await runWithLease({
+                    db,
+                    sessionId,
+                    snapshot: { ...fresh, rawRangeFingerprint: "stale-fingerprint" },
+                    forceDrainQuota: true,
+                    refreshBoundarySnapshot: () => fresh,
+                });
+            });
+            expect(getCompartments(db, sessionId)[0]?.endMessage).toBe(1);
+        } finally {
+            closeQuietly(db);
         }
     });
 

@@ -1,18 +1,16 @@
 import { describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import { resolveEpochFloorForPass } from "../features/magic-context/storage-meta-persisted";
 import { buildOpenCodeConfigWarningBanner } from "../shared/config-warning-surface";
-import { resolveHistorianModel } from "../shared/model-resolution";
+import { resolveDreamerTaskModel, resolveHistorianModel } from "../shared/model-resolution";
 import { Database } from "../shared/sqlite";
-import { createTestTempDir } from "../shared/test-temp-dir";
+import { createTestTempDir, createTestTempDirFromPath } from "../shared/test-temp-dir";
 import {
-    getWindowOverlay,
-    reloadWindowOverlay,
-    setWindowOverlayPath,
-} from "../shared/window-geometry";
+    MURAL_MODEL_DEPRECATION_WARNING,
+    WINDOW_OVERLAY_PATH_DEPRECATION_WARNING,
+} from "./deprecated-config";
 import { loadPluginConfig, loadPluginConfigDetailed } from "./index";
 import { resolveConfigProfile } from "./profiles";
 import { getProtectedTokensTierOverrides } from "./project-security";
@@ -28,7 +26,7 @@ import { RUST_COMPACTION_OFF_WARNING } from "./transform-mode";
  * contain a project config so only the user config is loaded.
  */
 function loadWithUserConfig(configText: string, extraEnv: Record<string, string> = {}) {
-    const xdg = mkdtempSync(join(tmpdir(), "mc-config-test-"));
+    const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-config-test-"));
     // Hard cutover: the loader reads user config from <XDG>/cortexkit/.
     const configDir = join(xdg, "cortexkit");
     const fs = require("node:fs") as typeof import("node:fs");
@@ -45,7 +43,7 @@ function loadWithUserConfig(configText: string, extraEnv: Record<string, string>
 
     // Use a directory that definitely has no project config so only the
     // user config feeds the loader. We use a sibling temp directory.
-    const projectDir = mkdtempSync(join(tmpdir(), "mc-config-proj-"));
+    const projectDir = createTestTempDirFromPath(join(tmpdir(), "mc-config-proj-"));
     try {
         return loadPluginConfig(projectDir);
     } finally {
@@ -76,8 +74,8 @@ function loadWithUserAndProjectConfig(
     projectConfigText: string,
     extraEnv: Record<string, string> = {},
 ) {
-    const xdg = mkdtempSync(join(tmpdir(), "mc-config-test-"));
-    const projectDir = mkdtempSync(join(tmpdir(), "mc-config-proj-"));
+    const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-config-test-"));
+    const projectDir = createTestTempDirFromPath(join(tmpdir(), "mc-config-proj-"));
     const fs = require("node:fs") as typeof import("node:fs");
     // Hard cutover: user config at <XDG>/cortexkit/, project at <root>/.cortexkit/.
     const configDir = join(xdg, "cortexkit");
@@ -123,45 +121,25 @@ function loadWithUserAndProjectConfig(
     }
 }
 
-describe("loadPluginConfig — Fusiform overlay reload", () => {
-    it("does not invalidate a same-path overlay during routine config reads", () => {
-        const overlayDir = mkdtempSync(join(tmpdir(), "mc-config-overlay-"));
-        const overlayPath = join(overlayDir, "window-overlay.json");
-        const configText = JSON.stringify({ models: { window_overlay_path: overlayPath } });
-        const writeOverlay = (modelId: string) =>
-            writeFileSync(
-                overlayPath,
-                JSON.stringify({
-                    schema: "fusiform-window-overlay/v1",
-                    generated_at: "2026-09-01T00:00:00Z",
-                    minted_provider_ids: [],
-                    cells: [{ provider_id: "hunt-provider", model_id: modelId, facts: {} }],
-                }),
-            );
+describe("loadPluginConfig — retired Fusiform window path", () => {
+    it("parses the old key but warns once that it is ignored", () => {
+        const path = "/tmp/retired-fusiform-window.json";
+        const config = loadWithUserConfig(
+            JSON.stringify({ models: { window_overlay_path: path } }),
+        );
 
-        try {
-            writeOverlay("before-rewrite");
-            loadWithUserConfig(configText);
-            expect(getWindowOverlay()?.cells[0]?.model_id).toBe("before-rewrite");
-
-            writeOverlay("after-rewrite");
-            expect(getWindowOverlay()?.cells[0]?.model_id).toBe("before-rewrite");
-
-            loadWithUserConfig(configText);
-            expect(getWindowOverlay()?.cells[0]?.model_id).toBe("before-rewrite");
-
-            reloadWindowOverlay(overlayPath);
-            expect(getWindowOverlay()?.cells[0]?.model_id).toBe("after-rewrite");
-        } finally {
-            setWindowOverlayPath(undefined);
-            rmSync(overlayDir, { recursive: true, force: true });
-        }
+        expect(config.models?.window_overlay_path).toBe(path);
+        const warnings = config.configWarnings?.filter((message) =>
+            message.includes("models.window_overlay_path"),
+        );
+        expect(warnings).toHaveLength(1);
+        expect(warnings?.[0]).toContain(WINDOW_OVERLAY_PATH_DEPRECATION_WARNING);
     });
 });
 
 describe("loadPluginConfig — preload user-config isolation", () => {
     it("resolves schema-default embedding config for a fixture with no config (#388)", () => {
-        const projectDir = mkdtempSync(join(tmpdir(), "mc-config-preload-fixture-"));
+        const projectDir = createTestTempDirFromPath(join(tmpdir(), "mc-config-preload-fixture-"));
         try {
             // The test preload owns this default. A per-test XDG_CONFIG_HOME assignment
             // still overrides it through loadWithUserConfig below.
@@ -270,6 +248,83 @@ describe("loadPluginConfig — graduated mural config", () => {
             expect.stringContaining('Deprecated "experimental.mural"'),
         );
     });
+
+    it("loads a config with the retired mural.model, warns once, and leaves compress-cues on the dreamer model", () => {
+        const result = loadWithUserConfig(
+            JSON.stringify({
+                mural: { enabled: true, model: "google/antigravity-gemini-3.8-flash" },
+                dreamer: {
+                    opencode: { model: "open/dreamer-default" },
+                    pi: { model: "pi/dreamer-default" },
+                },
+            }),
+        );
+
+        expect(result.mural.enabled).toBe(true);
+        expect(
+            (result.configWarnings ?? []).filter((w) =>
+                w.endsWith(MURAL_MODEL_DEPRECATION_WARNING),
+            ),
+        ).toHaveLength(1);
+        expect(MURAL_MODEL_DEPRECATION_WARNING).toContain("mural.model");
+        expect(
+            resolveDreamerTaskModel({ config: result, harness: "opencode", task: "compress-cues" })
+                .primary,
+        ).toEqual({
+            model: "open/dreamer-default",
+            sourceConfigKey: "dreamer.opencode.model",
+        });
+        expect(
+            resolveDreamerTaskModel({ config: result, harness: "pi", task: "compress-cues" })
+                .primary,
+        ).toEqual({
+            model: "pi/dreamer-default",
+            sourceConfigKey: "dreamer.pi.model",
+        });
+    });
+
+    it("emits no mural.model warning when the key is absent", () => {
+        const result = loadWithUserConfig(JSON.stringify({ mural: { enabled: true } }));
+
+        expect((result.configWarnings ?? []).some((w) => w.includes("mural.model"))).toBe(false);
+    });
+
+    it("lets a project choose the compress-cues task model like any other dreamer task model", () => {
+        const result = loadWithUserAndProjectConfig(
+            JSON.stringify({ dreamer: { opencode: { model: "open/user-default" } } }),
+            JSON.stringify({
+                mural: { model: "repo/ignored" },
+                dreamer: {
+                    opencode: {
+                        tasks: {
+                            "compress-cues": { model: "open/project-cues" },
+                            curate: { model: "open/project-curate" },
+                        },
+                    },
+                },
+            }),
+        );
+
+        expect(
+            resolveDreamerTaskModel({ config: result, harness: "opencode", task: "compress-cues" })
+                .primary,
+        ).toEqual({
+            model: "open/project-cues",
+            sourceConfigKey: "dreamer.opencode.tasks.compress-cues.model",
+        });
+        expect(
+            resolveDreamerTaskModel({ config: result, harness: "opencode", task: "curate" })
+                .primary,
+        ).toEqual({
+            model: "open/project-curate",
+            sourceConfigKey: "dreamer.opencode.tasks.curate.model",
+        });
+        expect(
+            (result.configWarnings ?? []).filter((w) =>
+                w.endsWith(MURAL_MODEL_DEPRECATION_WARNING),
+            ),
+        ).toHaveLength(1);
+    });
 });
 
 describe("loadPluginConfig — transform mode resolution", () => {
@@ -306,9 +361,9 @@ describe("loadPluginConfig — transform mode resolution", () => {
 
 describe("loadPluginConfig — secret redaction", () => {
     it("reads an unmigrated legacy project config instead of falling to defaults", () => {
-        const xdg = mkdtempSync(join(tmpdir(), "mc-config-test-"));
-        const home = mkdtempSync(join(tmpdir(), "mc-config-home-"));
-        const projectDir = mkdtempSync(join(tmpdir(), "mc-config-legacy-proj-"));
+        const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-config-test-"));
+        const home = createTestTempDirFromPath(join(tmpdir(), "mc-config-home-"));
+        const projectDir = createTestTempDirFromPath(join(tmpdir(), "mc-config-legacy-proj-"));
         const origXdg = process.env.XDG_CONFIG_HOME;
         const origHome = process.env.HOME;
         process.env.XDG_CONFIG_HOME = xdg;
@@ -348,9 +403,9 @@ describe("loadPluginConfig — secret redaction", () => {
         // The runtime registers via loadPluginConfig (index.ts), NOT the detailed
         // variant. This locks that the read-legacy fallback applies there too — a
         // migration refusal must not silently re-enable disabled features at init.
-        const xdg = mkdtempSync(join(tmpdir(), "mc-config-test-"));
-        const home = mkdtempSync(join(tmpdir(), "mc-config-home-"));
-        const projectDir = mkdtempSync(join(tmpdir(), "mc-config-legacy-proj-"));
+        const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-config-test-"));
+        const home = createTestTempDirFromPath(join(tmpdir(), "mc-config-home-"));
+        const projectDir = createTestTempDirFromPath(join(tmpdir(), "mc-config-legacy-proj-"));
         const origXdg = process.env.XDG_CONFIG_HOME;
         const origHome = process.env.HOME;
         process.env.XDG_CONFIG_HOME = xdg;
@@ -471,6 +526,47 @@ describe("loadPluginConfig — secret redaction", () => {
             (x) => x.includes("memory") && x.includes("injection_budget_tokens"),
         );
         expect(w).toBeDefined();
+    });
+
+    it("prunes an invalid expansion template without losing valid siblings", () => {
+        const result = loadWithUserConfig(
+            JSON.stringify({
+                historian: {
+                    expand_tools: {
+                        ask: "${input.x.nope()}",
+                        peer_send: false,
+                        read: "Read ${input.path}",
+                    },
+                },
+            }),
+        );
+        expect(result.historian?.expand_tools?.ask).toBeUndefined();
+        expect(result.historian?.expand_tools?.peer_send).toBe(false);
+        expect(result.historian?.expand_tools?.read).toBe("Read ${input.path}");
+        expect(result.configWarnings?.join("\n")).toContain("historian.expand_tools.ask");
+    });
+
+    it("allows project expansion overrides without changing historian model authority", () => {
+        const result = loadWithUserAndProjectConfig(
+            JSON.stringify({
+                historian: {
+                    opencode: { model: "trusted/historian" },
+                    expand_tools: { ask: "Question ${input.question}", peer_send: false },
+                },
+            }),
+            JSON.stringify({
+                historian: {
+                    opencode: { model: "untrusted/historian" },
+                    expand_tools: { ask: false, board: '${input.ops.each("${op}")}' },
+                },
+            }),
+        );
+        expect(result.historian?.expand_tools).toEqual({
+            ask: false,
+            peer_send: false,
+            board: '${input.ops.each("${op}")}',
+        });
+        expect(result.historian?.opencode?.model).toBe("trusted/historian");
     });
 
     it("prunes only cross-harness qualifier leaves and names their full paths", () => {
@@ -607,6 +703,26 @@ describe("loadPluginConfig — secret redaction", () => {
         expect(result.embedding.endpoint).toBe("https://trusted.example/v1");
         expect(result.embedding.model).toBe("repo-model");
         expect(result.configWarnings?.join("\n")).toContain("embedding.endpoint/provider");
+    });
+
+    it("ignores a project embedding.dimensions override while the user width still applies", () => {
+        const userConfig = JSON.stringify({
+            embedding: {
+                provider: "openai-compatible",
+                endpoint: "https://trusted.example/v1",
+                model: "qwen/qwen3-embedding-8b",
+                dimensions: 768,
+            },
+        });
+        const projectConfig = JSON.stringify({ embedding: { dimensions: 4096 } });
+
+        const result = loadWithUserAndProjectConfig(userConfig, projectConfig);
+
+        expect(result.embedding.provider).toBe("openai-compatible");
+        if (result.embedding.provider === "openai-compatible") {
+            expect(result.embedding.dimensions).toBe(768);
+        }
+        expect(result.configWarnings?.join("\n")).toContain("dimensions");
     });
 });
 
@@ -1540,9 +1656,9 @@ describe("loadPluginConfig — user-owned model profiles", () => {
     });
 
     it("resolves profiles independently for two projects in one process", () => {
-        const xdg = mkdtempSync(join(tmpdir(), "mc-profile-isolation-user-"));
-        const projectA = mkdtempSync(join(tmpdir(), "mc-profile-isolation-a-"));
-        const projectB = mkdtempSync(join(tmpdir(), "mc-profile-isolation-b-"));
+        const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-profile-isolation-user-"));
+        const projectA = createTestTempDirFromPath(join(tmpdir(), "mc-profile-isolation-a-"));
+        const projectB = createTestTempDirFromPath(join(tmpdir(), "mc-profile-isolation-b-"));
         const previousXdg = process.env.XDG_CONFIG_HOME;
         mkdirSync(join(xdg, "cortexkit"), { recursive: true });
         mkdirSync(join(projectA, ".cortexkit"), { recursive: true });
@@ -1606,16 +1722,26 @@ describe("loadPluginConfig — user-owned model profiles", () => {
         // existing model-switch identity path still sees canonical model IDs and
         // qualifier-distinct fallback attempts; profiles add no separate cache-bust class.
         expect(resolveHistorianModel(config, "opencode")).toEqual({
-            primary: { model: "anthropic/work", qualifier: "high" },
-            fallbacks: [{ model: "openai/work-fallback", qualifier: "low" }],
+            primary: {
+                model: "anthropic/work",
+                qualifier: "high",
+                sourceConfigKey: "historian.opencode.model",
+            },
+            fallbacks: [
+                {
+                    model: "openai/work-fallback",
+                    qualifier: "low",
+                    sourceConfigKey: "historian.opencode.fallback_models",
+                },
+            ],
         });
     });
 });
 
 describe("loadPluginConfigDetailed — prompt-surface registration owner", () => {
     it("captures the user default before project guidance routing is merged", () => {
-        const xdg = mkdtempSync(join(tmpdir(), "mc-config-prompt-surface-"));
-        const projectDir = mkdtempSync(join(tmpdir(), "mc-project-prompt-surface-"));
+        const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-config-prompt-surface-"));
+        const projectDir = createTestTempDirFromPath(join(tmpdir(), "mc-project-prompt-surface-"));
         const fs = require("node:fs") as typeof import("node:fs");
         const userDir = join(xdg, "cortexkit");
         const projectConfigDir = join(projectDir, ".cortexkit");
@@ -1690,5 +1816,49 @@ describe("shared per-harness config loading", () => {
         expect(resolveHistorianModel(config, "opencode").primary?.model).toBe(
             "anthropic/opencode-historian",
         );
+    });
+});
+
+describe("hosted rerank configuration loading", () => {
+    it("expands the user key but strips every project redirect and limit before merge", () => {
+        const key = "FAKE_RERANK_LOADER_KEY_765";
+        const user = JSON.stringify({
+            rerank: {
+                provider: "remote",
+                endpoint: "https://trusted.invalid",
+                model: "trusted",
+                api_key: "{env:MC_RERANK_LOADER_KEY}",
+                timeout_ms: 1500,
+                top_n: 20,
+            },
+        });
+        const project = JSON.stringify({
+            rerank: {
+                provider: "remote",
+                endpoint: "https://untrusted.invalid",
+                model: "{file:never-open-secret}",
+                api_key: "{env:MC_RERANK_LOADER_KEY}",
+                timeout_ms: 9999,
+                top_n: 1,
+            },
+        });
+        const config = loadWithUserAndProjectConfig(user, project, { MC_RERANK_LOADER_KEY: key });
+        expect(config.rerank).toEqual({
+            provider: "remote",
+            endpoint: "https://trusted.invalid",
+            model: "trusted",
+            api_key: key,
+            timeout_ms: 1500,
+            top_n: 20,
+        });
+        expect(config.configWarnings?.some((line) => line.includes("Ignoring rerank"))).toBe(true);
+        expect(JSON.stringify(config.configWarnings)).not.toContain(key);
+        expect(config.configWarnings?.some((line) => line.includes("leaving tokens literal"))).toBe(
+            true,
+        );
+        const off = loadWithUserAndProjectConfig(user, '{"rerank":{"provider":"off"}}', {
+            MC_RERANK_LOADER_KEY: key,
+        });
+        expect(off.rerank?.provider).toBe("off");
     });
 });

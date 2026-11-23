@@ -5,6 +5,8 @@ export interface ResolvedModelEntry {
     model: string;
     /** OpenCode variant or Pi thinking level, selected for the active entry only. */
     qualifier?: string;
+    /** Config location that supplied this attempt, for accurate failure diagnostics. */
+    sourceConfigKey?: string;
 }
 
 export type ModelInput = string | ResolvedModelEntry;
@@ -33,6 +35,10 @@ function resolveHarnessBlock(
 ): ConfigRecord | undefined {
     const selected = harness === "omp" ? (container?.omp ?? container?.pi) : container?.[harness];
     return asRecord(selected);
+}
+
+function sourceHarness(container: ConfigRecord | undefined, harness: ModelHarness): ModelHarness {
+    return harness === "omp" && container?.omp == null ? "pi" : harness;
 }
 
 /**
@@ -116,14 +122,20 @@ export function resolveHistorianModel(
     const historian = asRecord(asRecord(config)?.historian);
     const block = resolveHarnessBlock(historian, harness);
     if (!block) return { fallbacks: [] };
+    const source = `historian.${sourceHarness(historian, harness)}`;
+    const primary = resolvePrimaryEntry({
+        entry: block.model,
+        defaultQualifier: block[harness === "opencode" ? "variant" : "thinking_level"],
+        harness,
+    });
+    const fallbacks = resolveFallbackEntries(block.fallback_models, harness);
 
     return {
-        primary: resolvePrimaryEntry({
-            entry: block.model,
-            defaultQualifier: block[harness === "opencode" ? "variant" : "thinking_level"],
-            harness,
-        }),
-        fallbacks: resolveFallbackEntries(block.fallback_models, harness),
+        primary: primary ? { ...primary, sourceConfigKey: `${source}.model` } : undefined,
+        fallbacks: fallbacks.map((entry) => ({
+            ...entry,
+            sourceConfigKey: `${source}.fallback_models`,
+        })),
     };
 }
 
@@ -137,14 +149,13 @@ export interface ResolvedDreamerTaskModel {
 
 /**
  * Resolve a dreamer task from one harness subtree. Model selection is task →
- * harness default, except compress-cues inserts its harness-independent mural
- * string between those two rungs. Scheduling remains at dreamer.tasks.<task>.
+ * harness default for every task, compress-cues included. Scheduling remains
+ * at dreamer.tasks.<task>.
  */
 export function resolveDreamerTaskModel(args: {
     config: unknown;
     harness: ModelHarness;
     task: string;
-    muralModel?: unknown;
 }): ResolvedDreamerTaskModel {
     const dreamer = asRecord(asRecord(args.config)?.dreamer);
     const harnessBlock = resolveHarnessBlock(dreamer, args.harness);
@@ -166,35 +177,40 @@ export function resolveDreamerTaskModel(args: {
     }
 
     const taskQualifier = taskBlock?.[args.harness === "opencode" ? "variant" : "thinking_level"];
-    // A mural string borrows the harness default's qualifier whether that
-    // qualifier is written beside `model` or inside the default entry object.
+    // A task override without its own qualifier borrows the harness default's
+    // qualifier, whether written beside `model` or inside the default entry object.
     const harnessQualifier =
         harnessBlock[args.harness === "opencode" ? "variant" : "thinking_level"] ??
         normalizeModelEntry(harnessBlock.model, args.harness)?.qualifier;
     const taskHasModel = taskBlock !== undefined && hasOwn(taskBlock, "model");
-    const usesMuralModel =
-        !taskHasModel && args.task === "compress-cues" && Boolean(readString(args.muralModel));
-    const primarySource = taskHasModel
-        ? taskBlock?.model
-        : usesMuralModel
-          ? args.muralModel
-          : harnessBlock.model;
-    const fallbackSource =
-        taskBlock !== undefined && hasOwn(taskBlock, "fallback_models")
-            ? taskBlock.fallback_models
-            : harnessBlock.fallback_models;
+    const taskHasFallbacks = taskBlock !== undefined && hasOwn(taskBlock, "fallback_models");
+    const primarySource = taskHasModel ? taskBlock?.model : harnessBlock.model;
+    const fallbackSource = taskHasFallbacks
+        ? taskBlock?.fallback_models
+        : harnessBlock.fallback_models;
+    const source = `dreamer.${sourceHarness(dreamer, args.harness)}`;
+    const primary = resolvePrimaryEntry({
+        entry: primarySource,
+        defaultQualifier: taskQualifier ?? harnessQualifier,
+        harness: args.harness,
+    });
+    const fallbacks = resolveFallbackEntries(fallbackSource, args.harness);
 
     return {
-        primary: resolvePrimaryEntry({
-            entry: primarySource,
-            // mural.model is a plain string, so its qualifier is always the
-            // executing harness default rather than a task-local default.
-            defaultQualifier: usesMuralModel
-                ? harnessQualifier
-                : (taskQualifier ?? harnessQualifier),
-            harness: args.harness,
-        }),
-        fallbacks: resolveFallbackEntries(fallbackSource, args.harness),
+        primary: primary
+            ? {
+                  ...primary,
+                  sourceConfigKey: taskHasModel
+                      ? `${source}.tasks.${args.task}.model`
+                      : `${source}.model`,
+              }
+            : undefined,
+        fallbacks: fallbacks.map((entry) => ({
+            ...entry,
+            sourceConfigKey: taskHasFallbacks
+                ? `${source}.tasks.${args.task}.fallback_models`
+                : `${source}.fallback_models`,
+        })),
         schedule: readString(schedulingTask?.schedule),
         timeoutMinutes:
             typeof taskBlock?.timeout_minutes === "number" ? taskBlock.timeout_minutes : undefined,

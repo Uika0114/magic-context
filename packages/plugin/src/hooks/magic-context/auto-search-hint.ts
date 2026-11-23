@@ -20,7 +20,8 @@
  */
 
 import type { UnifiedSearchResult } from "../../features/magic-context/search";
-import { cavemanCompress } from "./caveman";
+import { cleanSearchText, matchedSearchSnippet } from "../../shared/search-text";
+import { type CavemanWordRules, CURRENT_CAVEMAN_RULES, cavemanCompress } from "./caveman";
 
 const MAX_FRAGMENTS = 3;
 const FRAGMENT_CHAR_CAP = 80; // ~20 tokens at 3.5 chars/token
@@ -28,8 +29,11 @@ const MAX_HINT_CHARS = 800; // ~200 tokens hard ceiling
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export interface AutoSearchHintOptions {
+    query?: string;
     maxFragments?: number;
     fragmentCharCap?: number;
+    /** English word rules unless the user-level `language` is another language. */
+    wordRules?: CavemanWordRules;
 }
 
 function truncate(text: string, limit: number): string {
@@ -52,35 +56,62 @@ function formatAge(committedAtMs: number): string {
     return years === 1 ? "1y ago" : `${years}y ago`;
 }
 
-function renderFragment(result: UnifiedSearchResult, charCap: number): string {
+function renderFragment(
+    result: UnifiedSearchResult,
+    charCap: number,
+    wordRules: CavemanWordRules,
+    query: string,
+): string {
     switch (result.source) {
         case "memory": {
-            const compressed = cavemanCompress(result.content, "ultra");
+            const compressed = cavemanCompress(
+                cleanSearchText(result.content),
+                "ultra",
+                CURRENT_CAVEMAN_RULES,
+                wordRules,
+            );
             return truncate(compressed, charCap);
         }
         case "git_commit": {
             // Use only the subject line (first line) — bodies add noise without
             // changing the recall trigger. Preserve the short SHA + relative age
             // so the agent can decide if the age is even relevant.
-            const subject = result.content.split(/\r?\n/)[0] ?? result.content;
+            const subject = cleanSearchText(result.content.split(/\r?\n/)[0] ?? result.content);
             const body = truncate(subject, Math.max(10, charCap - 20));
             return `commit ${result.shortSha} ${formatAge(result.committedAtMs)}: ${body}`;
         }
         case "message": {
-            const compressed = cavemanCompress(result.content, "ultra");
+            const compressed = cavemanCompress(
+                query
+                    ? matchedSearchSnippet(result.content, query, charCap)
+                    : cleanSearchText(result.content),
+                "ultra",
+                CURRENT_CAVEMAN_RULES,
+                wordRules,
+            );
             return truncate(compressed, charCap);
         }
         case "compartment": {
-            const source = result.snippet ?? result.title;
-            const compressed = cavemanCompress(source, "ultra");
+            const source = cleanSearchText(result.title);
+            const compressed = cavemanCompress(source, "ultra", CURRENT_CAVEMAN_RULES, wordRules);
             return truncate(compressed, charCap);
         }
         case "primer": {
-            const compressed = cavemanCompress(result.content, "ultra");
+            const compressed = cavemanCompress(
+                cleanSearchText(result.content),
+                "ultra",
+                CURRENT_CAVEMAN_RULES,
+                wordRules,
+            );
             return truncate(compressed, charCap);
         }
         case "note": {
-            const compressed = cavemanCompress(result.content, "ultra");
+            const compressed = cavemanCompress(
+                cleanSearchText(result.content),
+                "ultra",
+                CURRENT_CAVEMAN_RULES,
+                wordRules,
+            );
             return truncate(compressed, charCap);
         }
     }
@@ -104,7 +135,12 @@ export function buildAutoSearchHint(
     const lines: string[] = [];
 
     for (const result of picks) {
-        const fragment = renderFragment(result, fragmentCharCap);
+        const fragment = renderFragment(
+            result,
+            fragmentCharCap,
+            options.wordRules ?? "english",
+            options.query ?? "",
+        );
         if (fragment.length === 0) continue;
         lines.push(`- ${fragment}`);
     }
@@ -128,4 +164,21 @@ export function buildAutoSearchHint(
     }
 
     return wrapped;
+}
+
+/**
+ * Filter every fragment, not just the first hit in a fused ranking, and order
+ * the survivors by the same relevance the threshold applies to, so the hint
+ * leads with its most relevant fragments rather than the best-ranked ones.
+ * The sort is stable: fragments of equal relevance keep the search's order.
+ * Only new hints are built from this; a saved hint is replayed as saved.
+ */
+export function selectAutoSearchResults(
+    results: UnifiedSearchResult[],
+    threshold: number,
+): UnifiedSearchResult[] {
+    const relevance = (result: UnifiedSearchResult) => result.relevanceScore ?? result.score;
+    return results
+        .filter((result) => relevance(result) >= threshold)
+        .sort((left, right) => relevance(right) - relevance(left));
 }

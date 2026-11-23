@@ -32,8 +32,8 @@ export class PiMaintenance {
         return this.runValue(kind, work, shutdown);
     }
 
-    /** Preserve synchronous hook contracts while counting returned promises. */
-    runValue<T>(kind: string, work: () => T, shutdown = false): T {
+    /** Reserve before dispatch. Restore only this scope for accepted continuations. */
+    reserve(kind: string, shutdown = false) {
         if (!shutdown && this.isPaused())
             throw new Error("Magic Context is paused for maintenance");
         const resetsIdle = kind !== "scheduled_maintenance" && kind !== "project_maintenance";
@@ -47,7 +47,13 @@ export class PiMaintenance {
             if (count === 0) this.active.delete(kind);
             else this.active.set(kind, count);
         };
-        return this.scope.run(scope, () => {
+        return { run: <T>(work: () => T): T => this.scope.run(scope, work), finish };
+    }
+
+    /** Preserve synchronous hook contracts while counting returned promises. */
+    runValue<T>(kind: string, work: () => T, shutdown = false): T {
+        const { run, finish } = this.reserve(kind, shutdown);
+        return run(() => {
             try {
                 const result = work();
                 if (

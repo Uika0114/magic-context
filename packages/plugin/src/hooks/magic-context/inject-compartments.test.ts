@@ -1,11 +1,10 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-
 import {
     appendCompartments,
     replaceAllCompartmentState,
@@ -25,7 +24,10 @@ import type { Memory } from "../../features/magic-context/memory/types";
 import { __projectDocsHashTest } from "../../features/magic-context/project-docs-hash";
 import { unifiedSearch } from "../../features/magic-context/search";
 import {
+    appendAutoSearchHintDecision,
     bumpSessionFactsVersion,
+    flushAutoSearchHintDecisionRetirement,
+    getAutoSearchHintDecisions,
     getOrCreateSessionMeta,
     queueM0Mutation,
     queueMemoryMutation,
@@ -33,12 +35,15 @@ import {
 } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { insertUserMemory } from "../../features/magic-context/user-memory/storage-user-memory";
+import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     COMPARTMENT_RENDER_EPOCH,
     encodeCachedM0UpgradeIdentity,
     MEMORY_RENDER_FORMAT_EPOCH,
+    withCachedM0MemoryIds,
 } from "./compartment-render-epoch";
 import {
     capturePrefixTrimSourceOrder,
@@ -59,7 +64,7 @@ import {
     trimMemoriesToBudgetV2,
 } from "./inject-compartments";
 import { withRawMessageProvider } from "./read-session-chunk";
-import { closeReadOnlySessionDb } from "./read-session-db";
+import { closeReadOnlySessionDb, withReadOnlySessionDb } from "./read-session-db";
 import { estimateTokens } from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
 
@@ -71,6 +76,155 @@ const tempDirs: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
 const originalXdgCacheHome = process.env.XDG_CACHE_HOME;
 
+for (const host of ["opencode", "opencode2"] as const) {
+    it(`${host} cached prefix defer writes nothing and defers decision retirement`, () => {
+        _resetHarnessForTesting();
+        setHarness(host);
+        db = makeDb();
+        const hint = { messageId: "covered", decision: "hint" as const, text: "cached hint" };
+        appendAutoSearchHintDecision(db, SESSION_ID, hint);
+        appendCompartments(db, SESSION_ID, [
+            {
+                sequence: 0,
+                startMessage: 0,
+                endMessage: 0,
+                startMessageId: "covered",
+                endMessageId: "covered",
+                title: "Covered",
+                content: "Earlier question was answered.",
+            },
+        ]);
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            state: getOrCreateSessionMeta(db, SESSION_ID),
+            injectDocs: false,
+        };
+        const cached = materializeM0(options);
+        const live = ["covered", "live"].map(
+            (id) =>
+                ({
+                    info: { id, role: "user" },
+                    parts: [{ type: "text", text: id }],
+                }) as MessageLike,
+        );
+        try {
+            db.exec("PRAGMA query_only=ON");
+            const before = db.prepare("SELECT total_changes() AS count").get() as { count: number };
+            const result = injectM0M1({
+                ...options,
+                state: getOrCreateSessionMeta(db, SESSION_ID),
+                messages: live,
+                isCacheBustingPass: false,
+            });
+            expect(result.prefixTrimStatus).toBe("applied");
+            expect(result.m0Bytes).toEqual(cached.m0Bytes);
+            expect(result.m1Text).toBe(cached.m1Text);
+            expect(db.prepare("SELECT total_changes() AS count").get()).toEqual(before);
+            expect(getAutoSearchHintDecisions(db, SESSION_ID)).toEqual([hint]);
+            db.exec("PRAGMA query_only=OFF");
+            expect(flushAutoSearchHintDecisionRetirement(db, SESSION_ID, new Set(["live"]))).toBe(
+                1,
+            );
+            expect(getAutoSearchHintDecisions(db, SESSION_ID)).toEqual([]);
+        } finally {
+            db.exec("PRAGMA query_only=OFF");
+            clearInjectionCache(SESSION_ID);
+            _resetHarnessForTesting();
+        }
+    });
+    it(`${host} applied compaction bounds auto-search blob across 20000 user messages`, () => {
+        _resetHarnessForTesting();
+        setHarness(host);
+        db = makeDb();
+        let live: MessageLike[] = [];
+        const window = 100;
+        const total = 20000;
+        const id = (number: number) => `user-${number}`;
+        let maxEntries = 0;
+        let maxBytes = 0;
+        const readBlob = db.prepare(
+            "SELECT auto_search_hint_decisions AS blob FROM session_meta WHERE session_id = ?",
+        );
+        try {
+            for (let number = 1; number <= total; number++) {
+                live.push({
+                    info: { id: id(number), role: "user" },
+                    parts: [{ type: "text", text: `Question ${number}` }],
+                } as MessageLike);
+                expect(
+                    appendAutoSearchHintDecision(
+                        db,
+                        SESSION_ID,
+                        number % 3 === 0
+                            ? { messageId: id(number), decision: "hint", text: "h".repeat(512) }
+                            : {
+                                  messageId: id(number),
+                                  decision: "no-hint",
+                                  reason: number % 2 ? "error" : "timeout",
+                              },
+                    ),
+                ).toMatchObject({ ok: true, kind: "appended" });
+                if (number % window !== 0) continue;
+                const before = (readBlob.get(SESSION_ID) as { blob: string }).blob;
+                const count = JSON.parse(before).length;
+                expect(count).toBe(live.length);
+                expect(count).toBeLessThanOrEqual(window * 2);
+                maxEntries = Math.max(maxEntries, count);
+                maxBytes = Math.max(maxBytes, Buffer.byteLength(before));
+                if (number === window) continue;
+                const cutoff = number - window;
+                appendCompartments(db, SESSION_ID, [
+                    {
+                        sequence: number / window - 2,
+                        startMessage: cutoff - window,
+                        endMessage: cutoff - 1,
+                        startMessageId: id(cutoff - window + 1),
+                        endMessageId: id(cutoff),
+                        title: "Compacted questions",
+                        content: "Earlier questions were answered.",
+                    },
+                ]);
+                const options = {
+                    db,
+                    sessionId: SESSION_ID,
+                    state: getOrCreateSessionMeta(db, SESSION_ID),
+                    injectDocs: false,
+                };
+                materializeM0(options);
+                const result = injectM0M1({
+                    ...options,
+                    state: getOrCreateSessionMeta(db, SESSION_ID),
+                    messages: live,
+                    prefixTrimSourceOrder:
+                        host === "opencode2" ? capturePrefixTrimSourceOrder(live) : undefined,
+                });
+                expect(result.prefixTrimStatus).toBe("applied");
+                live = live.filter((message) => typeof message.info.id === "string");
+                // Match postprocessing when the host permits rebuilding the request prefix.
+                flushAutoSearchHintDecisionRetirement(
+                    db,
+                    SESSION_ID,
+                    new Set(live.map((message) => message.info.id as string)),
+                );
+                expect(live).toHaveLength(window);
+                const after = (readBlob.get(SESSION_ID) as { blob: string }).blob;
+                expect(
+                    JSON.parse(after).map((decision: { messageId: string }) => decision.messageId),
+                ).toEqual(Array.from({ length: window }, (_, index) => id(cutoff + index + 1)));
+                expect(Buffer.byteLength(after)).toBeLessThanOrEqual(window * 800);
+            }
+            expect(getAutoSearchHintDecisions(db, SESSION_ID)).toHaveLength(window);
+            console.log(
+                `AUTO_SEARCH_BOUNDED ${host} users=${total} live=${window} maxEntries=${maxEntries} maxBytes=${maxBytes}`,
+            );
+        } finally {
+            clearInjectionCache(SESSION_ID);
+            _resetHarnessForTesting();
+        }
+    }, 30000);
+}
+
 function makeDb(): Database {
     const d = new Database(":memory:");
     initializeDatabase(d);
@@ -80,7 +234,7 @@ function makeDb(): Database {
 }
 
 function makeProjectDir(): string {
-    const dir = mkdtempSync(join(tmpdir(), "mc-renderer-test-"));
+    const dir = createTestTempDirFromPath(join(tmpdir(), "mc-renderer-test-"));
     tempDirs.push(dir);
     return dir;
 }
@@ -101,7 +255,7 @@ function createUserMemoryTable(): void {
 }
 
 function createOpenCodeMessageTimes(rows: Array<{ id: string; timestamp: number }>): void {
-    const dataHome = mkdtempSync(join(tmpdir(), "mc-inject-dates-"));
+    const dataHome = createTestTempDirFromPath(join(tmpdir(), "mc-inject-dates-"));
     tempDirs.push(dataHome);
     process.env.XDG_DATA_HOME = dataHome;
     process.env.XDG_CACHE_HOME = dataHome;
@@ -321,7 +475,14 @@ describe("prepareCompartmentInjection — empty compartments fallback", () => {
     it("returns null when compartments, facts, and memories are all empty", () => {
         db = makeDb();
         const messages: MessageLike[] = [userMessage("m1", "hi")];
-        const result = prepareCompartmentInjection(db, SESSION_ID, messages, true, PROJECT_PATH);
+        const result = prepareCompartmentInjection(
+            db,
+            SESSION_ID,
+            messages,
+            true,
+            [],
+            PROJECT_PATH,
+        );
         expect(result).toBeNull();
         expect(messages.length).toBe(1);
     });
@@ -335,7 +496,14 @@ describe("prepareCompartmentInjection — empty compartments fallback", () => {
         });
 
         const messages: MessageLike[] = [userMessage("m1", "original")];
-        const result = prepareCompartmentInjection(db, SESSION_ID, messages, true, PROJECT_PATH);
+        const result = prepareCompartmentInjection(
+            db,
+            SESSION_ID,
+            messages,
+            true,
+            [],
+            PROJECT_PATH,
+        );
 
         expect(result).not.toBeNull();
         expect(result?.compartmentCount).toBe(0);
@@ -361,7 +529,14 @@ describe("prepareCompartmentInjection — empty compartments fallback", () => {
         );
 
         const messages: MessageLike[] = [userMessage("m1", "go")];
-        const result = prepareCompartmentInjection(db, SESSION_ID, messages, true, PROJECT_PATH);
+        const result = prepareCompartmentInjection(
+            db,
+            SESSION_ID,
+            messages,
+            true,
+            [],
+            PROJECT_PATH,
+        );
 
         // v2 faithful facts: session_facts is no longer a render source. With no
         // compartments and no memories, there is nothing to inject — facts alone
@@ -384,7 +559,14 @@ describe("prepareCompartmentInjection — empty compartments fallback", () => {
         );
 
         const messages: MessageLike[] = [userMessage("m1", "hello")];
-        const result = prepareCompartmentInjection(db, SESSION_ID, messages, true, PROJECT_PATH);
+        const result = prepareCompartmentInjection(
+            db,
+            SESSION_ID,
+            messages,
+            true,
+            [],
+            PROJECT_PATH,
+        );
 
         expect(result).not.toBeNull();
         expect(result?.compartmentCount).toBe(0);
@@ -405,7 +587,14 @@ describe("prepareCompartmentInjection — empty compartments fallback", () => {
         });
 
         const messages: MessageLike[] = [userMessage("m1", "original")];
-        const prepared = prepareCompartmentInjection(db, SESSION_ID, messages, true, PROJECT_PATH);
+        const prepared = prepareCompartmentInjection(
+            db,
+            SESSION_ID,
+            messages,
+            true,
+            [],
+            PROJECT_PATH,
+        );
         expect(prepared).not.toBeNull();
         if (!prepared) return;
 
@@ -439,6 +628,7 @@ describe("prepareCompartmentInjection — cross-database cache isolation", () =>
                 SESSION_ID,
                 [userMessage("m1", "hi")],
                 true,
+                [],
                 PROJECT_PATH,
             );
             expect(populated?.block).toContain("MEMORY-ONLY-IN-FIRST-DATABASE");
@@ -450,7 +640,14 @@ describe("prepareCompartmentInjection — cross-database cache isolation", () =>
         // path that replays the cached injection.
         db = makeDb();
         const messages: MessageLike[] = [userMessage("m1", "hi")];
-        const replayed = prepareCompartmentInjection(db, SESSION_ID, messages, false, PROJECT_PATH);
+        const replayed = prepareCompartmentInjection(
+            db,
+            SESSION_ID,
+            messages,
+            false,
+            [],
+            PROJECT_PATH,
+        );
 
         expect(replayed?.block ?? "").not.toContain("MEMORY-ONLY-IN-FIRST-DATABASE");
         expect(replayed).toBeNull();
@@ -571,6 +768,7 @@ describe("prepareCompartmentInjection — transition from empty to compartment",
             SESSION_ID,
             pass1Messages,
             true,
+            [],
             PROJECT_PATH,
         );
         expect(pass1?.compartmentCount).toBe(0);
@@ -607,6 +805,7 @@ describe("prepareCompartmentInjection — transition from empty to compartment",
             SESSION_ID,
             pass2Messages,
             true,
+            [],
             PROJECT_PATH,
         );
         expect(pass2?.compartmentCount).toBe(1);
@@ -634,6 +833,7 @@ describe("prepareCompartmentInjection — transition from empty to compartment",
             SESSION_ID,
             bustMessages,
             true,
+            [],
             PROJECT_PATH,
         );
         expect(busted?.compartmentCount).toBe(0);
@@ -645,6 +845,7 @@ describe("prepareCompartmentInjection — transition from empty to compartment",
             SESSION_ID,
             deferMessages,
             false,
+            [],
             PROJECT_PATH,
         );
         // Replayed-from-cache output must match the busted output structurally
@@ -662,6 +863,60 @@ describe("prepareCompartmentInjection — transition from empty to compartment",
         expect(cached?.memoryCount).toBe(busted?.memoryCount);
         // Empty boundary id ⇒ no splice
         expect(deferMessages.length).toBe(2);
+    });
+});
+
+describe("user-profile baseline and delta rendering", () => {
+    it.each([undefined, 0, 10_000])("applies profile budget %s to m[0] and m[1]", (budget) => {
+        db = makeDb();
+        createUserMemoryTable();
+        const projectDirectory = makeProjectDir();
+        insertUserMemory(db, "User strongly pushes back on untested changes.", []);
+        setProjectState(db, "__global__", { projectUserProfileVersion: 1 });
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            state: readStateFromMeta(),
+            projectPath: PROJECT_PATH,
+            projectDirectory,
+            injectDocs: false,
+            userProfileBudgetTokens: budget,
+        };
+
+        const baseline = materializeM0(options);
+        if (budget) {
+            expect(baseline.m0Text).toContain(
+                "<user-profile>\n- Strongly pushes back on untested changes.\n</user-profile>",
+            );
+        } else {
+            expect(baseline.m0Text).not.toContain("<user-profile>");
+            expect(baseline.m0Text).not.toContain("Strongly pushes back");
+        }
+
+        insertUserMemory(db, "User expects changes to be tested.", []);
+        setProjectState(db, "__global__", { projectUserProfileVersion: 2 });
+        expect(
+            mustMaterialize({
+                db,
+                sessionId: SESSION_ID,
+                state: readStateFromMeta(),
+                projectPath: PROJECT_PATH,
+                projectDirectory,
+            }),
+        ).toEqual({ value: false, reason: null });
+        const delta = renderM1(
+            { ...options, state: readStateFromMeta() },
+            baseline.snapshotMarkers,
+            baseline.renderedMemoryIds,
+        );
+        if (budget) {
+            expect(delta).toContain("<new-user-profile>");
+            expect(delta).toContain("- Strongly pushes back on untested changes.");
+            expect(delta).toContain("- Expects changes to be tested.");
+        } else {
+            expect(delta).not.toContain("<new-user-profile>");
+            expect(delta).not.toContain("Expects changes to be tested");
+        }
     });
 });
 
@@ -689,6 +944,75 @@ describe("prepared prefix source-order trimming", () => {
             } as MessageLike,
         ],
         preparedTrimBoundaryId: boundary,
+    });
+
+    it("applied prefix pruning preserves the decision on a partially covered user boundary", () => {
+        db = makeDb();
+        appendCompartments(db, SESSION_ID, [
+            {
+                sequence: 0,
+                startMessage: 0,
+                endMessage: 1,
+                startMessageId: "before",
+                endMessageId: "partial",
+                endBlockIndex: 0,
+                title: "Partial turn",
+                content: "Only the first block was summarized.",
+            },
+        ]);
+        for (const messageId of ["before", "partial", "after", "hidden-branch"]) {
+            appendAutoSearchHintDecision(db, SESSION_ID, {
+                messageId,
+                decision: "no-hint",
+                reason: "error",
+            });
+        }
+        const live = [
+            message("before", "user"),
+            message("partial", "user"),
+            message("after", "user"),
+        ];
+        const result = injectM0M1({
+            db,
+            sessionId: SESSION_ID,
+            state: getOrCreateSessionMeta(db, SESSION_ID),
+            messages: live,
+            preparedPrefix: preparedPrefix("partial"),
+            prefixTrimSourceOrder: capturePrefixTrimSourceOrder(live),
+        });
+        expect(result.prefixTrimStatus).toBe("applied");
+        expect(live.map((entry) => entry.info.id)).toEqual([undefined, "partial", "after"]);
+        flushAutoSearchHintDecisionRetirement(db, SESSION_ID, new Set(["partial", "after"]));
+        expect(getAutoSearchHintDecisions(db, SESSION_ID).map((entry) => entry.messageId)).toEqual([
+            "partial",
+            "after",
+            "hidden-branch",
+        ]);
+    });
+
+    it("refused prefix trim does not prune auto-search decisions", () => {
+        db = makeDb();
+        for (const messageId of ["before", "missing-boundary", "after"]) {
+            appendAutoSearchHintDecision(db, SESSION_ID, {
+                messageId,
+                decision: "no-hint",
+                reason: "error",
+            });
+        }
+        const source = [message("before", "user"), message("after", "user")];
+        const before = getAutoSearchHintDecisions(db, SESSION_ID);
+        const result = injectM0M1({
+            db,
+            sessionId: SESSION_ID,
+            state: getOrCreateSessionMeta(db, SESSION_ID),
+            messages: source,
+            preparedPrefix: preparedPrefix("missing-boundary"),
+            prefixTrimSourceOrder: capturePrefixTrimSourceOrder(source),
+        });
+        expect(result.prefixTrimStatus).toBe("refused");
+        // A later branch switch must not delete these records: the failed trim proved nothing.
+        flushAutoSearchHintDecisionRetirement(db, SESSION_ID, new Set(["later-branch"]));
+        expect(getAutoSearchHintDecisions(db, SESSION_ID)).toEqual(before);
     });
 
     it("trims surviving rows through a deleted assistant boundary without resurrecting it", () => {
@@ -734,6 +1058,90 @@ describe("prepared prefix source-order trimming", () => {
         expect(live.map((entry) => entry.info.id)).toEqual([undefined, "before", "after"]);
     });
 
+    it("places each message without an id by the identified rows after it, keeping host rows in order", () => {
+        db = makeDb();
+        const idless = (text: string, role: "user" | "assistant"): MessageLike => ({
+            info: { role, sessionID: SESSION_ID },
+            parts: [{ type: "text", text }],
+        });
+        const hostRow = (text: string): MessageLike => ({
+            info: { role: "system", sessionID: SESSION_ID },
+            parts: [{ type: "text", text }],
+        });
+        const source = [
+            message("before", "user"),
+            idless("A", "user"),
+            message("covered", "assistant"),
+            idless("B", "user"),
+            hostRow("sys1"),
+            message("boundary", "assistant"),
+            idless("C", "user"),
+            hostRow("sys2"),
+            message("after", "user"),
+            idless("D", "assistant"),
+        ];
+        const evidence = capturePrefixTrimSourceOrder(source);
+        // A message without an id leaves the recorded order usable.
+        expect(evidence.invalidReason).toBeNull();
+        expect(evidence.messageIds).toEqual(["before", "covered", "boundary", "after"]);
+        const live = structuredClone(source);
+
+        const result = injectM0M1({
+            db,
+            sessionId: SESSION_ID,
+            state: getOrCreateSessionMeta(db, SESSION_ID),
+            messages: live,
+            preparedPrefix: preparedPrefix("boundary"),
+            prefixTrimSourceOrder: evidence,
+        });
+
+        expect(result.prefixTrimStatus).toBe("applied");
+        // A and B are followed by rows the summary covers, so they are cut with
+        // them; C is followed by a row after the boundary and D by nothing, so
+        // both are kept. Host system rows are kept wherever they sit, in order.
+        expect(live.map((entry) => (entry.parts[0] as { text: string }).text)).toEqual([
+            "new prefix",
+            "sys1",
+            "C",
+            "sys2",
+            "after",
+            "D",
+        ]);
+    });
+
+    it("refuses a cut when the live array carries the boundary more than once", () => {
+        db = makeDb();
+        // A repeated id makes the recorded order unusable, so the boundary is
+        // placed by the live array; cutting at the first copy would still serve
+        // the second one next to its summary.
+        const source = [
+            message("before", "user"),
+            message("boundary", "assistant"),
+            message("boundary", "assistant"),
+            message("after", "user"),
+        ];
+        const live = structuredClone(source);
+
+        const result = injectM0M1({
+            db,
+            sessionId: SESSION_ID,
+            state: getOrCreateSessionMeta(db, SESSION_ID),
+            messages: live,
+            preparedPrefix: preparedPrefix("boundary"),
+            prefixTrimSourceOrder: capturePrefixTrimSourceOrder(source),
+        });
+
+        expect(result.prefixTrimStatus).toBe("refused");
+        expect(result.prefixTrimRefusal).toBe("boundary-unordered");
+        expect(live.map((entry) => entry.info.id)).toEqual([
+            undefined,
+            "before",
+            "boundary",
+            "boundary",
+            "after",
+        ]);
+    });
+
     // OpenCode 2 renders an instruction-update row as an id-less system message.
     // A boundary stored on such a row stands for the served row before it.
     const hostSystem = (text: string): MessageLike => ({
@@ -773,12 +1181,43 @@ describe("prepared prefix source-order trimming", () => {
         expect(result.prefixTrimStatus).toBe("applied");
         expect(live.map((entry) => entry.parts[0]?.text)).toEqual([
             "new prefix",
+            "covered instruction",
             "instruction row",
             "after",
         ]);
     });
 
-    it("orders id-less host system messages by their persisted neighbours", () => {
+    it("render review: shipped trim retains instruction bytes before a visible boundary", () => {
+        db = makeDb();
+        const source = [
+            message("covered", "user"),
+            hostSystem("covered instruction"),
+            message("served-boundary", "assistant"),
+            hostSystem("instruction row"),
+            message("after", "user"),
+        ];
+        const evidence = capturePrefixTrimSourceOrder(source);
+        const live = [...source];
+        const result = withServedBoundary({ "instruction-row": "served-boundary" }, () =>
+            injectM0M1({
+                db,
+                sessionId: SESSION_ID,
+                state: getOrCreateSessionMeta(db, SESSION_ID),
+                messages: live,
+                preparedPrefix: preparedPrefix("instruction-row"),
+                prefixTrimSourceOrder: evidence,
+            }),
+        );
+        expect(result.prefixTrimStatus).toBe("applied");
+        expect(live.map((entry) => entry.parts[0]?.text)).toEqual([
+            "new prefix",
+            "covered instruction",
+            "instruction row",
+            "after",
+        ]);
+    });
+
+    it("retains id-less host instructions even before a visible boundary", () => {
         db = makeDb();
         const source = [
             message("covered", "user"),
@@ -805,6 +1244,7 @@ describe("prepared prefix source-order trimming", () => {
         expect(result.prefixTrimStatus).toBe("applied");
         expect(live.map((entry) => entry.parts[0]?.text)).toEqual([
             "new prefix",
+            "covered instruction",
             "instruction row",
             "after",
         ]);
@@ -874,6 +1314,7 @@ describe("prepareCompartmentInjection — SQLITE_BUSY handling (issue #23)", () 
             SESSION_ID,
             messages,
             true,
+            [],
             PROJECT_PATH,
         );
 
@@ -916,12 +1357,101 @@ describe("prepareCompartmentInjection — SQLITE_BUSY handling (issue #23)", () 
 
         const messages: MessageLike[] = [userMessage("m1", "hello")];
         expect(() =>
-            prepareCompartmentInjection(errorProxy, SESSION_ID, messages, true, PROJECT_PATH),
+            prepareCompartmentInjection(errorProxy, SESSION_ID, messages, true, [], PROJECT_PATH),
         ).toThrow("schema mismatch");
     });
 });
 
 describe("m[0]/m[1] materialization", () => {
+    it("fallback compartment dates seek message primary keys instead of the session index", () => {
+        db = makeDb();
+        storeDatedCompartment();
+        createOpenCodeMessageTimes([
+            { id: "m1", timestamp: new Date(2026, 0, 2, 12).getTime() },
+            { id: "m2", timestamp: new Date(2026, 0, 3, 12).getTime() },
+        ]);
+        const path = join(process.env.XDG_DATA_HOME!, "opencode", "opencode.db");
+        const writer = new Database(path);
+        writer.exec(
+            "CREATE INDEX message_session_time_created_id_idx ON message(session_id,time_created,id)",
+        );
+        const insert = writer.prepare("INSERT INTO message VALUES (?, ?, ?)");
+        writer.transaction(() => {
+            for (let i = 3; i <= 150_000; i++) insert.run(`m${i}`, SESSION_ID, i);
+        })();
+        writer.close();
+        withReadOnlySessionDb((source) => {
+            const prepare = source.prepare.bind(source);
+            let timeReads = 0;
+            let details = "";
+            const intercept = spyOn(source, "prepare").mockImplementation((sql: string) => {
+                if (sql.startsWith("SELECT id, time_created FROM message WHERE")) {
+                    timeReads++;
+                    const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+                        SESSION_ID,
+                        "m1",
+                        "m2",
+                    ) as Array<{ detail: string }>;
+                    details = plan.map((r) => r.detail).join(" | ");
+                }
+                return prepare(sql);
+            });
+            try {
+                const rendered = materializeM0({
+                    db,
+                    sessionId: SESSION_ID,
+                    state: readStateFromMeta(),
+                    temporalAwareness: true,
+                });
+                expect(timeReads).toBe(1);
+                expect(details).toContain("(id=?)");
+                expect(details).not.toContain("message_session_time_created_id_idx");
+                expect(rendered.m0Text).toContain("## 1-2 · 2026-01-02→03 · dated compartment");
+            } finally {
+                intercept.mockRestore();
+            }
+        });
+    });
+
+    it("compartment dates seek boundary ordinals instead of all non-null session times", () => {
+        db = makeDb();
+        storeDatedCompartment();
+        const insert = db.prepare(
+            "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms) VALUES (?,?,?,?)",
+        );
+        db.transaction(() => {
+            for (let i = 1; i <= 150_000; i++)
+                insert.run(SESSION_ID, i, i, new Date(2026, 0, i === 2 ? 3 : 2, 12).getTime());
+        })();
+        const prepare = db.prepare.bind(db);
+        let dateReads = 0;
+        const intercept = spyOn(db, "prepare").mockImplementation((sql: string) => {
+            if (sql.includes("SELECT message_ordinal AS ordinal, message_time_ms AS time")) {
+                dateReads++;
+                const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+                    SESSION_ID,
+                    "[1,2]",
+                ) as Array<{ detail: string }>;
+                expect(plan.map((r) => r.detail).join(" | ")).toContain(
+                    "session_id=? AND message_ordinal=?",
+                );
+            }
+            return prepare(sql);
+        });
+        try {
+            const rendered = materializeM0({
+                db,
+                sessionId: SESSION_ID,
+                state: readStateFromMeta(),
+                temporalAwareness: true,
+            });
+            expect(dateReads).toBe(1);
+            expect(rendered.m0Text).toContain("## 1-2 · 2026-01-02→03 · dated compartment");
+        } finally {
+            intercept.mockRestore();
+        }
+    });
+
     it("renders complete date ranges into m[0] only when temporal awareness is enabled", () => {
         db = makeDb();
         storeDatedCompartment();
@@ -1080,6 +1610,199 @@ describe("m[0]/m[1] materialization", () => {
         expect(second.m0Bytes).toEqual(first.m0Bytes);
         expect(second.m1Text).toBe(first.m1Text);
         expect(JSON.stringify(secondMessages)).toBe(JSON.stringify(firstMessages));
+    });
+
+    it("keeps policy-identified m0 frozen as proven-input budgets rise and folds a policy edit once", () => {
+        db = makeDb();
+        const projectDirectory = makeProjectDir();
+        const state = readStateFromMeta();
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            state,
+            projectPath: PROJECT_PATH,
+            projectDirectory,
+            historyBudgetPolicyIdentity: "p0.15:percentage:40",
+            historyBudgetTokens: 13762,
+        };
+        const first = injectM0M1({ ...options, messages: [userMessage("m1", "seed")] });
+        expect(first.m0RematerializedThisPass).toBe(true);
+        for (const historyBudgetTokens of [15670, 16200, 16800]) {
+            const replay = injectM0M1({
+                ...options,
+                historyBudgetTokens,
+                messages: [userMessage("m2", "grow")],
+            });
+            expect(replay.m0RematerializedThisPass).toBe(false);
+            expect(replay.m0Bytes).toEqual(first.m0Bytes);
+            expect(replay.m0Bytes?.toString()).not.toContain("render_config");
+        }
+        const edited = {
+            ...options,
+            historyBudgetPolicyIdentity: "p0.2:percentage:40",
+            historyBudgetTokens: 22400,
+        };
+        const fold = injectM0M1({ ...edited, messages: [userMessage("m3", "edit")] });
+        expect(fold.decision.reason).toBe(
+            "render_config:budget(m8000-hp0.15:percentage:40→m8000-hp0.2:percentage:40)",
+        );
+        expect(fold.m0RematerializedThisPass).toBe(true);
+        expect(
+            injectM0M1({ ...edited, messages: [userMessage("m4", "replay")] })
+                .m0RematerializedThisPass,
+        ).toBe(false);
+    });
+
+    it("adopts legacy numeric history silently but still detects memory-budget and mural edits", () => {
+        db = makeDb();
+        const projectDirectory = makeProjectDir();
+        const state = readStateFromMeta();
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            state,
+            projectPath: PROJECT_PATH,
+            projectDirectory,
+            historyBudgetTokens: 12000,
+        };
+        const first = injectM0M1({ ...options, messages: [userMessage("m1", "legacy")] });
+        const current = {
+            ...options,
+            historyBudgetTokens: 16000,
+            historyBudgetPolicyIdentity: "p0.15:percentage:40",
+        };
+        expect(mustMaterialize(current).value).toBe(false);
+        expect(state.cachedM0Bytes).toEqual(first.m0Bytes);
+        expect(mustMaterialize({ ...current, memoryInjectionBudgetTokens: 9000 }).reason).toBe(
+            "render_config:budget(m8000-h12000→m9000-hp0.15:percentage:40)",
+        );
+        expect(mustMaterialize({ ...current, muralEnabled: true }).reason).toBe(
+            "render_config:mural(false→true)",
+        );
+        injectM0M1({
+            ...current,
+            hardSignals: { systemHash: "new-system", modelKey: "" },
+            messages: [userMessage("m2", "hard")],
+        });
+        expect(state.cachedM0UpgradeState).toContain("hp0.15:percentage:40");
+    });
+
+    it("review: legacy policy adoption survives restart until a natural HARD", () => {
+        db = makeDb();
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            projectPath: PROJECT_PATH,
+            projectDirectory: makeProjectDir(),
+            historyBudgetTokens: 12000,
+        };
+        const first = injectM0M1({ ...options, state: readStateFromMeta() });
+        const legacy =
+            readStateFromMeta().cachedM0UpgradeState?.split("|rendered-budgets:")[0] ?? null;
+        db.prepare("UPDATE session_meta SET cached_m0_upgrade_state = ? WHERE session_id = ?").run(
+            legacy,
+            SESSION_ID,
+        );
+        clearInjectionCache(SESSION_ID);
+        expect(legacy).toContain("-h12000");
+        const current = {
+            ...options,
+            historyBudgetTokens: 16000,
+            historyBudgetPolicyIdentity: "p0.15:percentage:40",
+        };
+        for (let restart = 0; restart < 2; restart++) {
+            clearInjectionCache(SESSION_ID);
+            const replay = injectM0M1({
+                ...current,
+                historyBudgetTokens: restart === 0 ? 16000 : 1,
+                state: readStateFromMeta(),
+                isCacheBustingPass: false,
+            });
+            expect(replay.m0RematerializedThisPass).toBe(false);
+            expect(replay.m0Bytes).toEqual(first.m0Bytes);
+            expect(readStateFromMeta().cachedM0UpgradeState).toBe(legacy);
+        }
+        const hard = injectM0M1({
+            ...current,
+            state: readStateFromMeta(),
+            hardSignals: {
+                systemHash: "natural-hard",
+                modelKey: "",
+                cacheExpired: false,
+                lastResponseTime: 0,
+            },
+        });
+        expect(hard.decision.reason).toBe("system_hash");
+        expect(hard.m0RematerializedThisPass).toBe(true);
+        expect(readStateFromMeta().cachedM0UpgradeState).toContain("-hp0.15:percentage:40");
+    });
+
+    it("shrinking history budget refolds an oversized baseline once with empty m1", () => {
+        db = makeDb();
+        storeDatedCompartment();
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            projectPath: PROJECT_PATH,
+            projectDirectory: makeProjectDir(),
+            historyBudgetTokens: 12000,
+            hardSignals: {
+                modelKey: "review/larger-model",
+                systemHash: "",
+                cacheExpired: false,
+                lastResponseTime: 0,
+            },
+            historyBudgetPolicyIdentity: "p0.15:percentage:40",
+        };
+        const first = injectM0M1({
+            ...options,
+            state: readStateFromMeta(),
+            isCacheBustingPass: true,
+        });
+        expect(first.m0Bytes?.toString()).toContain("dated compartment");
+        const shrink = { ...options, historyBudgetTokens: 1 };
+        const resized = injectM0M1({ ...shrink, state: readStateFromMeta() });
+        expect(resized.m0RematerializedThisPass).toBe(true);
+        expect(resized.decision.reason).toBe("render_config:budget_shrink(m8000-h12000→m8000-h1)");
+        expect(resized.m0Bytes?.length).toBeLessThan(first.m0Bytes?.length ?? 0);
+        expect(readStateFromMeta().cachedM0UpgradeState).toContain("|rendered-budgets:m8000-h1");
+        for (const isCacheBustingPass of [false, true, true]) {
+            const replay = injectM0M1({
+                ...shrink,
+                state: readStateFromMeta(),
+                isCacheBustingPass,
+            });
+            expect(replay.m0RematerializedThisPass).toBe(false);
+            expect(replay.m0Bytes).toEqual(resized.m0Bytes);
+        }
+        const growth = injectM0M1({ ...options, state: readStateFromMeta() });
+        expect(growth.m0RematerializedThisPass).toBe(false);
+        expect(growth.m0Bytes).toEqual(resized.m0Bytes);
+        const switched = injectM0M1({
+            ...shrink,
+            state: readStateFromMeta(),
+            hardSignals: {
+                modelKey: "review/smaller-model",
+                systemHash: "",
+                cacheExpired: false,
+                lastResponseTime: 0,
+            },
+        });
+        expect(switched.decision.reason).toBe("model_change");
+        expect(switched.m0RematerializedThisPass).toBe(true);
+        expect(readStateFromMeta().cachedM0ModelKey).toBe("review/smaller-model");
+        expect(
+            injectM0M1({
+                ...shrink,
+                state: readStateFromMeta(),
+                hardSignals: {
+                    modelKey: "review/smaller-model",
+                    systemHash: "",
+                    cacheExpired: false,
+                    lastResponseTime: 0,
+                },
+            }).m0RematerializedThisPass,
+        ).toBe(false);
     });
 
     it("mustMaterialize returns true on first call", () => {
@@ -2227,7 +2950,17 @@ describe("m[0]/m[1] materialization", () => {
         expect(typeof row.cached_m0_materialized_at).toBe("number");
         expect(row.cached_m0_session_facts_version).toBe(0);
         expect(row.cached_m0_upgrade_state).toBe(
-            encodeCachedM0UpgradeIdentity("ready", COMPARTMENT_RENDER_EPOCH, false, "m8000-h60000"),
+            withCachedM0MemoryIds(
+                encodeCachedM0UpgradeIdentity(
+                    "ready",
+                    COMPARTMENT_RENDER_EPOCH,
+                    false,
+                    "m8000-h60000",
+                    MEMORY_RENDER_FORMAT_EPOCH,
+                    "m8000-h60000",
+                ),
+                [],
+            ),
         );
     });
 
@@ -2426,6 +3159,143 @@ describe("m[0]/m[1] materialization", () => {
         expect(attempts).toBe(3);
     });
 
+    for (const change of ["memory", "compartment"] as const) {
+        it(`two connections ${change === "memory" ? "include an additive memory in the locked delta" : "retry a fold for a new compartment"} before admission`, () => {
+            const projectDirectory = makeProjectDir();
+            const path = join(projectDirectory, "context.db");
+            db = new Database(path);
+            initializeDatabase(db);
+            db.exec("PRAGMA journal_mode=WAL");
+            getOrCreateSessionMeta(db, SESSION_ID);
+            const sibling = new Database(path);
+            try {
+                let attempts = 0;
+                let commits = 0;
+                const result = materializeWithRetry({
+                    db,
+                    sessionId: SESSION_ID,
+                    state: readStateFromMeta(),
+                    projectPath: PROJECT_PATH,
+                    projectDirectory,
+                    beforeCacheCommitForTest: () => {
+                        attempts++;
+                        if (attempts !== 1) return;
+                        if (change === "memory") {
+                            insertMemory(sibling, {
+                                projectPath: PROJECT_PATH,
+                                category: "ARCHITECTURE",
+                                content: "Concurrent published memory",
+                            });
+                        } else {
+                            appendCompartments(sibling, SESSION_ID, [
+                                {
+                                    sequence: 0,
+                                    startMessage: 0,
+                                    endMessage: 1,
+                                    startMessageId: "concurrent-start",
+                                    endMessageId: "concurrent-end",
+                                    title: "Concurrent compartment",
+                                    content: "Concurrent published history",
+                                    p1: "Concurrent published history",
+                                    p2: "summary",
+                                    p3: "outcome",
+                                    p4: "anchor",
+                                    importance: 70,
+                                    legacy: 0,
+                                },
+                            ]);
+                        }
+                    },
+                    onFoldPrepare: () => () => {
+                        commits++;
+                    },
+                });
+                expect(attempts).toBe(change === "memory" ? 1 : 2);
+                expect(commits).toBe(1);
+                expect(change === "memory" ? result.m1Text : result.m0Text).toContain(
+                    change === "memory"
+                        ? "Concurrent published memory"
+                        : "Concurrent published history",
+                );
+                const meta = getOrCreateSessionMeta(db, SESSION_ID);
+                expect(meta.cachedM0Bytes).toEqual(result.m0Bytes);
+                expect(meta.cachedM1Bytes).toEqual(result.m1Bytes);
+            } finally {
+                sibling.close();
+            }
+        });
+
+        it(`two connections include a ${change} published before soft-refresh admission`, () => {
+            const projectDirectory = makeProjectDir();
+            const path = join(projectDirectory, "context.db");
+            db = new Database(path);
+            initializeDatabase(db);
+            db.exec("PRAGMA journal_mode=WAL");
+            getOrCreateSessionMeta(db, SESSION_ID);
+            const state = readStateFromMeta();
+            injectM0M1({
+                db,
+                sessionId: SESSION_ID,
+                state,
+                projectPath: PROJECT_PATH,
+                projectDirectory,
+            });
+            const before = db
+                .prepare("SELECT * FROM session_meta WHERE session_id = ?")
+                .get(SESSION_ID);
+            const sibling = new Database(path);
+            try {
+                const m0Before = state.cachedM0Bytes;
+                const refreshed = injectM0M1({
+                    db,
+                    sessionId: SESSION_ID,
+                    state,
+                    projectPath: PROJECT_PATH,
+                    projectDirectory,
+                    isCacheBustingPass: true,
+                    beforeCacheCommitForTest: () => {
+                        if (change === "memory")
+                            insertMemory(sibling, {
+                                projectPath: PROJECT_PATH,
+                                category: "ARCHITECTURE",
+                                content: "Concurrent refresh memory",
+                            });
+                        else
+                            appendCompartments(sibling, SESSION_ID, [
+                                {
+                                    sequence: 0,
+                                    startMessage: 0,
+                                    endMessage: 1,
+                                    endMessageId: "refresh-end",
+                                    title: "Refresh compartment",
+                                    content: "Concurrent refresh history",
+                                    p1: "Concurrent refresh history",
+                                    p2: "summary",
+                                    p3: "outcome",
+                                    p4: "anchor",
+                                    importance: 70,
+                                    legacy: 0,
+                                },
+                            ]);
+                    },
+                });
+                const after = getOrCreateSessionMeta(db, SESSION_ID);
+                expect(after.cachedM0Bytes).toEqual(m0Before);
+                expect(after.cachedM1Bytes?.toString("utf8")).toContain(
+                    change === "memory"
+                        ? "Concurrent refresh memory"
+                        : "Concurrent refresh history",
+                );
+                expect(after.cachedM1Bytes?.toString("utf8")).toBe(refreshed.m1Text);
+                expect(
+                    db.prepare("SELECT * FROM session_meta WHERE session_id = ?").get(SESSION_ID),
+                ).not.toEqual(before);
+            } finally {
+                sibling.close();
+            }
+        });
+    }
+
     it("injectM0M1 updates root cached state after successful materialization", () => {
         db = makeDb();
         const projectDirectory = makeProjectDir();
@@ -2454,7 +3324,17 @@ describe("m[0]/m[1] materialization", () => {
         expect(typeof state.cachedM0MaterializedAt).toBe("number");
         expect(state.cachedM0SessionFactsVersion).toBe(0);
         expect(state.cachedM0UpgradeState).toBe(
-            encodeCachedM0UpgradeIdentity("ready", COMPARTMENT_RENDER_EPOCH, false, "m8000-h60000"),
+            withCachedM0MemoryIds(
+                encodeCachedM0UpgradeIdentity(
+                    "ready",
+                    COMPARTMENT_RENDER_EPOCH,
+                    false,
+                    "m8000-h60000",
+                    MEMORY_RENDER_FORMAT_EPOCH,
+                    "m8000-h60000",
+                ),
+                [],
+            ),
         );
         expect(state.snapshotMarkers?.maxMemoryId).toBe(0);
         expect(
@@ -2493,6 +3373,7 @@ describe("m[0]/m[1] materialization", () => {
             projectPath: undefined,
             projectDirectory,
             memoryEnabled: false,
+            userProfileBudgetTokens: 10_000,
             mural: {
                 enabled: true,
                 supportsVision: true,
@@ -2522,6 +3403,7 @@ describe("m[0]/m[1] materialization", () => {
             projectPath: undefined,
             projectDirectory,
             memoryEnabled: false,
+            userProfileBudgetTokens: 10_000,
             isCacheBustingPass: true,
         });
         const m1 = renderedText(refreshed[1]);
@@ -2551,6 +3433,7 @@ describe("m[0]/m[1] materialization", () => {
             projectPath: PROJECT_PATH,
             projectDirectory,
             memoryEnabled: true,
+            userProfileBudgetTokens: 10_000,
             hardSignals: { systemHash: "memory-guidance-on", modelKey: "test/model" },
         });
         expect(renderedText(on[0])).toContain("transition profile fact");
@@ -2569,7 +3452,7 @@ describe("m[0]/m[1] materialization", () => {
             // one-request replay of the memory-bearing cache.
             hardSignals: { systemHash: "memory-guidance-on", modelKey: "test/model" },
         });
-        expect(transition.decision.reason).toBe("render_config");
+        expect(transition.decision.reason).toBe("render_config:memory_disabled");
         expect(transition.m0RematerializedThisPass).toBe(true);
         expect(renderedText(off[0])).not.toContain("transition profile fact");
         const suppressedBytes = transition.m0Bytes?.toString("utf8");
@@ -2621,7 +3504,7 @@ describe("m[0]/m[1] materialization", () => {
 
         expect(explicitlyEnabledRender.m0Text).toBe(defaultRender.m0Text);
         expect(explicitlyEnabledRender.m1Text).toBe(defaultRender.m1Text);
-        expect(defaultRender.m0Text).toContain("memory-on profile fact");
+        expect(defaultRender.m0Text).not.toContain("memory-on profile fact");
         expect(defaultRender.m0Text).toContain("memory-on project fact");
     });
 

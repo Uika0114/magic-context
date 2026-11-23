@@ -1,15 +1,6 @@
 import type { ProtectedTokensTierOverrides } from "../../config/project-security";
+import { getLastCompartmentEndMessage } from "../../features/magic-context/compartment-storage";
 import {
-    type AuthorityModuleClient,
-    checksumAuthoritySeedRows,
-    drainAuthority,
-    ensureContextStoreUuid,
-    getAuthorityManagedMarker,
-    observeAuthorityRouting,
-    reconcileAuthorityMarker,
-} from "../../features/magic-context/context-authority";
-import {
-    isLinkedGitWorktree,
     resolveProjectIdentityForSession,
     takeDubiousOwnershipProjectIdentityWarning,
 } from "../../features/magic-context/memory/project-identity";
@@ -19,11 +10,15 @@ import {
 } from "../../features/magic-context/message-index-async";
 import { isPrefixBoundThinkingModel } from "../../features/magic-context/overflow-detection";
 import { getProtectionWindowForSession } from "../../features/magic-context/protection-window";
+import type { RequestToolsFingerprint } from "../../features/magic-context/request-tool-definitions";
 import type { Scheduler } from "../../features/magic-context/scheduler";
-import { parseCacheTtl } from "../../features/magic-context/scheduler";
+import { computeHardCacheExpired } from "../../features/magic-context/scheduler";
 import { resolveSessionCacheTtl } from "../../features/magic-context/session-cache-ttl";
 import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
-import { recordSessionProjectIdentity } from "../../features/magic-context/session-project-storage";
+import {
+    hasRecordedSessionProjectIdentity,
+    recordSessionProjectIdentity,
+} from "../../features/magic-context/session-project-storage";
 import {
     type ContextDatabase,
     deriveTagLoadFloor,
@@ -34,7 +29,10 @@ import {
     getOrCreateSessionMeta,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
+import { recordHostInstructionDecisions } from "../../features/magic-context/storage-host-instruction-retention";
 import {
+    addMergedReasoningStrippedIds,
+    bindingRecoveryAwaitingClear,
     casChannel2NudgeState,
     clearDetectedContextLimit,
     clearEmergencyDropSample,
@@ -45,43 +43,53 @@ import {
     getChannel1NudgeState,
     getChannel2NudgeState,
     getEmergencyInputSample,
-    getHistorianFailureState,
     getLastNudgeUndropped,
+    getMergedReasoningStrippedIds,
     getOverflowState,
     getPersistedCompactionMarkerState,
     loadTransformPassStateSnapshot,
+    noteBindingRecoveryAwaitingClear,
     recordOverflowDetected,
     resetProtectedTailNoEligibleHead,
     resolveEpochFloorForPass,
+    retryBindingRecoveryClear,
 } from "../../features/magic-context/storage-meta-persisted";
-import { bumpProjectMemoryEpoch } from "../../features/magic-context/storage-project-state";
+import { isTagOwnerSummaryReady } from "../../features/magic-context/storage-tags";
 import type { CoordinateGeneration } from "../../features/magic-context/store-generation-rebase";
 import {
     readCoordinateGeneration,
     rebaseSessionCoordinatesAsync,
 } from "../../features/magic-context/store-generation-rebase";
 import type { Tagger } from "../../features/magic-context/tagger";
+import { observeTemporalDecisions } from "../../features/magic-context/temporal-decisions";
 import {
     clearOpenCodePendingTransformDecision,
     normalizeMaterializeReason,
+    noteOpenCodeUnbustedPass,
     recordPendingTransformDecision,
 } from "../../features/magic-context/transform-decision-log";
-import type { ContextUsage } from "../../features/magic-context/types";
+import type { ContextUsage, SessionMeta } from "../../features/magic-context/types";
 import type { PluginContext } from "../../plugin/types";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { getErrorMessage } from "../../shared/error-message";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
-import { log, sessionLog } from "../../shared/logger";
+import { sessionLog } from "../../shared/logger";
 import type { ModelInput } from "../../shared/model-resolution";
 import { getSdkContextLimit } from "../../shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "../../shared/prompt-surface-runtime";
 import { withoutSqliteTransformPass } from "../../shared/sqlite";
 import { canConsumeDeferredOnThisPass } from "./cache-busting-signals";
+import type { CavemanWordRules } from "./caveman";
 import { replayCavemanCompression } from "./caveman-cleanup";
 import { commitCompactionModeRecord, reconcileCompactionMode } from "./compaction-off-transition";
 import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-runner";
-import { buildTriggerInMemoryTail, checkCompartmentTrigger } from "./compartment-trigger";
+import {
+    buildTriggerInMemoryTail,
+    checkCompartmentTrigger,
+    getProactiveCompartmentTriggerPercentage,
+} from "./compartment-trigger";
+import { recordCompartmentTriggerError } from "./compartment-trigger-error";
 import {
     type CtxReduceAvailabilityVerdict,
     primeCtxReduceSpawnPermission,
@@ -96,35 +104,109 @@ import {
     formatChannel1Evaluation,
     formatChannel2Evaluation,
 } from "./ctx-reduce-nudge";
+import { DegradedPassRefusalError, degradedPassError } from "./degraded-pass-refusal";
 import { deriveTriggerBudget } from "./derive-budgets";
-import { EmergencyFailClosedError } from "./emergency-fail-closed";
+import { clearDiagnosticLogState, diagnosticStateChanged } from "./diagnostic-log-state";
+import { contextRefusalError, EmergencyFailClosedError } from "./emergency-fail-closed";
 import {
     escalationBands,
     resolveContextWindowGeometry,
     resolveExecuteThreshold,
+    resolveExecuteThresholdDetail,
     resolveModelKey,
     resolveTrustedContextLimit,
 } from "./event-resolvers";
+import { maintainExecuteFloorMark } from "./execute-reclaim";
+import { omitIncompleteFileTokenTotals } from "./file-token-coverage";
+import { createFinalWireIncompleteLogger } from "./final-wire-completeness";
 import {
+    createFinalWireUsageTracker,
     describeFinalWireTail,
     estimateFinalWireInputTokens,
     estimateMessageTokens,
 } from "./final-wire-token-estimate";
+import type { ForeignTextParts } from "./foreign-text-parts";
+import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import { readHistorianFailureStreak } from "./historian-failure-report";
+import {
+    forgetHistoryBoundaryRecovery,
+    historyBoundaryRecoveryStateKey,
+    inputMessagesKey,
+    isHistoryBoundaryRecoveryExhausted,
+    markHistoryBoundaryRecoveryExhausted,
+} from "./history-boundary-recovery";
 import type { LiveModelBySession } from "./hook-handlers";
+import { forgetHostCheckpointPass, revertHostCheckpointPass } from "./host-checkpoint-ride";
+import type { HostRowReclaim } from "./host-served-rows";
+import { takeCoveredInstructionRows } from "./host-served-rows";
 import {
     capturePrefixTrimSourceOrder,
     findHostCompactionWindow,
     type HostCompactionWindow,
+    hasCompleteCachedM0M1,
+    type M0HardSignals,
+    type M0M1State,
     mustMaterialize,
     type PreparedCompartmentInjection,
     prepareCompartmentInjection,
+    rawTailAfterNewestCompartment,
     selectHiddenMessagesAtCompactionSeam,
 } from "./inject-compartments";
-import { saveLkgSlotToDb } from "./lkg-persist";
-import { captureLkgSlot, projectLkgEntry, resolveLkgModelKeys } from "./lkg-replay";
-import { beginLkgPass, dropSlot, getInMemorySlot } from "./lkg-slot";
+import {
+    hasActiveAnthropicThinkingTurn,
+    latestAssistantTurnMessages,
+} from "./latest-assistant-turn";
+import {
+    captureLatestTurnOriginals,
+    LATEST_TURN_THINKING_REMOVED_REASON,
+    prepareLatestThinkingRecovery,
+    restoredTurnMessages,
+} from "./latest-thinking-recovery";
+import { currentLkgRequestIdentity } from "./lkg-measured-request";
+import { loadPersistedLkgSlot, saveLkgSlotToDb } from "./lkg-persist";
+import {
+    dirtyLkgRecoveryRevision,
+    invalidateCleanLkgRecoveryFence,
+    ownsLkgDirtyFence,
+} from "./lkg-recovery-fence";
+import {
+    lkgDirtyRevision,
+    noteLkgHealthyPrefix,
+    noteUncertifiedNormalLkg,
+    persistLkgUntaggedInputIds,
+    readLkgRecoveryPrefix,
+    readPersistedLkgUntaggedInputIds,
+} from "./lkg-recovery-prefix";
+import { captureLkgSlot, createLkgEntryProjector, resolveLkgModelKeys } from "./lkg-replay";
+import { beginLkgPass, dropSlot, getInMemorySlot, lkgInputIdentity } from "./lkg-slot";
+import { createLocalWireReadings } from "./local-wire-reading";
 import { onNoteTrigger } from "./note-nudger";
-import { createPassOutcome } from "./pass-outcome";
+import { logNudgeEvaluation } from "./nudge-evaluation-log";
+import {
+    createPassOutcome,
+    degradationChangesRequest,
+    type PassDegradationKind,
+    type PassDegradationSite,
+} from "./pass-outcome";
+import {
+    createPendingDropEligibilityCache,
+    pendingDropEligibilityKey,
+} from "./pending-drop-eligibility";
+import {
+    hasPendingMaterializationOrigin,
+    requestPendingMaterialization,
+} from "./pending-materialization";
+import {
+    type PricedPassPlan,
+    type PricedPassPlanInput,
+    type PricedPassSizingInput,
+    planPricedPass,
+    protectedThinkingMessagesForSizing,
+    sameSizingPlan,
+    servedRequestForSizing,
+    WIDEST_PRICED_PASS_PLAN,
+} from "./priced-pass-sizing";
+import { prepareStructuralSentinelChoices } from "./project-structural-sentinels";
 import {
     createDefaultBoundarySnapshotForTests,
     hasRunnableCompartmentWindow,
@@ -133,26 +215,56 @@ import {
     recordHighPressureNoEligibleHead,
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
-import { readRawSessionMessages } from "./read-session-chunk";
+import { noteTransformPassForExactOrdinalReads } from "./raw-exact-ordinal-read";
+import { prepareRawSessionOrdinals, readRawSessionMessages } from "./read-session-chunk";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
+import { estimateTokens } from "./read-session-formatting";
 import { extractInMemoryMessageViews } from "./read-session-raw";
+import {
+    projectOpencodeReasoningBudgetCutoff,
+    resolveKeepReasoningTokens,
+} from "./reasoning-budget";
+import {
+    type RecoveryFitProjection,
+    type RecoveryServedRequest,
+    recoveryAdmissionLimitTokens,
+    recoveryLineTokens,
+    recoveryRefusalNotice,
+} from "./recovery-fit";
+import { releaseRecoveryPrefix, snapshotRecoveryMessages } from "./release-recovery-prefix";
+import { createM0RenderOptions } from "./render-options";
+import { evaluateRequestToolsRelease, type RequestToolsRelease } from "./request-tools-release";
+import { forceBandConfirmed, heuristicsAlreadyRanThisTurn } from "./routine-cleanup-decision";
 import { createRustModeTransform, type RustModeModuleClient } from "./rust-mode-transform";
 import { sendStatusNotification } from "./send-session-notification";
-import { modelAcceptsEmptyContent } from "./sentinel";
+import { isAnthropicFamilyRoute, modelAcceptsEmptyContent } from "./sentinel";
+import { takeSignedThinkingFitSnapshot } from "./signed-thinking-fit-snapshot";
+import {
+    decideSignedThinkingHold,
+    readingEndsHold,
+    type SignedThinkingHoldDecision,
+} from "./signed-thinking-hold";
 import {
     replayClearedReasoning,
     replayStrippedInlineThinking,
     snapshotTrailingBlankSourceDecisions,
     stripClearedReasoning,
 } from "./strip-content";
-import { injectTemporalMarkers } from "./temporal-awareness";
+import { deferDeliveredSystemRefresh, recordHeldHeadForRequest } from "./system-prompt-delivery";
+import { prewarmTagOwners, waitForTagOwners } from "./tag-owner-warmup";
+import { collectTemporalCandidates, injectTemporalMarkers } from "./temporal-awareness";
+import { readServedTemporalDecisions } from "./temporal-served-projection";
 import { createPreAdoptionToolSweepResolver, useScopedToolSweep } from "./tool-sweep-policy";
 import { historianJoinFailClosedMessage, runCompartmentPhase } from "./transform-compartment-phase";
 import {
     contextUsagePassSnapshot,
+    firstPassExecuteReading,
     loadContextUsage,
+    recordUsageRefusal,
     resolveSchedulerDecision,
     resolveUnknownUsageFromWireEstimate,
+    savedProviderReadingForPass,
+    shouldResetRefusedUsage,
 } from "./transform-context-state";
 import { findLastUserMessageId, findSessionId } from "./transform-message-helpers";
 import {
@@ -170,8 +282,20 @@ import {
     defaultCompactionMarkerStrategy,
     evaluateEmergencyFailClosed,
     runPostTransformPhase,
+    servesThinkingBlock,
 } from "./transform-postprocess-phase";
-import { logTransformTiming } from "./transform-stage-logger";
+import { logTransformTiming, withTransformTimingSummary } from "./transform-stage-logger";
+import {
+    appendedTailMayExceedWindow,
+    isClearlyOverWindow,
+    UnmanagedOverWindowError,
+} from "./unmanaged-over-window";
+import {
+    type HistoryBoundaryRefusalRemedy,
+    historyBoundaryRefusalCause,
+    storedHistoryBoundaryPresence,
+    UnresolvedHistoryBoundaryError,
+} from "./unresolved-history-boundary";
 
 export { EmergencyFailClosedError } from "./emergency-fail-closed";
 
@@ -183,6 +307,26 @@ export { EmergencyFailClosedError } from "./emergency-fail-closed";
 // stable across transform passes. Cleared on session.deleted and entries are
 // invalidated on message.removed via clearMessageTokensCache().
 //
+/**
+ * Runs one statement that follows the capture of a pass's request as the last
+ * good one. From that point the request is decided: a refusal would leave the
+ * wrapper holding the refused pass's output as the request to replay, so every
+ * later statement is best effort. A failure is logged under the statement's
+ * name, and the pass goes on with the next statement.
+ */
+function afterCapture<T>(sessionId: string, statement: string, run: () => T): T | undefined {
+    try {
+        return run();
+    } catch (error) {
+        sessionLog(
+            sessionId,
+            `${statement} failed after the request was decided; serving the pass:`,
+            error,
+        );
+        return undefined;
+    }
+}
+
 // Bounded LRU on the outer key: sessions that are never explicitly deleted
 // (crashed OpenCode, archived but not deleted sessions, sessions outliving
 // the plugin process's interest) would otherwise leak their inner Maps
@@ -295,36 +439,7 @@ export function __getMessageTokensCacheForTest(
     return getMessageTokensCache(sessionId);
 }
 
-/**
- * Compute whether the provider cache expired due to idle time.
- * Extracted so callers that don't run the full transform pipeline can still
- * evaluate the TTL idle window with the same parseCacheTtl semantics.
- *
- * Returns false when cacheTtl is "never" (Infinity) because any finite
- * elapsed time is < Infinity.
- *
- * @param onInvalid Optional callback invoked when cacheTtl fails to parse;
- *        the 5m fallback is applied AFTER the callback returns.
- */
-export function computeHardCacheExpired(
-    cacheTtl: string,
-    lastResponseTime: number,
-    now: number,
-    onInvalid?: (error: unknown) => void,
-): boolean {
-    let ttlMs: number;
-    try {
-        ttlMs = parseCacheTtl(cacheTtl);
-    } catch (error) {
-        onInvalid?.(error);
-        ttlMs = 5 * 60 * 1000;
-    }
-    // Strict > matches the Rust scheduler's predicate exactly: at elapsed == ttl
-    // both sides DEFER (one more pass at the boundary is safe; a premature HARD
-    // fold is a paid cache rebuild). Keep the comparators identical — the Rust
-    // doc comment asserts this parity and an audit caught them disagreeing.
-    return lastResponseTime > 0 && now - lastResponseTime > ttlMs;
-}
+export { computeHardCacheExpired } from "../../features/magic-context/scheduler";
 
 /**
  * Extract the provider/model from the last assistant message in the array.
@@ -385,189 +500,6 @@ function findNewestUserModel(
     return null;
 }
 
-type TsAuthorityRecoveryOutcome = "completed" | "retryable";
-
-const tsAuthorityRecoveryStateByProject = new Map<string, "running" | "complete">();
-const tsAuthorityMismatchLoggedProjects = new Set<string>();
-const tsAuthorityUnreachableLoggedProjects = new Set<string>();
-
-function authorityModuleForProject(
-    module: RustModeModuleClient,
-    projectRoot: string,
-): AuthorityModuleClient {
-    const authorityStatus = module.authorityStatus;
-    const authorityDrain = module.authorityDrain;
-    const mirrorPull = module.mirrorPull;
-    if (!authorityStatus || !authorityDrain || !mirrorPull) {
-        throw new Error(
-            "the module does not expose authority.status, authority.drain, and mirror.pull",
-        );
-    }
-    return {
-        authorityStatus: (request) => authorityStatus.call(module, { ...request, projectRoot }),
-        authorityPrepare: (request) => {
-            if (!module.authorityPrepare) {
-                throw new Error("the module does not expose authority.prepare");
-            }
-            return module.authorityPrepare({ ...request, projectRoot });
-        },
-        authorityDrain: (request) => authorityDrain.call(module, { ...request, projectRoot }),
-        mirrorPull: (request) => mirrorPull.call(module, { ...request, projectRoot }),
-    };
-}
-
-/**
- * Restore a project to TypeScript ownership after its transform_mode setting no
- * longer selects Rust. The durable marker keeps writes fenced until the module
- * confirms every module-owned domain has drained back through its normal protocol.
- */
-export async function recoverTsAuthorityProject(args: {
-    db: ContextDatabase;
-    projectPath: string;
-    projectRoot: string;
-    module: RustModeModuleClient;
-}): Promise<TsAuthorityRecoveryOutcome> {
-    if (!getAuthorityManagedMarker(args.db, args.projectPath)) return "completed";
-    let releasedMarker = false;
-    const onMarkerReleased = () => {
-        bumpProjectMemoryEpoch(args.db, args.projectPath);
-        releasedMarker = true;
-    };
-    const module = authorityModuleForProject(args.module, args.projectRoot);
-    const domains = ["memories", "notes"] as const;
-    const statuses = await Promise.all(
-        domains.map(async (domain) => ({
-            domain,
-            authority: (
-                await module.authorityStatus({
-                    context_store_uuid: ensureContextStoreUuid(args.db),
-                    project: args.projectPath,
-                    domain,
-                })
-            ).authority,
-        })),
-    );
-
-    // A restarted TypeScript host may find a project that is still module-owned.
-    // Record MODULE routing before the authority drain clears its marker so the
-    // later return to TypeScript is legible as a routing transition.
-    if (
-        statuses.some(
-            ({ authority }) =>
-                authority !== null && authority !== undefined && authority.state !== "TS",
-        )
-    ) {
-        observeAuthorityRouting(args.projectPath, "MODULE");
-    }
-
-    let drainedDomain = false;
-    for (const { domain, authority } of statuses) {
-        if (!authority || authority.state === "TS") continue;
-        // The module's begin route owns MODULE → DRAINING. Calling drainAuthority
-        // preserves the lease, mirror replay, checksum, and recovery choreography.
-        if (authority.state !== "MODULE" && authority.state !== "DRAINING") {
-            return "retryable";
-        }
-        let drained: Awaited<ReturnType<typeof drainAuthority>> | undefined;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-            drained = await drainAuthority({
-                db: args.db,
-                projectPath: args.projectPath,
-                domain,
-                module,
-                onMarkerReleased,
-                checksum: () => {
-                    const table = domain === "memories" ? "memories" : "notes";
-                    const rows = args.db
-                        .prepare(`SELECT * FROM ${table} WHERE project_path = ? ORDER BY id ASC`)
-                        .all(args.projectPath)
-                        .filter(
-                            (row): row is Record<string, unknown> =>
-                                row !== null && typeof row === "object",
-                        );
-                    return checksumAuthoritySeedRows(rows);
-                },
-            });
-            if (!("code" in drained)) break;
-        }
-        if (!drained || "code" in drained) return "retryable";
-        drainedDomain = true;
-    }
-
-    // A previous process may have finished the drain before removing its marker.
-    // Use the same identity-checked heal as startup reconciliation, not another drain.
-    if (!drainedDomain && getAuthorityManagedMarker(args.db, args.projectPath)) {
-        await reconcileAuthorityMarker({
-            db: args.db,
-            projectPath: args.projectPath,
-            module,
-            onMarkerReleased,
-        });
-    }
-    if (!getAuthorityManagedMarker(args.db, args.projectPath)) {
-        // Only the caller that atomically released the marker owns this transition.
-        if (releasedMarker) observeAuthorityRouting(args.projectPath, "TS");
-        return "completed";
-    }
-    return "retryable";
-}
-
-export function scheduleTsAuthorityRecovery(args: {
-    db: ContextDatabase;
-    projectPath: string;
-    projectRoot: string;
-    module?: RustModeModuleClient;
-    isLinkedWorktree?: (directory: string) => boolean;
-}): void {
-    if (!getAuthorityManagedMarker(args.db, args.projectPath)) return;
-    if ((args.isLinkedWorktree ?? isLinkedGitWorktree)(args.projectRoot)) return;
-    if (tsAuthorityRecoveryStateByProject.has(args.projectPath)) return;
-    const module = args.module;
-
-    if (!tsAuthorityMismatchLoggedProjects.has(args.projectPath)) {
-        tsAuthorityMismatchLoggedProjects.add(args.projectPath);
-        log(
-            `[magic-context] project ${args.projectPath} is module-authority-managed but transform_mode is TS; draining authority back to TypeScript`,
-        );
-    }
-    if (!module) {
-        tsAuthorityRecoveryStateByProject.set(args.projectPath, "complete");
-        if (!tsAuthorityUnreachableLoggedProjects.has(args.projectPath)) {
-            tsAuthorityUnreachableLoggedProjects.add(args.projectPath);
-            log(
-                `[magic-context] authority recovery for ${args.projectPath} cannot reach subc; writes remain fenced. Run magic-context doctor drain-authority ${args.projectRoot} with rust mode or restore subc connectivity.`,
-            );
-        }
-        return;
-    }
-
-    tsAuthorityRecoveryStateByProject.set(args.projectPath, "running");
-    void withoutSqliteTransformPass(() =>
-        Promise.resolve()
-            .then(() => recoverTsAuthorityProject({ ...args, module }))
-            .then((outcome) => {
-                if (outcome === "completed") {
-                    tsAuthorityRecoveryStateByProject.set(args.projectPath, "complete");
-                    log(`[magic-context] authority drain complete for project ${args.projectPath}`);
-                } else {
-                    // A bounded contention result is durable and resumable. Do not cache it
-                    // so the next project setup can resume the module's DRAINING state.
-                    tsAuthorityRecoveryStateByProject.delete(args.projectPath);
-                }
-            })
-            .catch((error) => {
-                tsAuthorityRecoveryStateByProject.set(args.projectPath, "complete");
-                if (!tsAuthorityUnreachableLoggedProjects.has(args.projectPath)) {
-                    tsAuthorityUnreachableLoggedProjects.add(args.projectPath);
-                    log(
-                        `[magic-context] authority recovery for ${args.projectPath} cannot reach subc; writes remain fenced. Run magic-context doctor drain-authority ${args.projectRoot} with rust mode or restore subc connectivity.`,
-                        error,
-                    );
-                }
-            }),
-    );
-}
-
 export const EMERGENCY_REFUSAL_NOTICE = "Context full — /ctx-flush or /clear to continue.";
 
 export type HostRefusalNotice = (
@@ -597,6 +529,11 @@ export async function sendEmergencyRefusalNotice(
 
 export interface TransformDeps {
     cacheTtlConfig?: import("../../shared/model-cache-ttl").CacheTtlConfig;
+    cacheTtlConfigured?: boolean;
+    sampleCacheTtlConfig?: () => {
+        cache_ttl: import("../../shared/model-cache-ttl").CacheTtlConfig;
+        cacheTtlConfigured?: boolean;
+    };
     hiddenCompletionExecutor?: import("./compartment-runner-types").HiddenCompletionExecutor;
     /** Host marker lifecycle; omission preserves OpenCode 1 marker writes and replay. */
     compactionMarkerStrategy?: CompactionMarkerStrategy & {
@@ -606,11 +543,22 @@ export interface TransformDeps {
     /** Host storage and cancellation adapters; omitted callbacks retain OpenCode 1 behavior. */
     hostRawMessages?: (sessionId: string) => ReturnType<typeof readRawSessionMessages>;
     hostMessageReconciliationSource?: MessageReconciliationSource;
+    /**
+     * Resolves once canonical ordinal counts of the session no longer scan it
+     * on this thread (false when the off-thread warm-up failed).
+     */
+    hostPrepareRawOrdinals?: (sessionId: string) => Promise<boolean>;
     hostProtectedTailBoundary?: typeof resolveOpenCodeProtectedTailBoundary;
     hostModelFallback?: typeof findLastAssistantModelFromOpenCodeDb;
     hostRefusalNotice?: HostRefusalNotice;
     hostRefuse?: typeof abortSessionFailClosed;
     tagger: Tagger;
+    /**
+     * OpenCode 1 only: find the text parts another plugin appended to stored
+     * messages, on the array the host handed to the hook. Unset on hosts whose
+     * parts carry no ids (OpenCode 2), where an id-less part may be stored text.
+     */
+    collectForeignTextParts?: (messages: MessageLike[]) => ForeignTextParts | undefined;
     scheduler: Scheduler;
     contextUsageMap: Map<
         string,
@@ -643,7 +591,10 @@ export interface TransformDeps {
      *  later call supersedes, on top of the age-based auto-drop. Off → messages
      *  sent to the model are byte-identical to the age-based-only behavior. */
     smartDrops?: boolean;
-    clearReasoningAge: number;
+    protectedTools?: Readonly<Record<string, number>>;
+    keepReasoningTokens?: number | Record<string, number>;
+    /** Deprecated caller input. Ignored; retained for old integrations. */
+    clearReasoningAge?: number;
     /** Commit-cluster historian trigger config (`commit_cluster_trigger`). */
     commitClusterTrigger?: { enabled: boolean; min_clusters: number };
     /**
@@ -704,8 +655,11 @@ export interface TransformDeps {
         maxOutputTokens?: number;
         timeoutMs: number;
         twoPass: boolean;
+        expandTools?: Record<string, string | false>;
         autoPromote: boolean;
         userMemoriesEnabled: boolean;
+        /** False when the dreamer is not runnable; see userObservationsRequested(). */
+        userObservationsRequested?: boolean;
         commitClusterTrigger?: { enabled: boolean; min_clusters: number };
         toastDurationMs?: number;
         chunkTokens: number;
@@ -748,9 +702,20 @@ export interface TransformDeps {
      * telemetry only: a change is recorded but never asks m[0] to fold.
      */
     getToolSetHash?: (sessionId: string) => string;
+    getToolDefinitionsHash?: (sessionId: string) => string | undefined;
+    /**
+     * The fingerprint of the tools this session's request sends (names,
+     * descriptions and schemas), when the host can see them per request. On a
+     * prefix-bound model a change releases signed thinking (see
+     * request-tools-release.ts). Only OpenCode 2 supplies it: OpenCode 1's tool
+     * hook is shared by every session on a route.
+     */
+    getRequestToolsFingerprint?: (sessionId: string) => RequestToolsFingerprint | undefined;
     getFallbackModelId?: (sessionId: string) => string | undefined;
     projectPath?: string;
     experimentalUserMemories?: boolean;
+    /** False when the dreamer is not runnable, so the historian skips user observations. */
+    userObservationsRequested?: boolean;
 
     /** When true, inject wall-clock gap markers (<!-- +Xm -->) on user messages and
      *  add compact date ranges to compartment headings in <session-history>.
@@ -763,6 +728,7 @@ export interface TransformDeps {
     /** When true, run a second editor pass after historian to clean U: lines.
      *  Enables the historian-editor agent. Controlled by `historian.two_pass` config. */
     historianTwoPass?: boolean;
+    historianExpandTools?: Record<string, string | false>;
     liveModelBySession?: LiveModelBySession;
     /**
      * Process-scoped cache of resolved session.directory values. When provided,
@@ -790,6 +756,8 @@ export interface TransformDeps {
         minPromptChars: number;
         directory?: string;
         ensureProjectRegistered?: (directory: string, db: ContextDatabase) => Promise<void>;
+        /** Caveman word rules for hint fragments, from the user-level `language` setting. */
+        wordRules?: CavemanWordRules;
     };
     /**
      * Experimental age-tier caveman text compression — rewrites long
@@ -801,9 +769,39 @@ export interface TransformDeps {
     cavemanTextCompression?: {
         enabled: boolean;
         minChars: number;
+        /** From the user-level `language` setting; English word rules when absent. */
+        wordRules?: CavemanWordRules;
     };
     /** Fire-and-forget active-session embed backfill after transform returns. */
     maybeAutoEmbedSession?: (sessionId: string) => void;
+    /**
+     * Called once per pass, before either renderer runs, with the session and the
+     * host's input messages: the request these messages belong to is being built.
+     */
+    onMessagesPassStarted?: (sessionId: string, messages: readonly MessageLike[]) => void;
+    /**
+     * Final host request estimate, including text added after this transform. Never provider usage.
+     * `hostAddedTokens` is the part of it the host adds around the transform's
+     * output (OpenCode 2's checkpoint message in place of the history head),
+     * which a recovery pass adds to its own count before sending.
+     */
+    hostInputEstimate?: (
+        sessionId: string,
+    ) => { tokens: number; pressureTokens: number; hostAddedTokens?: number } | undefined;
+    /**
+     * Read-only report of the single per-pass mutation permission, after the
+     * transform finishes. Host mutation code must use this report rather than
+     * derive its own permission.
+     */
+    onPassPermission?: (sessionId: string, prefixMutationPermitted: boolean) => void;
+    /** Stage host-owned row edits on shared permission; commit after dependent thinking omissions. */
+    reclaimHostRows?: (
+        sessionId: string,
+        messages: MessageLike[],
+        permitted: boolean,
+        /** Covered host instruction rows this pass serves ahead of `messages`. */
+        covered: MessageLike[],
+    ) => HostRowReclaim;
     /** Resolved project mode. Rust mode bypasses every TS mutation below. */
     transformMode?: "ts" | "rust";
     /** Prompt-surface routing and USER description overrides forwarded to Rust mode. */
@@ -812,16 +810,8 @@ export interface TransformDeps {
     promptSurfaceRuntime?: PromptSurfaceRuntime;
     /** Module transport injected by the hook; tests use a deterministic mock. */
     rustModeModuleClient?: RustModeModuleClient;
-    /** Test-only opt-out for transform-wire fixtures without the authority protocol. */
-    rustModeAllowAuthorityProtocolBypassForTests?: boolean;
     rustModeProjectRoot?: string;
-    /**
-     * Module route used only to recover a project whose config changed from Rust
-     * transforms back to TypeScript while the durable authority marker remains.
-     */
-    tsAuthorityRecoveryModuleClient?: RustModeModuleClient;
     onRustModeParked?: (sessionId: string, message: string) => void;
-    onRustModeProjectPrepared?: (projectPath: string) => void;
     onRustEngineReconnectRefusal?: (args: {
         sessionId: string;
         projectRoot: string;
@@ -836,6 +826,13 @@ export interface TransformDeps {
      * keeps them (Pi in particular) out of the coordinate rebase entirely.
      */
     storeGeneration?: CoordinateGeneration;
+    /**
+     * Passed to tagging for assistant text restored from a saved source copy (see
+     * `TagMessagesOptions.normalizeRestoredAssistantText`). Only the OpenCode 2
+     * adapter supplies it.
+     */
+    normalizeRestoredAssistantText?: (text: string, providerID?: string) => string;
+    refreshSourceContents?: (sessionId: string) => boolean;
 }
 
 export function resolveTransformHostSeams(
@@ -843,6 +840,7 @@ export function resolveTransformHostSeams(
         TransformDeps,
         | "hostRawMessages"
         | "hostMessageReconciliationSource"
+        | "hostPrepareRawOrdinals"
         | "hostProtectedTailBoundary"
         | "hostModelFallback"
         | "hostRefusalNotice"
@@ -853,6 +851,7 @@ export function resolveTransformHostSeams(
         hostRawMessages: deps.hostRawMessages ?? readRawSessionMessages,
         hostMessageReconciliationSource:
             deps.hostMessageReconciliationSource ?? readRawSessionMessages,
+        hostPrepareRawOrdinals: deps.hostPrepareRawOrdinals ?? prepareRawSessionOrdinals,
         hostProtectedTailBoundary:
             deps.hostProtectedTailBoundary ?? resolveOpenCodeProtectedTailBoundary,
         hostModelFallback: deps.hostModelFallback ?? findLastAssistantModelFromOpenCodeDb,
@@ -861,9 +860,36 @@ export function resolveTransformHostSeams(
     };
 }
 
+// A control entry for the thinking-omission ledger, not a message id. After a
+// signed-fit refusal, check later requests against the model window even if thinking was omitted.
+const SIGNED_FIT_REFUSED_MARKER = "signed_fit:refused:v1";
+
 export function createTransform(deps: TransformDeps) {
+    registerSystemDateRefresh(deps.historyRefreshSessions);
+    const finalWireUsage = createFinalWireUsageTracker();
     const host = resolveTransformHostSeams(deps);
     const loadedSessions = new Set<string>();
+    const prefixHoldLogTurnIds = new Map<string, string | null>();
+    const thinkingFitRetries = new Set<string>();
+    // Sessions whose compaction mode changed in this process and that have not
+    // finished a pass in the new mode yet. The flag outlives a pass that fails
+    // before its thinking strip is recorded, so the retry still strips.
+    const compactionModeTransitionPending = new Set<string>();
+    // Called when a session is deleted, on both hosts.
+    const clearSessionLogState = (sessionId: string): void => {
+        prefixHoldLogTurnIds.delete(sessionId);
+        clearDiagnosticLogState(sessionId);
+        forgetHistoryBoundaryRecovery(sessionId);
+    };
+    // Sessions whose history was clearly over the model's window, with no
+    // Magic Context state to send in its place, on a pass that could not bring
+    // it under. Each later pass is checked again until one is served under the
+    // window, because the usage reading such a pass sees is not this request's:
+    // it is missing, or on an OpenCode 2 fork it is the parent's last reply.
+    const unmanagedOverWindowSessions = new Set<string>();
+    // The local count of the last served request, for the execute decision of
+    // a session whose provider reports no usage (see local-wire-reading.ts).
+    const localWireReadings = createLocalWireReadings();
     const rustModeTransform =
         deps.transformMode === "rust" && deps.rustModeModuleClient
             ? createRustModeTransform(deps, {
@@ -871,16 +897,21 @@ export function createTransform(deps: TransformDeps) {
                   hostClient: deps.client,
                   projectRoot: deps.rustModeProjectRoot,
                   notifyParked: deps.onRustModeParked,
-                  onProjectPrepared: deps.onRustModeProjectPrepared,
                   onEngineReconnectRefusal: deps.onRustEngineReconnectRefusal,
                   memorySyncRequestedSessions: deps.rustMemorySyncRequestedSessions,
-                  allowAuthorityProtocolBypassForTests:
-                      deps.rustModeAllowAuthorityProtocolBypassForTests,
               })
             : undefined;
-    const deferredHistoryRefreshSessions = deps.deferredHistoryRefreshSessions ?? new Set<string>();
-    const deferredMaterializationSessions =
-        deps.deferredMaterializationSessions ?? new Set<string>();
+    let entryReuse: { reused: number; retained: number; retainedBytes: number } | undefined;
+    const pendingDropEligibility = createPendingDropEligibilityCache();
+    const projectEntry = createLkgEntryProjector({
+        onReuse: (stats) => {
+            entryReuse = stats;
+        },
+    });
+    const deferredHistoryRefreshSessions = (deps.deferredHistoryRefreshSessions ??=
+        new Set<string>());
+    const deferredMaterializationSessions = (deps.deferredMaterializationSessions ??=
+        new Set<string>());
 
     const observeCommitNudgeTransition = (
         sessionId: string,
@@ -900,16 +931,97 @@ export function createTransform(deps: TransformDeps) {
     const transform = async (
         _input: Record<string, never>,
         output: { messages: unknown[] },
+        warmFitRetry?: { tokens: number; limit: number },
     ): Promise<void> => {
         const startTime = performance.now();
         const historianRun = deps.resolveHistorianRun?.();
         const messages = output.messages as MessageLike[];
+        // Captured before Magic Context edits anything, so only parts the host
+        // delivered can count as another plugin's. In Rust mode the module does
+        // the tagging, so this collector isn't used there.
+        const foreignTextParts =
+            deps.transformMode === "rust" ? undefined : deps.collectForeignTextParts?.(messages);
+        // The entry order, for the signed-thinking fit snapshot taken once the
+        // hold is decided (see takeSignedThinkingFitSnapshot). No message or
+        // part is edited before that point; only covered instruction rows are
+        // taken out of the array just below.
+        const entryOrderForThinkingFit = messages.slice();
+        // Covered instruction rows restored by the OpenCode 2 hook stay out of
+        // every stage until postprocess decides whether this session serves them.
+        const coveredHostInstructions = takeCoveredInstructionRows(messages);
         const passOutcome = createPassOutcome();
-        const lkgInput = projectLkgEntry(messages);
+        const tSessionId = performance.now();
         const sessionId = findSessionId(messages);
         if (!sessionId) {
             return;
         }
+        deps.onMessagesPassStarted?.(sessionId, messages);
+        const dateRequest =
+            systemDateRequestForOutput(deps.historyRefreshSessions, output) ??
+            beginSystemDateRequest(
+                deps.historyRefreshSessions,
+                sessionId,
+                "messages",
+                systemDateTurnId(messages),
+                systemDateRequestIdentity(output),
+            );
+        bindSystemDateRequest(output, dateRequest);
+        const temporalCandidates = deps.experimentalTemporalAwareness
+            ? collectTemporalCandidates(messages)
+            : undefined;
+        const temporalReplayIds = temporalCandidates
+            ? messages.flatMap((message) => (message.info.id ? [message.info.id] : []))
+            : undefined;
+        logTransformTiming(sessionId, "findSessionId", tSessionId, `messages=${messages.length}`);
+        const tLkgEntry = performance.now();
+        // The Rust adapter captures its own last-known-good input snapshot and returns
+        // before the TypeScript capture, so it does not need this entry projection.
+        // Covered instructions still belong to the proof, even while working
+        // stages set them aside: replay can serve their saved bytes too.
+        const lkgInput =
+            deps.transformMode === "rust" ? [] : projectEntry(sessionId, entryOrderForThinkingFit);
+        const recovery =
+            deps.compactionOff || deps.transformMode === "rust"
+                ? {}
+                : readLkgRecoveryPrefix(sessionId, lkgInput, messages, deps.db);
+        const recoveryTailSources: { identity: string; pristineSystem?: MessageLike }[] = [];
+        if (recovery.prefix) {
+            const priorIdentities = new Set(recovery.prefix.inputs.map((input) => input.id));
+            lkgInput.forEach((input, index) => {
+                const identity = lkgInputIdentity(input.id, input.role, index);
+                if (!identity || priorIdentities.has(identity)) return;
+                recoveryTailSources.push({
+                    identity,
+                    // Anonymous instructions have no taggable host id. Freeze
+                    // their pristine bytes before stages edit the working tail.
+                    pristineSystem:
+                        input.id === null && input.role === "system"
+                            ? structuredClone(entryOrderForThinkingFit[index])
+                            : undefined,
+                });
+            });
+        }
+        // Messages an earlier last-good replay served untagged that still go out
+        // untagged: the in-memory recovery prefix's set and, after a restart, the
+        // durable record of it. Ordinary tagging skips them until a pass allowed
+        // to rewrite the prefix tags them (normalizeRecoveryTail below), so a pass
+        // that must not change served bytes keeps them byte-identical.
+        const persistedUntaggedInputIds =
+            deps.compactionOff || deps.transformMode === "rust"
+                ? []
+                : readPersistedLkgUntaggedInputIds(deps.db, sessionId);
+        const untaggedReplayIds = new Set<string>([
+            ...(recovery.prefix?.untaggedInputIds ?? []),
+            ...persistedUntaggedInputIds,
+        ]);
+        logTransformTiming(
+            sessionId,
+            "lkg.entryProjection",
+            tLkgEntry,
+            deps.transformMode === "rust" || !entryReuse
+                ? undefined
+                : `reused=${entryReuse.reused} retained=${entryReuse.retained} retainedBytes=${entryReuse.retainedBytes}`,
+        );
         const resolvedSessionId = sessionId;
         const runNotificationParams = (sid: string) => {
             const params = deps.getNotificationParams?.(sid) ?? {};
@@ -918,17 +1030,55 @@ export function createTransform(deps: TransformDeps) {
                 : { ...params, toastDurationMs: historianRun.toastDurationMs };
         };
         beginLkgPass(sessionId);
-        clearOpenCodePendingTransformDecision(sessionId);
-        logTransformTiming(sessionId, "findSessionId", startTime, `messages=${messages.length}`);
+        clearOpenCodePendingTransformDecision(sessionId, messages);
 
         const db = deps.db;
+
+        // Every newly touched session prepares its rank checkpoints off-thread.
+        // Preparation has a bounded asynchronous deadline. An unavailable rank
+        // never triggers a full count here: a required read degrades the pass to
+        // the last-good replay path instead of serving an approximate ordinal.
+        try {
+            const tPrepare = performance.now();
+            const ready = await host.hostPrepareRawOrdinals(sessionId);
+            logTransformTiming(sessionId, "rawOrdinals.prepare", tPrepare, `ready=${ready}`);
+        } catch (error) {
+            sessionLog(sessionId, "transform: canonical ordinal warm-up threw:", error);
+        }
+
+        // A stage this pass cannot be served without has failed: the session's
+        // saved drops, truncations, history cut or emergency state would be
+        // missing from the output, so the request could be far larger than the
+        // last one (or differ from it on a pass that must replay it unchanged).
+        // Record the degradation and stop the pass; the messages wrapper then
+        // replays the last good request or refuses the turn. Compaction-off
+        // mode keeps going instead: native compaction owns the window there,
+        // the pass only adds blocks, and on any thrown error the wrapper would
+        // serve the input unchanged anyway.
+        const failPass = (
+            site: PassDegradationSite,
+            error: unknown,
+            kind?: PassDegradationKind,
+        ): void => {
+            passOutcome.record(site, kind);
+            if (deps.compactionOff === true) return;
+            throw degradedPassError(site, error);
+        };
+
+        const structuralSentinelUpgradeFailed =
+            deps.storeGeneration === "v1" &&
+            !deps.compactionOff &&
+            deps.transformMode !== "rust" &&
+            prepareStructuralSentinelChoices({ db, sessionId, messages })
+                .structuralSentinelUpgrade === undefined;
 
         // Runs before anything reads a saved coordinate. Every ordinal this
         // session stored is a position in the message list some host served; if
         // the host in front of us serves a different projection of the same
         // conversation, those positions must be re-derived from the surviving
-        // message ids first. Failing here must not take the chat down: the
-        // generation stamp is only written on success, so the next pass retries.
+        // message ids first. A failure stops this pass rather than trimming
+        // against stale positions; the generation stamp is only written on
+        // success, so the next pass retries.
         if (deps.storeGeneration !== undefined) {
             try {
                 // The module keeps its own copy of this conversation, keyed on the
@@ -956,16 +1106,16 @@ export function createTransform(deps: TransformDeps) {
                     readMessages: host.hostRawMessages,
                 });
             } catch (error) {
-                passOutcome.record("store-generation-rebase-failure");
                 sessionLog(
                     sessionId,
                     "store projection rebase failed (retrying next pass):",
                     error,
                 );
+                failPass("store-generation-rebase-failure", error);
             }
         }
 
-        if (deps.client !== undefined) {
+        if (deps.client !== undefined || deps.hostMessageReconciliationSource !== undefined) {
             withoutSqliteTransformPass(() =>
                 scheduleReconciliation(db, sessionId, host.hostMessageReconciliationSource),
             );
@@ -979,21 +1129,24 @@ export function createTransform(deps: TransformDeps) {
         const tMeta = performance.now();
         let sessionMeta: import("../../features/magic-context/types").SessionMeta | undefined;
         try {
-            // Intentional fail-open: magic-context should not block live chat if session state read fails.
             sessionMeta = getOrCreateSessionMeta(db, sessionId);
             const ttlModel =
                 findNewestUserModel(messages) ??
                 deps.liveModelBySession?.get(sessionId) ??
                 findLastAssistantModel(messages);
+            const ttlConfig = deps.sampleCacheTtlConfig?.();
             sessionMeta.cacheTtl = resolveSessionCacheTtl(
                 db,
                 sessionId,
-                deps.cacheTtlConfig,
+                ttlConfig?.cache_ttl ?? deps.cacheTtlConfig,
                 ttlModel ? `${ttlModel.providerID}/${ttlModel.modelID}` : undefined,
+                ttlConfig?.cacheTtlConfigured ?? deps.cacheTtlConfigured,
             ).value;
         } catch (error) {
-            passOutcome.record("session-meta-early-return", "fatal");
             sessionLog(sessionId, "transform failed reading session meta:", error);
+            // Returning here would hand the host its raw messages, without any
+            // of the session's saved reductions.
+            failPass("session-meta-early-return", error, "fatal");
             return;
         }
         logTransformTiming(sessionId, "getOrCreateSessionMeta", tMeta);
@@ -1063,6 +1216,9 @@ export function createTransform(deps: TransformDeps) {
                 transition.historianCatchUpSignaled;
             if (hasTransitionEffects) {
                 if (transition.invalidatedM0Baseline) {
+                    // A mode switch: the next postprocess strips signed thinking
+                    // bound to the previous mode's message bytes.
+                    compactionModeTransitionPending.add(sessionId);
                     // The persisted baseline bytes were nulled; drop the
                     // pass-local copies too so this pass re-materializes
                     // instead of replaying the pre-flip render.
@@ -1110,8 +1266,10 @@ export function createTransform(deps: TransformDeps) {
                 }
             }
         } catch (error) {
-            passOutcome.record("compaction-mode-transition-failure");
             sessionLog(sessionId, "compaction mode transition failed (retrying next pass):", error);
+            // A half-applied transition leaves this pass on a stale m[0]/m[1]
+            // baseline or marker state that a completed one would have replaced.
+            failPass("compaction-mode-transition-failure", error);
         }
 
         // Read the agent and session permissions for ctx_reduce before either
@@ -1133,7 +1291,13 @@ export function createTransform(deps: TransformDeps) {
         // provide the shared additive-only memory/docs contract.
         if (deps.transformMode === "rust") {
             if (!rustModeTransform) {
-                sessionLog(sessionId, "rust transform unavailable; using raw passthrough");
+                // Production wiring always builds a module client in Rust mode,
+                // so this is a wiring fault. Returning would serve the raw input.
+                sessionLog(sessionId, "rust transform unavailable; not serving raw messages");
+                failPass(
+                    "rust-transform-unavailable",
+                    new Error("Rust mode is configured without a module client"),
+                );
                 return;
             }
             if (!compactionOff) {
@@ -1214,6 +1378,7 @@ export function createTransform(deps: TransformDeps) {
         // transform never blocks on a permanent SDK error.
         let sessionDirectory: string = deps.directory ?? "";
         let sessionDirectoryResolvedFromHost = false;
+        let sessionDirectoryFellBack = false;
         const cachedDirectory = deps.sessionDirectoryBySession?.get(sessionId);
         if (cachedDirectory && cachedDirectory.length > 0) {
             sessionDirectory = cachedDirectory;
@@ -1242,8 +1407,71 @@ export function createTransform(deps: TransformDeps) {
                 passOutcome.record("session-directory-fallback");
                 sessionLog(sessionId, "session directory lookup failed; using fallback:", error);
             }
-            if (!sessionDirectoryResolvedFromHost) passOutcome.record("session-directory-fallback");
+            if (!sessionDirectoryResolvedFromHost) {
+                passOutcome.record("session-directory-fallback");
+                sessionDirectoryFellBack = true;
+            }
         }
+        // The launch directory can belong to a different project than the
+        // session (`opencode -s <id>` started elsewhere). A pass that fell back
+        // to it must not render that project's memories and docs into m[0]/m[1]:
+        // a rebuild is persisted and replayed by every later pass. When a frozen
+        // pair exists, this pass replays it byte-identically, as a defer pass
+        // does, and leaves every rebuild signal pending for the next pass that
+        // resolves the directory. Two cases render with the launch directory,
+        // as they always have: a session with nothing frozen yet, and one the
+        // host has never resolved (no stored project binding), whose frozen
+        // pair was itself rendered with the launch directory.
+        const activeThinkingModel =
+            findLastAssistantModel(messages) ?? deps.liveModelBySession?.get(sessionId);
+        const thinkingRecoveryModel =
+            findNewestUserModel(messages) ?? deps.liveModelBySession?.get(sessionId);
+        // A binding recovery this process applied but could not clear is
+        // cleared here, before anything reads the column it shares with the
+        // latest-turn recovery. While the clear keeps failing, the recovery is
+        // not applied again: its strips are saved and replay on every pass, and
+        // applying it again would strip thinking produced after it.
+        try {
+            retryBindingRecoveryClear(db, sessionId);
+        } catch (error) {
+            sessionLog(sessionId, "thinking binding recovery: retried clear failed:", error);
+        }
+        const appliedBindingRecoveryTarget = bindingRecoveryAwaitingClear(sessionId);
+        const thinkingRecovery = prepareLatestThinkingRecovery({
+            db,
+            sessionId,
+            messages,
+            id: (message) => (message as MessageLike)?.info.id,
+            parts: (message) => (message as MessageLike)?.parts ?? [],
+            // The model the request goes to, as resolved further below.
+            modelID: thinkingRecoveryModel?.modelID,
+            providerID: thinkingRecoveryModel?.providerID,
+        });
+        if (thinkingRecovery.ended) deps.pendingMaterializationSessions?.add(sessionId);
+        let restoreLatestTurnOriginals: (() => void) | undefined;
+        let activeThinkingTurn = hasActiveAnthropicThinkingTurn(
+            messages,
+            activeThinkingModel?.providerID,
+            activeThinkingModel?.modelID,
+        );
+        const unresolvedDirectoryHold =
+            sessionDirectoryFellBack &&
+            sessionMeta.cachedM0Bytes != null &&
+            sessionMeta.cachedM1Bytes != null &&
+            (() => {
+                try {
+                    return hasRecordedSessionProjectIdentity(db, sessionId);
+                } catch {
+                    // Unknown: keep the frozen pair rather than risk a rebuild.
+                    return true;
+                }
+            })();
+        // Whether this pass is held for recent heavy signed thinking is decided
+        // once the execute threshold and the pass's usage are known (see
+        // decideSignedThinkingHold below). Until then only the directory freeze
+        // applies.
+        let activeThinkingPrefixHold = false;
+        let freezeM0M1 = unresolvedDirectoryHold;
         const compartmentDirectory = sessionDirectory;
         const historianRunnable = deps.historianRunnable !== false;
         const canRunCompartments =
@@ -1253,6 +1481,21 @@ export function createTransform(deps: TransformDeps) {
             (deps.client !== undefined || deps.hiddenCompletionExecutor !== undefined) &&
             compartmentDirectory.length > 0;
         const fallbackModelId = deps.getFallbackModelId?.(sessionId);
+
+        // A foreign commit (including message indexing) invalidates even a warm
+        // owner digest. Preparing it without waiting can skip the only pass with
+        // enough pressure to start the historian. Wait before taking usage and
+        // decision snapshots, not after preparing the render from those snapshots.
+        if (fullFeatureMode && !compactionOff && historianRunnable) {
+            const tOwners = performance.now();
+            await waitForTagOwners(
+                db,
+                sessionId,
+                sessionDecisionCalibration(db, sessionId).proseRatio,
+            );
+            sessionMeta = getOrCreateSessionMeta(db, sessionId);
+            logTransformTiming(sessionId, "tagOwners.prepare", tOwners);
+        }
 
         const tModelDetect = performance.now();
         // Snapshot persisted usage BEFORE any reset this pass. Both the
@@ -1305,16 +1548,41 @@ export function createTransform(deps: TransformDeps) {
                     currentOutgoingModel.modelID,
                 );
                 const lastUsageModelKey = persistedUsageBeforeResets?.lastObservedModelKey ?? null;
-                if (
+                const modelChangedSinceUsage =
                     lastUsageModelKey != null &&
                     outgoingModelKey != null &&
                     piModelRefToCanonical(lastUsageModelKey) !==
-                        piModelRefToCanonical(outgoingModelKey)
-                ) {
-                    const outgoingOverflow = getOverflowState(db, sessionId, outgoingModelKey);
+                        piModelRefToCanonical(outgoingModelKey);
+                // A detected limit belongs to the model whose provider reported
+                // it. The usage-based trigger above can miss leaving that model:
+                // the last usage is only updated by an accepted reply, so a model
+                // whose only request was refused never becomes the last usage
+                // model, and a reset leaves no usage to compare with at all.
+                // Checking the stored limit's own model key against the outgoing
+                // model on every pass clears it whenever the session is not on
+                // that model, as Pi does on every model switch. A limit with no
+                // model key is left alone: nothing says which model it belongs to.
+                const storedOverflow = getOverflowState(db, sessionId);
+                const detectedLimitForOtherModel =
+                    outgoingModelKey != null &&
+                    storedOverflow.detectedContextLimit > 0 &&
+                    storedOverflow.detectedContextLimitModelKey !== null &&
+                    storedOverflow.detectedContextLimitModelKey !==
+                        piModelRefToCanonical(outgoingModelKey);
+                if (detectedLimitForOtherModel && !modelChangedSinceUsage) {
+                    sessionLog(
+                        sessionId,
+                        `transform: clearing detected limit ${storedOverflow.detectedContextLimit} and overflow recovery recorded for ${storedOverflow.detectedContextLimitModelKey}; outgoing model is ${outgoingModelKey}`,
+                    );
+                    clearDetectedContextLimit(db, sessionId);
+                    clearEmergencyRecovery(db, sessionId);
+                    forgetHistoryBoundaryRecovery(sessionId);
+                }
+                if (modelChangedSinceUsage) {
                     const preserveOutgoingOverflow =
-                        outgoingOverflow.detectedContextLimit > 0 &&
-                        outgoingOverflow.detectedContextLimitModelKey !== null;
+                        storedOverflow.detectedContextLimit > 0 &&
+                        storedOverflow.detectedContextLimitModelKey !== null &&
+                        !detectedLimitForOtherModel;
                     dropSlot(sessionId, "model-change");
                     sessionLog(
                         sessionId,
@@ -1338,11 +1606,12 @@ export function createTransform(deps: TransformDeps) {
                     if (preserveOutgoingOverflow) {
                         sessionLog(
                             sessionId,
-                            `transform: preserving detected limit ${outgoingOverflow.detectedContextLimit} and overflow recovery for outgoing model ${outgoingModelKey}`,
+                            `transform: preserving detected limit ${storedOverflow.detectedContextLimit} and overflow recovery for outgoing model ${outgoingModelKey}`,
                         );
                     } else {
                         clearDetectedContextLimit(db, sessionId);
                         clearEmergencyRecovery(db, sessionId);
+                        forgetHistoryBoundaryRecovery(sessionId);
                     }
                     // Clear the in-memory usage map so loadContextUsage recomputes.
                     deps.contextUsageMap.delete(sessionId);
@@ -1364,21 +1633,34 @@ export function createTransform(deps: TransformDeps) {
         const isFirstTransformPassForSession = !loadedSessions.has(sessionId);
         loadedSessions.add(sessionId);
 
-        // First-pass reset MUST run BEFORE loadContextUsage so threshold checks
-        // (95% blocking, 80% emergency nudge) don't fire on stale data from a
-        // different model, reverted message, or previous session state.
+        // A refused turn cannot refresh provider usage. Reset only after new
+        // history lands after that refusal; a healthy session keeps its reading.
+        // Publishing a summary does not itself allow rewriting the cached prefix.
         // `persistedUsageBeforeResets` (captured above, before the model-change
         // clear too) holds the pre-reset usage that restart recovery and
         // protected-tail boundary sizing rely on.
         const earlyStateSnapshot = loadTransformPassStateSnapshot(db, sessionId);
         const historianFailureState = earlyStateSnapshot.historianFailure;
 
-        if (isFirstTransformPassForSession && sessionMeta) {
+        const liveUsageBeforeReset = deps.contextUsageMap.get(sessionId);
+        const usageResetAfterRefusal = shouldResetRefusedUsage(
+            db,
+            sessionId,
+            sessionMeta,
+            liveUsageBeforeReset,
+        );
+        if ((isFirstTransformPassForSession || usageResetAfterRefusal) && sessionMeta) {
             const persistedPct = sessionMeta.lastContextPercentage ?? 0;
-            if (persistedPct > 0) {
+            // Another process can reset stored counters while this process retains its provider sample.
+            if (
+                persistedPct > 0 ||
+                (usageResetAfterRefusal &&
+                    (sessionMeta.lastInputTokens > 0 || deps.contextUsageMap.has(sessionId)))
+            ) {
+                const resetPct = persistedPct || liveUsageBeforeReset?.usage.percentage || 0;
                 sessionLog(
                     sessionId,
-                    `transform: first pass reset — percentage=${persistedPct.toFixed(1)}% — clearing stale usage state`,
+                    `transform: ${isFirstTransformPassForSession ? "first pass" : "refused turn recovery"} reset — percentage=${resetPct.toFixed(1)}% — clearing stale usage state`,
                 );
                 updateSessionMeta(db, sessionId, {
                     lastContextPercentage: 0,
@@ -1395,23 +1677,33 @@ export function createTransform(deps: TransformDeps) {
             }
         }
 
-        // Compute context usage AFTER first-pass reset so threshold checks use
-        // clean state (0%) instead of stale values from a previous model/session.
+        // Compute usage after the reset, falling back to the estimated size of
+        // the outgoing request until a new provider reading arrives.
         let contextUsageEarly = loadContextUsage(
             deps.contextUsageMap,
             db,
             sessionId,
             contextUsagePassSnapshot(sessionMeta),
         );
+        const providerReadingMissing =
+            !(contextUsageEarly.inputTokens > 0) && !(contextUsageEarly.percentage > 0);
 
         let recoveryNoHeadEscapeActive = false;
         let emergencyRecoveryArmed = false;
         let overflowStateMutatedThisPass = false;
         let recoveryNoEligibleHeadCount =
             earlyStateSnapshot.protectedTail.recoveryNoEligibleHeadCount;
-        let emergencyRecoveryOrigin: "provider_overflow" | "proactive_model_shrink" | null = null;
+        let emergencyRecoveryOrigin:
+            | "provider_overflow"
+            | "proactive_model_shrink"
+            | "history_boundary_over_window"
+            | null = null;
         let usagePercentageSynthetic = false;
-
+        // The host's input identity and, on a pass that starts with recovery
+        // armed, the recovery state it starts from; a refused history cut
+        // compares them with the state the pass ends on.
+        const passInputKey = inputMessagesKey(messages);
+        let recoveryStateKeyAtPassStart: string | null = null;
         // Overflow-triggered emergency recovery: if a prior provider response
         // included a context-overflow error, the event handler persisted
         // needs_emergency_recovery=1. On the very next transform pass we bump
@@ -1503,8 +1795,31 @@ export function createTransform(deps: TransformDeps) {
                 const overflowState = overflowStateMutatedThisPass
                     ? getOverflowState(db, sessionId)
                     : earlyStateSnapshot.overflow;
-                emergencyRecoveryArmed = overflowState.needsEmergencyRecovery;
-                emergencyRecoveryOrigin = overflowState.emergencyRecoveryOrigin;
+                if (overflowState.needsEmergencyRecovery) {
+                    recoveryStateKeyAtPassStart = historyBoundaryRecoveryStateKey(
+                        db,
+                        sessionId,
+                        passInputKey,
+                    );
+                }
+                // Recovery armed because the history could not be cut stays idle
+                // while the session is in the exact state an earlier recovery pass
+                // ended on without making room: running it again would repeat that
+                // pass, summarizer call included (see history-boundary-recovery.ts).
+                const recoveryIdle =
+                    overflowState.needsEmergencyRecovery &&
+                    overflowState.emergencyRecoveryOrigin === "history_boundary_over_window" &&
+                    isHistoryBoundaryRecoveryExhausted(sessionId, recoveryStateKeyAtPassStart);
+                if (recoveryIdle) {
+                    sessionLog(
+                        sessionId,
+                        "transform: recovery for an uncut history already ran on this exact state and made no room; idle until the conversation, its summaries or its dropped tool output change",
+                    );
+                }
+                emergencyRecoveryArmed = overflowState.needsEmergencyRecovery && !recoveryIdle;
+                emergencyRecoveryOrigin = recoveryIdle
+                    ? null
+                    : overflowState.emergencyRecoveryOrigin;
                 if (contextUsageEarly.percentage < 80 && !overflowState.needsEmergencyRecovery) {
                     resetProtectedTailNoEligibleHead(db, sessionId);
                     recoveryNoEligibleHeadCount = 0;
@@ -1515,6 +1830,7 @@ export function createTransform(deps: TransformDeps) {
                 recoveryNoHeadEscapeActive = noHeadEscape;
                 if (
                     overflowState.needsEmergencyRecovery &&
+                    !recoveryIdle &&
                     contextUsageEarly.percentage < 95 &&
                     !noHeadEscape
                 ) {
@@ -1527,7 +1843,10 @@ export function createTransform(deps: TransformDeps) {
                         percentage: 95,
                     };
                     usagePercentageSynthetic = true;
-                } else if (recoveryNoHeadEscapeActive && deps.client) {
+                } else if (recoveryNoHeadEscapeActive && !recoveryIdle && deps.client) {
+                    // Not while recovery is idle on an exhausted state: that pass
+                    // ends in a refusal naming /ctx-flush, and this notice would
+                    // contradict it.
                     void withoutSqliteTransformPass(() =>
                         sendStatusNotification(
                             deps.client,
@@ -1538,12 +1857,14 @@ export function createTransform(deps: TransformDeps) {
                     );
                 }
             } catch (error) {
-                passOutcome.record("overflow-state-read-failure");
                 sessionLog(
                     sessionId,
                     "transform: overflow recovery state read failed:",
                     getErrorMessage(error),
                 );
+                // Without it a provider-overflow latch is not seen, so the
+                // emergency drops that shrink an over-limit request never run.
+                failPass("overflow-state-read-failure", error);
             }
         }
         // Resolve the model's stable context limit directly so the history
@@ -1575,12 +1896,31 @@ export function createTransform(deps: TransformDeps) {
                 deps.liveModelBySession?.set(sessionId, recovered);
             }
         }
+        // The served check reads the model this pass serves to after the pass.
+        noteServedModel(sessionId, modelForBudget);
         // Single pass-local provider resolution for every empty-sentinel producer.
         // A cold pass may recover the model from OpenCode's DB above; hot passes hit
         // the live map. Reusing this value keeps cold/hot output identical and keeps
         // postprocess from making a divergent provider decision later in the pass.
         const resolvedProviderID = modelForBudget?.providerID;
+        activeThinkingTurn ||= hasActiveAnthropicThinkingTurn(
+            messages,
+            resolvedProviderID,
+            modelForBudget?.modelID,
+        );
+        const signedThinkingPrefixBound =
+            activeThinkingTurn &&
+            (isPrefixBoundThinkingModel(
+                activeThinkingModel?.providerID,
+                activeThinkingModel?.modelID,
+            ) ||
+                isPrefixBoundThinkingModel(resolvedProviderID, modelForBudget?.modelID));
         const canUseEmptySentinels = modelAcceptsEmptyContent(resolvedProviderID);
+        const protectedThinkingMessages =
+            activeThinkingTurn ||
+            isAnthropicFamilyRoute(resolvedProviderID, modelForBudget?.modelID)
+                ? latestAssistantTurnMessages(messages)
+                : new Set<MessageLike>();
         const resolvedContextLimit = modelForBudget
             ? resolveTrustedContextLimit(modelForBudget.providerID, modelForBudget.modelID, {
                   db,
@@ -1593,6 +1933,119 @@ export function createTransform(deps: TransformDeps) {
                   sessionID: sessionId,
               })
             : undefined;
+        const hostEstimate = deps.hostInputEstimate?.(sessionId);
+        // Text an OpenCode 2 host adds after this transform (its checkpoint
+        // message wraps the history head); a recovery pass counts it too.
+        const recoveryHostAddedTokens =
+            typeof hostEstimate?.hostAddedTokens === "number" &&
+            Number.isFinite(hostEstimate.hostAddedTokens) &&
+            hostEstimate.hostAddedTokens > 0
+                ? hostEstimate.hostAddedTokens
+                : 0;
+        const hostOverWindow =
+            fullFeatureMode &&
+            !compactionOff &&
+            resolvedContextLimit !== undefined &&
+            resolvedContextLimit > 0 &&
+            hostEstimate !== undefined &&
+            Number.isFinite(hostEstimate.tokens) &&
+            Number.isFinite(hostEstimate.pressureTokens) &&
+            hostEstimate.tokens > resolvedContextLimit;
+        if (hostOverWindow) {
+            // A host can add checkpoint text after this transform. Mark an
+            // estimated over-window request as at least 100% pressure before
+            // scheduling so it is reduced or refused, without treating the
+            // estimate as provider-proven usage.
+            contextUsageEarly = {
+                inputTokens: Math.max(contextUsageEarly.inputTokens, hostEstimate.pressureTokens),
+                percentage: Math.max(
+                    100,
+                    contextUsageEarly.percentage,
+                    (hostEstimate.pressureTokens / resolvedContextLimit) * 100,
+                ),
+            };
+            usagePercentageSynthetic = true;
+        }
+        // A session Magic Context holds no state for (no compartment and no
+        // dropped tag yet) sends its raw history as is, so on its first pass in
+        // this process the incoming messages are the request. Nothing else
+        // measures that request before it goes out: the usage reading is reset
+        // on a first pass, absent for a session never served, and on an
+        // OpenCode 2 fork it is the parent's last reply. When the local count
+        // is clearly over the model's window, the pass is put in the emergency
+        // band, so the historian is started and awaited and the emergency drops
+        // run, and the final check below refuses it if that was not enough.
+        // Sessions with compartments or drops are not checked here: their
+        // incoming array still holds the history and tool output the pass is
+        // about to replace, so its size says nothing about the request.
+        let unmanagedOverWindowPass = warmFitRetry ?? null;
+        const unmanagedOverWindowCarried = unmanagedOverWindowSessions.has(sessionId);
+        if (
+            !warmFitRetry &&
+            fullFeatureMode &&
+            !compactionOff &&
+            typeof resolvedContextLimit === "number" &&
+            resolvedContextLimit > 0 &&
+            (unmanagedOverWindowCarried ||
+                (isFirstTransformPassForSession &&
+                    getLastCompartmentEndMessage(db, sessionId) < 0 &&
+                    getMaxDroppedTagNumber(db, sessionId) === 0))
+        ) {
+            try {
+                const incoming = estimateFinalWireInputTokens({
+                    messages,
+                    systemPromptTokens: sessionMeta.systemPromptTokens,
+                    providerID: modelForBudget?.providerID,
+                    modelID: modelForBudget?.modelID,
+                    agentName: runNotificationParams(sessionId)?.agent,
+                    sessionId,
+                });
+                // The history alone, unscaled: system prompt and tool
+                // definitions are not something this pass can reduce, and the
+                // fit ratios the estimate applies for unknown models are upper
+                // envelopes that would flag sessions that fit.
+                const incomingTokens =
+                    incoming.messageTokens.conversation + incoming.messageTokens.toolCall;
+                // A session refused on an earlier pass stays in the emergency
+                // band until a pass is served under the window. Its incoming
+                // array can shrink below the margin without the request
+                // fitting: on OpenCode 1 the host cuts the visible window at the
+                // compaction marker the historian's publication placed, while
+                // the system prompt and tool definitions stay as large as ever.
+                if (
+                    unmanagedOverWindowCarried ||
+                    isClearlyOverWindow(incomingTokens, resolvedContextLimit)
+                ) {
+                    unmanagedOverWindowPass = {
+                        tokens: incomingTokens,
+                        limit: resolvedContextLimit,
+                    };
+                    unmanagedOverWindowSessions.add(sessionId);
+                    const percentage = (incomingTokens / resolvedContextLimit) * 100;
+                    sessionLog(
+                        sessionId,
+                        `transform: over-window first pass${unmanagedOverWindowCarried ? " (refused before; checked until a pass fits)" : ""}: the incoming history is about ${incomingTokens} tokens (${percentage.toFixed(1)}% of the ${resolvedContextLimit}-token window) and Magic Context has nothing to send in its place; treating the pass as at the emergency band so it is reduced or refused, never sent as is`,
+                    );
+                    contextUsageEarly = {
+                        inputTokens: incomingTokens,
+                        percentage: Math.max(95, percentage),
+                    };
+                    usagePercentageSynthetic = true;
+                }
+            } catch (error) {
+                sessionLog(
+                    sessionId,
+                    `transform: over-window first-pass check could not estimate the incoming history: ${getErrorMessage(error)}`,
+                );
+            }
+        }
+        if (warmFitRetry) {
+            contextUsageEarly = {
+                inputTokens: warmFitRetry.tokens,
+                percentage: (warmFitRetry.tokens / warmFitRetry.limit) * 100,
+            };
+            usagePercentageSynthetic = true;
+        }
         const emergencyUsagePercentageEarly = usagePercentageSynthetic
             ? Math.max(95, contextUsageEarly.percentage)
             : windowGeometry?.usableHard && contextUsageEarly.inputTokens > 0
@@ -1617,7 +2070,7 @@ export function createTransform(deps: TransformDeps) {
                 : contextUsageEarly.percentage > 0
                   ? contextUsageEarly.inputTokens / (contextUsageEarly.percentage / 100)
                   : undefined;
-        const effectiveExecuteThresholdPercentage = resolveExecuteThreshold(
+        const executeThresholdDetail = resolveExecuteThresholdDetail(
             deps.executeThresholdPercentage ?? 65,
             currentModelKeyForBoundary,
             65,
@@ -1627,9 +2080,101 @@ export function createTransform(deps: TransformDeps) {
                 sessionId,
             },
         );
+        const effectiveExecuteThresholdPercentage = executeThresholdDetail.percentage;
+        sessionLog(
+            sessionId,
+            `transform threshold: model=${currentModelKeyForBoundary ?? "unknown"} matchedModel=${executeThresholdDetail.matchedKey ?? "scalar"} mode=${executeThresholdDetail.mode} threshold=${effectiveExecuteThresholdPercentage}% proactiveFloor=${getProactiveCompartmentTriggerPercentage(effectiveExecuteThresholdPercentage)}%`,
+        );
         const { forceMaterializationPercentage } = escalationBands(
             effectiveExecuteThresholdPercentage,
         );
+        // Prefix-bound thinking models hold prefix changes only right after heavy
+        // reasoning, only below the cap and never in the force band; every other
+        // pass busts as on any other model and strips the turn's signed thinking
+        // when it does. The force band is read from the reading the postprocess
+        // phase will read unless a priced pass sizes it below (then the cap and
+        // the force band are checked again against the sized reading).
+        let holdProseRatio: number | undefined;
+        const signedThinkingHold: SignedThinkingHoldDecision | null = signedThinkingPrefixBound
+            ? decideSignedThinkingHold({
+                  messages,
+                  usagePercentage: contextUsageEarly.percentage,
+                  executeThresholdPercentage: effectiveExecuteThresholdPercentage,
+                  forceBandPressure: forceBandConfirmed({
+                      percentage: contextUsageEarly.percentage,
+                      fromEstimate: hostOverWindow,
+                      forceMaterializationPercentage,
+                      compactionOff,
+                  }),
+                  // The session's frozen calibration, read without adopting a new one.
+                  estimateTextTokens: (text) => {
+                      holdProseRatio ??= sessionDecisionCalibration(db, sessionId).proseRatio;
+                      return estimateTokens(text) * holdProseRatio;
+                  },
+              })
+            : null;
+        // A prefix-bound model binds every signed thinking block to the request's
+        // tools. When they changed since the session's last pass on this model,
+        // the kept thinking is invalid: the pass releases it (no hold, every
+        // signed block stripped in postprocess) and rides the cache loss the
+        // changed tools already cause.
+        const requestToolsFingerprint =
+            modelForBudget &&
+            isPrefixBoundThinkingModel(modelForBudget.providerID, modelForBudget.modelID)
+                ? deps.getRequestToolsFingerprint?.(sessionId)
+                : undefined;
+        const requestToolsRelease: RequestToolsRelease | undefined =
+            modelForBudget && requestToolsFingerprint
+                ? evaluateRequestToolsRelease({
+                      db,
+                      sessionId,
+                      modelKey: `${modelForBudget.providerID}/${modelForBudget.modelID}`,
+                      fingerprint: requestToolsFingerprint,
+                  })
+                : undefined;
+        const requestToolsChanged = requestToolsRelease?.change != null;
+        // Compaction-off has no bust permission, so nothing could strip a turn
+        // whose prefix changes (a memory fold still re-renders
+        // m[0] there). It keeps the blanket hold for every open signed turn, as
+        // before the hold was bounded; it has no history reclaim for the hold to
+        // delay.
+        activeThinkingPrefixHold =
+            !requestToolsChanged &&
+            signedThinkingPrefixBound &&
+            (compactionOff || signedThinkingHold?.held === true);
+        freezeM0M1 ||= activeThinkingPrefixHold;
+        const originalForThinkingFit = takeSignedThinkingFitSnapshot({
+            sessionId,
+            entryOrder: entryOrderForThinkingFit,
+            held: activeThinkingPrefixHold,
+            activeAnthropicThinkingTurn: activeThinkingTurn,
+            compactionOff,
+        });
+        const prefixHoldLogKey = signedThinkingHold
+            ? `${currentTurnId}:${signedThinkingHold.reason}:${signedThinkingHold.heavyStepsBack ?? "none"}`
+            : freezeM0M1
+              ? `${currentTurnId}:directory`
+              : null;
+        if (prefixHoldLogKey !== null && prefixHoldLogTurnIds.get(sessionId) !== prefixHoldLogKey) {
+            prefixHoldLogTurnIds.set(sessionId, prefixHoldLogKey);
+            if (signedThinkingHold) {
+                sessionLog(
+                    sessionId,
+                    `signed thinking hold: held=${signedThinkingHold.held} reason=${signedThinkingHold.reason} heavyStepsBack=${signedThinkingHold.heavyStepsBack ?? "none"} heavyStepTokens=${signedThinkingHold.heavyStepTokens} usage=${contextUsageEarly.percentage.toFixed(1)}% cap=${signedThinkingHold.capPercentage}%`,
+                );
+            }
+            if (freezeM0M1) {
+                const reason = activeThinkingPrefixHold
+                    ? compactionOff
+                        ? "active thinking turn in compaction-off mode (prefix-bound model)"
+                        : "recent heavy reasoning in the active thinking turn (prefix-bound model)"
+                    : "session directory unresolved";
+                sessionLog(
+                    sessionId,
+                    `m[0]/m[1] frozen: ${reason}; replaying the frozen prefix and deferring any rebuild`,
+                );
+            }
+        }
         const persistedUsageFreshForBoundary =
             persistedUsageBeforeResets &&
             Date.now() - persistedUsageBeforeResets.updatedAt <= 10 * 60 * 1000 &&
@@ -1645,14 +2190,30 @@ export function createTransform(deps: TransformDeps) {
         const boundaryUsageForProtectedTail = persistedUsageFreshForBoundary ?? contextUsageEarly;
         const boundaryUsageSource = persistedUsageFreshForBoundary ? "persisted" : "live";
 
-        const historyBudgetTokens = resolveHistoryBudgetTokens(
-            deps.historyBudgetPercentage,
+        // A cold-pass usage reset must not hide the last matched usable window.
+        // For catalog-absent models, rendering against the 60K default here would
+        // manufacture a larger baseline, then force a shrink on the next pass.
+        // A newly resolved live/catalog/overflow limit always takes precedence.
+        const historyContextLimit =
+            resolvedContextLimit ??
+            (currentModelKeyForBoundary &&
+            persistedUsageBeforeResets?.lastObservedModelKey &&
+            piModelRefToCanonical(currentModelKeyForBoundary) ===
+                piModelRefToCanonical(persistedUsageBeforeResets.lastObservedModelKey) &&
+            persistedUsageBeforeResets.lastUsageContextLimit > 0
+                ? persistedUsageBeforeResets.lastUsageContextLimit
+                : undefined);
+        const memoryProjectDirectory = compartmentDirectory || process.cwd();
+        const renderOptions = createM0RenderOptions(
+            deps,
             contextUsageEarly,
-            deps.executeThresholdPercentage,
-            deps.getModelKey?.(sessionId),
-            deps.executeThresholdTokens,
-            resolvedContextLimit,
+            currentModelKeyForBoundary,
+            historyContextLimit,
+            deps.memoryConfig?.enabled
+                ? resolveProjectIdentityForSession(memoryProjectDirectory, deps.allowHomeProject)
+                : undefined,
         );
+        const { historyBudgetTokens, projectPath: projectIdentity } = renderOptions;
         // Ceiling for the tiered emergency drop = contextLimit × executeThreshold%
         // (the usable working ceiling, NOT scaled by history_budget_percentage).
         // Resolve the limit the same way resolveHistoryBudgetTokens does: prefer
@@ -1666,20 +2227,122 @@ export function createTransform(deps: TransformDeps) {
             Number.isFinite(emergencyCeilingLimit) && emergencyCeilingLimit > 0
                 ? Math.floor(emergencyCeilingLimit * (effectiveExecuteThresholdPercentage / 100))
                 : undefined;
+        // A session whose provider reports no usage has no reading here, so its
+        // execute decision reads the local count of the last request it served.
+        // The count is a percentage of the same limit a provider reading uses
+        // (the trusted context limit, which reserves room for output), so such a
+        // session reaches the execute threshold at the same request size as one
+        // that reports usage.
+        //
+        // Only the scheduler reads this count, but an execute decision has a
+        // further effect: with no provider reading, the priced-pass sizing below
+        // counts this pass's own request, and every later pressure check on the
+        // pass reads that sized reading. A reading that only a local count
+        // produced takes the force ride, runs the tiered emergency tool drop and
+        // lifts the signed-thinking hold only at 95% or more. Below 95% the
+        // execute pass keeps its own bounded rebuild (see the postprocess
+        // phase), so queued drops are not stranded until then.
+        const localReadingWindow = resolvedContextLimit ?? windowGeometry?.usableSoft;
+        const localReadingModelKey = modelForBudget
+            ? `${modelForBudget.providerID}/${modelForBudget.modelID}`
+            : undefined;
+        const schedulerUsage = localWireReadings.schedulerUsage({
+            sessionId,
+            providerUsage: contextUsageEarly,
+            providerReadingMissing,
+            modelKey: localReadingModelKey,
+            usableWindow: localReadingWindow,
+        });
+        if (schedulerUsage !== contextUsageEarly && !compactionOff) {
+            sessionLog(
+                sessionId,
+                `transform: no provider usage reading; the execute decision reads the local count of the last served request percentage=${schedulerUsage.percentage.toFixed(1)} inputTokens=${schedulerUsage.inputTokens}`,
+            );
+        }
         // Compaction-off: drop scheduling is gated off — the scheduler never
         // approves an execute pass, so no pending-op drain, heuristic cleanup,
         // age sweep or smart drop can fire, and the execute-only
         // lastResponseTime watermark write below stays quiet too.
+        //
+        // The first pass after a process restart cleared the saved reading
+        // above. When that reading was taken on this model and window and is at
+        // or above the execute threshold, the scheduler decides from it instead:
+        // the work is already owed (see firstPassExecuteReading). Only the
+        // scheduler sees it; every other check on this pass keeps the cleared
+        // reading, and the priced-pass sizing below does not adopt it.
+        const liveModelForSavedReading = deps.liveModelBySession?.get(sessionId);
+        const savedReadingForExecute =
+            isFirstTransformPassForSession && !usageResetAfterRefusal && !compactionOff
+                ? firstPassExecuteReading({
+                      persisted: persistedUsageBeforeResets,
+                      currentModelKey:
+                          currentModelKeyForBoundary ??
+                          (liveModelForSavedReading
+                              ? `${liveModelForSavedReading.providerID}/${liveModelForSavedReading.modelID}`
+                              : undefined),
+                      contextLimit: resolvedContextLimit,
+                      lastResponseTime: sessionMeta.lastResponseTime,
+                      executeThresholdPercentage: effectiveExecuteThresholdPercentage,
+                      passPercentage: contextUsageEarly.percentage,
+                  })
+                : null;
+        // The saved reading is needed only when the reading the scheduler would
+        // otherwise see defers. When that reading already executes, the pass is
+        // an ordinary execute pass, decided and logged exactly as before. This
+        // extra call is unlogged; an error here leaves the saved reading unused,
+        // and the call below logs it.
+        let clearedReadingDefers = false;
+        if (savedReadingForExecute) {
+            try {
+                clearedReadingDefers =
+                    deps.scheduler.shouldExecute(
+                        sessionMeta,
+                        schedulerUsage,
+                        undefined,
+                        sessionId,
+                        deps.getModelKey?.(sessionId),
+                        resolvedContextLimit,
+                    ) === "defer";
+            } catch {
+                clearedReadingDefers = false;
+            }
+        }
+        const schedulerReadsSavedReading = savedReadingForExecute !== null && clearedReadingDefers;
+        if (schedulerReadsSavedReading) {
+            sessionLog(
+                sessionId,
+                `transform: first pass after restart: saved reading ${savedReadingForExecute.percentage.toFixed(1)}% is at or above the ${effectiveExecuteThresholdPercentage}% execute threshold; the scheduler decides from it, every other pressure check keeps the cleared reading`,
+            );
+        }
         const schedulerDecision = compactionOff
             ? ("defer" as const)
             : resolveSchedulerDecision(
                   deps.scheduler,
                   sessionMeta,
-                  contextUsageEarly,
+                  schedulerReadsSavedReading ? savedReadingForExecute : schedulerUsage,
                   sessionId,
                   deps.getModelKey?.(sessionId),
                   resolvedContextLimit,
               );
+        const hardFitLimit = windowGeometry?.usableHard ?? resolvedContextLimit;
+        // A new user paste may outrun the previous provider reading. The byte
+        // sample only selects passes to size after replay; it does not change
+        // the scheduler's pressure reading.
+        // Tool-loop steps and execute passes keep their existing fit paths.
+        const warmAppendFit =
+            schedulerDecision === "defer" &&
+            !compactionOff &&
+            !isFirstTransformPassForSession &&
+            !unmanagedOverWindowPass &&
+            hardFitLimit !== undefined &&
+            hardFitLimit > contextUsageEarly.inputTokens &&
+            appendedTailMayExceedWindow(messages, contextUsageEarly.inputTokens, hardFitLimit)
+                ? { limit: hardFitLimit, input: structuredClone(entryOrderForThinkingFit) }
+                : undefined;
+        // True only when the saved reading turned a deferred pass into an
+        // execute pass.
+        const executeFromSavedReading =
+            schedulerReadsSavedReading && schedulerDecision === "execute";
         const schedulerDeferReason =
             schedulerDecision === "defer" ? ("scheduler_defer" as const) : null;
         // Capture explicit history refresh immediately before the first
@@ -1687,11 +2350,17 @@ export function createTransform(deps: TransformDeps) {
         // per-pass local, not shared deps state: concurrent transforms must not
         // overwrite each other's explicit/deferred attribution.
         //
-        const historyRefreshExplicitBeforePrepare = deps.historyRefreshSessions.has(sessionId);
-        const deferredHistoryWasPendingAtPassStart = deferredHistoryRefreshSessions.has(sessionId);
-        const prefixTrimSourceOrder = deferredHistoryWasPendingAtPassStart
-            ? capturePrefixTrimSourceOrder(messages)
-            : undefined;
+        // A frozen m[0]/m[1] pass neither sees nor consumes a history refresh:
+        // rebuilding history would move the trim past the frozen baseline.
+        const historyRefreshExplicitBeforePrepare =
+            !freezeM0M1 && deps.historyRefreshSessions.has(sessionId);
+        const deferredHistoryWasPendingAtPassStart =
+            !freezeM0M1 && deferredHistoryRefreshSessions.has(sessionId);
+        // Signed-thinking protection can end after history preparation, and
+        // reducers can remove the assistant that marks the summarized boundary.
+        // Retain the input message order so delivery and the next request both
+        // remove the same summary-covered messages even if that row disappears.
+        const prefixTrimSourceOrder = capturePrefixTrimSourceOrder(messages);
         const earlyActiveRunBlocksMaterialization =
             (getActiveCompartmentRun(sessionId) !== undefined ||
                 sessionMeta.compartmentInProgress) &&
@@ -1727,6 +2396,13 @@ export function createTransform(deps: TransformDeps) {
             },
         );
         let _boundarySnapshotCache: ProtectedTailBoundarySnapshot | null | undefined;
+        if (fullFeatureMode && !compactionOff)
+            maintainExecuteFloorMark(
+                db,
+                sessionId,
+                currentTurnId,
+                boundaryUsageForProtectedTail.percentage < boundaryExecuteThreshold,
+            );
         const getRunnableBoundaryForCompartment = (
             emergencyTailScale?: 0.5 | 0.25,
         ): ProtectedTailBoundarySnapshot | null => {
@@ -1741,6 +2417,7 @@ export function createTransform(deps: TransformDeps) {
                     usage: boundaryUsageForProtectedTail,
                     usageSource: boundaryUsageSource,
                     emergencyTailScale,
+                    recovery: emergencyRecoveryArmed,
                     protectedTailMeta: earlyStateSnapshot.protectedTail,
                 });
                 if (emergencyTailScale) return snapshot;
@@ -1758,77 +2435,117 @@ export function createTransform(deps: TransformDeps) {
             }
             return false;
         };
-        const startRecoveryRun = (): boolean => {
-            const scale = emergencyUsagePercentageEarly >= 95 ? 0.25 : 0.5;
-            let boundarySnapshot = getRunnableBoundaryForCompartment();
-            if (!boundarySnapshot || !hasRunnableCompartmentWindow(boundarySnapshot)) {
-                boundarySnapshot = getRunnableBoundaryForCompartment(scale);
-            }
+        const startRecoveryRun = (onReady?: () => void): boolean => {
             if (
-                process.env.NODE_ENV === "test" &&
-                !emergencyRecoveryArmed &&
-                (!boundarySnapshot || !hasRunnableCompartmentWindow(boundarySnapshot))
-            ) {
-                const legacyTestSnapshot = createDefaultBoundarySnapshotForTests(sessionId);
-                if (hasRunnableCompartmentWindow(legacyTestSnapshot)) {
-                    boundarySnapshot = legacyTestSnapshot;
-                }
-            }
+                isHistorianDrainBudgetSpent({
+                    db,
+                    sessionId,
+                    contextLimit: boundaryContextLimit,
+                    executeThresholdPercentage: boundaryExecuteThreshold,
+                    usagePercentage: boundaryUsageForProtectedTail.percentage,
+                })
+            )
+                return false;
             if (
                 !canRunCompartments ||
                 (!deps.client && !deps.hiddenCompletionExecutor) ||
-                !boundarySnapshot ||
-                !hasRunnableCompartmentWindow(boundarySnapshot)
-            ) {
+                getActiveCompartmentRun(sessionId)
+            )
                 return false;
-            }
-            if (getActiveCompartmentRun(sessionId)) {
-                return false;
-            }
+            const prepareRecoveryBoundary = (): ProtectedTailBoundarySnapshot | null => {
+                const scale = emergencyUsagePercentageEarly >= 95 ? 0.25 : 0.5;
+                const recoveryBoundary = (
+                    scale?: 0.5 | 0.25,
+                ): ProtectedTailBoundarySnapshot | null => {
+                    const snapshot = getRunnableBoundaryForCompartment(scale);
+                    return snapshot
+                        ? {
+                              ...snapshot,
+                              recovery:
+                                  emergencyRecoveryArmed || emergencyUsagePercentageEarly >= 95,
+                          }
+                        : null;
+                };
+                let boundarySnapshot = recoveryBoundary();
+                if (!boundarySnapshot || !hasRunnableCompartmentWindow(boundarySnapshot)) {
+                    boundarySnapshot = recoveryBoundary(scale);
+                }
+                if (
+                    process.env.NODE_ENV === "test" &&
+                    !emergencyRecoveryArmed &&
+                    (!boundarySnapshot || !hasRunnableCompartmentWindow(boundarySnapshot))
+                ) {
+                    const legacyTestSnapshot = createDefaultBoundarySnapshotForTests(sessionId);
+                    if (hasRunnableCompartmentWindow(legacyTestSnapshot)) {
+                        boundarySnapshot = legacyTestSnapshot;
+                    }
+                }
+                if (!boundarySnapshot || !hasRunnableCompartmentWindow(boundarySnapshot))
+                    return null;
+                onReady?.();
+                return boundarySnapshot;
+            };
+            const urgent = emergencyUsagePercentageEarly >= 95;
+            const boundarySnapshot = urgent ? prepareRecoveryBoundary() : undefined;
+            if (urgent && !boundarySnapshot) return false;
 
             updateSessionMeta(db, sessionId, { compartmentInProgress: true });
-            startCompartmentAgent({
-                client: deps.client,
-                hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
-                compactionMarkerStrategy: deps.compactionMarkerStrategy,
-                db,
-                sessionId,
-                historianChunkTokens:
-                    historianRun?.chunkTokens ?? deps.getHistorianChunkTokens?.() ?? 20_000,
-                boundarySnapshot,
-                currentContextLimit: boundaryContextLimit,
-                historyBudgetTokens,
-                historianTimeoutMs: historianRun?.timeoutMs ?? deps.historianTimeoutMs,
-                model: historianRun?.model ?? deps.historianModel,
-                fallbackModels: historianRun?.fallbackModels ?? deps.fallbackModels,
-                directory: compartmentDirectory,
-                fallbackModelId,
-                getNotificationParams: () => notificationParams,
-                experimentalUserMemories:
-                    historianRun?.userMemoriesEnabled ?? deps.experimentalUserMemories,
-                experimentalTemporalAwareness: deps.experimentalTemporalAwareness,
-                historianTwoPass: historianRun?.twoPass ?? deps.historianTwoPass,
-                // Issue #44: gate historian-driven memory promotion so users
-                // who disable the feature actually see no memories created.
-                memoryEnabled: deps.memoryConfig?.enabled,
-                autoPromote: historianRun?.autoPromote ?? deps.memoryConfig?.autoPromote,
-                ensureProjectRegistered: deps.ensureProjectRegistered,
-                // Historian publication invalidates the injection cache AND
-                // changes compartments/facts that render into message[0]. We
-                // signal:
-                //   - deferredHistoryRefreshSessions: rebuilds only when a
-                //     materializing pass can consume history + drops together.
-                //   - deferredMaterializationSessions: queues drops that
-                //     historian published until heuristics actually run.
-                // We deliberately do NOT signal systemPromptRefreshSessions —
-                // historian doesn't change disk-backed adjuncts (docs/profile/
-                // key-files), so re-reading them would burn IO for nothing.
-                preserveInjectionCacheUntilConsumed: true,
-                onCompartmentStatePublished: (sid) => {
-                    deferredHistoryRefreshSessions.add(sid);
-                    deferredMaterializationSessions.add(sid);
+            startCompartmentAgent(
+                {
+                    client: deps.client,
+                    hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
+                    compactionMarkerStrategy: deps.compactionMarkerStrategy,
+                    db,
+                    sessionId,
+                    historianChunkTokens:
+                        historianRun?.chunkTokens ?? deps.getHistorianChunkTokens?.() ?? 20_000,
+                    boundarySnapshot: boundarySnapshot ?? undefined,
+                    recoveryTriggerReason: emergencyRecoveryArmed
+                        ? "overflow_recovery"
+                        : urgent
+                          ? "emergency_95"
+                          : "startup_recovery",
+                    currentContextLimit: boundaryContextLimit,
+                    historyBudgetTokens,
+                    historianTimeoutMs: historianRun?.timeoutMs ?? deps.historianTimeoutMs,
+                    model: historianRun?.model ?? deps.historianModel,
+                    fallbackModels: historianRun?.fallbackModels ?? deps.fallbackModels,
+                    directory: compartmentDirectory,
+                    fallbackModelId,
+                    getNotificationParams: () => notificationParams,
+                    experimentalUserMemories:
+                        historianRun?.userMemoriesEnabled ?? deps.experimentalUserMemories,
+                    userObservationsRequested:
+                        historianRun?.userObservationsRequested ?? deps.userObservationsRequested,
+                    experimentalTemporalAwareness: deps.experimentalTemporalAwareness,
+                    historianTwoPass: historianRun?.twoPass ?? deps.historianTwoPass,
+                    historianExpandTools: historianRun?.expandTools ?? deps.historianExpandTools,
+                    // Issue #44: gate historian-driven memory promotion so users
+                    // who disable the feature actually see no memories created.
+                    memoryEnabled: deps.memoryConfig?.enabled,
+                    memoryInjectionBudgetTokens: deps.memoryConfig?.injectionBudgetTokens,
+                    memoryProjectPath: projectIdentity ?? null,
+                    autoPromote: historianRun?.autoPromote ?? deps.memoryConfig?.autoPromote,
+                    ensureProjectRegistered: deps.ensureProjectRegistered,
+                    // Historian publication invalidates the injection cache AND
+                    // changes compartments/facts that render into message[0]. We
+                    // signal:
+                    //   - deferredHistoryRefreshSessions: rebuilds only when a
+                    //     materializing pass can consume history + drops together.
+                    //   - deferredMaterializationSessions: queues drops that
+                    //     historian published until heuristics actually run.
+                    // We deliberately do NOT signal systemPromptRefreshSessions —
+                    // historian doesn't change disk-backed adjuncts (docs/profile/
+                    // key-files), so re-reading them would burn IO for nothing.
+                    preserveInjectionCacheUntilConsumed: true,
+                    onCompartmentStatePublished: (sid) => {
+                        deferredHistoryRefreshSessions.add(sid);
+                        deferredMaterializationSessions.add(sid);
+                    },
                 },
-            });
+                undefined,
+                urgent ? undefined : prepareRecoveryBoundary,
+            );
             return true;
         };
 
@@ -1867,38 +2584,28 @@ export function createTransform(deps: TransformDeps) {
             fullFeatureMode &&
             !compactionOff &&
             isFirstTransformPassForSession &&
-            historianFailureState.failureCount > 0 &&
-            getEligibleHistoryForCompartment() &&
-            startRecoveryRun()
+            historianFailureState.failureCount > 0
         ) {
-            sessionLog(
-                sessionId,
-                `transform: historian recovery triggered on session load after ${historianFailureState.failureCount} failure(s)`,
-            );
-            if (deps.client) {
-                void withoutSqliteTransformPass(() =>
-                    sendStatusNotification(
-                        deps.client,
-                        sessionId,
-                        `## Historian recovery\n\nHistorian previously failed ${historianFailureState.failureCount} time(s), so Magic Context is retrying history comparting immediately after restart.`,
-                        notificationParams,
-                    ),
+            startRecoveryRun(() => {
+                sessionLog(
+                    sessionId,
+                    `transform: historian recovery triggered on session load after ${historianFailureState.failureCount} failure(s)`,
                 );
-            }
+                if (deps.client) {
+                    void withoutSqliteTransformPass(() =>
+                        sendStatusNotification(
+                            deps.client,
+                            sessionId,
+                            `## Historian recovery\n\nHistorian previously failed ${historianFailureState.failureCount} time(s), so Magic Context is retrying history comparting immediately after restart.`,
+                            notificationParams,
+                        ),
+                    );
+                }
+            });
         }
 
         logTransformTiming(sessionId, "emergencyRecoveryBlock", tFirstPass);
 
-        // Resolve project identity ONCE per transform pass. Used by both
-        // prepareCompartmentInjection (memory filtering by project) and
-        // runCompartmentPhase (historian memory resolution). Computing it
-        // twice per turn is wasteful — resolveProjectIdentity caches by
-        // directory but still does a cache lookup on each call, and the
-        // first call per directory in a new process spawns `git rev-list`.
-        const memoryProjectDirectory = compartmentDirectory || process.cwd();
-        const projectIdentity = deps.memoryConfig?.enabled
-            ? resolveProjectIdentityForSession(memoryProjectDirectory, deps.allowHomeProject)
-            : undefined;
         if (deps.memoryConfig?.enabled) {
             maybeSendProjectIdentityWarning(
                 deps,
@@ -1936,12 +2643,6 @@ export function createTransform(deps: TransformDeps) {
             deps.projectPath ??
             sessionProjectIdentity;
         if (authorityProjectPath) {
-            scheduleTsAuthorityRecovery({
-                db,
-                projectPath: authorityProjectPath,
-                projectRoot: sessionDirectory || memoryProjectDirectory,
-                module: deps.tsAuthorityRecoveryModuleClient,
-            });
         }
         // Persist only host-resolved session bindings. The launch-directory
         // fallback keeps transforms non-fatal, but storing it as ownership would
@@ -1983,23 +2684,64 @@ export function createTransform(deps: TransformDeps) {
         // deriving it here keeps both tag scans scoped on every pass (those
         // anchor-miss passes were the residual ~90ms full-scan regression).
         const taggerFloor = compactionOff ? 0 : deriveTaggerLoadFloor(messages, sessionId, db);
-        // floor 0 = no leading wire message resolved to a tag → BOTH tag scans
+        // Floor 0 means no scoped lower bound above the safety margin: a tagless
+        // head or an early tag number can both cause it. BOTH tag scans
         // (tagger initFromDb + the trigger's token scans) fall back to the full
         // ~O(session) load. On a large session that's the ~70ms compartmentTrigger
         // we are trying to avoid, so surface it as a one-line health signal rather
         // than letting it hide as silent latency.
-        if (!compactionOff && taggerFloor === 0 && messages.length > 0) {
+        const tagFloorMode =
+            compactionOff || messages.length === 0
+                ? "inactive"
+                : taggerFloor === 0
+                  ? "fallback"
+                  : "scoped";
+        if (
+            diagnosticStateChanged(sessionId, "tag-floor", tagFloorMode) &&
+            tagFloorMode !== "inactive"
+        ) {
             sessionLog(
                 sessionId,
-                `tag floor: 0 (full-scan fallback) — no leading wire message resolved a tag across ${messages.length} msgs`,
+                taggerFloor === 0
+                    ? `tag floor: 0 (full-scan fallback) — no scoped floor above the safety margin across ${messages.length} msgs`
+                    : `tag floor: ${taggerFloor} (scoped load)`,
             );
         }
 
+        const ownerRatio = sessionDecisionCalibration(db, sessionId).proseRatio;
+        // A background historian run may be waiting for a worker to read exact
+        // message ordinals for its boundary check. Count this pass against that
+        // wait so the run gives up after a bounded number of passes (see
+        // EXACT_ORDINAL_READ_DEFER_PASS_CAP). Reads nothing and changes no output.
+        noteTransformPassForExactOrdinalReads(sessionId);
+        // Do not await after snapshotting usage, model limits and protected-tail
+        // state: the trigger must use that same decision state. The earlier owner
+        // preparation waited at most 250ms. Recheck its digest here; if a peer
+        // invalidated it, warm it again and defer the trigger until the next pass.
+        void prewarmTagOwners(db, sessionId, ownerRatio);
+        const tagOwnersReady = isTagOwnerSummaryReady(db, sessionId, ownerRatio);
         let triggerBoundarySnapshot: ProtectedTailBoundarySnapshot | undefined;
+        let dropProjectionEmergency = contextUsageEarly.percentage >= 95;
+        // The historian decision runs before tagMessages builds mutation targets.
+        // Reuse the previous applyPendingOperations eligibility only for identical
+        // host input bytes, persisted thinking omissions and protection settings.
+        const dropProjectionKey = () =>
+            pendingDropEligibilityKey(db, sessionId, lkgInput, {
+                currentTurnId,
+                model: modelForBudget,
+                protectedTokens: deps.protectedTokens,
+                protectedTokenTierOverrides: deps.protectedTokenTierOverrides,
+                protectedTools: deps.protectedTools,
+                keepReasoningTokens: deps.keepReasoningTokens,
+                usableSoft: windowGeometry?.usableSoft ?? boundaryContextLimit,
+                emergency: dropProjectionEmergency,
+                clearedReasoningThroughTag: sessionMeta?.clearedReasoningThroughTag,
+            });
         if (
             fullFeatureMode &&
             !compactionOff &&
             historianRunnable &&
+            tagOwnersReady &&
             !sessionMeta.compartmentInProgress
         ) {
             const tTrigger = performance.now();
@@ -2017,22 +2759,55 @@ export function createTransform(deps: TransformDeps) {
                     sessionMeta.lastContextPercentage,
                     boundaryExecuteThreshold,
                     deriveTriggerBudget(boundaryContextLimit, boundaryExecuteThreshold),
-                    deps.clearReasoningAge,
+                    resolveKeepReasoningTokens(
+                        deps.keepReasoningTokens,
+                        currentModelKeyForBoundary,
+                    ),
                     historianRun?.commitClusterTrigger ?? deps.commitClusterTrigger,
                     undefined,
                     boundaryContextLimit,
                     inMemoryTail,
                     taggerFloor,
-                    { providerID: resolvedProviderID },
+                    {
+                        providerID: resolvedProviderID,
+                        budgetCutoff: projectOpencodeReasoningBudgetCutoff(
+                            db,
+                            sessionId,
+                            messages,
+                            resolveKeepReasoningTokens(
+                                deps.keepReasoningTokens,
+                                currentModelKeyForBoundary,
+                            ),
+                            sessionMeta.clearedReasoningThroughTag,
+                            sessionDecisionCalibration(db, sessionId).proseRatio,
+                        ),
+                    },
                     {
                         hardFold: false,
                         force:
                             contextUsageEarly.percentage >= forceMaterializationPercentage &&
                             (contextUsageEarly.percentage >= 95 ||
                                 getEmergencyInputSample(db, sessionId) === 0),
-                        explicitFlush: deps.pendingMaterializationSessions.has(sessionId),
+                        // Postprocess counts a pending materialization as the flush
+                        // ride only when a user flush requested it.
+                        explicitFlush: hasPendingMaterializationOrigin(
+                            deps.pendingMaterializationSessions,
+                            sessionId,
+                            "user_flush",
+                        ),
                         publishedHistory: isCacheBusting,
+                        // The same gate postprocess applies. First render is not
+                        // known yet, so a held pass is credited no ride here
+                        // unless it is under emergency pressure.
+                        permission: {
+                            signedThinkingHold: activeThinkingPrefixHold,
+                            firstRender: false,
+                            emergency:
+                                contextUsageEarly.percentage >= forceMaterializationPercentage,
+                        },
                     },
+                    pendingDropEligibility.read(sessionId, dropProjectionKey()),
+                    schedulerDecision === "execute",
                 );
                 if (triggerResult.shouldFire) {
                     sessionLog(
@@ -2044,8 +2819,7 @@ export function createTransform(deps: TransformDeps) {
                     triggerBoundarySnapshot = triggerResult.boundarySnapshot;
                 }
             } catch (error) {
-                passOutcome.record("compartment-trigger-failure");
-                sessionLog(sessionId, "compartment trigger failed (non-fatal):", error);
+                recordCompartmentTriggerError(passOutcome, sessionId, error);
             }
             logTransformTiming(sessionId, "compartmentTrigger", tTrigger);
         }
@@ -2068,9 +2842,17 @@ export function createTransform(deps: TransformDeps) {
                 sessionId,
                 messages,
                 isCacheBusting,
+                coveredHostInstructions,
                 projectIdentity,
                 deps.memoryConfig?.injectionBudgetTokens,
                 deps.experimentalTemporalAwareness,
+                sessionMeta.cachedM0TrimBoundaryId === undefined
+                    ? undefined
+                    : {
+                          hasCachedM0: sessionMeta.cachedM0Bytes !== null,
+                          boundary: sessionMeta.cachedM0TrimBoundaryId,
+                          partial: sessionMeta.cachedM0TrimBoundaryPartial ?? true,
+                      },
             );
             if (messagesBeforeInitialPrepare) {
                 const skippedVisibleMessages =
@@ -2127,39 +2909,66 @@ export function createTransform(deps: TransformDeps) {
         let messageTagNumbers = new Map<MessageLike, number>();
         let batch: { finalize: () => void } | null = null;
         let hasRecentReduceCall = false;
-        // Inject temporal markers before tagging so the §N§ tag prefix wraps
-        // around our marker.
-        //
-        // Intentional — this runs on EVERY transform pass, including defer /
-        // cache-safe passes that are otherwise gated. Three invariants make
-        // that safe:
-        //   1. Idempotent: injectTemporalMarkers detects existing markers by
-        //      regex and will not double-prefix.
-        //   2. Deterministic: the marker value derives from immutable
-        //      message.time.created / time.completed timestamps — same input,
-        //      same output, every pass.
-        //   3. Required every pass: OpenCode rebuilds the messages array from
-        //      its DB for every transform, so markers must be re-applied on
-        //      each pass or they would disappear on defer passes. Skipping
-        //      defer passes here would cause the marker to flicker in/out and
-        //      bust cache when it reappeared.
-        //
-        // The retroactive-on-flag-flip behavior is the same mechanism — when
-        // the flag turns on, the first pass marks every eligible user message
-        // and subsequent passes just observe the already-marked content.
-        // Compaction-off: temporal markers/overlays are part of the gated
-        // compaction surface (additive but mode-owned), so the wire stays
-        // untouched in this mode.
+        // Replay before tagging. New choices wait for the independently priced
+        // rebuild permission in postprocess; a cut never recomputes an old gap.
+        let temporalObservedDecisions: ReadonlyMap<string, string> | undefined;
         if (deps.experimentalTemporalAwareness && !compactionOff) {
             const tTemporal = performance.now();
-            const injected = injectTemporalMarkers(messages);
+            temporalObservedDecisions = observeTemporalDecisions(
+                db,
+                sessionId,
+                temporalCandidates ?? new Map(),
+                (ids) => readServedTemporalDecisions(db, sessionId, "opencode", ids),
+                temporalReplayIds,
+            );
+            const injected = injectTemporalMarkers(messages, temporalObservedDecisions);
             if (injected > 0) {
                 sessionLog(sessionId, `temporal: injected ${injected} gap markers`);
             }
             logTransformTiming(sessionId, "injectTemporalMarkers", tTemporal);
         }
 
+        // One gate for persisted caveman replay, shared with the tagger so a legacy
+        // foreign tag is served compressed exactly when the replay below runs.
+        const replaysCaveman =
+            !reducedMode && !compactionOff && deps.cavemanTextCompression?.enabled === true;
         let taggingSucceeded = false;
+        let recoveryBatch: { finalize: () => void } | null = null;
+        let recoveryNormalized = false;
+        let recoveryReleased = false;
+        const untaggedReplayTailServed =
+            !!recovery.prefix ||
+            (untaggedReplayIds.size > 0 &&
+                messages.some((message) => untaggedReplayIds.has(message.info.id ?? "")));
+        const releaseRecoveryReplay = untaggedReplayTailServed
+            ? () => {
+                  recoveryReleased = true;
+              }
+            : undefined;
+        const normalizeRecoveryTail = untaggedReplayTailServed
+            ? () => {
+                  if (recoveryNormalized) return;
+                  recoveryReleased = true;
+                  const tail = messages.filter((message) =>
+                      untaggedReplayIds.has(message.info.id ?? ""),
+                  );
+                  const tagged = tagMessages(sessionId, tail, deps.tagger, db, {
+                      skipPrefixInjection: !ctxReduceCallable,
+                      servedMessages: messages,
+                      normalizeRestoredAssistantText: deps.normalizeRestoredAssistantText,
+                      refreshSourceContents: deps.refreshSourceContents?.(sessionId),
+                      foreignTextParts,
+                      replaysCaveman,
+                  });
+                  for (const [number, target] of tagged.targets) targets.set(number, target);
+                  for (const [message, parts] of tagged.reasoningByMessage)
+                      reasoningByMessage.set(message, parts);
+                  for (const [message, number] of tagged.messageTagNumbers)
+                      messageTagNumbers.set(message, number);
+                  recoveryBatch = tagged.batch;
+                  recoveryNormalized = true;
+              }
+            : undefined;
         // Compaction-off mode: the tagger writes ZERO tag rows and emits no
         // §N§ prefixes (spec #266 decision #6). Every consumer of the tag
         // walk's outputs (drops, heuristics, nudges, caveman, flushed-status
@@ -2200,24 +3009,56 @@ export function createTransform(deps: TransformDeps) {
                 const scopedToolSweep = useScopedToolSweep(db, sessionId, canAdoptScopedToolSweep)
                     ? true
                     : createPreAdoptionToolSweepResolver(db, sessionId);
-                const result = tagMessages(sessionId, messagesForTagging, deps.tagger, db, {
-                    skipPrefixInjection,
-                    scopedToolSweep,
-                    servedMessages: messages,
-                });
+                const result = tagMessages(
+                    sessionId,
+                    untaggedReplayIds.size > 0
+                        ? messagesForTagging.filter(
+                              (message) => !untaggedReplayIds.has(message.info.id ?? ""),
+                          )
+                        : messagesForTagging,
+                    deps.tagger,
+                    db,
+                    {
+                        skipPrefixInjection,
+                        scopedToolSweep,
+                        servedMessages: messages,
+                        normalizeRestoredAssistantText: deps.normalizeRestoredAssistantText,
+                        refreshSourceContents: deps.refreshSourceContents?.(sessionId),
+                        foreignTextParts,
+                        replaysCaveman,
+                    },
+                );
                 targets = result.targets;
+                if (thinkingRecovery.restore)
+                    restoreLatestTurnOriginals = captureLatestTurnOriginals(messages);
                 reasoningByMessage = result.reasoningByMessage;
                 messageTagNumbers = result.messageTagNumbers;
-                batch = result.batch;
+                batch = {
+                    finalize: () => {
+                        result.batch?.finalize();
+                        recoveryBatch?.finalize();
+                    },
+                };
+                // The forced call skeleton beside reasoning protects Anthropic
+                // signed turns from merging (issue 423). Other routes have no
+                // such rule, so their drops remove the whole pair. An unknown
+                // provider keeps the protective skeleton.
+                if (
+                    resolvedProviderID &&
+                    !isAnthropicFamilyRoute(resolvedProviderID, modelForBudget?.modelID)
+                ) {
+                    for (const target of targets.values()) {
+                        if (target.requiresToolArcSkeleton) target.requiresToolArcSkeleton = false;
+                    }
+                }
                 hasRecentReduceCall = result.hasRecentReduceCall;
                 observeCommitNudgeTransition(sessionId, result.hasRecentCommit, !fullFeatureMode);
                 logTransformTiming(sessionId, "tagMessages", t0);
                 taggingSucceeded = true;
             } catch (error) {
-                passOutcome.record("tagging-persistence-failure");
                 sessionLog(
                     sessionId,
-                    "transform tag persistence failed; continuing without tagging:",
+                    "transform tag persistence failed; not serving this pass:",
                     error,
                 );
                 // Drop in-memory tagger state for this session so the next pass
@@ -2231,6 +3072,12 @@ export function createTransform(deps: TransformDeps) {
                 } catch (cleanupError) {
                     sessionLog(sessionId, "tagger cleanup after failure threw:", cleanupError);
                 }
+                // Without tag targets none of the session's persisted drops,
+                // truncations, reasoning clears or caveman rewrites can be
+                // replayed, so this pass would send the conversation unreduced.
+                // A busy writer goes to the storage-busy path; any other error
+                // (a UNIQUE collision, for example) is refused the same way.
+                failPass("tagging-persistence-failure", error);
             }
         }
 
@@ -2259,6 +3106,9 @@ export function createTransform(deps: TransformDeps) {
             `targets=${targetTagNumbers.length} fetched=${targetsSliceTags.length}`,
         );
 
+        const recoveryBeforePostprocess = recovery.prefix
+            ? snapshotRecoveryMessages(messages)
+            : undefined;
         let didMutateFromFlushedStatuses = false;
         // Only run mutation stages when tagging succeeded. With targets={}
         // applyFlushedStatuses can't drive any of the persisted drops/
@@ -2280,8 +3130,10 @@ export function createTransform(deps: TransformDeps) {
                 batch?.finalize();
                 logTransformTiming(sessionId, "batchFinalize:flushed", t2);
             } catch (error) {
-                passOutcome.record("flushed-status-failure");
                 sessionLog(sessionId, "transform failed applying flushed statuses:", error);
+                // The replay mutates messages as it goes and has no rollback, so
+                // some persisted drops may be applied and others not.
+                failPass("flushed-status-failure", error);
             }
         }
 
@@ -2297,6 +3149,19 @@ export function createTransform(deps: TransformDeps) {
             t3,
             `strippedParts=${strippedStructuralNoise}`,
         );
+
+        // Tagging restores pristine source on every request, so replay persisted
+        // caveman compression even when no new cleanup is allowed. Replay it before
+        // inline-reasoning removal: compression would otherwise bring back thinking
+        // that an earlier request removed. Fresh cleanup uses the same ordering.
+        if (replaysCaveman) {
+            const tCavemanReplay = performance.now();
+            const replayedCaveman = replayCavemanCompression(sessionId, db, targets, activeTags);
+            if (replayedCaveman > 0) {
+                sessionLog(sessionId, `caveman replay: re-applied ${replayedCaveman} text tags`);
+            }
+            logTransformTiming(sessionId, "replayCavemanCompression", tCavemanReplay);
+        }
 
         // Replay persisted reasoning clearing on EVERY pass (including defer).
         // This ensures reasoning cleared on a previous cache-busting pass stays cleared
@@ -2323,6 +3188,7 @@ export function createTransform(deps: TransformDeps) {
                 messages,
                 messageTagNumbers,
                 persistedReasoningWatermark,
+                !canUseEmptySentinels,
             );
             if (replayed > 0 || replayedInline > 0) {
                 sessionLog(
@@ -2331,27 +3197,6 @@ export function createTransform(deps: TransformDeps) {
                 );
             }
             logTransformTiming(sessionId, "replayReasoningClearing", tReplay);
-        }
-
-        // Re-apply persisted caveman compression on EVERY pass (defer too).
-        // tagMessages restores the pristine original from source_contents on
-        // every pass, so without this replay step compressed text would
-        // oscillate between compressed (post-execute) and original (defer),
-        // busting the provider prompt cache. Cheap when no tags carry
-        // caveman_depth > 0 (early exit). Only runs for primary sessions —
-        // matches the gate that lets applyCavemanCleanup deepen depth in the
-        // first place.
-        //
-        // Reuse this pass's active tags; replay filters to targets.has itself.
-        // Only message bytes have changed since that load: no await or tag
-        // status/depth write intervenes, so the snapshot is still current.
-        if (!reducedMode && !compactionOff && deps.cavemanTextCompression?.enabled) {
-            const tCavemanReplay = performance.now();
-            const replayedCaveman = replayCavemanCompression(sessionId, db, targets, activeTags);
-            if (replayedCaveman > 0) {
-                sessionLog(sessionId, `caveman replay: re-applied ${replayedCaveman} text tags`);
-            }
-            logTransformTiming(sessionId, "replayCavemanCompression", tCavemanReplay);
         }
 
         const t4 = performance.now();
@@ -2375,6 +3220,101 @@ export function createTransform(deps: TransformDeps) {
 
         let contextUsage = contextUsageEarly;
         const rawGetNotifParams = runNotificationParams;
+        // The sizing input for the request this pass will serve, for counting
+        // only, before the postprocess phase builds the real one (see
+        // servedRequestForSizing). Two callers use it: the sizing of a pass the
+        // provider has not measured (below the compartment phase) and the
+        // recovery chain's fit check.
+        const pricedPassSizingInputFor = (
+            messagesToSize: readonly MessageLike[],
+            options: {
+                meta: SessionMeta;
+                hardSignals?: M0HardSignals;
+                headFolds: boolean;
+                reasoning: PricedPassSizingInput["reasoning"];
+            },
+        ): PricedPassSizingInput => {
+            const servesHead =
+                (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
+            const prefixBoundModel = isPrefixBoundThinkingModel(
+                modelForBudget?.providerID,
+                modelForBudget?.modelID,
+            );
+            return {
+                db,
+                sessionId,
+                messages: messagesToSize,
+                messageTagNumbers,
+                head: servesHead
+                    ? {
+                          db,
+                          sessionId,
+                          state: options.meta as M0M1State,
+                          projectDirectory: sessionDirectory,
+                          ...renderOptions,
+                          hardSignals: options.hardSignals,
+                          compactionOff,
+                      }
+                    : undefined,
+                headFolds: options.headFolds,
+                coveredInstructions:
+                    deps.storeGeneration === "v2" && servesHead && !compactionOff
+                        ? coveredHostInstructions
+                        : [],
+                replayedRemovals: {
+                    providerID: resolvedProviderID,
+                    wholePartRemoval: (!canUseEmptySentinels || prefixBoundModel) && !compactionOff,
+                    bindingStrips: !compactionOff,
+                },
+                reasoning: options.reasoning,
+            };
+        };
+        // On a pass in overflow or model-shrink recovery, the compartment phase
+        // asks after each historian publication whether the request a fold would
+        // now send fits under the 95% line of this model's window, and keeps
+        // summarizing while it does not. The count is the served-request count
+        // of that fold: the head it renders from the compartments published so
+        // far, the history after the newest compartment as the raw tail, plus
+        // the text an OpenCode 2 host adds after this transform. Reasoning the
+        // pass may clear is counted in, so the count can read high and the
+        // chain run one more chunk, never low. It never decides whether the
+        // request is sent: the final check before sending counts the real
+        // request.
+        const recoveryChainWindow = windowGeometry?.usableHard ?? resolvedContextLimit;
+        // The compartment phase does not replace the session record it reads.
+        const recoveryChainMeta = sessionMeta;
+        const projectRecoveryRequest =
+            fullFeatureMode &&
+            !compactionOff &&
+            emergencyRecoveryArmed &&
+            emergencyRecoveryOrigin !== null &&
+            typeof recoveryChainWindow === "number" &&
+            recoveryChainWindow > 0
+                ? (): RecoveryFitProjection => {
+                      const served = servedRequestForSizing(
+                          pricedPassSizingInputFor(
+                              rawTailAfterNewestCompartment(db, sessionId, messages),
+                              { meta: recoveryChainMeta, headFolds: true, reasoning: undefined },
+                          ),
+                          // A recovery pass is at 95%, so it may rewrite its prefix.
+                          { editsWholePrefix: !activeThinkingPrefixHold, clearsReasoning: false },
+                      );
+                      const estimate = estimateFinalWireInputTokens({
+                          messages: served,
+                          systemPromptTokens: recoveryChainMeta.systemPromptTokens,
+                          providerID: modelForBudget?.providerID,
+                          modelID: modelForBudget?.modelID,
+                          agentName: notificationParams.agent,
+                          sessionId,
+                      });
+                      return {
+                          tokens:
+                              (estimate.pressureTokens ?? estimate.tokens) +
+                              recoveryHostAddedTokens,
+                          lineTokens: recoveryLineTokens(recoveryChainWindow),
+                      };
+                  }
+                : undefined;
         const tCompartmentPhase = performance.now();
         const compartmentPhase = await runCompartmentPhase({
             hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
@@ -2390,6 +3330,18 @@ export function createTransform(deps: TransformDeps) {
             boundaryUsage: boundaryUsageForProtectedTail,
             boundaryUsageSource,
             preResolvedBoundarySnapshot: triggerBoundarySnapshot,
+            projectRecoveryRequest,
+            resolveRecoveryBoundary: (emergencyTailScale) =>
+                host.hostProtectedTailBoundary({
+                    db,
+                    sessionId: resolvedSessionId,
+                    mode: "transform-force",
+                    contextLimit: boundaryContextLimit,
+                    executeThresholdPercentage: boundaryExecuteThreshold,
+                    usage: boundaryUsageForProtectedTail,
+                    usageSource: boundaryUsageSource,
+                    emergencyTailScale,
+                }),
             client: deps.client,
             db,
             sessionId,
@@ -2406,6 +3358,7 @@ export function createTransform(deps: TransformDeps) {
             fallbackModels: historianRun?.fallbackModels ?? deps.fallbackModels,
             compartmentDirectory,
             messages,
+            coveredInstructions: coveredHostInstructions,
             pendingCompartmentInjection,
             fallbackModelId,
             projectPath: projectIdentity,
@@ -2421,8 +3374,11 @@ export function createTransform(deps: TransformDeps) {
             deferredHistoryRefreshSessions,
             experimentalUserMemories:
                 historianRun?.userMemoriesEnabled ?? deps.experimentalUserMemories,
+            userObservationsRequested:
+                historianRun?.userObservationsRequested ?? deps.userObservationsRequested,
             experimentalTemporalAwareness: deps.experimentalTemporalAwareness,
             historianTwoPass: historianRun?.twoPass ?? deps.historianTwoPass,
+            historianExpandTools: historianRun?.expandTools ?? deps.historianExpandTools,
             // Issue #44: forward memory gating so the normal historian path
             // (not just the recovery path above) honors memory.enabled and
             // memory.auto_promote.
@@ -2448,17 +3404,24 @@ export function createTransform(deps: TransformDeps) {
         // Queue a fresh materialization so the baseline is re-cut on the next
         // bust instead of the session silently looping in degraded mode.
         if (pendingCompartmentInjection?.needsFreshMaterialization) {
-            deps.pendingMaterializationSessions.add(sessionId);
+            requestPendingMaterialization(
+                deps.pendingMaterializationSessions,
+                sessionId,
+                "boundary_repair",
+            );
             deferredMaterializationSessions.add(sessionId);
         }
 
         // HARD-bust signals for the m[0]/m[1] materialization decision capture
         // provider-side cache eviction, such as a model switch or system-block
-        // change, plus the TTL idle window. The tool-set fingerprint is observed
-        // alongside them but never folds m[0] because its process-global scope
-        // would create false-positive folds across sessions. Because system.transform
-        // runs after messages.transform, systemHash is the persisted last-turn hash,
-        // so system changes are detected on the next pass.
+        // change. The TTL idle window is passed along for logs only: an expired
+        // cache with unchanged bytes never folds. Only OpenCode 2 supplies a definition
+        // hash from the session's request; the process-global names fingerprint
+        // stays attribution-only on OpenCode 1. When system.transform
+        // follows messages.transform (OpenCode 1), systemHash is the persisted
+        // last-turn hash. The system hook then adopts a change on the request that
+        // first carries it (see system-prompt-hash.ts), so the next pass does not
+        // fold on it and the provider rewrites its cache once, not twice.
         const hardModel = deps.liveModelBySession?.get(sessionId);
         const hardModelKey = hardModel ? `${hardModel.providerID}/${hardModel.modelID}` : "";
         const hardToolSetHash = deps.getToolSetHash?.(sessionId) ?? "";
@@ -2476,6 +3439,7 @@ export function createTransform(deps: TransformDeps) {
         const m0HardSignals = {
             systemHash: hardSystemHash,
             toolSetHash: hardToolSetHash,
+            toolDefinitionsHash: deps.getToolDefinitionsHash?.(sessionId),
             modelKey: hardModelKey,
             cacheExpired: hardCacheExpired,
             lastResponseTime: sessionMeta.lastResponseTime,
@@ -2500,29 +3464,42 @@ export function createTransform(deps: TransformDeps) {
             : rebuiltHistoryFromInitialPrepare || compartmentPhase.rebuiltHistoryThisPass;
 
         const protectionFoldWillBust =
+            !freezeM0M1 &&
             (!!projectIdentity || !!sessionDirectory) &&
             (fullFeatureMode || compactionOff) &&
             mustMaterialize({
                 db,
                 sessionId,
                 state: sessionMeta,
-                projectPath: projectIdentity,
                 projectDirectory: sessionDirectory,
-                injectDocs: deps.injectDocs,
-                memoryEnabled: deps.memoryConfig?.enabled,
-                muralEnabled: deps.muralEnabled,
-                memoryInjectionBudgetTokens: deps.memoryConfig?.injectionBudgetTokens,
-                historyBudgetTokens,
+                ...renderOptions,
                 hardSignals: m0HardSignals,
             }).value;
+        const pricedBeyondExecute = (canConsumeDeferred: boolean) =>
+            isCacheBusting ||
+            contextUsage.percentage >= forceMaterializationPercentage ||
+            deps.pendingMaterializationSessions.has(sessionId) ||
+            (canConsumeDeferred && deferredMaterializationSessions.has(sessionId)) ||
+            protectionFoldWillBust;
         const protectionCacheBustingPass =
             !compactionOff &&
-            (schedulerDecision === "execute" ||
-                isCacheBusting ||
-                contextUsage.percentage >= forceMaterializationPercentage ||
-                deps.pendingMaterializationSessions.has(sessionId) ||
-                (canConsumeDeferredLate && deferredMaterializationSessions.has(sessionId)) ||
-                protectionFoldWillBust);
+            (schedulerDecision === "execute" || pricedBeyondExecute(canConsumeDeferredLate));
+        // An execute decision that only the first pass's saved reading produced
+        // prices this pass like any execute pass, but the pass is not sized from
+        // that reading below: the sizing feeds the force band and the emergency
+        // drop, which must not act on a reading taken before the restart. A pass
+        // also priced for another reason is sized exactly as before.
+        const sizeAsPricedPass = executeFromSavedReading
+            ? pricedBeyondExecute(
+                  canConsumeDeferredOnThisPass({
+                      schedulerDecision: "defer",
+                      contextPercentage: contextUsageEarly.percentage,
+                      justAwaitedPublication: compartmentPhase.justAwaitedPublication,
+                      activeRunBlocksMaterialization: lateActiveRunBlocksMaterialization,
+                      forceMaterializationPercentage,
+                  }),
+              )
+            : protectionCacheBustingPass;
         const calibrationBustReason = protectionFoldWillBust
             ? "fold"
             : contextUsage.percentage >= forceMaterializationPercentage
@@ -2540,44 +3517,318 @@ export function createTransform(deps: TransformDeps) {
             bustReason: calibrationBustReason,
             onAdopt: (message) => sessionLog(sessionId, message),
         });
-        // A cache-busting pass can lack input-token usage for the selected model
-        // after a switch or overflow. Estimate from the transformed payload so
-        // emergency tool-output reclaim does not skip the pass as unknown usage.
-        if (contextUsage.inputTokens <= 0 && protectionCacheBustingPass) {
+        // A cache-busting pass can lack input-token usage for the selected model:
+        // the first pass after a process restart resets the reading, a model
+        // switch clears it, and a provider that reports no usage never sends
+        // one. Emergency tool-output reclaim needs a reading, so size the pass
+        // here. This is a pressure reading, not a fit check: the over-window
+        // first-pass check, the overflow-recovery bump and the final refusal
+        // check stay the fit guards.
+        //
+        // The request is counted with calibrated ratios (`pressureTokens`): an
+        // unseeded model counts neutrally. The fit envelope (`tokens`) doubles
+        // an unseeded model's count; read as pressure it put healthy sessions
+        // in the force band after a restart.
+        //
+        // The provider's own last reading, saved in session_meta, is preferred
+        // when it is for this model and limit, however long ago it was taken. The
+        // one exception is a count at or past the 95% emergency line while the
+        // saved reading is lower: the request grew after that reading was taken
+        // (a long paste or tool output while the host was down), and waiting for
+        // the provider would send a request that may not fit.
+        let contextUsageFromEstimate = hostOverWindow;
+        if (contextUsage.inputTokens <= 0 && sizeAsPricedPass) {
+            // Overflow recovery sizes the request the provider just rejected, so
+            // the saved reading (the last accepted request, which predates it) is
+            // never used here, and the request is counted with the fit envelope
+            // as before: recovery is a fit decision, and the emergency planner
+            // must plan its reclaim against the whole rejected request.
+            const overflowRecoveryPass = usagePercentageSynthetic || emergencyRecoveryArmed;
+            const savedProviderReading =
+                overflowRecoveryPass || usageResetAfterRefusal
+                    ? null
+                    : savedProviderReadingForPass({
+                          persisted: persistedUsageBeforeResets,
+                          currentModelKey:
+                              currentModelKeyForBoundary ?? (hardModelKey || undefined),
+                          contextLimit: resolvedContextLimit,
+                          lastResponseTime: sessionMeta.lastResponseTime,
+                      });
+            // Count the request this pass will serve, not the array as it stands:
+            // the postprocess phase below adds the history head and the covered
+            // instruction rows, removes the reasoning earlier passes removed and
+            // may clear old reasoning (see servedRequestForSizing). Should that
+            // projection fail, the array as it stands is counted.
+            const servesHead =
+                (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
+            const prefixBoundModel = isPrefixBoundThinkingModel(
+                modelForBudget?.providerID,
+                modelForBudget?.modelID,
+            );
+            let sizingInput: PricedPassSizingInput | undefined;
+            let planInput: PricedPassPlanInput | undefined;
             try {
-                const pressureEstimate = estimateFinalWireInputTokens({
-                    messages,
-                    systemPromptTokens: sessionMeta.systemPromptTokens,
-                    providerID: modelForBudget?.providerID,
-                    modelID: modelForBudget?.modelID,
-                    agentName: notificationParams.agent,
+                sizingInput = pricedPassSizingInputFor(messages, {
+                    meta: sessionMeta,
+                    hardSignals: m0HardSignals,
+                    // A fold re-renders m[0] at this pass's render budgets, which a
+                    // model switch changes.
+                    headFolds: protectionFoldWillBust,
+                    // Reasoning is cleared only for a resolved provider, never on
+                    // a pass held for signed thinking, and never partially on a
+                    // prefix-bound model.
+                    reasoning:
+                        !compactionOff &&
+                        !activeThinkingPrefixHold &&
+                        resolvedProviderID !== undefined &&
+                        !prefixBoundModel
+                            ? {
+                                  keepTokens: resolveKeepReasoningTokens(
+                                      deps.keepReasoningTokens,
+                                      currentModelKeyForBoundary,
+                                  ),
+                                  clearedThroughTag: sessionMeta.clearedReasoningThroughTag,
+                                  proseRatio: sessionDecisionCalibration(db, sessionId).proseRatio,
+                                  protectedThinkingMessages: protectedThinkingMessagesForSizing({
+                                      db,
+                                      sessionId,
+                                      messages,
+                                      activeThinkingTurn,
+                                      providerID: resolvedProviderID,
+                                      modelID: modelForBudget?.modelID,
+                                  }),
+                              }
+                            : undefined,
                 });
-                contextUsage = resolveUnknownUsageFromWireEstimate({
-                    usage: contextUsage,
+                planInput = {
+                    db,
+                    sessionId,
+                    compactionOff,
+                    fullFeatureMode,
+                    schedulerDecision,
+                    forceMaterializationPercentage,
+                    signedThinkingHold: activeThinkingPrefixHold,
+                    signedThinkingHoldCapPercentage:
+                        !compactionOff && signedThinkingHold?.held === true
+                            ? signedThinkingHold.capPercentage
+                            : undefined,
+                    firstRender:
+                        servesHead &&
+                        !(sessionMeta.cachedM0Bytes != null && sessionMeta.cachedM1Bytes != null) &&
+                        !hasCompleteCachedM0M1(db, sessionId),
+                    folds: protectionFoldWillBust,
+                    explicitFlush: hasPendingMaterializationOrigin(
+                        deps.pendingMaterializationSessions,
+                        sessionId,
+                        "user_flush",
+                    ),
+                    materializationRequested:
+                        deps.pendingMaterializationSessions.has(sessionId) ||
+                        (canConsumeDeferredLate && deferredMaterializationSessions.has(sessionId)),
+                    historyRebuilt:
+                        historyRebuiltThisPass ||
+                        pendingCompartmentInjection?.rebuiltFromDb === true ||
+                        rebuiltHistoryFromInitialPrepare,
+                    alreadyRanThisTurn: heuristicsAlreadyRanThisTurn(
+                        deps.lastHeuristicsTurnId,
+                        sessionId,
+                        currentTurnId,
+                    ),
+                };
+            } catch (error) {
+                sizingInput = undefined;
+                sessionLog(
+                    sessionId,
+                    `transform: priced-pass sizing counts the array without the parts the pass adds: ${getErrorMessage(error)}`,
+                );
+            }
+            const countRequest = (plan: PricedPassPlan) => {
+                let sizingMessages: MessageLike[] = messages;
+                if (sizingInput) {
+                    try {
+                        sizingMessages = servedRequestForSizing(sizingInput, plan);
+                    } catch (error) {
+                        sessionLog(
+                            sessionId,
+                            `transform: priced-pass sizing counts the array without the parts the pass adds: ${getErrorMessage(error)}`,
+                        );
+                    }
+                }
+                try {
+                    return estimateFinalWireInputTokens({
+                        messages: sizingMessages,
+                        systemPromptTokens: sessionMeta.systemPromptTokens,
+                        providerID: modelForBudget?.providerID,
+                        modelID: modelForBudget?.modelID,
+                        agentName: notificationParams.agent,
+                        sessionId,
+                    });
+                } catch (error) {
+                    sessionLog(
+                        sessionId,
+                        `transform: wire-estimate pressure fallback unavailable: ${getErrorMessage(error)}`,
+                    );
+                    return undefined;
+                }
+            };
+            const usageBeforeSizing = contextUsage;
+            // The reading a count gives this pass, without applying it.
+            const readingFrom = (
+                pressureEstimate: ReturnType<typeof estimateFinalWireInputTokens> | undefined,
+            ) => {
+                // Read against the window a provider reading of the same request is
+                // a share of (the scheduler's local reading uses it too), so the
+                // count reads the percentage that reading would. The two 95%
+                // emergency lines read the hard wall instead.
+                const countPercentage =
+                    pressureEstimate?.pressureTokens !== undefined &&
+                    Number.isFinite(pressureEstimate.pressureTokens) &&
+                    typeof localReadingWindow === "number" &&
+                    localReadingWindow > 0
+                        ? (pressureEstimate.pressureTokens / localReadingWindow) * 100
+                        : 0;
+                const grewPastSavedReading =
+                    savedProviderReading !== null &&
+                    countPercentage >= 95 &&
+                    countPercentage > savedProviderReading.percentage;
+                const unchanged = {
+                    source: "none" as const,
+                    usage: usageBeforeSizing,
+                    fromEstimate: hostOverWindow,
+                    countPercentage,
+                    grewPastSavedReading,
+                    pressureEstimate,
+                    usedProviderInput: false,
+                };
+                if (savedProviderReading && !grewPastSavedReading) {
+                    return {
+                        ...unchanged,
+                        source: "saved" as const,
+                        // Never lower a reading this pass already raised (the
+                        // overflow-recovery bump).
+                        usage: {
+                            inputTokens: savedProviderReading.inputTokens,
+                            percentage: Math.max(
+                                usageBeforeSizing.percentage,
+                                savedProviderReading.percentage,
+                            ),
+                        },
+                    };
+                }
+                if (!pressureEstimate) return unchanged;
+                const usage = resolveUnknownUsageFromWireEstimate({
+                    usage: usageBeforeSizing,
                     pricedPass: true,
-                    wireEstimateTokens: pressureEstimate.tokens,
+                    wireEstimateTokens: overflowRecoveryPass
+                        ? pressureEstimate.tokens
+                        : pressureEstimate.pressureTokens,
                     wireEstimateTrusted: pressureEstimate.trusted,
                     providerProvenInputTokens: providerProvenInputForRecovery,
                     providerProvenLimitTokens: providerProvenLimitForRecovery,
-                    usableHardLimit: windowGeometry?.usableHard,
+                    windowTokens: localReadingWindow,
                 });
-                if (contextUsage.inputTokens > 0) {
-                    const usedProviderInput =
-                        !pressureEstimate.trusted &&
-                        providerProvenLimitForRecovery !== undefined &&
-                        providerProvenInputForRecovery !== undefined &&
-                        contextUsage.inputTokens >= providerProvenInputForRecovery;
+                if (usage.inputTokens <= 0) return { ...unchanged, usage };
+                const usedProviderInput =
+                    !pressureEstimate.trusted &&
+                    providerProvenLimitForRecovery !== undefined &&
+                    providerProvenInputForRecovery !== undefined &&
+                    usage.inputTokens >= providerProvenInputForRecovery;
+                return {
+                    ...unchanged,
+                    source: "estimate" as const,
+                    usage,
+                    usedProviderInput,
+                    // A reading raised only by the local count, with no provider
+                    // measurement and no overflow latch behind it.
+                    fromEstimate:
+                        !overflowRecoveryPass &&
+                        !usedProviderInput &&
+                        !usagePercentageSynthetic &&
+                        usage.percentage > usageBeforeSizing.percentage,
+                };
+            };
+            // Whether the pass clears reasoning and starts serving covered rows
+            // depends on its rides, and the force ride on the reading this sizing
+            // gives. Plan the pass from the reading it has before sizing, count
+            // the request that plan serves, and keep the count when the plan
+            // holds at the reading the count gives. Otherwise plan again from that
+            // reading. Should the second plan not hold either, count the widest
+            // request (nothing of the pass's own clearing, every row it may add),
+            // which reads at least as high as the request any plan serves.
+            const planAt = (usage: {
+                percentage: number;
+                fromEstimate: boolean;
+            }): PricedPassPlan | undefined => {
+                if (!sizingInput || !planInput) return undefined;
+                try {
+                    return planPricedPass(planInput, usage);
+                } catch (error) {
                     sessionLog(
                         sessionId,
-                        `transform: unknown provider usage; using ${usedProviderInput ? "provider-proven input" : "wire estimate"} for priced pass inputTokens=${contextUsage.inputTokens} percentage=${contextUsage.percentage.toFixed(1)} trusted=${pressureEstimate.trusted} wireTokens=${pressureEstimate.tokens}`,
+                        `transform: priced-pass sizing counts the widest request: ${getErrorMessage(error)}`,
                     );
+                    return undefined;
                 }
-            } catch (error) {
+            };
+            let plan =
+                planAt({
+                    percentage: usageBeforeSizing.percentage,
+                    fromEstimate: hostOverWindow,
+                }) ?? WIDEST_PRICED_PASS_PLAN;
+            let reading = readingFrom(countRequest(plan));
+            for (let attempt = 0; sizingInput && plan !== WIDEST_PRICED_PASS_PLAN; attempt++) {
+                const next = planAt({
+                    percentage: reading.usage.percentage,
+                    fromEstimate: reading.fromEstimate,
+                });
+                if (next && sameSizingPlan(sizingInput, next, plan)) break;
+                plan = next && attempt === 0 ? next : WIDEST_PRICED_PASS_PLAN;
+                reading = readingFrom(countRequest(plan));
+            }
+            const sizedPlan = `sizedPlan=${plan.clearsReasoning ? "clears_reasoning" : "keeps_reasoning"}${plan.editsWholePrefix ? "+covered_rows" : ""}`;
+            contextUsage = reading.usage;
+            if (reading.source === "saved") {
                 sessionLog(
                     sessionId,
-                    `transform: wire-estimate pressure fallback unavailable: ${getErrorMessage(error)}`,
+                    `transform: unknown provider usage; using saved provider reading for priced pass inputTokens=${contextUsage.inputTokens} percentage=${contextUsage.percentage.toFixed(1)} countPercentage=${reading.countPercentage.toFixed(1)} ${sizedPlan}`,
+                );
+            } else if (reading.source === "estimate" && reading.pressureEstimate) {
+                const pressureEstimate = reading.pressureEstimate;
+                contextUsageFromEstimate = reading.fromEstimate;
+                sessionLog(
+                    sessionId,
+                    `transform: unknown provider usage; using ${reading.usedProviderInput ? "provider-proven input" : "wire estimate"} for priced pass inputTokens=${contextUsage.inputTokens} percentage=${contextUsage.percentage.toFixed(1)} trusted=${pressureEstimate.trusted} wireTokens=${pressureEstimate.tokens} pressureTokens=${pressureEstimate.pressureTokens}${reading.grewPastSavedReading ? ` grewPastSavedReading=${savedProviderReading?.percentage.toFixed(1)}` : ""} ${sizedPlan}`,
                 );
             }
+        }
+        // A priced pass with no provider reading is sized just above, after the
+        // hold was decided from the reading it had before (none). The hold is
+        // then judged again on the sized reading, as it would have been had that
+        // reading been known: it ends at or above its cap, and in force-band
+        // pressure (the postprocess phase reads that same predicate from the
+        // same reading when it lifts the hold's gate, so the two cannot
+        // disagree). The history head stays frozen for this pass, since its
+        // refresh and fold were already decided with the hold on, and the pass
+        // was sized without them. Compaction off keeps its blanket hold.
+        const sizedHoldEnd =
+            activeThinkingPrefixHold && !compactionOff && signedThinkingHold?.held === true
+                ? readingEndsHold({
+                      usagePercentage: contextUsage.percentage,
+                      capPercentage: signedThinkingHold.capPercentage,
+                      forceBandPressure: forceBandConfirmed({
+                          percentage: contextUsage.percentage,
+                          fromEstimate: contextUsageFromEstimate,
+                          forceMaterializationPercentage,
+                          compactionOff,
+                      }),
+                  })
+                : null;
+        if (sizedHoldEnd !== null && signedThinkingHold) {
+            activeThinkingPrefixHold = false;
+            sessionLog(
+                sessionId,
+                `signed thinking hold: held=false reason=${sizedHoldEnd} heavyStepsBack=${signedThinkingHold.heavyStepsBack ?? "none"} heavyStepTokens=${signedThinkingHold.heavyStepTokens} usage=${contextUsage.percentage.toFixed(1)}% cap=${signedThinkingHold.capPercentage}% (sized reading${contextUsageFromEstimate ? ", local count" : ""})`,
+            );
         }
         const protectionUsableSoft = windowGeometry?.usableSoft ?? boundaryContextLimit;
         const protectionFloor = resolveEpochFloorForPass(db, sessionId, {
@@ -2609,12 +3860,40 @@ export function createTransform(deps: TransformDeps) {
         const protectedCutoff = protectionWindow.cutoff;
 
         const tPostProcess = performance.now();
+        dropProjectionEmergency = contextUsage.percentage >= 95;
         const postTransformResult = await runPostTransformPhase({
+            opencode1: deps.storeGeneration === "v1",
+            opencode2: deps.storeGeneration === "v2",
+            structuralSentinelUpgradeFailed,
+            releaseRecoveryPrefix: releaseRecoveryReplay,
+            frozenRecoveryRequest: recovery.prefix
+                ? () => {
+                      try {
+                          const frozen: unknown = JSON.parse(recovery.prefix?.json ?? "null");
+                          return Array.isArray(frozen) ? frozen : null;
+                      } catch {
+                          return null;
+                      }
+                  }
+                : undefined,
+            restartedLastServedRequest:
+                recovery.restartedSlotJson !== undefined
+                    ? () => {
+                          try {
+                              const saved: unknown = JSON.parse(recovery.restartedSlotJson ?? "");
+                              return Array.isArray(saved) ? saved : null;
+                          } catch {
+                              return null;
+                          }
+                      }
+                    : undefined,
+            normalizeRecoveryTail,
             compactionMarkerStrategy:
                 deps.compactionMarkerStrategy ?? defaultCompactionMarkerStrategy,
             sessionId,
             db,
             messages,
+            reclaimHostRows: deps.reclaimHostRows,
             // P0 perf: pass active-only tags. The downstream consumers
             // (applyHeuristicCleanup, nudger) both filter on
             // status === "active" and short-circuit otherwise — feeding
@@ -2635,17 +3914,37 @@ export function createTransform(deps: TransformDeps) {
             client: deps.client,
             activeAgent,
             batch,
+            // A fit retry permits rebuilding signed thinking, not yielding the
+            // protected tool tail. Only real pressure may open the 95% drop lane.
             contextUsage,
+            contextUsageFromEstimate,
             usableWindow: resolvedContextLimit ?? 0,
             schedulerDecision,
             schedulerDeferReason,
             fullFeatureMode,
+            temporalCandidates,
+            temporalReplayIds,
+            temporalObservedDecisions,
             compactionOff,
             canRunCompartments,
             awaitedCompartmentRun,
             phaseJustAwaitedPublication: compartmentPhase.justAwaitedPublication,
             compartmentInProgress,
             historyRefreshExplicitBeforePrepare,
+            freezeM0M1,
+            activeThinkingPrefixHold,
+            directoryPrefixHold: unresolvedDirectoryHold,
+            forceSignedRebuildForFit: thinkingFitRetries.has(sessionId) || !!recovery.rebuildReason,
+            compactionModeTransition: compactionModeTransitionPending.has(sessionId),
+            requestToolsChange: requestToolsRelease?.change ?? null,
+            readLastServedMessages: () => {
+                const slot = getInMemorySlot(sessionId) ?? loadPersistedLkgSlot(db, sessionId);
+                try {
+                    return slot ? JSON.parse(slot.jsonPrefix) : null;
+                } catch {
+                    return null;
+                }
+            },
             deferredHistoryWasPendingAtPassStart,
             compartmentInjectionRebuiltFromDb: pendingCompartmentInjection?.rebuiltFromDb === true,
             rebuiltHistoryFromInitialPrepare,
@@ -2661,14 +3960,20 @@ export function createTransform(deps: TransformDeps) {
             deferredHistoryRefreshSessions,
             deferredMaterializationSessions,
             lastHeuristicsTurnId: deps.lastHeuristicsTurnId,
-            clearReasoningAge: deps.clearReasoningAge,
+            keepReasoningTokens: resolveKeepReasoningTokens(
+                deps.keepReasoningTokens,
+                currentModelKeyForBoundary,
+            ),
             protectedTagIds,
+            onPendingDropEligibility: (eligible) =>
+                pendingDropEligibility.record(sessionId, dropProjectionKey(), eligible),
             protectedTagNumbers,
             protectedCutoff,
             protectedCount: protectionWindow.status.protectedCount,
             emergencyCeilingTokens,
             pendingCompartmentInjection,
             prefixTrimSourceOrder,
+            coveredHostInstructions,
             hiddenMessagesAtCompactionSeam,
             trimmedMessagesAtCompactionBoundary,
             didMutateFromFlushedStatuses,
@@ -2686,10 +3991,26 @@ export function createTransform(deps: TransformDeps) {
             // the primary agent that spawned them.
             cavemanTextCompression: !reducedMode ? deps.cavemanTextCompression : undefined,
             smartDrops: deps.smartDrops === true,
+            protectedTools: deps.protectedTools,
             // Pass the single resolved provider through to postprocess so every
             // empty-sentinel gate and whole-message placeholder choice agrees for
             // this transform pass, including cold DB-recovered passes.
             resolvedProviderID,
+            activeThinkingTurn,
+            protectedThinkingMessages: thinkingRecovery.restore
+                ? restoredTurnMessages(messages, protectedThinkingMessages)
+                : undefined,
+            restoreThinkingMessageIds: thinkingRecovery.restore
+                ? new Set(
+                      [...restoredTurnMessages(messages, protectedThinkingMessages)].flatMap(
+                          (message) =>
+                              typeof message.info.id === "string" ? [message.info.id] : [],
+                      ),
+                  )
+                : undefined,
+            restoreLatestTurnOriginals,
+            resolvedModelID: modelForBudget?.modelID,
+            appliedBindingRecoveryTarget,
             thinkingBindingRecoveryEnabledForModel: isPrefixBoundThinkingModel(
                 modelForBudget?.providerID,
                 modelForBudget?.modelID,
@@ -2698,40 +4019,82 @@ export function createTransform(deps: TransformDeps) {
             passOutcome,
             historyRefreshSessions: deps.historyRefreshSessions,
             m0M1: {
-                // Memory identity ONLY (drives <project-memory> selection in
-                // materializeM0). Must stay undefined when memory.enabled=false —
-                // falling back to deps.projectPath here re-enabled memory injection
-                // despite the config being off (materializeM0 renders memory purely
-                // on projectPath presence). projectDirectory below independently
-                // drives docs/key-files/history, so dropping the fallback does not
-                // disable those.
-                projectPath: projectIdentity,
                 projectDirectory: sessionDirectory,
-                injectDocs: deps.injectDocs,
-                memoryEnabled: deps.memoryConfig?.enabled,
-                memoryInjectionBudgetTokens: deps.memoryConfig?.injectionBudgetTokens,
-                historyBudgetTokens,
-                temporalAwareness: deps.experimentalTemporalAwareness,
+                ...renderOptions,
                 hardSignals: m0HardSignals,
-                muralEnabled: deps.muralEnabled,
             },
         });
+        // The pass recorded any strip the mode switch required; later passes
+        // replay it from the persisted ledger.
+        compactionModeTransitionPending.delete(sessionId);
+        // Likewise for a request-tools release: its strip is persisted, so the
+        // new tool list becomes the one later passes compare with.
+        requestToolsRelease?.commit();
+        if (recovery.prefix && recoveryReleased && !recoveryNormalized) {
+            if (!recoveryBeforePostprocess)
+                throw new Error("Cannot release recovery without its pre-edit snapshot");
+            const released = releaseRecoveryPrefix({
+                frozen: JSON.parse(recovery.prefix.json),
+                before: recoveryBeforePostprocess,
+                after: messages,
+            });
+            messages.splice(0, messages.length, ...released);
+        }
+        if (recovery.prefix && !recoveryReleased) {
+            const renderedById = new Map<string, MessageLike[]>();
+            for (const message of messages) {
+                if (!message.info.id) continue;
+                const group = renderedById.get(message.info.id) ?? [];
+                group.push(message);
+                renderedById.set(message.info.id, group);
+            }
+            const suffix = recoveryTailSources.flatMap(({ identity, pristineSystem }) =>
+                pristineSystem ? [pristineSystem] : (renderedById.get(identity) ?? []),
+            );
+            messages.splice(0, messages.length, ...JSON.parse(recovery.prefix.json), ...suffix);
+        }
+        const recoveryReleaseReason =
+            recovery.rebuildReason ??
+            (recoveryNormalized
+                ? "recovery_tail_normalized"
+                : recoveryReleased
+                  ? "recovery_prefix_released"
+                  : postTransformResult.restartHeadChanged
+                    ? "lkg_restart_head_changed"
+                    : undefined);
+        if (recoveryReleaseReason) postTransformResult.bustedThisPass = true;
         passOutcome.markFinalized();
+
         // Compaction-off: the emergency/overflow machinery is fully disarmed
         // (derived force-band tiered drop, absolute 95% fail-closed block, overflow-recovery latch).
         // A persisted latch is cleared by the off-transition, never consumed
         // here; overflow propagates to native compaction instead of blocking.
         const finalWireTail = describeFinalWireTail(messages);
+        const logIncompleteFinalWire = createFinalWireIncompleteLogger(sessionId);
+        // The durable refusal marker remembers, across restarts, that a held
+        // signed turn could not be made to fit. It applies only to a held pass:
+        // an unheld pass strips and drains like any model without prefix-bound
+        // thinking, so it is estimated and refused exactly as such a model is.
+        const signedFitPreviouslyRefused =
+            !compactionOff &&
+            activeThinkingPrefixHold &&
+            getMergedReasoningStrippedIds(db, sessionId).has(SIGNED_FIT_REFUSED_MARKER);
         let finalWireEstimate: ReturnType<typeof estimateFinalWireInputTokens> | undefined;
         if (postTransformResult.bustedThisPass) {
             try {
-                finalWireEstimate = estimateFinalWireInputTokens({
-                    messages,
-                    systemPromptTokens: sessionMeta.systemPromptTokens,
-                    providerID: modelForBudget?.providerID,
-                    modelID: modelForBudget?.modelID,
-                    agentName: notificationParams.agent,
-                });
+                finalWireEstimate = finalWireUsage.estimate(
+                    sessionId,
+                    {
+                        messages,
+                        systemPromptTokens: sessionMeta.systemPromptTokens,
+                        providerID: modelForBudget?.providerID,
+                        modelID: modelForBudget?.modelID,
+                        agentName: notificationParams.agent,
+                        sessionId,
+                        systemPromptHash: sessionMeta.systemPromptHash,
+                    },
+                    boundaryContextLimit,
+                );
             } catch {
                 sessionLog(
                     sessionId,
@@ -2749,19 +4112,333 @@ export function createTransform(deps: TransformDeps) {
                   : contextUsage.percentage;
             finalWireEstimate =
                 finalWireEstimate ??
-                (emergencyUsagePercentage >= 95
-                    ? estimateFinalWireInputTokens({
-                          messages,
-                          systemPromptTokens: sessionMeta.systemPromptTokens,
-                          providerID: modelForBudget?.providerID,
-                          modelID: modelForBudget?.modelID,
-                          agentName: notificationParams.agent,
-                      })
+                (emergencyUsagePercentage >= 95 ||
+                schedulerDecision === "execute" ||
+                signedFitPreviouslyRefused
+                    ? finalWireUsage.estimate(
+                          sessionId,
+                          {
+                              messages,
+                              systemPromptTokens: sessionMeta.systemPromptTokens,
+                              providerID: modelForBudget?.providerID,
+                              modelID: modelForBudget?.modelID,
+                              agentName: notificationParams.agent,
+                              sessionId,
+                              systemPromptHash: sessionMeta.systemPromptHash,
+                          },
+                          boundaryContextLimit,
+                      )
                     : undefined);
             if (finalWireEstimate) {
+                logIncompleteFinalWire(finalWireEstimate, messages);
                 sessionLog(
                     sessionId,
                     `transform: final-wire telemetry estimate=${finalWireEstimate.tokens} trusted=${finalWireEstimate.trusted} conversation=${finalWireEstimate.messageTokens.conversation} tools=${finalWireEstimate.messageTokens.toolCall} system=${finalWireEstimate.systemTokens} toolDefinitions=${finalWireEstimate.toolDefinitionTokens ?? "unknown"} tail=${finalWireTail}`,
+                );
+            }
+            // Count the request this pass serves, for the next pass's execute
+            // decision while the provider still reports no usage. A pass with a
+            // provider reading records no count and clears any saved one. A pass
+            // in overflow or model-shrink recovery also counts it, to check it
+            // against the model's 95% line before it is sent (see
+            // evaluateEmergencyFailClosed).
+            const recoveryAdmissionPass =
+                emergencyRecoveryArmed &&
+                emergencyRecoveryOrigin !== null &&
+                emergencyUsagePercentage >= 95;
+            let servedPressureTokens: number | undefined;
+            if (providerReadingMissing || recoveryAdmissionPass) {
+                servedPressureTokens = finalWireEstimate?.pressureTokens;
+                if (servedPressureTokens === undefined) {
+                    try {
+                        servedPressureTokens = estimateFinalWireInputTokens({
+                            messages,
+                            systemPromptTokens: sessionMeta.systemPromptTokens,
+                            providerID: modelForBudget?.providerID,
+                            modelID: modelForBudget?.modelID,
+                            agentName: notificationParams.agent,
+                            sessionId,
+                        }).pressureTokens;
+                    } catch (error) {
+                        sessionLog(
+                            sessionId,
+                            `transform: local count of the served request unavailable: ${getErrorMessage(error)}`,
+                        );
+                    }
+                }
+            }
+            // What the recovery check counts: the request above, plus the text
+            // an OpenCode 2 host adds after this transform.
+            // Two inputs come from the previous turn and are accepted as they
+            // are. The system prompt size is the last one measured: OpenCode 1
+            // builds the system prompt after this transform, so on a model
+            // switch it is the previous model's prompt (and 0 on a session's
+            // first pass). The tool definitions of a route not yet measured
+            // borrow the previous route's size. Both differ between models of
+            // one agent by the provider-specific prompt and tool variants,
+            // which is small next to the history a recovery pass summarizes,
+            // and the next pass counts with the new model's own sizes.
+            const recoveryAdmissionTokens =
+                recoveryAdmissionPass && servedPressureTokens !== undefined
+                    ? servedPressureTokens + recoveryHostAddedTokens
+                    : undefined;
+            localWireReadings.record({
+                sessionId,
+                providerReadingMissing,
+                modelKey: localReadingModelKey,
+                usableWindow: localReadingWindow,
+                pressureTokens: providerReadingMissing ? servedPressureTokens : undefined,
+            });
+            if (
+                (finalWireEstimate?.refusalGrade ||
+                    (finalWireEstimate?.refusalBasis === "byte-bound" &&
+                        finalWireEstimate.refusalTokens !== undefined)) &&
+                boundaryContextLimit > 0 &&
+                (finalWireEstimate.refusalTokens ?? finalWireEstimate.tokens) > boundaryContextLimit
+            ) {
+                const signedFitRetryWanted =
+                    !thinkingFitRetries.has(sessionId) &&
+                    activeThinkingPrefixHold &&
+                    hasActiveAnthropicThinkingTurn(
+                        messages,
+                        resolvedProviderID,
+                        modelForBudget?.modelID,
+                    );
+                if (signedFitRetryWanted && originalForThinkingFit) {
+                    thinkingFitRetries.add(sessionId);
+                    requestPendingMaterialization(
+                        deps.pendingMaterializationSessions,
+                        sessionId,
+                        "fit_retry",
+                    );
+                    messages.splice(0, messages.length, ...originalForThinkingFit);
+                    try {
+                        await transform({}, output);
+                    } finally {
+                        thinkingFitRetries.delete(sessionId);
+                    }
+                    return;
+                }
+                // A held pass that needs the retry but has no copy of its input
+                // (the copy failed) is refused like a retry that still did not
+                // fit, never sent over the window.
+                if (signedFitRetryWanted) {
+                    sessionLog(
+                        sessionId,
+                        "signed thinking fit: the held request is over the window and no copy of the pass input exists to retry from; refusing it",
+                    );
+                }
+                // Only a held turn refuses on an estimated overflow: it cannot
+                // reclaim anything, so sending would loop on provider rejections.
+                // An unheld pass has already stripped and drained like any other
+                // model's bust; if it is still over, the ordinary overflow path
+                // (provider error, learned limit, emergency reclaim) takes over.
+                if (
+                    signedFitRetryWanted ||
+                    thinkingFitRetries.has(sessionId) ||
+                    postTransformResult.thinkingReleasedForFit ||
+                    signedFitPreviouslyRefused
+                ) {
+                    // The omission ledger outlives the recursive retry flag and host restarts.
+                    // Remember refusal there without granting another prefix rewrite or tool drop.
+                    if (
+                        !signedFitPreviouslyRefused &&
+                        !addMergedReasoningStrippedIds(db, sessionId, [SIGNED_FIT_REFUSED_MARKER])
+                    )
+                        throw contextRefusalError("Cannot persist the signed-fit refusal");
+                    throw contextRefusalError(
+                        "The request remains over the model window after stripping signed thinking and reclaiming context",
+                    );
+                }
+            }
+            const currentModelKeyForRecovery = deps.getModelKey?.(sessionId);
+            // A recovery pass that is not sent leaves recovery armed, so the next
+            // turn continues it; only a recovery pass whose request fits clears
+            // it (below). Something this pass ran may have cleared it already (a
+            // historian run that found nothing to summarize at low real
+            // pressure), so a refusing pass arms it again with its own origin.
+            const keepRecoveryArmed = (): void => {
+                if (!emergencyRecoveryArmed || emergencyRecoveryOrigin === null) return;
+                try {
+                    if (getOverflowState(db, sessionId).needsEmergencyRecovery) return;
+                    recordOverflowDetected(
+                        db,
+                        sessionId,
+                        undefined,
+                        currentModelKeyForRecovery,
+                        emergencyRecoveryOrigin,
+                    );
+                } catch (error) {
+                    throw new EmergencyFailClosedError("Emergency recovery re-arm failed", {
+                        cause: error,
+                    });
+                }
+                sessionLog(
+                    sessionId,
+                    `transform: recovery was cleared during a pass that is not sent; armed again (${emergencyRecoveryOrigin}) for the next turn`,
+                );
+            };
+            // The prefix trim could not place the history boundary, so the whole
+            // window is about to go out uncut. That is harmless while it fits and
+            // a guaranteed provider rejection when it does not. In the second
+            // case the request is not sent, and the locally measured overflow
+            // takes the road a provider rejection takes: overflow recovery is
+            // armed, so the next pass summarizes older history and drops old tool
+            // output before sizing the request again, and a newly published
+            // summary moves the boundary. A recovery pass that still cannot cut
+            // or fit keeps recovery armed while it is making room; one that
+            // changed nothing records that state, and the refusal on it is final
+            // until the conversation changes (see history-boundary-recovery.ts).
+            // Only a trusted estimate arms recovery: an uncalibrated one proves
+            // too little to spend a summarizer call on.
+            if (postTransformResult.prefixTrimStatus === "refused") {
+                const untrimmed =
+                    finalWireEstimate ??
+                    estimateFinalWireInputTokens({
+                        messages,
+                        systemPromptTokens: sessionMeta.systemPromptTokens,
+                        providerID: modelForBudget?.providerID,
+                        modelID: modelForBudget?.modelID,
+                        agentName: notificationParams.agent,
+                        sessionId,
+                    });
+                if (untrimmed.tokens > boundaryContextLimit) {
+                    const stateKey = historyBoundaryRecoveryStateKey(db, sessionId, passInputKey);
+                    let remedy: HistoryBoundaryRefusalRemedy = "flush";
+                    let recovery: string;
+                    if (emergencyRecoveryArmed && emergencyRecoveryOrigin !== null) {
+                        // Recovery ran on this pass. Whether it made room is read
+                        // from what changed, not from the token estimate: the
+                        // estimate can differ between passes over the same
+                        // conversation, so a lower figure is no proof of room.
+                        const madeRoom =
+                            compartmentPhase.published ||
+                            postTransformResult.droppedCount > 0 ||
+                            postTransformResult.emergencyReclaimedTokens > 0 ||
+                            (stateKey !== null &&
+                                recoveryStateKeyAtPassStart !== null &&
+                                stateKey !== recoveryStateKeyAtPassStart);
+                        if (madeRoom) {
+                            keepRecoveryArmed();
+                            remedy = "send-again";
+                            recovery = `${emergencyRecoveryOrigin} recovery made room this pass but not enough; it stays armed for the next turn`;
+                        } else {
+                            if (stateKey !== null)
+                                markHistoryBoundaryRecoveryExhausted(sessionId, stateKey);
+                            recovery = `${emergencyRecoveryOrigin} recovery ran this pass and made no room; it stays idle on this state`;
+                        }
+                    } else if (!untrimmed.trusted) {
+                        recovery = "the estimate is not calibrated, so recovery is not armed";
+                    } else if (isHistoryBoundaryRecoveryExhausted(sessionId, stateKey)) {
+                        recovery = "recovery already ran on this exact state and made no room";
+                    } else {
+                        try {
+                            recordOverflowDetected(
+                                db,
+                                sessionId,
+                                undefined,
+                                currentModelKeyForRecovery,
+                                "history_boundary_over_window",
+                            );
+                            remedy = "send-again";
+                            recovery =
+                                "overflow recovery armed (history_boundary_over_window) for the next pass";
+                        } catch (error) {
+                            recovery = `arming overflow recovery failed: ${getErrorMessage(error)}`;
+                        }
+                    }
+                    sessionLog(
+                        sessionId,
+                        `history boundary unresolved: prefix trim refused (${postTransformResult.prefixTrimRefusal ?? "no reason recorded"}) and the untrimmed request estimate ${untrimmed.tokens} (trusted=${untrimmed.trusted}) exceeds the context limit ${boundaryContextLimit}; not sending it; ${recovery}`,
+                    );
+                    throw new UnresolvedHistoryBoundaryError(
+                        untrimmed.tokens,
+                        boundaryContextLimit,
+                        historyBoundaryRefusalCause(
+                            postTransformResult.prefixTrimRefusal,
+                            storedHistoryBoundaryPresence(db, sessionId),
+                        ),
+                        remedy,
+                    );
+                }
+            }
+            if (warmAppendFit) {
+                const served = estimateFinalWireInputTokens({
+                    messages,
+                    systemPromptTokens: sessionMeta.systemPromptTokens,
+                    providerID: modelForBudget?.providerID,
+                    modelID: modelForBudget?.modelID,
+                    agentName: notificationParams.agent,
+                    sessionId,
+                });
+                const localTokens = served.toolDefinitionsMeasured
+                    ? (served.rawTokens ?? served.tokens)
+                    : Math.max(0, sessionMeta.systemPromptTokens) +
+                      served.messageTokens.conversation +
+                      served.messageTokens.toolCall;
+                const provenTokens = served.refusalGrade ? served.refusalTokens : undefined;
+                if (
+                    provenTokens !== undefined
+                        ? provenTokens > warmAppendFit.limit
+                        : isClearlyOverWindow(localTokens, warmAppendFit.limit)
+                ) {
+                    // The replayed request does not fit. Re-enter the fit path
+                    // with the original host input so normal reclaim runs before
+                    // its final admission check.
+                    messages.splice(0, messages.length, ...warmAppendFit.input);
+                    await transform({}, output, {
+                        tokens: provenTokens ?? localTokens,
+                        limit: warmAppendFit.limit,
+                    });
+                    return;
+                }
+            }
+            // The pass began clearly over the window with nothing to replace the
+            // history (see the check before the scheduler decision). Whatever
+            // this pass reclaimed, a request still over the window does not go
+            // out: the wrapper replays the last good request or refuses.
+            if (unmanagedOverWindowPass) {
+                const served = estimateFinalWireInputTokens({
+                    messages,
+                    systemPromptTokens: sessionMeta.systemPromptTokens,
+                    providerID: modelForBudget?.providerID,
+                    modelID: modelForBudget?.modelID,
+                    agentName: notificationParams.agent,
+                    sessionId,
+                });
+                // Count the request the way it will really go out: system
+                // prompt, history and this route's measured tool definitions,
+                // unscaled. When the route's tool definitions are not measured
+                // yet, the estimate's figure is an upper envelope (the tool set
+                // this session last sent, scaled up), which would refuse
+                // a request that fits and keep the session flagged; leave it
+                // out then, as the entry check does. The system prompt and
+                // history stay in, so a carried session whose host-cut history
+                // shrank while the request is still over the window is still
+                // refused.
+                const localTokens = served.toolDefinitionsMeasured
+                    ? (served.rawTokens ?? served.tokens)
+                    : Math.max(0, sessionMeta.systemPromptTokens) +
+                      served.messageTokens.conversation +
+                      served.messageTokens.toolCall;
+                const servedTokens =
+                    warmFitRetry && served.refusalGrade
+                        ? (served.refusalTokens ?? localTokens)
+                        : localTokens;
+                if (
+                    !Number.isFinite(servedTokens) ||
+                    servedTokens > unmanagedOverWindowPass.limit
+                ) {
+                    sessionLog(
+                        sessionId,
+                        `over-window first pass not sent: the request is still about ${servedTokens} tokens after this pass, over the ${unmanagedOverWindowPass.limit}-token window (history started at ${unmanagedOverWindowPass.tokens}) (MC-H06)`,
+                    );
+                    throw new UnmanagedOverWindowError(servedTokens, unmanagedOverWindowPass.limit);
+                }
+                unmanagedOverWindowSessions.delete(sessionId);
+                sessionLog(
+                    sessionId,
+                    `over-window first pass reduced: the request is about ${servedTokens} tokens (history started at ${unmanagedOverWindowPass.tokens}), under the ${unmanagedOverWindowPass.limit}-token window`,
                 );
             }
             const timedOutHistorianFailure = compartmentPhase.historianJoinTimedOut
@@ -2770,14 +4447,17 @@ export function createTransform(deps: TransformDeps) {
                       budgetMs: compartmentPhase.historianJoinBudgetMs,
                       finalWireEstimate,
                       contextLimitTokens: boundaryContextLimit,
-                      lastHistorianError: getHistorianFailureState(db, sessionId).lastError,
+                      joinedRun: compartmentPhase.historianJoinedRun,
+                      failures: readHistorianFailureStreak(db, sessionId),
+                      usagePercentage: contextUsage.percentage,
                   })
                 : null;
             if (timedOutHistorianFailure) {
                 sessionLog(
                     sessionId,
-                    `transform: ${timedOutHistorianFailure}; finalEstimate=${finalWireEstimate?.tokens ?? "unavailable"} estimateTrusted=${finalWireEstimate?.trusted ?? false} contextLimit=${boundaryContextLimit} emergencyReclaimed=${postTransformResult.emergencyReclaimedTokens}`,
+                    `transform: historian join refusal: ${timedOutHistorianFailure}; finalEstimate=${finalWireEstimate?.tokens ?? "unavailable"} estimateTrusted=${finalWireEstimate?.trusted ?? false} contextLimit=${boundaryContextLimit} emergencyReclaimed=${postTransformResult.emergencyReclaimedTokens}`,
                 );
+                keepRecoveryArmed();
                 throw new EmergencyFailClosedError(timedOutHistorianFailure);
             }
             if (compartmentPhase.historianJoinTimedOut) {
@@ -2786,7 +4466,6 @@ export function createTransform(deps: TransformDeps) {
                     `transform: proceeding after bounded historian join; trusted final-wire ${finalWireEstimate?.tokens} fits context limit ${boundaryContextLimit} after emergency reclaim=${postTransformResult.emergencyReclaimedTokens}`,
                 );
             }
-            const currentModelKeyForRecovery = deps.getModelKey?.(sessionId);
             const overflowStateForFinalWire = getOverflowState(
                 db,
                 sessionId,
@@ -2804,6 +4483,24 @@ export function createTransform(deps: TransformDeps) {
                 ) === piModelRefToCanonical(currentModelKeyForRecovery)
                     ? overflowStateForFinalWire.detectedContextLimit
                     : undefined;
+            // The window the emergency band is measured against. A recovery
+            // request is held to its 95% line while the historian can still
+            // summarize older history, and to the whole window once it cannot.
+            const recoveryWindowTokens = windowGeometry?.usableHard ?? resolvedContextLimit;
+            const recoveryHistoryRemains = compartmentPhase.recoveryHistoryRemains;
+            const recoveryServedRequest: RecoveryServedRequest | undefined =
+                recoveryAdmissionTokens !== undefined &&
+                typeof recoveryWindowTokens === "number" &&
+                recoveryWindowTokens > 0
+                    ? {
+                          tokens: recoveryAdmissionTokens,
+                          lineTokens: recoveryAdmissionLimitTokens(
+                              recoveryWindowTokens,
+                              recoveryHistoryRemains,
+                          ),
+                          historyRemains: recoveryHistoryRemains,
+                      }
+                    : undefined;
             const emergencyFailClosed = evaluateEmergencyFailClosed({
                 usagePercentage: emergencyUsagePercentage,
                 emergencyRecoveryArmed,
@@ -2811,21 +4508,66 @@ export function createTransform(deps: TransformDeps) {
                 foldMaterializedThisPass: postTransformResult.historianFoldMaterializedThisPass,
                 finalWireEstimate,
                 providerProvenLimitTokens,
+                contextLimitTokens: boundaryContextLimit,
+                protectedToolTokens: protectedToolTokenCount(
+                    getActiveTagsBySession(db, sessionId),
+                    deps.protectedTools,
+                    resolveDecisionCalibration(modelForBudget?.providerID, modelForBudget?.modelID),
+                ),
+                recoveryServedRequest,
             });
             if (emergencyFailClosed.disarm) {
                 clearEmergencyRecovery(db, sessionId);
+                forgetHistoryBoundaryRecovery(sessionId);
                 sessionLog(
                     sessionId,
                     `emergency disarm: trusted final-wire ${emergencyFailClosed.disarm.finalWireTokens} under limit ${emergencyFailClosed.disarm.provenLimitTokens}`,
                 );
+            } else if (
+                recoveryAdmissionPass &&
+                !emergencyFailClosed.shouldAbort &&
+                recoveryServedRequest !== undefined
+            ) {
+                // The recovery check counted this request within its limit, so
+                // it fits. This is the one place a recovery pass ends its
+                // recovery; a historian run that publishes a summary does not.
+                // A request nothing could count (no window known, or the count
+                // failed) is still sent, and recovery is left to the existing
+                // disarms.
+                clearEmergencyRecovery(db, sessionId);
+                forgetHistoryBoundaryRecovery(sessionId);
+                sessionLog(
+                    sessionId,
+                    `transform: recovery request admitted: about ${recoveryServedRequest.tokens} tokens, within ${recoveryServedRequest.lineTokens} of ${recoveryWindowTokens}; ${emergencyRecoveryOrigin} recovery ends`,
+                );
             }
             if (emergencyFailClosed.shouldAbort) {
+                keepRecoveryArmed();
+                if (emergencyFailClosed.refusalMessage) {
+                    throw contextRefusalError(emergencyFailClosed.refusalMessage);
+                }
+                const recoveryOverLimit =
+                    emergencyFailClosed.reason === "recovery-request-over-limit" &&
+                    recoveryServedRequest !== undefined;
+                if (recoveryOverLimit) {
+                    sessionLog(
+                        sessionId,
+                        recoveryServedRequest.historyRemains
+                            ? `transform: recovery request still over the window: about ${recoveryServedRequest.tokens} tokens against the 95% line ${recoveryServedRequest.lineTokens} of ${recoveryWindowTokens}; not sending it, recovery stays armed for the next turn`
+                            : `transform: recovery request still over the window: about ${recoveryServedRequest.tokens} tokens against the whole window ${recoveryServedRequest.lineTokens}, with no older history left to summarize; not sending it`,
+                    );
+                }
                 // The notice must finish before host refusal so recovery instructions survive interruption.
                 try {
                     await host.hostRefusalNotice(
                         deps.client,
                         sessionId,
-                        EMERGENCY_REFUSAL_NOTICE,
+                        // Recovery stays armed for the next turn, so a recovery
+                        // refusal never tells the person to run /ctx-flush or
+                        // /clear, as the emergency notice does.
+                        recoveryOverLimit
+                            ? recoveryRefusalNotice(recoveryServedRequest.historyRemains)
+                            : EMERGENCY_REFUSAL_NOTICE,
                         notificationParams,
                     );
                 } catch (error) {
@@ -2836,6 +4578,7 @@ export function createTransform(deps: TransformDeps) {
                 try {
                     // OpenCode 2 supplies a refusal callback because it has no v1 client abort method.
                     await host.hostRefuse(deps.client, sessionId);
+                    recordUsageRefusal(db, sessionId);
                 } catch (error) {
                     sessionLog(
                         sessionId,
@@ -2861,7 +4604,59 @@ export function createTransform(deps: TransformDeps) {
                 );
                 return;
             }
+            // Last-resort size guard. A pass that recorded a degradation able
+            // to grow or change its request (PASS_DEGRADATION_EFFECTS) has not
+            // shown that it matches what a healthy pass would send. If its
+            // request is over the model's limit, stop: the wrapper replays the
+            // last good request or refuses, instead of sending a request the
+            // provider rejects. Any other pass is served exactly as a healthy
+            // one, over the limit or not, and the emergency drop and
+            // provider-overflow recovery handle it as before. That includes a
+            // pass whose estimate is untrusted, i.e. missing a part it could
+            // not count, such as a system prompt not yet measured on a
+            // session's first pass: a missing measurement says nothing about
+            // whether the pass is degraded. A missing part can only make the
+            // estimate smaller, so on a degraded pass an untrusted estimate
+            // already over the limit is over it for certain. A healthy pass
+            // pays nothing here: it is only estimated when such a degradation
+            // was recorded and no estimate exists yet.
+            const requestChangingDegradations = passOutcome.degradations.filter((degradation) =>
+                degradationChangesRequest(degradation.site),
+            );
+            if (requestChangingDegradations.length > 0) {
+                try {
+                    finalWireEstimate ??= estimateFinalWireInputTokens({
+                        messages,
+                        systemPromptTokens: sessionMeta.systemPromptTokens,
+                        providerID: modelForBudget?.providerID,
+                        modelID: modelForBudget?.modelID,
+                        agentName: notificationParams.agent,
+                        sessionId,
+                    });
+                } catch (error) {
+                    sessionLog(sessionId, "degraded pass size guard could not estimate:", error);
+                }
+                // The limit falls back to inputTokens / percentage, which is
+                // 0 when a synthetic usage bump meets an empty input sample;
+                // no limit proves nothing about fit.
+                if (
+                    finalWireEstimate &&
+                    boundaryContextLimit > 0 &&
+                    (!Number.isFinite(finalWireEstimate.tokens) ||
+                        finalWireEstimate.tokens > boundaryContextLimit)
+                ) {
+                    sessionLog(
+                        sessionId,
+                        `degraded pass over the context limit: estimate=${finalWireEstimate.tokens} trusted=${finalWireEstimate.trusted} limit=${boundaryContextLimit} degradations=${requestChangingDegradations.map((item) => item.site).join(",")}; not sending it`,
+                    );
+                    throw new DegradedPassRefusalError("served-request-over-limit", {
+                        estimatedTokens: finalWireEstimate.tokens,
+                        contextLimitTokens: boundaryContextLimit,
+                    });
+                }
+            }
         }
+        logIncompleteFinalWire(finalWireEstimate, messages);
         if (!finalWireEstimate) {
             sessionLog(
                 sessionId,
@@ -2869,65 +4664,260 @@ export function createTransform(deps: TransformDeps) {
             );
         }
 
-        if (passOutcome.captureEligible) {
+        // Keep the durable untagged-message record equal to what this pass serves
+        // untagged, before the pass is served: a restart then keeps serving them
+        // untagged. It empties once a pass tagged them (or none is left to serve).
+        // The pass's instruction-row decisions (see
+        // pendingHostInstructionDecisions) go into the same replay-document
+        // update. This is the last refusal site before the capture: a failed
+        // update saves neither, refuses the pass, and the last good request is
+        // replayed. Rows are marked retired on the served messages only once the
+        // update is saved.
+        const instructionDecisions = postTransformResult.pendingHostInstructionDecisions;
+        const reclaim = instructionDecisions?.reclaim;
+        const decisionsDue =
+            instructionDecisions !== undefined &&
+            (instructionDecisions.retention || reclaim?.hasDecisions === true);
+        if (!compactionOff) {
+            const stillUntagged =
+                untaggedReplayTailServed && !recoveryNormalized ? [...untaggedReplayIds] : [];
+            const untaggedChanged =
+                JSON.stringify([...new Set(stillUntagged)].sort()) !==
+                JSON.stringify([...new Set(persistedUntaggedInputIds)].sort());
+            if (
+                (untaggedChanged || decisionsDue) &&
+                !persistLkgUntaggedInputIds(
+                    db,
+                    sessionId,
+                    untaggedChanged ? stillUntagged : undefined,
+                    decisionsDue
+                        ? (doc) =>
+                              recordHostInstructionDecisions(doc, {
+                                  retention: instructionDecisions?.retention === true,
+                                  record: reclaim ? (target) => reclaim.record(target) : undefined,
+                              })
+                        : undefined,
+                )
+            ) {
+                if (decisionsDue) {
+                    const failure = new Error(
+                        "Cannot persist the last-good records with this pass's instruction-row decisions",
+                    );
+                    sessionLog(
+                        sessionId,
+                        "transform refused degraded pass site=host-instruction-retention-persistence-failure:",
+                        failure,
+                    );
+                    failPass("host-instruction-retention-persistence-failure", failure);
+                }
+                throw new Error("Cannot persist the last-good untagged-message record");
+            }
+        }
+        reclaim?.markRetired();
+        // The system date rides a bust, but on a prefix-bound model only one
+        // that serves no signed thinking: every such block is bound to the
+        // system prompt in front of it, whether the bust kept it (it edited
+        // nothing in front of it) or a hold did. The served array, after every
+        // strip and any recovered prefix, is what decides. The last argument
+        // reports that fact to the system hook as well, which keeps the date
+        // frozen on a permitted pass that still serves signed thinking.
+        const signedThinkingServed =
+            isPrefixBoundThinkingModel(modelForBudget?.providerID, modelForBudget?.modelID) &&
+            servesThinkingBlock(messages, modelForBudget?.providerID, modelForBudget?.modelID);
+        finishSystemDateRefresh(
+            deps.historyRefreshSessions,
+            dateRequest,
+            (postTransformResult.bustedThisPass &&
+                !activeThinkingPrefixHold &&
+                !signedThinkingServed) ||
+                postTransformResult.thinkingReleasedForFit === true,
+            signedThinkingServed,
+        );
+        if (
+            activeThinkingPrefixHold &&
+            !postTransformResult.thinkingReleasedForFit &&
+            sessionMeta.cachedM0Bytes != null &&
+            sessionMeta.cachedM1Bytes != null
+        ) {
+            recordHeldHeadForRequest(
+                sessionId,
+                currentLkgRequestIdentity(sessionId),
+                (ownsHistory) => deferDeliveredSystemRefresh(deps, sessionId, ownsHistory),
+            );
+        }
+        // On a normal completed pass, save the prefix through the last stable
+        // message in the existing background callback. Recovery must retain every
+        // returned message, including its already-served raw tail. Models whose
+        // thinking signatures depend on earlier bytes also need complete arrays
+        // to reproduce those bytes after restart.
+        //
+        // Once captureLkgSlot below has taken this pass's output, the request is
+        // decided: nothing after it may turn the pass into a refusal, or the
+        // wrapper would hold the refused output as the last good request. Every
+        // statement after the capture runs through afterCapture, except
+        // noteLkgHealthyPrefix, which the next pass needs to be correct.
+        if (passOutcome.captureEligible || recovery.prefix || recoveryReleaseReason) {
             const keys = resolveLkgModelKeys(messages);
             const modelKey = modelForBudget
                 ? `${modelForBudget.providerID}/${modelForBudget.modelID}`
                 : keys.modelKey;
             const providerKey = modelForBudget?.providerID ?? keys.providerKey;
             const captured = captureLkgSlot({
+                completeOutput:
+                    !!recovery.prefix ||
+                    !!recoveryReleaseReason ||
+                    isPrefixBoundThinkingModel(resolvedProviderID, modelForBudget?.modelID),
                 sessionId,
                 input: lkgInput,
                 output: messages,
                 modelKey,
                 providerKey,
+                systemPromptTokens: sessionMeta.systemPromptTokens,
+                agentName: notificationParams?.agent,
             });
             if (captured) {
-                // Keep the durable snapshot in step with the TS-mode capture too:
-                // replay consumes the last successful capture of either mode, and
-                // drops clear the durable row regardless of mode. Deferred so the
-                // pass tail does not pay a synchronous multi-MB write; the slot
-                // copy is detached from live messages.
-                const capturedSlot = getInMemorySlot(sessionId);
-                if (capturedSlot) {
+                // Preserve ordinary publication timing. Recovery already published
+                // dirty before returning, so its fence stays dirty until this save lands.
+                afterCapture(sessionId, "deferred last-good save", () => {
+                    const capturedSlot = getInMemorySlot(sessionId);
+                    if (!capturedSlot) return;
+                    const revision =
+                        lkgDirtyRevision(sessionId) ??
+                        dirtyLkgRecoveryRevision(sessionId, capturedSlot);
+                    const fence = {
+                        ownDirtyRevision: revision,
+                        requiredRevision:
+                            revision && ownsLkgDirtyFence(sessionId, revision)
+                                ? revision
+                                : undefined,
+                        rebuild: !!recoveryReleaseReason,
+                        retainDirtyRevision:
+                            recovery.prefix && !recoveryReleaseReason ? revision : undefined,
+                    };
                     withoutSqliteTransformPass(() =>
-                        setImmediate(() => saveLkgSlotToDb(db, sessionId, capturedSlot)),
+                        setImmediate(() => {
+                            // Ordinary saves preserve base's ordered deferred callbacks.
+                            // Recovery certification additionally rejects superseded captures.
+                            if (fence.requiredRevision) {
+                                const latest = getInMemorySlot(sessionId);
+                                if (
+                                    !latest ||
+                                    latest.capturedAt !== capturedSlot.capturedAt ||
+                                    latest.jsonPrefix !== capturedSlot.jsonPrefix ||
+                                    latest.lastInputMessageId !== capturedSlot.lastInputMessageId ||
+                                    latest.modelKey !== capturedSlot.modelKey ||
+                                    latest.providerKey !== capturedSlot.providerKey
+                                )
+                                    return;
+                            }
+                            try {
+                                saveLkgSlotToDb(db, sessionId, capturedSlot, undefined, fence);
+                            } catch (error) {
+                                sessionLog(
+                                    sessionId,
+                                    "Last-good deferred publication remains uncertified:",
+                                    error,
+                                );
+                            }
+                        }),
                     );
-                }
+                });
+                noteLkgHealthyPrefix(sessionId, lkgInput, messages, !!recoveryReleaseReason);
             }
-            if (postTransformResult.bustedThisPass && !captured) {
-                dropSlot(sessionId, "lkg_refresh_declined");
+            if (!captured) {
+                if (postTransformResult.bustedThisPass) dropSlot(sessionId, "lkg_refresh_declined");
+                noteUncertifiedNormalLkg(
+                    sessionId,
+                    invalidateCleanLkgRecoveryFence(
+                        sessionId,
+                        () => loadPersistedLkgSlot(db, sessionId, true),
+                        lkgDirtyRevision(sessionId),
+                    ),
+                );
             }
         } else if (passOutcome.degradations.length > 0) {
+            if (compactionOff) {
+                noteUncertifiedNormalLkg(
+                    sessionId,
+                    invalidateCleanLkgRecoveryFence(
+                        sessionId,
+                        () => loadPersistedLkgSlot(db, sessionId, true),
+                        lkgDirtyRevision(sessionId),
+                    ),
+                );
+            }
             sessionLog(
                 sessionId,
                 `lkg_capture_declined degradations=${passOutcome.degradations.map((item) => item.site).join(",")}`,
             );
         }
 
-        if (postTransformResult.bustedThisPass) {
-            recordPendingTransformDecision(sessionId, {
-                tsMs: Date.now(),
-                decision: schedulerDecision,
-                materialized: postTransformResult.materialized,
-                materializeReason: normalizeMaterializeReason(
-                    "opencode",
-                    postTransformResult.materializeReason,
-                    postTransformResult.materialized,
-                ),
-                systemHashPrev: postTransformResult.systemHashPrev,
-                systemHashNew: postTransformResult.systemHashNew,
-                m0ToolSetHashPrev: postTransformResult.m0ToolSetHashPrev,
-                m0ToolSetHashNew: postTransformResult.m0ToolSetHashNew,
-                m0ModelKeyPrev: postTransformResult.m0ModelKeyPrev,
-                m0ModelKeyNew: postTransformResult.m0ModelKeyNew,
-                emergency: postTransformResult.emergency,
-                droppedTokens: postTransformResult.droppedTokens,
-                droppedCount: postTransformResult.droppedCount,
-                inputTokens: contextUsage.inputTokens,
-                bustedThisPass: true,
-            });
-        }
+        // An idle-expired request makes the provider re-read the whole prefix
+        // even when this pass changed no message bytes, so record the expiry on
+        // its own assistant for the cache diagnostics. A pass that removed the
+        // provider's latest turn's thinking after a rejection changed bytes from
+        // that turn on, without a rebuild of its own, so it records that reason.
+        afterCapture(sessionId, "transform decision record", () => {
+            if (
+                postTransformResult.bustedThisPass ||
+                hardCacheExpired ||
+                thinkingRecovery.removedThisPass
+            ) {
+                recordPendingTransformDecision(sessionId, {
+                    tsMs: Date.now(),
+                    decision: schedulerDecision,
+                    materialized: postTransformResult.materialized,
+                    materializeReason: normalizeMaterializeReason(
+                        "opencode",
+                        postTransformResult.materializeReason ??
+                            (thinkingRecovery.removedThisPass
+                                ? LATEST_TURN_THINKING_REMOVED_REASON
+                                : hardCacheExpired
+                                  ? "ttl_idle"
+                                  : null),
+                        postTransformResult.materialized,
+                    ),
+                    systemHashPrev: postTransformResult.systemHashPrev,
+                    systemHashNew: postTransformResult.systemHashNew,
+                    m0ToolSetHashPrev: postTransformResult.m0ToolSetHashPrev,
+                    m0ToolSetHashNew: postTransformResult.m0ToolSetHashNew,
+                    m0ModelKeyPrev: postTransformResult.m0ModelKeyPrev,
+                    m0ModelKeyNew: postTransformResult.m0ModelKeyNew,
+                    emergency: postTransformResult.emergency,
+                    droppedTokens: postTransformResult.droppedTokens,
+                    droppedCount: postTransformResult.droppedCount,
+                    inputTokens: contextUsage.inputTokens,
+                    bustedThisPass: true,
+                    lkgFrozenReleaseReason: recoveryReleaseReason,
+                });
+            } else {
+                // A pass that changed no message bytes stages no decision row. Keep its
+                // decision in memory anyway: if the system prompt hook detects a changed
+                // prompt on the same request, that request still rewrites the provider's
+                // prompt cache and its row is built from this decision.
+                noteOpenCodeUnbustedPass(sessionId, {
+                    tsMs: Date.now(),
+                    decision: schedulerDecision,
+                    materialized: postTransformResult.materialized,
+                    materializeReason: normalizeMaterializeReason(
+                        "opencode",
+                        postTransformResult.materializeReason,
+                        postTransformResult.materialized,
+                    ),
+                    systemHashPrev: postTransformResult.systemHashPrev,
+                    systemHashNew: postTransformResult.systemHashNew,
+                    m0ToolSetHashPrev: postTransformResult.m0ToolSetHashPrev,
+                    m0ToolSetHashNew: postTransformResult.m0ToolSetHashNew,
+                    m0ModelKeyPrev: postTransformResult.m0ModelKeyPrev,
+                    m0ModelKeyNew: postTransformResult.m0ModelKeyNew,
+                    emergency: postTransformResult.emergency,
+                    droppedTokens: postTransformResult.droppedTokens,
+                    droppedCount: postTransformResult.droppedCount,
+                    inputTokens: contextUsage.inputTokens,
+                    bustedThisPass: false,
+                });
+            }
+        });
         logTransformTiming(sessionId, "postTransformPhase", tPostProcess);
 
         // Estimate the total token size of the transformed messages array so
@@ -2963,69 +4953,78 @@ export function createTransform(deps: TransformDeps) {
         // historian-driven drop), the cache will be ~slightly stale until
         // the next cache-busting pass; acceptable drift for a display
         // estimate.
-        const msgTokens = getMessageTokensCache(sessionId);
-        // Durable second tier: the tag store holds per-message real-token counts
-        // computed ONCE at tag-insert time and persisted, so a cold pass (empty
-        // in-process cache after restart) reads them instead of re-tokenizing the
-        // tail. Injected m[0]/m[1] blocks and synthetic-todowrite are never
-        // tagged, so they fall through to the live walk below and stay counted in
-        // conversation_tokens — preserving the display-layer subtraction contract
-        // (the RPC handler subtracts compartments/memories/docs/profile from this
-        // total to isolate real conversation). A message with any NULL-count tag
-        // (legacy, mid-backfill) is absent here this pass and live-tokenizes,
-        // converging to the stored path once the tagger backfills it.
-        let storedByMessage = new Map<
-            string,
-            { conversation: number; toolCall: number; hasNull: boolean }
-        >();
-        const hasUncachedMessageId = messages.some((message) => {
-            const messageId = (message.info as { id?: string }).id;
-            return messageId !== undefined && !msgTokens.has(messageId);
-        });
-        if (hasUncachedMessageId) {
+        afterCapture(sessionId, "conversation token estimate", () => {
+            const msgTokens = getMessageTokensCache(sessionId);
+            // Durable second tier: the tag store holds per-message real-token counts
+            // computed ONCE at tag-insert time and persisted, so a cold pass (empty
+            // in-process cache after restart) reads them instead of re-tokenizing the
+            // tail. Injected m[0]/m[1] blocks and synthetic-todowrite are never
+            // tagged, so they fall through to the live walk below and stay counted in
+            // conversation_tokens — preserving the display-layer subtraction contract
+            // (the RPC handler subtracts compartments/memories/docs/profile from this
+            // total to isolate real conversation). A message with any NULL-count tag
+            // (legacy, mid-backfill) is absent here this pass and live-tokenizes,
+            // converging to the stored path once the tagger backfills it.
+            let storedByMessage = new Map<
+                string,
+                { conversation: number; toolCall: number; hasNull: boolean }
+            >();
+            const uncachedMessageIds = messages.flatMap((message) => {
+                const messageId = (message.info as { id?: string }).id;
+                return messageId !== undefined && !msgTokens.has(messageId) ? [messageId] : [];
+            });
+            if (uncachedMessageIds.length > 0) {
+                try {
+                    storedByMessage = omitIncompleteFileTokenTotals(
+                        db,
+                        sessionId,
+                        messages.flatMap((message) =>
+                            message.info.id ? [{ id: message.info.id, parts: message.parts }] : [],
+                        ),
+                        getActiveTagTokenTotalsByMessage(db, sessionId, uncachedMessageIds),
+                    );
+                } catch {
+                    storedByMessage = new Map();
+                }
+            }
+            let conversationTokens = 0;
+            let toolCallTokens = 0;
+            for (const message of messages) {
+                const mid = (message.info as { id?: string }).id;
+                if (mid) {
+                    const cached = msgTokens.get(mid);
+                    if (cached) {
+                        conversationTokens += cached.conversation;
+                        toolCallTokens += cached.toolCall;
+                        continue;
+                    }
+                    const stored = storedByMessage.get(mid);
+                    if (stored && !stored.hasNull) {
+                        conversationTokens += stored.conversation;
+                        toolCallTokens += stored.toolCall;
+                        msgTokens.set(mid, {
+                            conversation: stored.conversation,
+                            toolCall: stored.toolCall,
+                        });
+                        continue;
+                    }
+                }
+                const estimated = estimateMessageTokens(message);
+                if (mid) msgTokens.set(mid, estimated);
+                conversationTokens += estimated.conversation;
+                toolCallTokens += estimated.toolCall;
+            }
             try {
-                storedByMessage = getActiveTagTokenTotalsByMessage(db, sessionId);
-            } catch {
-                storedByMessage = new Map();
-            }
-        }
-        let conversationTokens = 0;
-        let toolCallTokens = 0;
-        for (const message of messages) {
-            const mid = (message.info as { id?: string }).id;
-            if (mid) {
-                const cached = msgTokens.get(mid);
-                if (cached) {
-                    conversationTokens += cached.conversation;
-                    toolCallTokens += cached.toolCall;
-                    continue;
-                }
-                const stored = storedByMessage.get(mid);
-                if (stored && !stored.hasNull) {
-                    conversationTokens += stored.conversation;
-                    toolCallTokens += stored.toolCall;
-                    msgTokens.set(mid, {
-                        conversation: stored.conversation,
-                        toolCall: stored.toolCall,
-                    });
-                    continue;
+                updateSessionMeta(db, sessionId, { conversationTokens, toolCallTokens });
+            } catch (error) {
+                // Pure display/telemetry optimization — never fail transform on a
+                // BUSY/transient error here. Next pass will refresh the value.
+                const code = (error as { code?: string } | null)?.code;
+                if (code !== "SQLITE_BUSY") {
+                    sessionLog(sessionId, "conversation_tokens UPDATE failed:", error);
                 }
             }
-            const estimated = estimateMessageTokens(message);
-            if (mid) msgTokens.set(mid, estimated);
-            conversationTokens += estimated.conversation;
-            toolCallTokens += estimated.toolCall;
-        }
-        try {
-            updateSessionMeta(db, sessionId, { conversationTokens, toolCallTokens });
-        } catch (error) {
-            // Pure display/telemetry optimization — never fail transform on a
-            // BUSY/transient error here. Next pass will refresh the value.
-            const code = (error as { code?: string } | null)?.code;
-            if (code !== "SQLITE_BUSY") {
-                sessionLog(sessionId, "conversation_tokens UPDATE failed:", error);
-            }
-        }
+        });
 
         // The final-array walk runs inside runPostTransformPhase after its last
         // byte mutation. Report both channel verdicts from that same baseline;
@@ -3047,7 +5046,11 @@ export function createTransform(deps: TransformDeps) {
                     postReduceGraceBaselineU: channel1State.postReduceGraceBaselineU,
                     postReduceGracePreLevel: channel1State.postReduceGracePreLevel,
                 });
-                sessionLog(sessionId, formatChannel1Evaluation(channel1Decision));
+                logNudgeEvaluation(
+                    sessionId,
+                    "transform",
+                    formatChannel1Evaluation(channel1Decision),
+                );
 
                 const channel2Evaluation = evaluateChannel2(channelBaseline);
                 const leaseBefore = getChannel2NudgeState(db, sessionId);
@@ -3063,8 +5066,9 @@ export function createTransform(deps: TransformDeps) {
                     }
                 }
                 const leaseAfter = getChannel2NudgeState(db, sessionId);
-                sessionLog(
+                logNudgeEvaluation(
                     sessionId,
+                    "transform",
                     formatChannel2Evaluation(channel2Evaluation, {
                         leaseBefore,
                         leaseAfter,
@@ -3084,28 +5088,76 @@ export function createTransform(deps: TransformDeps) {
             `transform completed in ${elapsed}ms (${messages.length} messages, ${targets.size} targets, watermark: ${watermark})`,
         );
 
-        withoutSqliteTransformPass(() => deps.maybeAutoEmbedSession?.(sessionId));
+        afterCapture(sessionId, "auto-embed scheduling", () =>
+            withoutSqliteTransformPass(() => deps.maybeAutoEmbedSession?.(sessionId)),
+        );
 
         const bindingRecovery = postTransformResult.thinkingBindingRecovery;
         if (bindingRecovery) {
-            const cleared = clearThinkingBindingRecoveryIf(
-                db,
-                sessionId,
-                bindingRecovery.flagTarget,
+            // A target this pass cannot clear stays armed. Every later pass
+            // retries the clear before it reads the column, and does not apply
+            // the recovery again meanwhile; the strips are already saved.
+            const cleared = afterCapture(sessionId, "thinking binding recovery clear", () =>
+                clearThinkingBindingRecoveryIf(db, sessionId, bindingRecovery.flagTarget),
             );
+            if (cleared === undefined)
+                noteBindingRecoveryAwaitingClear(sessionId, bindingRecovery.flagTarget);
             sessionLog(
                 sessionId,
-                `thinking binding recovery: stripped bound reasoning from ${bindingRecovery.messageIds.length} assistant(s) [${bindingRecovery.messageIds.join(",")}]; flag=${cleared ? "cleared" : "rearmed"}`,
+                `thinking binding recovery: stripped bound reasoning from ${bindingRecovery.messageIds.length} assistant(s) [${bindingRecovery.messageIds.join(",")}]; flag=${cleared === undefined ? "kept" : cleared ? "cleared" : "rearmed"}`,
             );
         }
+        if (passOutcome.captureEligible)
+            afterCapture(sessionId, "final wire usage capture", () =>
+                finalWireUsage.capture(sessionId, {
+                    messages,
+                    systemPromptTokens: sessionMeta.systemPromptTokens,
+                    providerID: modelForBudget?.providerID,
+                    modelID: modelForBudget?.modelID,
+                    agentName: notificationParams.agent,
+                    sessionId,
+                    systemPromptHash: sessionMeta.systemPromptHash,
+                }),
+            );
+        afterCapture(sessionId, "pass permission report", () =>
+            deps.onPassPermission?.(sessionId, postTransformResult.prefixMutationPermitted),
+        );
     };
 
-    return Object.assign(transform, {
+    const timedTransform: typeof transform = (input, output) =>
+        withTransformTimingSummary(async () => {
+            const sessionId = findSessionId(output.messages as MessageLike[]);
+            if (sessionId) forgetHostCheckpointPass(sessionId);
+            try {
+                await transform(input, output);
+                if (sessionId) forgetHostCheckpointPass(sessionId);
+            } catch (error) {
+                // A refused pass served nothing: a host checkpoint request it
+                // settled must stay pending for the retry.
+                if (sessionId)
+                    revertHostCheckpointPass(sessionId, deps.pendingMaterializationSessions);
+                // These refusals propagate; the wrapper does not replay a previously prepared request.
+                if (sessionId && !deps.compactionOff && error instanceof EmergencyFailClosedError)
+                    recordUsageRefusal(deps.db, sessionId);
+                throw error;
+            }
+        });
+    return Object.assign(timedTransform, {
+        clearSessionLogState,
         invalidateRustWireState(sessionId: string): void {
             rustModeTransform?.invalidateWireState(sessionId);
         },
         async clearRustSession(sessionId: string): Promise<void> {
+            clearSessionLogState(sessionId);
             await rustModeTransform?.clearSession(sessionId);
+        },
+        /** The host disposed this instance; release the Rust adapter's process-wide registrations. */
+        disposeRust(): void {
+            rustModeTransform?.dispose();
+        },
+        /** This instance's Rust adapter, for its own messages-transform wrapper; null in TypeScript mode. */
+        getRustReplayParticipant() {
+            return rustModeTransform?.replayParticipant ?? null;
         },
         getRustWireCacheHeapStats() {
             return (
@@ -3120,51 +5172,17 @@ export function createTransform(deps: TransformDeps) {
     });
 }
 
-export function resolveHistoryBudgetTokens(
-    historyBudgetPercentage: number | undefined,
-    contextUsage: ContextUsage,
-    executeThresholdPercentage:
-        | number
-        | { default: number; [modelKey: string]: number }
-        | undefined,
-    modelKey: string | undefined,
-    executeThresholdTokens?: { default?: number; [modelKey: string]: number | undefined },
-    resolvedContextLimit?: number,
-): number | undefined {
-    if (!historyBudgetPercentage) {
-        return undefined;
-    }
+export { resolveHistoryBudgetTokens } from "./render-options";
 
-    // Derive the budget from the model's STABLE context limit, resolved
-    // directly (models.dev + any detected-overflow override). The previous
-    // design back-derived the limit from live usage as inputTokens/percentage,
-    // which collapses to 0/0 on the FIRST transform pass after a restart
-    // (percentage=0, inputTokens=0). When a re-materialize was forced on that
-    // very pass (e.g. the m[1] cache was cleared by a migration), the budget
-    // fell through to the hard-coded 60K default — far below a large model's
-    // real history budget — and the decay renderer archived the oldest
-    // compartments to fit 60K, then stuck there via cache_hit replay. The
-    // resolved limit is available even at percentage=0 (recovered from the
-    // OpenCode DB), so it removes the hole. The live-usage back-derivation is
-    // kept only as a last-resort fallback if a limit couldn't be resolved.
-    let contextLimit = resolvedContextLimit && resolvedContextLimit > 0 ? resolvedContextLimit : 0;
-    if (contextLimit <= 0) {
-        if (contextUsage.percentage <= 0) {
-            return undefined;
-        }
-        contextLimit = contextUsage.inputTokens / (contextUsage.percentage / 100);
-    }
-    if (!Number.isFinite(contextLimit) || contextLimit <= 0) {
-        return undefined;
-    }
-
-    return Math.floor(
-        contextLimit *
-            (resolveExecuteThreshold(executeThresholdPercentage ?? 65, modelKey, 65, {
-                tokensConfig: executeThresholdTokens,
-                contextLimit,
-            }) /
-                100) *
-            historyBudgetPercentage,
-    );
-}
+import { protectedToolTokenCount } from "../../features/magic-context/reclaim-protection";
+import { resolveDecisionCalibration } from "./decision-calibration";
+import { noteServedModel } from "./served-check";
+import {
+    beginSystemDateRequest,
+    bindSystemDateRequest,
+    finishSystemDateRefresh,
+    registerSystemDateRefresh,
+    systemDateRequestForOutput,
+    systemDateRequestIdentity,
+    systemDateTurnId,
+} from "./system-date-refresh";

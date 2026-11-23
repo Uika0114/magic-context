@@ -2,6 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { inPiHistorianRootContext } from "./pi-historian-turn-wait";
+import { isPiOrdinalAlignmentUnanchored, piRawOrdinalOffsetSource } from "./pi-ordinal-alignment";
+import { piPressureEvidenceLimit } from "./pi-pressure";
+import { resolvePiWindowGeometry } from "./pi-context-limit";
 import { getPiHistorianRetryDelayMs } from "./pi-historian-runner";
 
 // Execute the actual admission and spawn functions, with no SDK, Provider,
@@ -70,6 +74,19 @@ function fixture() {
 		},
 		crypto,
 		Error,
+		setTimeout,
+		inPiHistorianRootContext,
+		inFlightHistorianProgress: new Map(),
+		isPiOrdinalAlignmentUnanchored,
+		piRawOrdinalOffsetSource,
+		piPressureEvidenceLimit,
+		resolvePiWindowGeometry,
+		resolvePiProvenInputFloor: () => 0,
+		resolvePiContextModelKey: () => undefined,
+		isHistorianDrainBudgetSpent: () => false,
+		readPiHistoryRetirement: () => undefined,
+		pendingMaterializationSessions: new Map(),
+		hasPendingMaterializationOrigin: () => false,
 		historianRecoveryPendingBySession: pending,
 		inFlightHistorian: flights,
 		historianAbortControllers: controllers,
@@ -143,6 +160,7 @@ function fixture() {
 		else flights.delete(sessionId);
 		evaluate({
 			pi: {},
+			ordinalAlignment: { kind: "aligned", offset: 0 },
 			ctx: { cwd: "/fixture", hasUI: true, model: { contextWindow: 100_000 } },
 			sessionId,
 			db: {},
@@ -165,7 +183,7 @@ function fixture() {
 			publishedHistoryRide: false,
 			rawMessageProvider: { readMessages: () => [] },
 		});
-		for (let index = 0; index < 6; index++) await Promise.resolve();
+		await flights.get(sessionId);
 		const errors = state.logs
 			.slice(logStart)
 			.filter(

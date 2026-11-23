@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -17,6 +17,11 @@ import { getDreamRuns } from "@magic-context/core/features/magic-context/dreamer
 import { getTaskScheduleState } from "@magic-context/core/features/magic-context/dreamer/storage-task-schedule";
 import { leaseKeyFor } from "@magic-context/core/features/magic-context/dreamer/task-registry";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
+import {
+	getMemoryVerifications,
+	getUnmappedMemoryIds,
+	recordMemoryVerifications,
+} from "@magic-context/core/features/magic-context/memory/storage-memory-verifications";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import {
 	closeDatabase,
@@ -24,14 +29,22 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
+import { extractLatestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
 import * as logger from "@magic-context/core/shared/logger";
+import {
+	getPromptFailureDetail,
+	promptSyncWithValidatedOutputRetry,
+} from "@magic-context/core/shared/model-suggestion-retry";
+import { createPromptAsyncTransport } from "@magic-context/core/shared/prompt-async-transport";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,
+	createTestTempDirFromPath,
 } from "@magic-context/core/shared/test-temp-dir";
 import { __setPiHarnessKindForTesting } from "../pi-harness-kind";
+import { ZEN_FREE_TIER_FAILURE } from "../pi-zen-free-tier";
 import { PiSubagentRunner } from "../subagent-runner";
 import {
 	__test,
@@ -162,6 +175,163 @@ afterEach(() => {
 });
 
 describe("Pi dreamer wiring", () => {
+	for (const harness of ["pi", "omp"] as const) {
+		for (const streaming of [false, true]) {
+			test(`${harness} dreamer ${streaming ? "streamed primary keeps its full timeout" : "silent primary is cut and fallback completes"}`, async () => {
+				const dataDir = createTestTempDirFromPath(
+					join(tmpdir(), "mc-pi-first-output-"),
+				);
+				const previous = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+				process.env.MAGIC_CONTEXT_TEST_DATA_DIR = dataDir;
+				closeDatabase();
+				db = openDatabase();
+				if (!db) throw new Error("test database unavailable");
+				try {
+					let client!: CapturedDreamClient;
+					const models: string[] = [];
+					__test.setStartDreamScheduleTimerFactory(async (registration) => {
+						client = registration.client as CapturedDreamClient;
+						return () => {};
+					});
+					__test.setPiSubagentRunnerFactory(
+						() =>
+							new PiSubagentRunner({
+								invocation: {
+									command: "pi-fixture",
+									prefixArgs: [],
+									targetHarness: harness,
+								},
+								spawnImpl: mock((_command, args) => {
+									models.push(String(args[args.indexOf("--model") + 1]));
+									const child = createEventStreamChild();
+									child.kill.mockImplementation(() => {
+										child.emitClose();
+										return true;
+									});
+									const primary = models.length === 1;
+									setTimeout(() => {
+										if (!primary) {
+											const message = {
+												role: "assistant",
+												stopReason: "stop",
+												content: [{ type: "text", text: "fallback answer" }],
+											};
+											child.writeStdoutLine({ type: "message_end", message });
+											child.writeStdoutLine({
+												type: "agent_end",
+												messages: [message],
+											});
+											child.emitClose();
+											return;
+										}
+										child.writeStdoutLine({ type: "agent_start" });
+										child.writeStdoutLine({
+											type: "message_start",
+											message: { role: "assistant", content: [] },
+										});
+										if (streaming)
+											child.writeStdoutLine({
+												type: "message_update",
+												...(harness === "pi"
+													? {
+															message: {
+																role: "assistant",
+																content: [{ type: "text", text: "x" }],
+															},
+														}
+													: {}),
+												assistantMessageEvent: {
+													type: "text_delta",
+													delta: "x",
+												},
+											});
+									}, 0);
+									return child as never;
+								}) as never,
+							}),
+					);
+					registerPiDreamerProject(
+						dreamerOptions({
+							database: db,
+							projectIdentity: `git:silent-${harness}`,
+							projectDir: dataDir,
+							harness,
+						}),
+					);
+					await flushMicrotasks();
+					const child = (await client.session.create({
+						body: { title: "magic-context-dream-classify-memories" },
+					})) as { id: string };
+					const startedAt = Date.now();
+					// Leave the fallback ample time even when another suite deschedules this worker.
+					const timeoutMs = streaming ? 500 : 5_000;
+					const run = promptSyncWithValidatedOutputRetry(
+						client as never,
+						{
+							path: { id: child.id },
+							body: {
+								model: { providerID: "test", modelID: "primary" },
+								parts: [{ type: "text", text: "classify" }],
+							},
+						},
+						{
+							timeoutMs,
+							firstOutputTimeoutMs: 60,
+							fallbackModels: ["test/fallback"],
+							fetchOutput: async () =>
+								(
+									(await client.session.messages({
+										path: { id: child.id },
+									})) as { data: unknown[] }
+								).data,
+							validateOutput: (messages) =>
+								extractLatestAssistantText(messages),
+						},
+					);
+					if (streaming) {
+						let caught: unknown;
+						try {
+							await run;
+						} catch (error) {
+							caught = error;
+						}
+						expect((caught as Error).message).toBe(
+							"prompt timed out after 500ms",
+						);
+						expect(getPromptFailureDetail(caught)?.failureClass).toBe(
+							"provider_timeout",
+						);
+						expect(models).toEqual(["test/primary"]);
+						expect(Date.now() - startedAt).toBeGreaterThanOrEqual(450);
+					} else {
+						expect((await run).validated).toBe("fallback answer");
+						expect(models).toEqual(["test/primary", "test/fallback"]);
+						expect(Date.now() - startedAt).toBeGreaterThanOrEqual(55);
+						expect(Date.now() - startedAt).toBeLessThan(4_000);
+						expect(
+							getSubagentInvocations(db, `git:silent-${harness}`),
+						).toMatchObject([
+							{ modelId: "fallback", status: "completed" },
+							{
+								modelId: "primary",
+								status: "timed_out",
+								error: expect.stringContaining(
+									"prompt timed out after 60ms with no model output",
+								),
+							},
+						]);
+					}
+				} finally {
+					closeDatabase();
+					db = null;
+					if (previous === undefined)
+						delete process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+					else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previous;
+					rmSync(dataDir, { recursive: true, force: true });
+				}
+			});
+		}
+	}
 	test("shutdown aborts an owner-bound dreamer child and no PID survives", async () => {
 		db = createDb();
 		const owner = {};
@@ -283,6 +453,90 @@ describe("Pi dreamer wiring", () => {
 		await runPiDreamForProject(identity, "curate", owner);
 		expect(caps).toEqual([4096, 8192]);
 	});
+	async function runnerTimeoutsFor(
+		identity: string,
+		curate: Record<string, unknown>,
+	): Promise<{
+		timeouts: Array<number | undefined>;
+		fallbackModels: Array<readonly unknown[] | undefined>;
+	}> {
+		db = createDb();
+		const owner = {};
+		const timeouts: Array<number | undefined> = [];
+		const fallbackModels: Array<readonly unknown[] | undefined> = [];
+		__test.setStartDreamScheduleTimerFactory(async () => mock(() => {}));
+		__test.setPiSubagentRunnerFactory(
+			() =>
+				({
+					run: mock(
+						async (args: {
+							timeoutMs?: number;
+							fallbackModels?: readonly unknown[];
+						}) => {
+							timeouts.push(args.timeoutMs);
+							fallbackModels.push(args.fallbackModels);
+							return { ok: true, assistantText: "curation complete" };
+						},
+					),
+				}) as never,
+		);
+		const config = DreamerConfigSchema.parse({
+			pi: { model: "test/model", tasks: { curate } },
+			tasks: { curate: { schedule: "0 4 * * *" } },
+		});
+		insertMemory(db, {
+			projectPath: identity,
+			category: "PROJECT_RULES",
+			content: "Keep configured task timeout.",
+		});
+		registerPiDreamerProject(
+			dreamerOptions({
+				database: db,
+				projectIdentity: identity,
+				projectDir: process.cwd(),
+				registrationOwner: owner,
+				config,
+			}),
+		);
+		const result = await runPiDreamForProject(identity, "curate", owner);
+		expect(result.failed).toEqual([]);
+		return { timeouts, fallbackModels };
+	}
+
+	test("Pi dreamer gives a task configured above 30 minutes a runner ceiling above its timeout", async () => {
+		const { timeouts, fallbackModels } = await runnerTimeoutsFor(
+			"git:pi-task-timeout",
+			{ timeout_minutes: 120 },
+		);
+		// 120 minutes of task timeout plus 5 minutes of headroom, so the
+		// executor's own timeout ends the run, not the subprocess ceiling.
+		expect(timeouts).toEqual([(120 + 5) * 60 * 1000]);
+		expect(fallbackModels).toEqual([undefined]);
+	});
+
+	test("Pi dreamer maps every child title to its configured task", () => {
+		// The task name decides which timeout and model config a child gets,
+		// so a title that maps to no task falls back to the unknown-task ceiling.
+		expect(__test.accountingTaskFromTitle("magic-context-dream-curate")).toBe(
+			"curate",
+		);
+		expect(__test.accountingTaskFromTitle("magic-context-dream-classify")).toBe(
+			"classify-memories",
+		);
+		expect(
+			__test.accountingTaskFromTitle("magic-context-dream-user-memories"),
+		).toBe("review-user-memories");
+		expect(
+			__test.accountingTaskFromTitle("magic-context-smart-note-confirm-1"),
+		).toBe("evaluate-smart-notes");
+		expect(__test.accountingTaskFromTitle("something-else")).toBeNull();
+	});
+
+	test("Pi dreamer keeps the runner ceiling above the default task timeout", async () => {
+		const { timeouts } = await runnerTimeoutsFor("git:pi-task-default", {});
+		// An unconfigured task runs with the shared 20-minute default.
+		expect(timeouts).toEqual([(20 + 5) * 60 * 1000]);
+	});
 	test("drops an unknown fallback with a warning while the valid primary runs", async () => {
 		db = createDb();
 		const identity = "git:pi-model-validation";
@@ -392,6 +646,32 @@ describe("Pi dreamer wiring", () => {
 		expect(tasks[0].modelChainUnavailable).toBe(true);
 	});
 
+	test("re-probes a model that becomes registered after an early miss", () => {
+		// OMP queues a dynamic-only extension provider (`litellm`) during extension
+		// loading and merges its catalogue in a fire-and-forget boot refresh, so a
+		// miss at registration normally means "not hydrated yet". Caching the miss
+		// kept the historian chain empty for the whole process even after the model
+		// appeared -- observed in the field as `registered historian trigger:
+		// DISABLED` in two of four OMP processes started within one minute.
+		let hydrated = false;
+		const registry = {
+			find: (_provider: string, model: string) =>
+				hydrated && model === "historian" ? {} : undefined,
+		};
+		const task = {
+			task: "classify-memories" as const,
+			schedule: "0 4 * * *",
+			timeoutMinutes: 20,
+			model: "litellm/historian",
+		};
+		expect(validatePiDreamerModels([task], registry)[0].model).toBeUndefined();
+		hydrated = true;
+		expect(validatePiDreamerModels([task], registry)[0]).toMatchObject({
+			model: "litellm/historian",
+			modelChainUnavailable: false,
+		});
+	});
+
 	test("does not register the filesystem root or home for dreaming", () => {
 		db = createDb();
 		let starts = 0;
@@ -416,7 +696,9 @@ describe("Pi dreamer wiring", () => {
 	// against project "" and log "registered project " with a blank name.
 	test("does not register a project with an empty identity", () => {
 		db = createDb();
-		const dir = mkdtempSync(join(tmpdir(), "mc-pi-dreamer-empty-identity-"));
+		const dir = createTestTempDirFromPath(
+			join(tmpdir(), "mc-pi-dreamer-empty-identity-"),
+		);
 		try {
 			let starts = 0;
 			__test.setStartDreamScheduleTimerFactory(async () => {
@@ -479,19 +761,37 @@ describe("Pi dreamer wiring", () => {
 			"custody accounts exhausted",
 		);
 	});
-	test("disable=true config is a no-op", () => {
+	test("disabled dreamer registers maintenance once but cannot run dream tasks", async () => {
 		db = createDb();
-
-		registerPiDreamerProject(
-			dreamerOptions({
+		const starts: unknown[] = [];
+		__test.setStartDreamScheduleTimerFactory(async (args) => {
+			starts.push(args);
+			return mock(() => {});
+		});
+		const opts = {
+			...dreamerOptions({
 				database: db,
 				projectDir: "/tmp/pi-project-disabled",
 				projectIdentity: "git:pi-disabled",
 				config: disabledConfig(),
 			}),
-		);
-
-		expect(__test.registeredProjectCount()).toBe(0);
+			gitCommitIndexing: { enabled: true, since_days: 30, max_commits: 200 },
+		};
+		registerPiDreamerProject(opts);
+		registerPiDreamerProject(opts);
+		expect(__test.registeredProjectCount()).toBe(1);
+		expect(starts).toHaveLength(1);
+		expect(starts[0]).toMatchObject({
+			dreamerConfig: { disable: true },
+			gitCommitIndexing: { enabled: true },
+		});
+		await expect(
+			runPiDreamForProject(
+				opts.projectIdentity,
+				"verify",
+				opts.registrationOwner,
+			),
+		).rejects.toThrow("dreamer is disabled");
 	});
 
 	test("runnable config registers once for the same project", () => {
@@ -628,6 +928,27 @@ describe("Pi dreamer wiring", () => {
 
 		expect(registration?.memoryEnabled).toBe(true);
 		expect(registration?.embeddingConfig?.provider).toBe("local");
+	});
+
+	// Pi schedules through the plugin's dream timer, which stops scheduling and
+	// deletes the schedule rows of a project whose `memory.enabled` is false. Pi
+	// must pass that setting through, not leave it unset (which means enabled).
+	test("threads a disabled project memory into scheduled maintenance", async () => {
+		db = createDb();
+		let registration: { memoryEnabled?: boolean } | undefined;
+		__test.setStartDreamScheduleTimerFactory(async (captured) => {
+			registration = captured;
+			return mock(() => {});
+		});
+		const opts = dreamerOptions({
+			database: db,
+			projectIdentity: "git:pi-memory-disabled",
+		});
+
+		registerPiDreamerProject({ ...opts, memoryEnabled: false });
+		await flushMicrotasks();
+
+		expect(registration?.memoryEnabled).toBe(false);
 	});
 
 	test("threads OMP identity into scheduled dreamer model resolution", async () => {
@@ -1026,6 +1347,31 @@ describe("Pi dreamer wiring", () => {
 		expect(__test.registeredProjectCount()).toBe(1);
 		// Same dir → no rebuild → original timer never cleaned up.
 		expect(timerCleanup).not.toHaveBeenCalled();
+	});
+
+	test("rebuilds the timer when the same project's host session root changes", async () => {
+		db = createDb();
+		const cleanup = mock(() => {});
+		let starts = 0;
+		__test.setStartDreamScheduleTimerFactory(async () => {
+			starts += 1;
+			return cleanup;
+		});
+
+		const opts = dreamerOptions({
+			database: db,
+			projectIdentity: "git:pi-session-root-change",
+		});
+		registerPiDreamerProject({ ...opts, sessionDir: "/tmp/first-session-root" });
+		await flushMicrotasks();
+		registerPiDreamerProject({ ...opts, sessionDir: "/tmp/second-session-root" });
+		await flushMicrotasks();
+		registerPiDreamerProject({ ...opts, sessionDir: "/tmp/second-session-root" });
+		await flushMicrotasks();
+
+		expect(starts).toBe(2);
+		expect(cleanup).toHaveBeenCalledTimes(1);
+		expect(__test.registeredProjectCount()).toBe(1);
 	});
 
 	test("legacy same-dir registration rebuilds once", async () => {
@@ -1879,6 +2225,149 @@ describe("Pi dreamer wiring", () => {
 		).rejects.toMatchObject({ transient: true });
 	});
 
+	test("mapping facade retains intermediate decisions after a step-limit failure", async () => {
+		db = createDb();
+		let capturedClient: CapturedDreamClient | null = null;
+		__test.setStartDreamScheduleTimerFactory(async (registration) => {
+			capturedClient = registration.client as unknown as CapturedDreamClient;
+			return mock(() => {});
+		});
+		const text = '<mappings><memory id="1" independent="true"/>';
+		__test.setPiSubagentRunnerFactory(
+			() =>
+				({
+					run: async () => ({
+						ok: false,
+						reason: "step_limit",
+						error: "cap",
+						durationMs: 0,
+						meta: {
+							cap: 60,
+							mappingMessages: [
+								{ role: "assistant", content: [{ type: "text", text }] },
+							],
+						},
+					}),
+				}) as never,
+		);
+		const refresh = mock(() => {});
+		registerPiDreamerProject(
+			dreamerOptions({
+				database: db,
+				projectIdentity: "git:pi-map-partial",
+				onAdjunctsRefreshNeeded: refresh,
+			}),
+		);
+		const client = requireCapturedClient(capturedClient);
+		const created = (await client.session.create({
+			body: { title: "magic-context-dream-map-memories" },
+		})) as { id: string };
+		await expect(
+			client.session.prompt({
+				path: { id: created.id },
+				body: { agent: "dreamer-memory-mapper", parts: [{ text: "map" }] },
+			}),
+		).rejects.toThrow();
+		expect(
+			JSON.stringify(
+				await client.session.messages({ path: { id: created.id } }),
+			),
+		).toContain(JSON.stringify(text));
+		expect(refresh).not.toHaveBeenCalled();
+	});
+
+	test("Pi mapping stream commits an emitted decision after runner abort", async () => {
+		const dataDir = createTestTempDirFromPath(
+			join(tmpdir(), "mc-pi-map-stream-"),
+		);
+		const previous = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+		process.env.MAGIC_CONTEXT_TEST_DATA_DIR = dataDir;
+		closeDatabase();
+		try {
+			db = openDatabase();
+			const projectIdentity = "git:pi-map-stream";
+			const first = insertMemory(db, {
+				projectPath: projectIdentity,
+				category: "CONSTRAINTS",
+				content: "External provider rejects an empty request.",
+			});
+			insertMemory(db, {
+				projectPath: projectIdentity,
+				category: "CONSTRAINTS",
+				content: "External provider requires authentication.",
+			});
+			const controller = new AbortController();
+			const child = createEventStreamChild();
+			const spawned = deferred<void>();
+			const runner = new PiSubagentRunner({
+				invocation: {
+					command: "pi-fixture",
+					prefixArgs: [],
+					targetHarness: "pi",
+				},
+				spawnImpl: mock(() => {
+					spawned.resolve();
+					return child as never;
+				}) as never,
+			});
+			__test.setStartDreamScheduleTimerFactory(async () => mock(() => {}));
+			__test.setPiSubagentRunnerFactory(
+				() =>
+					({
+						run: (args: Parameters<PiSubagentRunner["run"]>[0]) =>
+							runner.run({ ...args, signal: controller.signal }),
+					}) as never,
+			);
+			const opts = dreamerOptions({
+				database: db,
+				projectIdentity,
+				projectDir: dataDir,
+				config: DreamerConfigSchema.parse({
+					model: "test/model",
+					tasks: { "map-memories": { schedule: "0 4 * * *" } },
+				}),
+			});
+			registerPiDreamerProject(opts);
+			const run = runPiDreamForProject(
+				projectIdentity,
+				"map-memories",
+				opts.registrationOwner,
+			);
+			await spawned.promise;
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					content: [
+						{
+							type: "text",
+							text: `<mappings><memory id="${first.id}" independent="true"/>`,
+						},
+						{
+							type: "toolCall",
+							id: "next",
+							name: "read",
+							arguments: { path: "next.ts" },
+						},
+					],
+				},
+			});
+			controller.abort();
+			expect((await run).ran).toEqual(["map-memories"]);
+			expect(
+				getMemoryVerifications(db, [first.id]).get(first.id)?.hasSentinel,
+			).toBe(true);
+		} finally {
+			closeDatabase();
+			db = null;
+			if (previous === undefined)
+				delete process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+			else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previous;
+			rmSync(dataDir, { recursive: true, force: true });
+		}
+	});
+
 	test("unregister before timer promise resolves invokes timer cleanup when it eventually resolves", async () => {
 		db = createDb();
 		const timerCleanup = mock(() => {});
@@ -1927,4 +2416,354 @@ describe("Pi dreamer wiring", () => {
 
 		expect(timerCleanup).toHaveBeenCalledTimes(1);
 	});
+});
+
+test("Pi facade honors a shared batch envelope across failed and successful attempts", async () => {
+	db = createDb();
+	let captured: CapturedDreamClient | null = null;
+	const budgets: number[] = [];
+	__test.setStartDreamScheduleTimerFactory(async (registration) => {
+		captured = registration.client as unknown as CapturedDreamClient;
+		return mock(() => {});
+	});
+	__test.setPiSubagentRunnerFactory(
+		() =>
+			({
+				run: async (args: { tokenBudget: number }) => {
+					budgets.push(args.tokenBudget);
+					const spent = budgets.length === 1 ? 100_000 : 400_000;
+					return {
+						ok: budgets.length !== 1,
+						reason: "provider_error",
+						error: "fixture refusal",
+						assistantText: "<verify/>",
+						meta: {
+							tokenBudget: {
+								budget: args.tokenBudget,
+								spent,
+								finalizeFired: false,
+								hardStopped: false,
+								refusedCalls: 0,
+							},
+						},
+					};
+				},
+			}) as never,
+	);
+	registerPiDreamerProject(
+		dreamerOptions({ database: db, projectIdentity: "git:pi-batch-budget" }),
+	);
+	const client = requireCapturedClient(captured);
+	const child = (await client.session.create({
+		body: { title: "magic-context-dream-verify" },
+	})) as { id: string };
+	const observed: number[] = [];
+	const transport = createPromptAsyncTransport(client as never, child.id, {
+		tokenBudget: 500_000,
+		onBudgetUpdate: (s) => observed.push(s.spent),
+	});
+	expect(transport).toBeDefined();
+	if (!transport) throw new Error("missing synchronous transport");
+	const request = {
+		path: { id: child.id },
+		body: { parts: [{ text: "fixture" }] },
+	} as never;
+	await expect(transport(request)).rejects.toThrow("fixture refusal");
+	await transport(request);
+	await expect(transport(request)).rejects.toThrow("token_budget");
+	expect(budgets).toEqual([500_000, 400_000]);
+	expect(observed).toEqual([100_000, 500_000]);
+});
+
+test("Pi verify facade preserves complete verdicts before a budget interruption", async () => {
+	db = createDb();
+	let captured: CapturedDreamClient | null = null;
+	__test.setStartDreamScheduleTimerFactory(async (registration) => {
+		captured = registration.client as unknown as CapturedDreamClient;
+		return mock(() => {});
+	});
+	__test.setPiSubagentRunnerFactory(
+		() =>
+			({
+				run: async () => ({
+					ok: false,
+					reason: "token_budget",
+					meta: {
+						tokenBudget: { spent: 500_000 },
+						mappingMessages: [
+							{
+								role: "assistant",
+								content: [
+									{
+										type: "text",
+										text: '<verify><verified id="1" files="src/fact.ts"/>',
+									},
+								],
+							},
+						],
+					},
+				}),
+			}) as never,
+	);
+	registerPiDreamerProject(
+		dreamerOptions({ database: db, projectIdentity: "git:pi-verify-partial" }),
+	);
+	const client = requireCapturedClient(captured);
+	const child = (await client.session.create({
+		body: { title: "magic-context-dream-verify" },
+	})) as { id: string };
+	await expect(
+		client.session.prompt({
+			path: { id: child.id },
+			body: { parts: [{ text: "fixture" }] },
+		}),
+	).rejects.toThrow("token_budget");
+	expect(
+		JSON.stringify(await client.session.messages({ path: { id: child.id } })),
+	).toContain('<verify><verified id=\\"1\\"');
+});
+
+for (const task of ["verify", "verify-broad"] as const) {
+	for (const whitespace of [false, true]) {
+		test(`Pi ${task} host verifies runner text behind ${whitespace ? "whitespace-only" : "tool-only"} streamed messages`, async () => {
+			db = createDb();
+			const directory = createTestTempDirFromPath(
+				join(tmpdir(), "mc-pi-verify-separate-text-"),
+			);
+			const identity = `git:pi-${task}-${whitespace ? "whitespace" : "tools"}`;
+			mkdirSync(join(directory, "src"));
+			writeFileSync(
+				join(directory, "src/fact.ts"),
+				"export const backingFact = 1;\n",
+			);
+			const memory = insertMemory(db, {
+				projectPath: identity,
+				category: "ARCHITECTURE",
+				content: "backingFact is exported by src/fact.ts.",
+			});
+			recordMemoryVerifications(db, memory.id, ["src/fact.ts"], 1_000);
+			const text = `<verify><verified id="${memory.id}" files="src/fact.ts"/></verify>`;
+			let attempts = 0;
+			__test.setStartDreamScheduleTimerFactory(async () => mock(() => {}));
+			__test.setPiSubagentRunnerFactory(
+				() =>
+					({
+						run: async () => {
+							attempts++;
+							return {
+								ok: true,
+								assistantText: text,
+								meta: {
+									mappingMessages: Array.from({ length: 8 }, (_, i) => ({
+										role: "assistant",
+										content: [
+											{
+												type: "toolCall",
+												id: `read-${i}`,
+												name: "read",
+												arguments: {},
+											},
+											...(whitespace ? [{ type: "text", text: " \n\t " }] : []),
+										],
+									})),
+								},
+							};
+						},
+					}) as never,
+			);
+			const opts = dreamerOptions({
+				database: db,
+				projectIdentity: identity,
+				projectDir: directory,
+			});
+			try {
+				registerPiDreamerProject(opts);
+				const result = await runPiDreamForProject(
+					identity,
+					task,
+					opts.registrationOwner,
+				);
+				expect(result.failed).toEqual([]);
+				expect(result.ran).toContain(task);
+				expect(attempts).toBe(1);
+				expect(
+					getMemoryVerifications(db, [memory.id]).get(memory.id)?.verifiedAt,
+				).toBeGreaterThan(1_000);
+			} finally {
+				unregisterPiDreamerProject(identity, opts.registrationOwner);
+				rmSync(directory, { recursive: true, force: true });
+			}
+		});
+	}
+}
+
+for (const task of ["verify", "map-memories"] as const)
+	test(`Pi ${task} never preserves a classified Zen free-tier refusal as output`, async () => {
+		db = createDb();
+		let captured: CapturedDreamClient | null = null;
+		__test.setStartDreamScheduleTimerFactory(async (registration) => {
+			captured = registration.client as unknown as CapturedDreamClient;
+			return mock(() => {});
+		});
+		__test.setPiSubagentRunnerFactory(
+			() =>
+				({
+					run: async () => ({
+						ok: false,
+						reason: "provider_error",
+						error:
+							"FreeTierError: OpenCode's free tier can only be used from within OpenCode",
+						assistantText:
+							task === "map-memories"
+								? '<mappings><memory id="1" independent="true"/></mappings>'
+								: '<verify><verified id="1" files="src/fact.ts"/></verify>',
+						meta: {
+							failureClass: ZEN_FREE_TIER_FAILURE,
+							mappingMessages: [
+								{
+									role: "assistant",
+									content: [
+										{
+											type: "toolCall",
+											id: "refused-tool",
+											name: "read",
+											arguments: {},
+										},
+									],
+								},
+							],
+						},
+					}),
+				}) as never,
+		);
+		registerPiDreamerProject(
+			dreamerOptions({
+				database: db,
+				projectIdentity: `git:pi-${task}-free-tier`,
+			}),
+		);
+		const client = requireCapturedClient(captured);
+		const child = (await client.session.create({
+			body: { title: `magic-context-dream-${task}` },
+		})) as { id: string };
+		await expect(
+			client.session.prompt({
+				path: { id: child.id },
+				body: { parts: [{ text: "fixture" }] },
+			}),
+		).rejects.toThrow("FreeTierError");
+		expect(await client.session.messages({ path: { id: child.id } })).toEqual({
+			data: [],
+		});
+	});
+
+function mappingToolHistory(whitespace = false) {
+	return Array.from({ length: 8 }, (_, index) => ({
+		role: "assistant",
+		content: [
+			{
+				type: "toolCall",
+				id: `mapping-read-${index}`,
+				name: "read",
+				arguments: {},
+			},
+			...(whitespace ? [{ type: "text", text: " \n\t " }] : []),
+		],
+	}));
+}
+
+for (const whitespace of [false, true]) {
+	test(`Pi mapping host maps eight ${whitespace ? "whitespace-only" : "tool-only"} turns with separate runner text`, async () => {
+		db = createDb();
+		const identity = `git:pi-mapping-separate-${whitespace ? "whitespace" : "tools"}`;
+		const memory = insertMemory(db, {
+			projectPath: identity,
+			category: "ARCHITECTURE",
+			content: "A standalone fixture fact.",
+		});
+		const text = `<mappings><memory id="${memory.id}" independent="true"/></mappings>`;
+		let attempts = 0;
+		__test.setStartDreamScheduleTimerFactory(async () => mock(() => {}));
+		__test.setPiSubagentRunnerFactory(
+			() =>
+				({
+					run: async () => {
+						attempts++;
+						return {
+							ok: true,
+							assistantText: text,
+							meta: { mappingMessages: mappingToolHistory(whitespace) },
+						};
+					},
+				}) as never,
+		);
+		const opts = dreamerOptions({
+			database: db,
+			projectIdentity: identity,
+			projectDir: process.cwd(),
+		});
+		expect(getUnmappedMemoryIds(db, [memory.id])).toEqual([memory.id]);
+		registerPiDreamerProject(opts);
+		const result = await runPiDreamForProject(
+			identity,
+			"map-memories",
+			opts.registrationOwner,
+		);
+		expect(result.failed).toEqual([]);
+		expect(result.ran).toContain("map-memories");
+		expect(attempts).toBe(1);
+		expect(getUnmappedMemoryIds(db, [memory.id])).toEqual([]);
+		expect(
+			getMemoryVerifications(db, [memory.id]).get(memory.id)?.hasSentinel,
+		).toBe(true);
+	});
+}
+
+test("Pi mapping keeps meaningful streamed text ahead of separate runner text", async () => {
+	db = createDb();
+	let captured: CapturedDreamClient | null = null;
+	const streamedText =
+		'<mappings><memory id="1" independent="true"/></mappings>';
+	const runnerText = '<mappings><memory id="2" independent="true"/></mappings>';
+	const streamed = mappingToolHistory();
+	streamed[0].content.push({ type: "text", text: streamedText });
+	__test.setStartDreamScheduleTimerFactory(async (registration) => {
+		captured = registration.client as unknown as CapturedDreamClient;
+		return mock(() => {});
+	});
+	__test.setPiSubagentRunnerFactory(
+		() =>
+			({
+				run: async () => ({
+					ok: true,
+					assistantText: runnerText,
+					meta: { mappingMessages: streamed },
+				}),
+			}) as never,
+	);
+	registerPiDreamerProject(
+		dreamerOptions({
+			database: db,
+			projectIdentity: "git:pi-mapping-stream-priority",
+		}),
+	);
+	const client = requireCapturedClient(captured);
+	const child = (await client.session.create({
+		body: { title: "magic-context-dream-map-memories" },
+	})) as { id: string };
+	await client.session.prompt({
+		path: { id: child.id },
+		body: { parts: [{ text: "fixture" }] },
+	});
+	const messages = (
+		(await client.session.messages({ path: { id: child.id } })) as {
+			data: unknown[];
+		}
+	).data;
+	const text = messages
+		.map((message) => extractLatestAssistantText([message]) ?? "")
+		.join("\n");
+	expect(messages).toHaveLength(8);
+	expect(text.trim()).toBe(streamedText);
+	expect(text).not.toContain(runnerText);
 });

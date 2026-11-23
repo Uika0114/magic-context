@@ -1,3 +1,8 @@
+import {
+    isSuccessfulProviderCompletion,
+    readServerFallbackUsage,
+} from "../../shared/provider-response-completion";
+
 export interface UsageReadingInput {
     rowModel?: { providerID?: unknown; id?: unknown };
     draftModel: { providerID: string; id: string };
@@ -7,6 +12,9 @@ export interface UsageReadingInput {
         cache?: { read?: number; write?: number };
     };
     completed?: number;
+    finish?: string;
+    error?: unknown;
+    content?: unknown;
     /** Resolve the output-reserved usable window for a model. */
     limitFor: (providerID: string, modelID: string) => number;
 }
@@ -19,7 +27,11 @@ export interface UsageReading {
     admissionLimit: number;
     /** Absent when a legacy row carries no model metadata. */
     modelKey?: string;
+    serverFallback?: boolean;
+    serverFallbackInvalidUsage?: boolean;
     completed?: number;
+    finish?: string;
+    error?: unknown;
 }
 
 export function usageReadingMatchesDraft(
@@ -39,7 +51,12 @@ export function usageReadingMatchesDraft(
  */
 export function resolveUsageReading(input: UsageReadingInput): UsageReading | undefined {
     const { tokens } = input;
-    if (!tokens) return undefined;
+    const successfulCompletion = isSuccessfulProviderCompletion({
+        completedAt: input.completed,
+        finish: input.finish,
+        error: input.error,
+    });
+    if (!tokens && !successfulCompletion) return undefined;
     const numeric = (value: unknown): number =>
         typeof value === "number" && Number.isFinite(value) ? value : 0;
     const rowProviderID =
@@ -47,10 +64,13 @@ export function resolveUsageReading(input: UsageReadingInput): UsageReading | un
     const rowModelID = typeof input.rowModel?.id === "string" ? input.rowModel.id : undefined;
     const measuredProviderID = rowProviderID ?? input.draftModel.providerID;
     const measuredModelID = rowModelID ?? input.draftModel.id;
+    const fallback = readServerFallbackUsage(input.content);
     const inputTokens =
-        numeric(tokens.input) + numeric(tokens.cache?.read) + numeric(tokens.cache?.write);
+        fallback?.kind === "usage"
+            ? fallback.inputTokens
+            : numeric(tokens?.input) + numeric(tokens?.cache?.read) + numeric(tokens?.cache?.write);
     const limit = input.limitFor(measuredProviderID, measuredModelID);
-    if (!Number.isFinite(limit) || limit <= 0) return undefined;
+    if ((!Number.isFinite(limit) || limit <= 0) && !successfulCompletion) return undefined;
     const sameModel =
         measuredProviderID === input.draftModel.providerID &&
         measuredModelID === input.draftModel.id;
@@ -66,6 +86,14 @@ export function resolveUsageReading(input: UsageReadingInput): UsageReading | un
             : {}),
         ...(typeof input.completed === "number" && Number.isFinite(input.completed)
             ? { completed: input.completed }
+            : {}),
+        ...(input.finish !== undefined ? { finish: input.finish } : {}),
+        ...(input.error !== undefined ? { error: input.error } : {}),
+        ...(fallback?.kind === "boundary"
+            ? {
+                  serverFallback: true,
+                  ...(fallback.invalidUsage ? { serverFallbackInvalidUsage: true } : {}),
+              }
             : {}),
     };
 }

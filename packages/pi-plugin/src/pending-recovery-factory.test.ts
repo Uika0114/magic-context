@@ -105,7 +105,7 @@ const state = contextInternals.recoveryState;
 describe("D2 actual extension factory and lifecycle", () => {
 	it("R01/R04/R21: enabled cached factory, repeated registration, failure/discard and disabled init do not recover any session", async () => {
 		const config = isolateConfig();
-		const db = openDatabase()!;
+		const db = openDatabase({ nativeTurnDeadlines: true })!;
 		const f = recoveryFixture("d2-factory-a", db);
 		const b = "d2-factory-b";
 		const runtimes: ReturnType<typeof host>[] = [];
@@ -166,10 +166,10 @@ describe("D2 actual extension factory and lifecycle", () => {
 		}
 	});
 
-	for (const event of ["session_before_switch", "session_shutdown"] as const) {
+	for (const event of ["session_switch", "session_shutdown"] as const) {
 		it(`R22: actual ${event} clears prepared and soft state but not the durable queue`, async () => {
 			const config = isolateConfig();
-			const db = openDatabase()!;
+			const db = openDatabase({ nativeTurnDeadlines: true })!;
 			const f = recoveryFixture(`d2-lifecycle-${event}`, db);
 			const runtime = host();
 			try {
@@ -182,11 +182,15 @@ describe("D2 actual extension factory and lifecycle", () => {
 					prepared: true,
 					materialization: true,
 				});
-				await runtime.emit(
-					event,
-					{},
-					{ ...fakeContext(f.sessionId, f.cwd), hasUI: false },
-				);
+				const outgoing = fakeContext(f.sessionId, f.cwd);
+				if (event === "session_switch") {
+					const before = state(f.sessionId);
+					await runtime.emit("session_before_switch", {}, outgoing);
+					expect(state(f.sessionId)).toEqual(before);
+					await runtime.emit(event, {}, fakeContext("d2-incoming", f.cwd));
+				} else {
+					await runtime.emit(event, {}, outgoing);
+				}
 				expect(state(f.sessionId)).toEqual({
 					prepared: false,
 					materialization: false,
@@ -215,7 +219,7 @@ describe("D2 actual extension factory and lifecycle", () => {
 
 	it("R18: late ops-only clone through session_start invalidates only the prepared target", async () => {
 		const config = isolateConfig();
-		const db = openDatabase()!;
+		const db = openDatabase({ nativeTurnDeadlines: true })!;
 		const source = recoveryFixture("d2-clone-source", db);
 		const target = recoveryFixture("d2-clone-target", db);
 		const runtime = host();

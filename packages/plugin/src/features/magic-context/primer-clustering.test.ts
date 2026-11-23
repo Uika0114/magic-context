@@ -62,6 +62,68 @@ describe("primer clustering", () => {
         expect(clusterEligibleForPromotion(summary, 2, 7)).toBe(true);
     });
 
+    it.each([
+        [0.814, 2],
+        [0.816, 1],
+    ])("uses the default 0.815 similarity cutoff (cosine %s)", (similarity, count) => {
+        const clusters = buildPrimerClusters({
+            activePrimers: [],
+            candidates: [
+                candidate({ id: 1 }),
+                candidate({
+                    id: 2,
+                    normalizedQuestion: "unrelated wording",
+                    questionEmbedding: new Float32Array([
+                        similarity,
+                        Math.sqrt(1 - similarity ** 2),
+                    ]),
+                }),
+            ],
+        });
+        expect(clusters).toHaveLength(count);
+    });
+
+    it.each([
+        ["same UTC date", [Date.UTC(2026, 0, 1, 23, 45)], 1, false],
+        ["midnight but short of 24h", [Date.UTC(2026, 0, 2, 0, 15)], 2, false],
+        ["exactly 24h", [Date.UTC(2026, 0, 2, 23, 30)], 2, true],
+        [
+            "a later sample on the second day",
+            [Date.UTC(2026, 0, 2, 0, 15), Date.UTC(2026, 0, 2, 23, 45)],
+            2,
+            true,
+        ],
+    ] as const)("requires two UTC days and 24h of evidence: %s", (_, later, support, eligible) => {
+        const times = [Date.UTC(2026, 0, 1, 23, 30), ...later];
+        const [cluster] = buildPrimerClusters({
+            activePrimers: [],
+            candidates: times.map((sourceMessageTime, index) =>
+                candidate({ id: index + 1, sourceMessageTime }),
+            ),
+        });
+        const summary = summarizePrimerCluster(cluster);
+        expect(summary.support).toBe(support);
+        expect(summary.lastObservedAt).toBe(times.at(-1));
+        expect(clusterEligibleForPromotion(summary)).toBe(eligible);
+    });
+
+    it("orders candidates by Unicode code unit, including separators and accents", () => {
+        const clusters = buildPrimerClusters({
+            activePrimers: [],
+            candidates: [
+                candidate({ id: 1, sourceStartMessageId: "s10", sourceEndMessageId: "a" }),
+                candidate({ id: 2, sourceStartMessageId: "s1", sourceEndMessageId: "a" }),
+                candidate({ id: 3, sourceStartMessageId: "a", sourceEndMessageId: "a" }),
+                candidate({ id: 4, sourceStartMessageId: "A", sourceEndMessageId: "a" }),
+                candidate({ id: 5, sourceStartMessageId: "é", sourceEndMessageId: "a" }),
+                candidate({ id: 6, sourceStartMessageId: "z", sourceEndMessageId: "a" }),
+            ],
+        });
+
+        expect(clusters).toHaveLength(1);
+        expect(clusters[0].candidates.map((item) => item.id)).toEqual([4, 3, 2, 1, 6, 5]);
+    });
+
     it("is deterministic regardless of input order", () => {
         const inputs = [
             candidate({ id: 1, sourceStartMessageId: "a", sourceEndMessageId: "b" }),

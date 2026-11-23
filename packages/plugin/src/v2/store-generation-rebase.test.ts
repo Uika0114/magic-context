@@ -20,13 +20,14 @@ import {
     readCoordinateRebaseNotice,
     rebaseSessionCoordinates,
 } from "../features/magic-context/store-generation-rebase";
-import { v2NonNarrativeStoredGapRanges } from "../hooks/magic-context/compartment-runner-incremental";
+import { nonNarrativeStoredGapRanges } from "../hooks/magic-context/compartment-runner-incremental";
 import { validateStoredCompartments } from "../hooks/magic-context/compartment-runner-validation";
 import {
     clearCtxReduceAvailability,
     resolveCtxReduceAvailabilityFromMessages,
 } from "../hooks/magic-context/ctx-reduce-availability";
 import { clearInjectionCache, injectM0M1 } from "../hooks/magic-context/inject-compartments";
+import { saveLkgSlotToDb } from "../hooks/magic-context/lkg-persist";
 import { withRawMessageProvider } from "../hooks/magic-context/read-session-chunk";
 import type { RawMessage } from "../hooks/magic-context/read-session-raw";
 import { createSystemPromptHashHandler } from "../hooks/magic-context/system-prompt-hash";
@@ -45,9 +46,8 @@ import type { StoreRow } from "./store-reader";
  * The rows below are exactly what `@opencode/cli@2.0.5` wrote into
  * `session_message` when it converted a synthetic 1.x store in a throwaway root;
  * the "before" ordinals are what MC's 1.x reader produced from the same store
- * before conversion. Full transcript, coordinate inventory and the rebase design:
- * `.cortexkit/alfonso/reviews/issue-492-migration.md` and
- * `.cortexkit/alfonso/reviews/issue-492-f1-rebase.md`.
+ * before conversion. Rebase must recover endpoints by message identity rather
+ * than reusing ordinals from the old projection.
  *
  * Every case below drives the real rebase against a real Magic Context database:
  * the saved state is written the way the product writes it, the projection is
@@ -224,6 +224,123 @@ function ensureSession(sessionId: string, harness = "opencode"): void {
     );
 }
 
+test("issue 774: a delta-four rebase shifts summary labels with the coordinates", () => {
+    ensureSession("ses_labels");
+    insertCompartment("ses_labels", {
+        sequence: 1,
+        start: 1,
+        end: 3,
+        startMessageId: id(5),
+        endMessageId: id(7),
+    });
+    const text =
+        "[1] U: review; [2-3] A: done. Keep 128.68 s, [01], [0], [-1], [1.2], [1 - 2], [3-2], [[1]], item[1], [1](url), [1][ref], [1-1].";
+    db.prepare(
+        "UPDATE compartments SET title = ?, content = ?, p1 = ?, p2 = ?, p3 = ?, p4 = ? WHERE session_id = ?",
+    ).run("Work [1-3]", text, text, "[2]", "[3]", null, "ses_labels");
+    db.prepare("UPDATE session_meta SET coordinate_generation = 'v1' WHERE session_id = ?").run(
+        "ses_labels",
+    );
+    db.exec(`INSERT INTO recomp_compartments
+        (session_id, sequence, start_message, end_message, start_message_id, end_message_id,
+         title, content, p1, p2, p3, p4, pass_number, created_at)
+        SELECT session_id, sequence, start_message, end_message, start_message_id, end_message_id,
+               title, content, p1, p2, p3, p4, 1, 1000 FROM compartments WHERE session_id = 'ses_labels'`);
+    const outcome = runRebase("ses_labels", "v2", numberedProjection(10));
+    expect(outcome.status).toBe("rebased");
+    const moved = compartmentOf("ses_labels", 1);
+    expect([moved.startMessage, moved.endMessage]).toEqual([5, 7]);
+    const expected =
+        "[5] U: review; [6-7] A: done. Keep 128.68 s, [01], [0], [-1], [1.2], [1 - 2], [3-2], [[1]], item[1], [1](url), [1][ref], [1-1].";
+    expect(moved).toMatchObject({
+        title: "Work [5-7]",
+        content: expected,
+        p1: expected,
+        p2: "[6]",
+        p3: "[7]",
+        p4: null,
+    });
+    expect(
+        db
+            .prepare(
+                "SELECT start_message, end_message, content, p1, p2, p3, p4 FROM recomp_compartments WHERE session_id = ?",
+            )
+            .get("ses_labels"),
+    ).toEqual({
+        start_message: 5,
+        end_message: 7,
+        content: expected,
+        p1: expected,
+        p2: "[6]",
+        p3: "[7]",
+        p4: null,
+    });
+    runRebase("ses_labels", "v2", numberedProjection(10));
+    expect(compartmentOf("ses_labels", 1).content).toBe(expected);
+    runRebase(
+        "ses_labels",
+        "v1",
+        numberedProjection(10)
+            .map((message) => ({ ...message, ordinal: message.ordinal - 4 }))
+            .filter((message) => message.ordinal > 0),
+    );
+    expect(compartmentOf("ses_labels", 1)).toMatchObject({
+        startMessage: 1,
+        endMessage: 3,
+        content: text,
+    });
+});
+
+test("issue 774: non-uniform rebases map endpoint labels by identity without guessing interior labels", () => {
+    ensureSession("ses_nonuniform");
+    insertCompartment("ses_nonuniform", {
+        sequence: 1,
+        start: 1,
+        end: 4,
+        startMessageId: id(1),
+        endMessageId: id(5),
+    });
+    db.prepare("UPDATE compartments SET content = '[1] [2] [4] [1-4]' WHERE session_id = ?").run(
+        "ses_nonuniform",
+    );
+    db.prepare("UPDATE session_meta SET coordinate_generation = 'v1' WHERE session_id = ?").run(
+        "ses_nonuniform",
+    );
+    runRebase("ses_nonuniform", "v2", numberedProjection(10));
+    expect(compartmentOf("ses_nonuniform", 1).content).toBe("[1] [2] [5] [1-5]");
+});
+
+test("issue 774: rebasing leaves summary text without labels or hashes unchanged", () => {
+    ensureSession("ses_plain");
+    insertCompartment("ses_plain", {
+        sequence: 1,
+        start: 1,
+        end: 3,
+        startMessageId: id(5),
+        endMessageId: id(7),
+    });
+    db.prepare("UPDATE session_meta SET coordinate_generation = 'v1' WHERE session_id = ?").run(
+        "ses_plain",
+    );
+    runRebase("ses_plain", "v2", numberedProjection(10));
+    expect(compartmentOf("ses_plain", 1).content).toBe("summary text");
+});
+
+/** A persisted replay slot whose prefix embeds the session's current ranges. */
+function seedLkgSlot(sessionId: string): void {
+    expect(
+        saveLkgSlotToDb(db, sessionId, {
+            jsonPrefix: "[]",
+            inputIdSeq: [],
+            inputContentDigests: [],
+            lastInputMessageId: "msg_a_006_a3",
+            modelKey: null,
+            providerKey: null,
+            capturedAt: 1,
+        }),
+    ).toBe(true);
+}
+
 function runRebase(sessionId: string, generation: CoordinateGeneration, messages: RawMessage[]) {
     return rebaseSessionCoordinates({
         db,
@@ -333,7 +450,7 @@ test("v2 notice compatibility tolerates an older synthetic-only stored gap", () 
         { readMessages: () => messages, getMessageCount: () => messages.length },
         () => {
             const compartments = getCompartments(db, "ses_a");
-            const safeRanges = v2NonNarrativeStoredGapRanges(db, "ses_a", compartments);
+            const safeRanges = nonNarrativeStoredGapRanges(db, "ses_a", compartments);
             expect(safeRanges).toEqual([{ start: 4, end: 4 }]);
             return validateStoredCompartments(compartments, safeRanges);
         },
@@ -543,11 +660,7 @@ test("chunk windows, depth records and the replay slot are rebuilt rather than r
     db.prepare(
         "INSERT INTO compression_depth (session_id, message_ordinal, depth, harness) VALUES (?, 4, 2, 'opencode')",
     ).run("ses_a");
-    db.prepare(
-        `INSERT INTO lkg_slots
-            (session_id, json_prefix, input_id_seq, input_content_digests, last_input_message_id, captured_at)
-         VALUES (?, '[]', '[]', '[]', 'msg_a_006_a3', 1)`,
-    ).run("ses_a");
+    seedLkgSlot("ses_a");
     ensureMessagesIndexed(db, "ses_a", () => v1Projection("ses_a"));
 
     const outcome = runRebase("ses_a", "v2", v2Projection(syntheticSplit));
@@ -569,6 +682,11 @@ test("chunk windows, depth records and the replay slot are rebuilt rather than r
     ).toEqual({ count: 0 });
     expect(
         db.prepare("SELECT COUNT(*) AS count FROM lkg_slots WHERE session_id = ?").get("ses_a"),
+    ).toEqual({ count: 0 });
+    expect(
+        db
+            .prepare("SELECT COUNT(*) AS count FROM lkg_slot_chunks WHERE session_id = ?")
+            .get("ses_a"),
     ).toEqual({ count: 0 });
     // The next pass must rebuild the prefix from the corrected rows rather than
     // replay bytes that embed the old ranges.
@@ -1085,11 +1203,7 @@ test("a session whose coordinates already match the projection pays only the sta
     db.prepare(
         "INSERT INTO compression_depth (session_id, message_ordinal, depth, harness) VALUES (?, 4, 2, 'opencode')",
     ).run("ses_a");
-    db.prepare(
-        `INSERT INTO lkg_slots
-            (session_id, json_prefix, input_id_seq, input_content_digests, last_input_message_id, captured_at)
-         VALUES (?, '[]', '[]', '[]', 'msg_a_006_a3', 1)`,
-    ).run("ses_a");
+    seedLkgSlot("ses_a");
     // coordinate_generation stays NULL: this is an existing session meeting the
     // rebase for the first time after the upgrade, on the same host it has
     // always run on.

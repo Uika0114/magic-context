@@ -1,6 +1,7 @@
 /** PiTestHarness — facade for Pi Magic Context e2e tests. */
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { openTestDb } from "./test-db";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HostCapabilities, PiHostHarness } from "./host-harness";
@@ -10,10 +11,12 @@ import {
   MockProvider,
   type MockResponse,
 } from "./mock-provider/server";
+import { piModelRefToCanonical } from "../../plugin/src/shared/harness-provider-map";
 import { prepareContextDatabase } from "./prepare-context-db";
 import {
   createPiIsolatedEnv,
   type PiIsolatedEnv,
+  type PiMockModel,
   type PiRunnerHost,
   type PiRunResult,
 } from "./pi-runner/spawn";
@@ -33,12 +36,21 @@ export interface PiTestHarnessOptions {
   modelContextLimit?: number;
   mockDefault?: MockResponse;
   extensionsBeforeMagicContext?: string[];
+  extensionsAfterMagicContext?: string[];
   /** Share the cortexkit DB with another harness. */
   sharedDataDir?: string;
   /** Optional working directory override before the persistent Pi process starts. */
   workdir?: string;
   /** Start Pi in its (throwaway) HOME directory instead of a project folder. */
   workdirIsHome?: boolean;
+  /** Pin the historian to this mock-backed provider/model (plain Pi only). */
+  historianModel?: PiMockModel;
+  /** models.dev catalogue copied into the throwaway host cache. */
+  modelsCatalog?: string;
+  /** Extra host CLI arguments, placed before the model selection (for example OMP's `--plan-yolo`). */
+  hostArgs?: string[];
+  /** Declare the session model as accepting images (see PiRunnerOptions.imageInput). */
+  imageInput?: boolean;
 }
 
 const DEFAULT_MOCK_RESPONSE: MockResponse = {
@@ -199,6 +211,8 @@ export class PiTestHarness implements PiHostHarness {
   private readonly expectMagicContext: boolean;
   private contextDbCached: Database | null = null;
   private turns: PiRunResult[] = [];
+  /** The historian's pinned model when it differs from the session model. */
+  private historianModel?: PiMockModel;
 
   private constructor(
     host: PiRunnerHost,
@@ -239,6 +253,12 @@ export class PiTestHarness implements PiHostHarness {
       magicContextConfig: options.magicContextConfig,
       piSettingsExtra: options.piSettingsExtra,
       modelContextLimit: options.modelContextLimit,
+      extensionsBeforeMagicContext: options.extensionsBeforeMagicContext,
+      extensionsAfterMagicContext: options.extensionsAfterMagicContext,
+      historianModel: options.historianModel,
+      modelsCatalog: options.modelsCatalog,
+      hostArgs: options.hostArgs,
+      imageInput: options.imageInput,
     });
 
     try {
@@ -248,7 +268,9 @@ export class PiTestHarness implements PiHostHarness {
       throw error;
     }
 
-    return new PiTestHarness(host, mock, rpc, options.magicContextConfig?.enabled !== false);
+    const harness = new PiTestHarness(host, mock, rpc, options.magicContextConfig?.enabled !== false);
+    harness.historianModel = options.historianModel;
+    return harness;
   }
 
   get serverUrl(): null {
@@ -570,6 +592,16 @@ export class PiTestHarness implements PiHostHarness {
     throw new Error(`Pi extension command /${command} did not settle`);
   }
 
+  /**
+   * Run an extension command while a turn is under way, without waiting for
+   * the host to go idle. Pi runs an extension command at once even while a
+   * reply streams; this returns once the host acknowledged the command.
+   */
+  async invokeExtensionCommandDuringTurn(command: string): Promise<void> {
+    const response = await this.rpc.sendCommand("prompt", { message: `/${command}` });
+    requireSuccessfulResponse(response);
+  }
+
   async newSession(): Promise<void> {
     const response = await this.rpc.sendCommand<{ cancelled?: boolean }>("new_session");
     const data = requireSuccessfulResponse(response);
@@ -647,7 +679,7 @@ export class PiTestHarness implements PiHostHarness {
     if (this.contextDbCached) return this.contextDbCached;
     const dbPath = this.contextDbPath();
     if (!existsSync(dbPath)) throw new Error(`context.db not found at ${dbPath}`);
-    this.contextDbCached = new Database(dbPath, { readonly: true });
+    this.contextDbCached = openTestDb(dbPath, { readonly: true });
     return this.contextDbCached;
   }
 
@@ -764,8 +796,15 @@ export class PiTestHarness implements PiHostHarness {
 
   assertHistorianRequestsUseMock(): void {
     if (this.expectMagicContext && this.hasContextDb()) {
-      const model = this.host === "omp" ? "mock/mock-model" : "anthropic/claude-haiku-4-5";
-      assertHistorianMockRouting(this.contextDb(), this.harnessId, model);
+      const pinned = this.historianModel;
+      const model = pinned
+        ? `${pinned.provider}/${pinned.id}`
+        : this.host === "omp" ? "mock/mock-model" : "anthropic/claude-haiku-4-5";
+      // The invocation ledger records a Pi provider alias such as google-antigravity under
+      // its shared-config spelling (google), so either spelling counts as the pinned model.
+      assertHistorianMockRouting(this.contextDb(), this.harnessId, model, [
+        piModelRefToCanonical(model),
+      ]);
     }
   }
 

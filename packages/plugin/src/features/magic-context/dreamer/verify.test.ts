@@ -2,14 +2,16 @@
 
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-
+import { createV1HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-historian";
 import * as shared from "../../../shared";
+import { hiddenModelCooldowns } from "../../../shared/hidden-model-cooldown";
 import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import {
     getProjectEmbeddings,
     insertMemory,
@@ -18,7 +20,7 @@ import {
     resetEmbeddingCacheForTests,
     saveEmbedding,
 } from "../memory";
-import { getMemoryById } from "../memory/storage-memory";
+import { getMemoryById, updateMemoryVerification } from "../memory/storage-memory";
 import {
     getMemoryVerifications,
     recordMemoryVerifications,
@@ -30,13 +32,16 @@ import { getSubagentInvocations } from "../storage-subagent-invocations";
 import { acquireLease } from "./lease";
 import { DreamerProviderOutputFailureError } from "./provider-output-failure";
 import { getTaskScheduleState, seedTaskScheduleState } from "./storage-task-schedule";
+import { getDreamTaskBacklog } from "./task-gates";
 import {
     applyVerifyManifest,
     computeVerifyBatchSliceMs,
     runVerify,
+    VERIFY_BATCH_DEFAULT_MS,
     VERIFY_BATCH_FLOOR_MS,
     type VerifyArgs,
 } from "./verify";
+import { partitionVerifyScope } from "./verify-gate";
 
 const tempDirs: string[] = [];
 
@@ -48,7 +53,7 @@ function freshDb(): Database {
 }
 
 function tempProject(): string {
-    const dir = mkdtempSync(path.join(tmpdir(), "mc-verify-"));
+    const dir = createTestTempDirFromPath(path.join(tmpdir(), "mc-verify-"));
     tempDirs.push(dir);
     mkdirSync(path.join(dir, "src"), { recursive: true });
     writeFileSync(path.join(dir, "src", "old.ts"), "export const oldValue = 1;", "utf8");
@@ -56,12 +61,31 @@ function tempProject(): string {
     return dir;
 }
 
+/**
+ * Git run for fixtures only, isolated from the caller's git setup. Agent shells
+ * inject `core.hooksPath` through GIT_CONFIG_* and some users sign commits; a
+ * fixture commit that runs hooks or a signer can stall past its timeout under
+ * load, so both are switched off here.
+ */
+function fixtureGit(dir: string, args: string[], extraEnv: Record<string, string> = {}): void {
+    const env: Record<string, string | undefined> = { ...process.env, ...extraEnv };
+    for (const key of Object.keys(env)) {
+        if (key.startsWith("GIT_CONFIG_")) delete env[key];
+    }
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args], {
+        windowsHide: true,
+        cwd: dir,
+        timeout: 10_000,
+        env,
+    });
+}
+
 function gitProject(): string {
     const dir = tempProject();
-    execFileSync("git", ["init", "--quiet"], { windowsHide: true, cwd: dir, timeout: 10_000 });
-    execFileSync("git", ["add", "."], { windowsHide: true, cwd: dir, timeout: 10_000 });
-    execFileSync(
-        "git",
+    fixtureGit(dir, ["init", "--quiet"]);
+    fixtureGit(dir, ["add", "."]);
+    fixtureGit(
+        dir,
         [
             "-c",
             "user.name=Magic Context Tests",
@@ -72,16 +96,7 @@ function gitProject(): string {
             "-m",
             "Initial source",
         ],
-        {
-            windowsHide: true,
-            cwd: dir,
-            timeout: 10_000,
-            env: {
-                ...process.env,
-                GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
-                GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
-            },
-        },
+        { GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" },
     );
     return dir;
 }
@@ -94,7 +109,7 @@ function verifyArgs(db: Database, sessionDirectory: string, projectIdentity: str
         db,
         client: {} as never,
         projectIdentity,
-        parentSessionId: undefined,
+        parentSessionId: "ses-parent",
         sessionDirectory,
         holderId,
         leaseKey,
@@ -148,10 +163,12 @@ function scriptedVerifyClient(
     client: unknown;
     promptCalls: () => number;
     promptIds: () => number[][];
+    promptModels: () => string[];
 } {
     let promptCalls = 0;
     let childCount = 0;
     const promptedIds: number[][] = [];
+    const promptedModels: string[] = [];
     const messages = new Map<string, unknown[]>();
     return {
         client: {
@@ -159,9 +176,15 @@ function scriptedVerifyClient(
                 create: async () => ({ data: { id: `verify-child-${++childCount}` } }),
                 prompt: async (args: {
                     path?: { id?: string };
-                    body?: { parts?: Array<{ text?: string }> };
+                    body?: {
+                        parts?: Array<{ text?: string }>;
+                        model?: { providerID: string; modelID: string };
+                    };
                 }) => {
                     promptCalls += 1;
+                    promptedModels.push(
+                        `${args.body?.model?.providerID}/${args.body?.model?.modelID}`,
+                    );
                     const prompt = args.body?.parts?.[0]?.text ?? "";
                     const ids = [...prompt.matchAll(/^\[(\d+)\]/gm)].map((match) =>
                         Number(match[1]),
@@ -192,6 +215,7 @@ function scriptedVerifyClient(
         },
         promptCalls: () => promptCalls,
         promptIds: () => promptedIds,
+        promptModels: () => promptedModels,
     };
 }
 
@@ -237,132 +261,188 @@ test("production verification paths normalize tracked files in a real git projec
     expect(result.gitRoot).toBe(realpathSync.native(dir));
 });
 
-describe("verify authority applier", () => {
-    test("writes through memory.set_verification under MODULE authority without mutating the mirror", async () => {
-        const db = freshDb();
-        try {
-            const projectIdentity = "git:module-verify";
-            const dir = tempProject();
-            const memory = insertMemory(db, {
-                projectPath: projectIdentity,
-                category: "ARCHITECTURE",
-                content: "The module owns this verified memory.",
-            });
-            db.prepare(
-                "INSERT INTO mirror_identity(domain, module_project, module_row_id, context_row_id) VALUES ('memories', ?, 202, ?)",
-            ).run(projectIdentity, memory.id);
-            db.prepare(
-                "INSERT INTO mirror_live_memory_rows(module_project, module_row_id, category, normalized_hash) VALUES (?, 202, ?, ?)",
-            ).run(projectIdentity, memory.category, memory.normalizedHash);
-            const calls: Array<{ method: string; body: unknown }> = [];
-            const args = verifyArgs(db, dir, projectIdentity);
-            args.normalizeFiles = async (files) => [...files];
-            args.moduleRoute = {
-                moduleClient: {
-                    call: async (request) => {
-                        calls.push(request);
-                        return { accepted: [202], rejected: [] };
-                    },
-                },
-                moduleSessionId: "ses-module-verify",
-                moduleProjectRoot: dir,
-                moduleContextStoreUuid: "store-fixture",
-                moduleAuthorityGeneration: 9,
-                moduleCommandId: "verify-command",
-            };
-
-            expect(
-                await applyVerifyManifest(
-                    args,
-                    [
-                        {
-                            id: memory.id,
-                            category: memory.category,
-                            content: memory.content,
-                            mappedFiles: ["src/old.ts"],
-                        },
-                    ],
-                    `<verify><verified id="${memory.id}" files="src/old.ts"/></verify>`,
-                ),
-            ).toEqual({ verified: 1, updated: 0, archived: 0, skipped: 0, refused: 0 });
-            expect(calls).toHaveLength(1);
-            expect(calls[0]).toMatchObject({
-                method: "memory.set_verification",
-                body: {
-                    arguments: {
-                        memory_project: projectIdentity,
-                        authority_generation: 9,
-                        rows: [
-                            {
-                                memory_id: 202,
-                                content_hash_at_prompt: memory.normalizedHash,
-                                verification_status: "verified",
-                            },
-                        ],
-                    },
-                },
-            });
-            expect(getMemoryVerifications(db, [memory.id]).size).toBe(0);
-        } finally {
-            closeQuietly(db);
-        }
-    });
-
-    test("refuses a directive archive before the MODULE authority call", async () => {
-        const db = freshDb();
-        try {
-            const projectIdentity = "git:module-verify-directive";
-            const dir = tempProject();
-            const memory = insertMemory(db, {
-                projectPath: projectIdentity,
-                category: "PROJECT_RULES",
-                content: "Never archive workflow rules because a named file omits them.",
-            });
-            const calls: unknown[] = [];
-            const args = verifyArgs(db, dir, projectIdentity);
-            args.moduleRoute = {
-                moduleClient: {
-                    call: async (request) => {
-                        calls.push(request);
-                        return { accepted: [], rejected: [] };
-                    },
-                },
-                moduleSessionId: "ses-module-verify-directive",
-                moduleProjectRoot: dir,
-                moduleContextStoreUuid: "store-fixture",
-                moduleAuthorityGeneration: 10,
-                moduleCommandId: "verify-directive-command",
-            };
-
-            expect(
-                await applyVerifyManifest(
-                    args,
-                    [
-                        {
-                            id: memory.id,
-                            category: memory.category,
-                            content: memory.content,
-                            mappedFiles: ["src/old.ts"],
-                        },
-                    ],
-                    `<verify><archive id="${memory.id}" reason="file does not corroborate it"/></verify>`,
-                ),
-            ).toEqual({ verified: 0, updated: 0, archived: 0, skipped: 0, refused: 1 });
-            expect(calls).toEqual([]);
-            expect(getMemoryById(db, memory.id)?.status).toBe("active");
-        } finally {
-            closeQuietly(db);
-        }
-    });
-});
-
 describe("runVerify disposition", () => {
+    for (const transport of ["client", "hidden executor"] as const) {
+        describe(`short verify output through ${transport}`, () => {
+            function createArgs(db: Database, project: string, client: unknown): VerifyArgs {
+                const args = verifyArgs(db, tempProject(), project);
+                args.client = client as never;
+                args.forceBroad = true;
+                args.model = "antigravity/primary";
+                args.fallbackModels = ["antigravity/fallback"];
+                if (transport === "hidden executor") {
+                    args.hiddenCompletionExecutor = createV1HiddenCompletionExecutor(
+                        args.client,
+                        db,
+                        args.sessionDirectory,
+                    );
+                }
+                return args;
+            }
+
+            test("accepts a complete single-memory reply at 32 output tokens without fallback", async () => {
+                const db = freshDb();
+                try {
+                    const project = `git:verify-short-complete-${transport}`;
+                    addMappedMemories(db, project, 1);
+                    const scripted = scriptedVerifyClient((_call, ids) => ({
+                        kind: "text",
+                        text: `<verify><verified id="${ids[0]}"/></verify>`,
+                        tokens: { output: 32, reasoning: 0 },
+                    }));
+                    const args = createArgs(db, project, scripted.client);
+
+                    expect(await runVerify(args)).toMatchObject({
+                        verified: 1,
+                        remaining: 0,
+                        complete: true,
+                    });
+                    expect(scripted.promptCalls()).toBe(1);
+                    expect(scripted.promptModels()).toEqual(["antigravity/primary"]);
+                } finally {
+                    closeQuietly(db);
+                }
+            });
+
+            test.each([
+                {
+                    shape: "wrong id",
+                    count: 1,
+                    manifest: (_ids: number[]) => '<verify><verified id="999999"/></verify>',
+                },
+                {
+                    shape: "only one of three ids",
+                    count: 3,
+                    manifest: (ids: number[]) => `<verify><verified id="${ids[0]}"/></verify>`,
+                },
+                {
+                    shape: "an extra id",
+                    count: 1,
+                    manifest: (ids: number[]) =>
+                        `<verify><verified id="${ids[0]}"/><skip id="999999"/></verify>`,
+                },
+                {
+                    shape: "a duplicate id",
+                    count: 1,
+                    manifest: (ids: number[]) =>
+                        `<verify><verified id="${ids[0]}"/><skip id="${ids[0]}"/></verify>`,
+                },
+                {
+                    shape: "an unclosed root",
+                    count: 1,
+                    manifest: (ids: number[]) => `<verify><verified id="${ids[0]}"/>`,
+                },
+            ])("treats a short reply with $shape as an outage and falls back", async ({
+                count,
+                manifest,
+            }) => {
+                const db = freshDb();
+                try {
+                    const project = `git:verify-short-incomplete-${transport}`;
+                    addMappedMemories(db, project, count);
+                    const scripted = scriptedVerifyClient((_call, ids) => ({
+                        kind: "text",
+                        text: manifest(ids),
+                        tokens: { output: 8, reasoning: 0 },
+                    }));
+                    const args = createArgs(db, project, scripted.client);
+
+                    await expect(runVerify(args)).rejects.toBeInstanceOf(
+                        DreamerProviderOutputFailureError,
+                    );
+                    expect(scripted.promptCalls()).toBe(2);
+                    expect(scripted.promptModels()).toEqual([
+                        "antigravity/primary",
+                        "antigravity/fallback",
+                    ]);
+                    for (const id of scripted.promptIds()[0]) {
+                        expect(getMemoryVerifications(db, [id]).get(id)?.verifiedAt).toBe(1_000);
+                    }
+                } finally {
+                    closeQuietly(db);
+                }
+            });
+
+            test("falls back after an empty reply", async () => {
+                const db = freshDb();
+                try {
+                    const project = `git:verify-empty-${transport}`;
+                    addMappedMemories(db, project, 1);
+                    const scripted = scriptedVerifyClient((call) =>
+                        call === 1
+                            ? { kind: "text", text: "", tokens: { output: 0, reasoning: 0 } }
+                            : { kind: "manifest" },
+                    );
+                    const args = createArgs(db, project, scripted.client);
+
+                    expect(await runVerify(args)).toMatchObject({
+                        verified: 1,
+                        remaining: 0,
+                        complete: true,
+                    });
+                    expect(scripted.promptCalls()).toBe(2);
+                    expect(scripted.promptModels()).toEqual([
+                        "antigravity/primary",
+                        "antigravity/fallback",
+                    ]);
+                } finally {
+                    closeQuietly(db);
+                }
+            });
+        });
+    }
+
+    test("uses configured fallback after a structured quota refusal and skips the primary in later batches", async () => {
+        const db = freshDb();
+        const log = spyOn(logger, "log").mockImplementation(() => {});
+        try {
+            const project = "git:verify-quota-cooldown";
+            addMappedMemories(db, project, 15);
+            const client = scriptedVerifyClient((call) => {
+                if (call === 1)
+                    throw Object.assign(new Error("provider quota exhausted"), {
+                        statusCode: 412,
+                        responseHeaders: { "retry-after": "190000" },
+                    });
+                return { kind: "manifest" };
+            });
+            const args = verifyArgs(db, tempProject(), project);
+            args.client = client.client as never;
+            args.model = "google/antigravity-gemini-3.8-flash";
+            args.fallbackModels = ["deepseek/deepseek-flash"];
+            args.deadline = Date.now() + 10 * 60_000;
+            const result = await runVerify(args);
+            expect(result).toMatchObject({
+                verified: 15,
+                batches: 3,
+                remaining: 0,
+                complete: true,
+            });
+            expect(client.promptCalls()).toBe(4);
+            expect(client.promptModels()).toEqual([
+                "google/antigravity-gemini-3.8-flash",
+                "deepseek/deepseek-flash",
+                "deepseek/deepseek-flash",
+                "deepseek/deepseek-flash",
+            ]);
+            expect(log.mock.calls.some(([line]) => String(line).includes("skipping google/"))).toBe(
+                true,
+            );
+            expect(args.model).toBe("google/antigravity-gemini-3.8-flash");
+            expect(args.fallbackModels).toEqual(["deepseek/deepseek-flash"]);
+        } finally {
+            log.mockRestore();
+            hiddenModelCooldowns.succeeded("google/antigravity-gemini-3.8-flash");
+            closeQuietly(db);
+        }
+    });
+
     test("banks a completed batch and reports the deadline remainder", async () => {
         const db = freshDb();
         try {
             const projectIdentity = "git:verify-deadline";
             const dir = tempProject();
-            addMappedMemories(db, projectIdentity, 51);
+            addMappedMemories(db, projectIdentity, 6);
             const args = verifyArgs(db, dir, projectIdentity);
             args.forceBroad = true;
             args.client = successfulVerifyClient(() => {
@@ -371,7 +451,7 @@ describe("runVerify disposition", () => {
 
             const result = await runVerify(args);
 
-            expect(result.verified).toBe(50);
+            expect(result.verified).toBe(5);
             expect(result.remaining).toBe(1);
             expect(result.complete).toBe(false);
         } finally {
@@ -641,7 +721,7 @@ describe("runVerify disposition", () => {
         try {
             const projectIdentity = "git:verify-broad-cycle";
             const dir = tempProject();
-            addMappedMemories(db, projectIdentity, 51);
+            addMappedMemories(db, projectIdentity, 6);
             seedTaskScheduleState(db, projectIdentity, "verify-broad", null, null, "0 3 * * 0");
             const args = verifyArgs(db, dir, projectIdentity);
             args.forceBroad = true;
@@ -650,7 +730,7 @@ describe("runVerify disposition", () => {
             }) as never;
 
             const first = await runVerify(args);
-            expect(first.verified).toBe(50);
+            expect(first.verified).toBe(5);
             expect(first.remaining).toBe(1);
             expect(first.complete).toBe(false);
             const cycleStart = getTaskScheduleState(
@@ -674,7 +754,7 @@ describe("runVerify disposition", () => {
         }
     });
 
-    test("classifies outage text before manifest parsing and retries every fallback model", async () => {
+    test("classifies invalid outage text and retries every fallback model", async () => {
         const db = freshDb();
         try {
             const projectIdentity = "git:verify-provider-outage";
@@ -753,7 +833,7 @@ describe("runVerify disposition", () => {
         try {
             const projectIdentity = "git:verify-provider-circuit";
             const dir = tempProject();
-            addMappedMemories(db, projectIdentity, 101);
+            addMappedMemories(db, projectIdentity, 41);
             seedTaskScheduleState(db, projectIdentity, "verify-broad", null, null, "0 3 * * 0");
             const scripted = scriptedVerifyClient(() => ({
                 kind: "provider-failure",
@@ -775,7 +855,7 @@ describe("runVerify disposition", () => {
         try {
             const projectIdentity = "git:verify-provider-resume";
             const dir = tempProject();
-            addMappedMemories(db, projectIdentity, 51);
+            addMappedMemories(db, projectIdentity, 6);
             seedTaskScheduleState(db, projectIdentity, "verify-broad", null, null, "0 3 * * 0");
             const scripted = scriptedVerifyClient((promptCall) =>
                 promptCall === 1
@@ -818,7 +898,7 @@ describe("runVerify disposition", () => {
         try {
             const projectIdentity = "git:verify-below-floor";
             const dir = tempProject();
-            addMappedMemories(db, projectIdentity, 51);
+            addMappedMemories(db, projectIdentity, 6);
             const scripted = scriptedVerifyClient(() => ({ kind: "manifest" }));
             const args = verifyArgs(db, dir, projectIdentity);
             args.client = scripted.client as never;
@@ -828,7 +908,7 @@ describe("runVerify disposition", () => {
 
             expect(scripted.promptCalls()).toBe(0);
             expect(result.complete).toBe(false);
-            expect(result.remaining).toBe(51);
+            expect(result.remaining).toBe(6);
             expect(result.stopReason).toBe("deadline");
         } finally {
             closeQuietly(db);
@@ -850,9 +930,8 @@ describe("runVerify disposition", () => {
         try {
             const projectIdentity = "git:verify-floor-slice";
             const dir = tempProject();
-            // Ten batches in a 20-minute run: an even split would be 120 s each,
-            // shorter than a 50-memory tool loop needs.
-            addMappedMemories(db, projectIdentity, 500);
+            // A large scope must not expand the four-minute run ceiling.
+            addMappedMemories(db, projectIdentity, 200);
             const args = verifyArgs(db, dir, projectIdentity);
             args.deadline = Date.now() + 20 * 60_000;
             args.client = successfulVerifyClient(() => {
@@ -863,7 +942,7 @@ describe("runVerify disposition", () => {
 
             expect(slices).toHaveLength(1);
             expect(slices[0]).toBeGreaterThanOrEqual(VERIFY_BATCH_FLOOR_MS);
-            expect(result.verified).toBe(50);
+            expect(result.verified).toBe(5);
             expect(result.complete).toBe(false);
         } finally {
             spy.mockRestore();
@@ -871,10 +950,15 @@ describe("runVerify disposition", () => {
         }
     });
 
-    test("computeVerifyBatchSliceMs floors the even split and never exceeds the budget", () => {
-        expect(computeVerifyBatchSliceMs(20 * 60_000, 10)).toBe(VERIFY_BATCH_FLOOR_MS);
+    test("computeVerifyBatchSliceMs keeps the default or a larger fair share within the deadline", () => {
+        // Four minutes is still the default, but no longer caps a longer task's fair share.
+        expect(computeVerifyBatchSliceMs(20 * 60_000, 10)).toBe(VERIFY_BATCH_DEFAULT_MS);
         expect(computeVerifyBatchSliceMs(20 * 60_000, 2)).toBe(10 * 60_000);
-        expect(computeVerifyBatchSliceMs(VERIFY_BATCH_FLOOR_MS + 1, 5)).toBe(VERIFY_BATCH_FLOOR_MS);
+        expect(computeVerifyBatchSliceMs(20 * 60_000, 1)).toBe(20 * 60_000);
+        expect(computeVerifyBatchSliceMs(VERIFY_BATCH_DEFAULT_MS, 1)).toBe(240_000);
+        expect(computeVerifyBatchSliceMs(VERIFY_BATCH_FLOOR_MS + 1, 5)).toBe(
+            VERIFY_BATCH_FLOOR_MS + 1,
+        );
     });
 
     for (const [label, timeoutError] of [
@@ -889,7 +973,7 @@ describe("runVerify disposition", () => {
             try {
                 const projectIdentity = `git:verify-batch-timeout-${label.replaceAll(" ", "-")}`;
                 const dir = tempProject();
-                addMappedMemories(db, projectIdentity, 150);
+                addMappedMemories(db, projectIdentity, 15);
                 let promptCalls = 0;
                 let manifest = "";
                 const aborted: string[] = [];
@@ -924,8 +1008,8 @@ describe("runVerify disposition", () => {
                 // The timed-out batch does not end the run with a thrown failure, and
                 // the third batch is not started with the same doomed budget.
                 expect(promptCalls).toBe(2);
-                expect(result.verified).toBe(50);
-                expect(result.remaining).toBe(100);
+                expect(result.verified).toBe(5);
+                expect(result.remaining).toBe(10);
                 expect(result.complete).toBe(false);
                 expect(result.stopReason).toBe("batch-timeout");
                 // This double throws our slice message directly rather than letting a
@@ -1029,6 +1113,122 @@ describe("runVerify disposition", () => {
 });
 
 describe("applyVerifyManifest", () => {
+    test("skip-only manifests bank the file snapshot and reopen only after mapped evidence changes", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:verify-skip";
+            const dir = gitProject();
+            const memory = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "This machine has an external credential helper.",
+                metadataJson: JSON.stringify({ retained: "metadata" }),
+            });
+            recordMemoryVerifications(db, memory.id, ["src/old.ts"], 0);
+            const args = verifyArgs(db, dir, projectIdentity);
+            const scope = (forceBroad = false) =>
+                partitionVerifyScope({
+                    db,
+                    projectIdentity,
+                    projectDirectory: dir,
+                    forceBroad,
+                });
+            const skip = async () => {
+                const gate = await scope();
+                expect(gate.inScopeIds).toEqual([memory.id]);
+                const result = await applyVerifyManifest(
+                    args,
+                    gate.inScope,
+                    `<verify><skip id="${memory.id}" reason="not provable from repository files"/></verify>`,
+                );
+                expect(result).toEqual({
+                    verified: 0,
+                    updated: 0,
+                    archived: 0,
+                    skipped: 1,
+                    refused: 0,
+                });
+                expect((await scope()).inScopeIds).toEqual([]);
+                expect((await scope(true)).inScopeIds).toEqual([]);
+            };
+            await skip();
+            const saved = getMemoryById(db, memory.id)!;
+            expect(saved.verificationStatus).toBe("unverified");
+            expect(saved.verifiedAt).toBeNull();
+            expect(getMemoryVerifications(db, [memory.id]).get(memory.id)?.verifiedAt).toBe(0);
+            expect(JSON.parse(saved.metadataJson!)).toMatchObject({
+                retained: "metadata",
+                dreamerVerifyVerdict: "skip",
+                dreamerVerifySkip: { contentHash: memory.normalizedHash },
+            });
+            expect(getDreamTaskBacklog(db, projectIdentity, "verify")).toEqual({
+                pending: 0,
+                total: 1,
+            });
+            expect(getDreamTaskBacklog(db, projectIdentity, "verify-broad")).toEqual({
+                pending: 0,
+                total: 1,
+            });
+            writeFileSync(path.join(dir, "src/old.ts"), "export const oldValue = 3;");
+            await skip(); // the same dirty tree must not cause another prompt
+            rmSync(path.join(dir, "src/old.ts"));
+            await skip(); // nor an already-recorded deletion
+            writeFileSync(path.join(dir, "src/old.ts"), "export const oldValue = 4;");
+            await skip();
+            recordMemoryVerifications(db, memory.id, ["src/new.ts"], 0);
+            await skip();
+            db.prepare("UPDATE memories SET content = ?, normalized_hash = ? WHERE id = ?").run(
+                "A changed claim about the machine.",
+                "changed-claim",
+                memory.id,
+            );
+            expect((await scope()).inScopeIds).toEqual([memory.id]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("persists row-level verification status and the verdict for verify, update and archive", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:verify-status";
+            const dir = gitProject();
+            const memories = ["Verified claim.", "Original claim.", "Contradicted claim."].map(
+                (content) =>
+                    insertMemory(db, {
+                        projectPath: projectIdentity,
+                        category: "ARCHITECTURE",
+                        content,
+                    }),
+            );
+            const [verified, updated, archived] = memories;
+            updateMemoryVerification(db, updated!.id, "verified");
+            for (const memory of memories)
+                recordMemoryVerifications(db, memory.id, ["src/old.ts"], 0);
+            const gate = await partitionVerifyScope({ db, projectIdentity, projectDirectory: dir });
+            await applyVerifyManifest(
+                verifyArgs(db, dir, projectIdentity),
+                gate.inScope,
+                `<verify><verified id="${verified!.id}" files="src/old.ts"/><update id="${updated!.id}" files="src/new.ts">Corrected claim.</update><archive id="${archived!.id}" reason="contradicted by source"/></verify>`,
+            );
+            for (const [memory, status, verdict] of [
+                [verified!, "verified", "verified"],
+                [updated!, "unverified", "update"],
+                [archived!, "stale", "archive"],
+            ] as const) {
+                const saved = getMemoryById(db, memory.id)!;
+                expect(saved.verificationStatus).toBe(status);
+                expect(JSON.parse(saved.metadataJson!).dreamerVerifyVerdict).toBe(verdict);
+            }
+            expect(getMemoryById(db, verified!.id)?.verifiedAt).toBeGreaterThan(0);
+            expect(
+                JSON.parse(getMemoryById(db, verified!.id)!.metadataJson!).dreamerVerifiedCommit,
+            ).toMatch(/^[a-f0-9]{40}$/);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     test("treats an absent batch id as silence rather than verify or archive", async () => {
         const db = freshDb();
         try {
@@ -1276,6 +1476,66 @@ describe("applyVerifyManifest", () => {
         }
     });
 
+    test("refuses a rewrite onto another memory's exact content without losing the rest of the batch", async () => {
+        const db = freshDb();
+        const logSpy = spyOn(logger, "log").mockImplementation(() => {});
+        try {
+            const projectIdentity = "git:verify-duplicate";
+            const dir = tempProject();
+            const existing = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "The cache verifier now reads src/new.ts before it changes state.",
+                sourceSessionId: "ses",
+            });
+            const target = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "The cache verifier reads src/old.ts before it changes state.",
+                sourceSessionId: "ses",
+            });
+            const other = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "The store keeps one writer lease per data directory.",
+                sourceSessionId: "ses",
+            });
+
+            const result = await applyVerifyManifest(
+                verifyArgs(db, dir, projectIdentity),
+                [target, other].map((memory) => ({
+                    id: memory.id,
+                    category: memory.category,
+                    content: memory.content,
+                    mappedFiles: [],
+                })),
+                `<verify><update id="${target.id}" files="src/new.ts">${existing.content}</update><verified id="${other.id}"/></verify>`,
+            );
+
+            // The duplicate rewrite is refused; the same batch still verifies the other memory.
+            expect(result).toEqual({
+                verified: 1,
+                updated: 0,
+                archived: 0,
+                skipped: 0,
+                refused: 1,
+            });
+            expect(getMemoryById(db, target.id)?.content).toBe(target.content);
+            expect(getMemoryById(db, existing.id)?.content).toBe(existing.content);
+            expect(
+                logSpy.mock.calls.some(
+                    ([message]) =>
+                        typeof message === "string" &&
+                        message.includes(`memory_id=${target.id} verdict=update`) &&
+                        message.includes(`reason=duplicate-of duplicate_id=${existing.id}`),
+                ),
+            ).toBe(true);
+        } finally {
+            logSpy.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
     test("allows an explicitly marked consolidation to cross the content-loss belt", async () => {
         const db = freshDb();
         try {
@@ -1471,3 +1731,225 @@ describe("applyVerifyManifest", () => {
         }
     });
 });
+
+describe("verify module applier", () => {
+    test("writes through memory.set_verification using shared context row ids", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:module-verify";
+            const dir = tempProject();
+            const memory = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "The module owns this verified memory.",
+            });
+            const calls: Array<{ method: string; body: unknown }> = [];
+            const args = verifyArgs(db, dir, projectIdentity);
+            args.normalizeFiles = async (files) => [...files];
+            args.moduleRoute = {
+                moduleClient: {
+                    call: async (request) => {
+                        calls.push(request);
+                        return { accepted: [memory.id], rejected: [] };
+                    },
+                },
+                moduleSessionId: "ses-module-verify",
+                moduleProjectRoot: dir,
+                moduleCommandId: "verify-command",
+            };
+
+            expect(
+                await applyVerifyManifest(
+                    args,
+                    [
+                        {
+                            id: memory.id,
+                            category: memory.category,
+                            content: memory.content,
+                            mappedFiles: ["src/old.ts"],
+                        },
+                    ],
+                    `<verify><verified id="${memory.id}" files="src/old.ts"/></verify>`,
+                ),
+            ).toEqual({ verified: 1, updated: 0, archived: 0, skipped: 0, refused: 0 });
+            expect(calls).toHaveLength(1);
+            expect(calls[0]).toMatchObject({
+                method: "memory.set_verification",
+                body: {
+                    arguments: {
+                        memory_project: projectIdentity,
+                        rows: [
+                            {
+                                memory_id: memory.id,
+                                content_hash_at_prompt: memory.normalizedHash,
+                                verification_status: "verified",
+                            },
+                        ],
+                    },
+                },
+            });
+            expect(getMemoryVerifications(db, [memory.id]).size).toBe(0);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("refuses a directive archive before the MODULE authority call", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:module-verify-directive";
+            const dir = tempProject();
+            const memory = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "PROJECT_RULES",
+                content: "Never archive workflow rules because a named file omits them.",
+            });
+            const calls: unknown[] = [];
+            const args = verifyArgs(db, dir, projectIdentity);
+            args.moduleRoute = {
+                moduleClient: {
+                    call: async (request) => {
+                        calls.push(request);
+                        return { accepted: [], rejected: [] };
+                    },
+                },
+                moduleSessionId: "ses-module-verify-directive",
+                moduleProjectRoot: dir,
+                moduleCommandId: "verify-directive-command",
+            };
+
+            expect(
+                await applyVerifyManifest(
+                    args,
+                    [
+                        {
+                            id: memory.id,
+                            category: memory.category,
+                            content: memory.content,
+                            mappedFiles: ["src/old.ts"],
+                        },
+                    ],
+                    `<verify><archive id="${memory.id}" reason="file does not corroborate it"/></verify>`,
+                ),
+            ).toEqual({ verified: 0, updated: 0, archived: 0, skipped: 0, refused: 1 });
+            expect(calls).toEqual([]);
+            expect(getMemoryById(db, memory.id)?.status).toBe("active");
+        } finally {
+            closeQuietly(db);
+        }
+    });
+});
+
+for (const budgeted of [true, false]) {
+    test(`${budgeted ? "budget-finalized verification banks" : "non-budget verification rejects"} a 2/5 manifest`, async () => {
+        const db = freshDb();
+        try {
+            const project = "git:budget-verify";
+            const dir = gitProject();
+            const items = Array.from({ length: 5 }, (_, index) =>
+                insertMemory(db, {
+                    projectPath: project,
+                    category: "ARCHITECTURE",
+                    content: `Verified fact ${index}.`,
+                }),
+            );
+            for (const item of items) recordMemoryVerifications(db, item.id, ["src/old.ts"], 1_000);
+            let coveredIds: number[] = [];
+            let manifest = "";
+            const args = verifyArgs(db, dir, project);
+            // Stop after the first batch so its omitted ids and the untouched tail
+            // can be observed before the next run.
+            args.onProgress = () => {
+                args.deadline = Date.now();
+            };
+            let sends = 0;
+            let aborted = false;
+            const messages: unknown[] = [];
+            args.tokenBudget = budgeted ? 100 : undefined;
+            args.client = {
+                session: {
+                    create: async () => ({ data: { id: "verify-budget-child" } }),
+                    abort: async () => {
+                        aborted = true;
+                        return { data: true };
+                    },
+                    messages: async () => ({ data: [...messages] }),
+                    status: async () => {
+                        if (budgeted && sends === 1 && !aborted) {
+                            if (messages.length === 1)
+                                messages.push({
+                                    info: {
+                                        id: "step",
+                                        role: "assistant",
+                                        finish: "tool-calls",
+                                        tokens: { input: 81 },
+                                        time: { created: 1, completed: 2 },
+                                    },
+                                    parts: [{ type: "tool" }],
+                                });
+                            return { data: { "verify-budget-child": { type: "busy" } } };
+                        }
+                        if (messages.length === (budgeted ? 3 : 1))
+                            messages.push({
+                                info: {
+                                    id: "final",
+                                    role: "assistant",
+                                    finish: "stop",
+                                    tokens: { input: 25 },
+                                    time: { created: 3, completed: 4 },
+                                },
+                                parts: [{ type: "text", text: manifest }],
+                            });
+                        return { data: {} };
+                    },
+                    promptAsync: async (request: { body: { parts: Array<{ text: string }> } }) => {
+                        sends++;
+                        if (sends === 1) {
+                            coveredIds = [...request.body.parts[0].text.matchAll(/^\[(\d+)\]/gm)]
+                                .slice(0, 2)
+                                .map((match) => Number(match[1]));
+                            manifest = `<verify>${coveredIds.map((id) => `<verified id="${id}" files="src/old.ts"/>`).join("")}</verify>`;
+                        }
+                        messages.push({
+                            info: { id: `user-${sends}`, role: "user" },
+                            parts: request.body.parts,
+                        });
+                        return { data: undefined };
+                    },
+                    delete: async () => ({}),
+                },
+            } as never;
+            const result = await runVerify(args);
+            expect(sends).toBe(budgeted ? 2 : 1);
+            expect(result.verified).toBe(budgeted ? 2 : 0);
+            expect(result.remaining).toBe(budgeted ? 3 : 5);
+            const stored = getMemoryVerifications(
+                db,
+                items.map((item) => item.id),
+            );
+            expect(coveredIds).toHaveLength(2);
+            for (const item of items) {
+                if (budgeted && coveredIds.includes(item.id))
+                    expect(stored.get(item.id)?.verifiedAt).toBeGreaterThan(1_000);
+                else expect(stored.get(item.id)?.verifiedAt).toBe(1_000);
+            }
+            if (budgeted) {
+                const resumed = scriptedVerifyClient((_call, ids) => {
+                    expect([...ids].sort((a, b) => a - b)).toEqual(
+                        items
+                            .filter((item) => !coveredIds.includes(item.id))
+                            .map((item) => item.id)
+                            .sort((a, b) => a - b),
+                    );
+                    return { kind: "manifest" };
+                });
+                args.client = resumed.client as never;
+                args.tokenBudget = undefined;
+                args.deadline = Date.now() + VERIFY_BATCH_FLOOR_MS + 60_000;
+                expect((await runVerify(args)).verified).toBe(3);
+            }
+        } finally {
+            closeQuietly(db);
+        }
+    });
+}

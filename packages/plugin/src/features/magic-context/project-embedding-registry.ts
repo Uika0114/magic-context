@@ -2,16 +2,25 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { EmbeddingConfig } from "../../config/schema/magic-context";
 import { DEFAULT_LOCAL_EMBEDDING_MODEL } from "../../config/schema/magic-context";
+import {
+    activeEmbeddingSessions,
+    embedPauseBySession,
+} from "../../hooks/magic-context/embed-session-state";
 import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import { drainBackgroundBatches } from "../../shared/background-batch-drain";
+import { isEmbeddingHostBusy } from "../../shared/embedding-activity";
 import { log } from "../../shared/logger";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+import { createChunkEmbeddingWriter } from "./chunk-embedding-writer";
+import { readChunkScopeRepairRevision } from "./chunk-scope-repair-revision";
 import {
     buildCanonicalChunkTextFromFts,
     buildCompartmentSummaryFallbackText,
     type CompartmentChunkBackfillCandidate,
     chunkCanonicalText,
     chunkEmbeddingWindowsAreCurrent,
+    chunkWindowSourceKey,
     countSessionCompartmentEmbedCoverage,
     countSessionCompartmentEmbedCoveragePolite,
     countUnembeddedSessionCompartmentsPolite,
@@ -48,11 +57,16 @@ import {
     type SynapseLaneDescriptor,
 } from "./memory/embedding-synapse";
 import {
+    getCachedLocalEmbeddingPooling,
+    logLocalEmbeddingPoolingDecisionOnce,
+    logLocalEmbeddingPoolingUnavailableOnce,
+} from "./memory/local-embedding-pooling";
+import {
     getMemoryEmbedCoverage,
     saveEmbeddingIfHashMatches,
 } from "./memory/storage-memory-embeddings";
 import {
-    hasMisScopedCompartmentChunkEmbeddingsForProject,
+    findMisScopedCompartmentChunkEmbeddingIdsForProject,
     recordSessionProjectIdentity,
     repairMisScopedCompartmentChunkEmbeddingsForProject,
 } from "./session-project-storage";
@@ -94,7 +108,7 @@ const COMMIT_DRAIN_MAX_PER_SWEEP = 500;
 const CHUNK_DRAIN_BATCH_SIZE = 8;
 const CHUNK_DRAIN_MAX_PER_SWEEP = CHUNK_DRAIN_BATCH_SIZE;
 const EMBEDDING_IDENTITY_GC_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
-const STALE_EMBEDDING_GC_BATCH_SIZE = 250;
+const STALE_EMBEDDING_GC_BATCH_SIZE = 25;
 // Hard cap on embedding-window texts sent in ONE provider call. Deliberately
 // SMALL: a local embedding endpoint (LMStudio/Ollama) runs one forward pass per
 // input, so batching many max_input_tokens-sized windows into a single request
@@ -142,6 +156,8 @@ export interface ProjectEmbeddingRegistrationSnapshot {
     runtimeFingerprint: string;
     generation: number;
     features: EmbeddingFeatures;
+    /** Short user-facing cause when an untrusted config forced observation mode. */
+    memoryDisabledReason?: string;
     /** Memory embeddings are on: a provider is configured and `memory.enabled`
      *  is not false. Gates only memory rows, never session history. */
     enabled: boolean;
@@ -161,6 +177,7 @@ export interface ProjectEmbeddingRegistrationSnapshot {
 }
 
 interface ProjectEmbeddingRegistration {
+    memoryDisabledReason?: string;
     projectIdentity: string;
     sourceDirectory: string;
     config: EmbeddingConfig;
@@ -187,6 +204,24 @@ interface StaleIdentityRow {
 }
 
 const projectRegistrations = new Map<string, ProjectEmbeddingRegistration>();
+const projectContextUsers = new Map<string, number>();
+
+/** Keep embedding registrations active until the last context using this project is disposed. */
+export function retainProjectEmbedding(projectIdentity: string): () => void {
+    projectContextUsers.set(projectIdentity, (projectContextUsers.get(projectIdentity) ?? 0) + 1);
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        const remaining = (projectContextUsers.get(projectIdentity) ?? 1) - 1;
+        if (remaining > 0) {
+            projectContextUsers.set(projectIdentity, remaining);
+        } else {
+            projectContextUsers.delete(projectIdentity);
+            unregisterProjectEmbedding(projectIdentity);
+        }
+    };
+}
 
 interface ShadowEmbeddingRegistration {
     projectIdentity: string;
@@ -610,6 +645,9 @@ function resolveEmbeddingConfig(config?: EmbeddingConfig): EmbeddingConfig {
                 ? { document_prefix: config.document_prefix }
                 : {}),
             ...(truncate ? { truncate } : {}),
+            // Requested output width (Matryoshka models): part of the vector
+            // space, so it must reach both the provider body and identity.
+            ...(config.dimensions ? { dimensions: config.dimensions } : {}),
             ...(config.max_input_tokens
                 ? {
                       max_input_tokens: normalizeCompartmentChunkMaxInputTokens(
@@ -704,6 +742,7 @@ function createProvider(
             queryInstruction: config.query_instruction,
             documentPrefix: config.document_prefix,
             truncate: config.truncate,
+            dimensions: config.dimensions,
             maxInputTokens: config.max_input_tokens,
         });
     }
@@ -823,6 +862,9 @@ function snapshotFor(
         runtimeFingerprint: registration.runtimeFingerprint,
         generation: registration.generation,
         features: { ...registration.features },
+        ...(registration.memoryDisabledReason
+            ? { memoryDisabledReason: registration.memoryDisabledReason }
+            : {}),
         enabled,
         historyEnabled,
         gitCommitEnabled,
@@ -897,10 +939,12 @@ function getBackfillActiveIdentityStatement(
                     WHERE e.project_path = ?`,
         };
         stmt = db.prepare(
-            `INSERT OR IGNORE INTO embedding_identity_active (project_path, scope, model_id, last_active_at)
-             SELECT ?, ?, model_id, ?
-             FROM (${selectByScope[scope]})
-             WHERE model_id IS NOT NULL`,
+            `SELECT model_id FROM (${selectByScope[scope]}) legacy
+             WHERE model_id IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM embedding_identity_active active
+                 WHERE active.project_path = ? AND active.scope = ?
+                   AND active.model_id = legacy.model_id
+             ) LIMIT 25`,
         );
         map.set(db, stmt);
     }
@@ -915,8 +959,10 @@ function recordScopeActiveIdentity(
     now: number,
 ): void {
     getUpsertActiveIdentityStatement(db).run(projectIdentity, scope, modelId, now);
-    getBackfillActiveIdentityStatement(db, scope).run(projectIdentity, scope, now, projectIdentity);
 }
+
+const legacyDiscoveryComplete = new WeakMap<Database, Set<string>>();
+const chunkScopeRepairComplete = new WeakMap<Database, Map<string, string>>();
 
 function recordActiveEmbeddingIdentity(
     db: Database,
@@ -924,9 +970,9 @@ function recordActiveEmbeddingIdentity(
     currentProviderIdentity: string,
     currentChunkIdentity: string,
     features: EmbeddingFeatures,
-): void {
+): boolean {
     if (currentProviderIdentity === OFF_PROVIDER_IDENTITY) {
-        return;
+        return false;
     }
 
     const scopes: Array<[EmbeddingIdentityScope, string]> = [["chunk", currentChunkIdentity]];
@@ -935,15 +981,59 @@ function recordActiveEmbeddingIdentity(
     const active = db.prepare(
         "SELECT 1 FROM embedding_identity_active WHERE project_path = ? AND scope = ? AND model_id = ?",
     );
+    let discovered = legacyDiscoveryComplete.get(db);
+    if (!discovered) {
+        discovered = new Set();
+        legacyDiscoveryComplete.set(db, discovered);
+    }
+    const discoveryKey = (scope: EmbeddingIdentityScope, model: string) =>
+        JSON.stringify([projectIdentity, scope, model]);
+    // Once discovery is exhausted, ordinary re-registration only checks keyed
+    // markers and project-indexed repairs. A full slice stays pending so later
+    // observations (including after restart) resume legacy marker discovery.
+    const legacy = scopes
+        .filter(
+            ([scope, model]) =>
+                !discovered.has(discoveryKey(scope, model)) ||
+                !active.get(projectIdentity, scope, model),
+        )
+        .map(([scope, model]) => ({
+            scope,
+            model,
+            rows: getBackfillActiveIdentityStatement(db, scope).all(
+                projectIdentity,
+                projectIdentity,
+                scope,
+            ) as Array<{ model_id: string }>,
+        }));
+    const repairKey = JSON.stringify([projectIdentity, currentChunkIdentity]);
+    const repairRevision = readChunkScopeRepairRevision(db);
+    let completed = chunkScopeRepairComplete.get(db);
+    if (!completed) {
+        completed = new Map();
+        chunkScopeRepairComplete.set(db, completed);
+    }
+    if (repairRevision === null) completed.clear();
+    const repairIds =
+        repairRevision !== null && completed.get(repairKey) === repairRevision
+            ? []
+            : findMisScopedCompartmentChunkEmbeddingIdsForProject(db, projectIdentity);
+    if (repairIds.length === 0 && repairRevision !== null) {
+        if (completed.size >= 256) completed.delete(completed.keys().next().value as string);
+        completed.set(repairKey, repairRevision);
+    }
     if (
+        legacy.every(({ rows }) => rows.length === 0) &&
         scopes.every(([scope, model]) => active.get(projectIdentity, scope, model)) &&
-        !hasMisScopedCompartmentChunkEmbeddingsForProject(db, projectIdentity)
-    )
-        return;
+        repairIds.length === 0
+    ) {
+        for (const { scope, model } of legacy) discovered.add(discoveryKey(scope, model));
+        return false;
+    }
 
     const now = Date.now();
-    const transactionStartedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
+    const transactionStartedAt = performance.now();
     try {
         if (features.memoryEnabled) {
             recordScopeActiveIdentity(db, projectIdentity, "memory", currentProviderIdentity, now);
@@ -953,12 +1043,30 @@ function recordActiveEmbeddingIdentity(
             recordScopeActiveIdentity(db, projectIdentity, "commit", currentProviderIdentity, now);
         }
 
+        for (const { scope, rows } of legacy) {
+            for (const { model_id } of rows) {
+                // Preserve an embedding identity's activity time if another registration
+                // refreshed it after the read-only model discovery.
+                db.prepare(`INSERT OR IGNORE INTO embedding_identity_active
+                    (project_path, scope, model_id, last_active_at) VALUES (?, ?, ?, ?)`).run(
+                    projectIdentity,
+                    scope,
+                    model_id,
+                    now,
+                );
+            }
+        }
+
         // History embeddings depend only on the provider, which the early
         // return above already checked, so the chunk scope is always recorded.
-        repairMisScopedCompartmentChunkEmbeddingsForProject(db, projectIdentity);
+        repairMisScopedCompartmentChunkEmbeddingsForProject(db, projectIdentity, repairIds);
         recordScopeActiveIdentity(db, projectIdentity, "chunk", currentChunkIdentity, now);
         db.exec("COMMIT");
         logSlowWriteTransaction("embedding_identity_record", transactionStartedAt);
+        for (const { scope, model, rows } of legacy) {
+            if (rows.length < 25) discovered.add(discoveryKey(scope, model));
+        }
+        return true;
     } catch (error) {
         try {
             db.exec("ROLLBACK");
@@ -1038,8 +1146,8 @@ function deleteStaleEmbeddingBatch(
                  WHERE rowid IN (
                      SELECT me.rowid
                      FROM memory_embeddings me
-                     JOIN memories m ON m.id = me.memory_id
-                     WHERE m.project_path = ? AND me.model_id = ?
+                     WHERE me.memory_id IN (SELECT id FROM memories WHERE project_path = ?)
+                        AND me.model_id = ?
                      LIMIT ?
                  )`,
             )
@@ -1052,8 +1160,8 @@ function deleteStaleEmbeddingBatch(
                  WHERE rowid IN (
                      SELECT gce.rowid
                      FROM git_commit_embeddings gce
-                     JOIN git_commits gc ON gc.sha = gce.sha
-                     WHERE gc.project_path = ? AND gce.model_id = ?
+                     WHERE gce.sha IN (SELECT sha FROM git_commits WHERE project_path = ?)
+                        AND gce.model_id = ?
                      LIMIT ?
                  )`,
             )
@@ -1084,8 +1192,8 @@ function hasStaleEmbeddingRows(
                 .prepare(
                     `SELECT 1
                      FROM memory_embeddings me
-                     JOIN memories m ON m.id = me.memory_id
-                     WHERE m.project_path = ? AND me.model_id = ?
+                     WHERE me.memory_id IN (SELECT id FROM memories WHERE project_path = ?)
+                        AND me.model_id = ?
                      LIMIT 1`,
                 )
                 .get(projectIdentity, modelId),
@@ -1097,8 +1205,8 @@ function hasStaleEmbeddingRows(
                 .prepare(
                     `SELECT 1
                      FROM git_commit_embeddings gce
-                     JOIN git_commits gc ON gc.sha = gce.sha
-                     WHERE gc.project_path = ? AND gce.model_id = ?
+                     WHERE gce.sha IN (SELECT sha FROM git_commits WHERE project_path = ?)
+                        AND gce.model_id = ?
                      LIMIT 1`,
                 )
                 .get(projectIdentity, modelId),
@@ -1170,42 +1278,58 @@ export function sweepStaleEmbeddingIdentitiesForProject(
     // identity marker until its final vector is gone makes later timer ticks
     // resume safely without holding a writer lock across the whole backlog.
     let remainingBudget = STALE_EMBEDDING_GC_BATCH_SIZE;
-    const transactionStartedAt = performance.now();
+    // Model discovery runs before admission. Limit empty identities too: a vector
+    // budget alone does not bound a sweep through thousands of expired markers.
+    const candidates = scopes
+        .flatMap(({ scope, enabled, currentModelId }) =>
+            enabled
+                ? staleModelsForScope(
+                      db,
+                      projectIdentity,
+                      scope,
+                      currentModelId,
+                      cutoff,
+                      protectedModels[scope],
+                  )
+                      .slice(0, STALE_EMBEDDING_GC_BATCH_SIZE)
+                      .map((modelId) => ({ scope, modelId }))
+                : [],
+        )
+        .slice(0, STALE_EMBEDDING_GC_BATCH_SIZE);
+    if (candidates.length === 0) return result;
     db.exec("BEGIN IMMEDIATE");
+    const transactionStartedAt = performance.now();
     try {
-        for (const { scope, enabled, currentModelId } of scopes) {
-            if (!enabled || remainingBudget === 0) continue;
-            for (const modelId of staleModelsForScope(
+        for (const { scope, modelId } of candidates) {
+            if (remainingBudget === 0) break;
+            // A concurrent registration can refresh the marker between discovery
+            // and admission. Never collect vectors for that refreshed identity.
+            const marker = db
+                .prepare(`SELECT last_active_at FROM embedding_identity_active
+                    WHERE project_path = ? AND scope = ? AND model_id = ?`)
+                .get(projectIdentity, scope, modelId) as { last_active_at: number } | undefined;
+            if (!marker || marker.last_active_at >= cutoff) continue;
+            const deleted = deleteStaleEmbeddingBatch(
                 db,
-                projectIdentity,
                 scope,
-                currentModelId,
-                cutoff,
-                protectedModels[scope],
-            )) {
-                if (remainingBudget === 0) break;
-                const deleted = deleteStaleEmbeddingBatch(
-                    db,
-                    scope,
-                    projectIdentity,
-                    modelId,
-                    remainingBudget,
-                );
-                remainingBudget -= deleted;
-                if (scope === "memory") result.memoryRowsDeleted += deleted;
-                else if (scope === "commit") result.commitRowsDeleted += deleted;
-                else result.chunkRowsDeleted += deleted;
+                projectIdentity,
+                modelId,
+                remainingBudget,
+            );
+            remainingBudget -= deleted;
+            if (scope === "memory") result.memoryRowsDeleted += deleted;
+            else if (scope === "commit") result.commitRowsDeleted += deleted;
+            else result.chunkRowsDeleted += deleted;
 
-                if (!hasStaleEmbeddingRows(db, scope, projectIdentity, modelId)) {
-                    result.trackingRowsDeleted += deleteTracking.run(
-                        projectIdentity,
-                        scope,
-                        modelId,
-                    ).changes;
-                } else if (deleted === 0) {
-                    // Avoid spinning through an unexpectedly undeletable backlog.
-                    remainingBudget = 0;
-                }
+            if (!hasStaleEmbeddingRows(db, scope, projectIdentity, modelId)) {
+                result.trackingRowsDeleted += deleteTracking.run(
+                    projectIdentity,
+                    scope,
+                    modelId,
+                ).changes;
+            } else if (deleted === 0) {
+                // Avoid spinning through an unexpectedly undeletable backlog.
+                remainingBudget = 0;
             }
         }
         db.exec("COMMIT");
@@ -1223,6 +1347,57 @@ export function sweepStaleEmbeddingIdentitiesForProject(
     return result;
 }
 
+export async function drainProjectEmbeddingIdentityMaintenance(
+    db: Database,
+    projectIdentity: string,
+    budgetMs = 2000,
+): Promise<number> {
+    const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
+    if (!snapshot || untrustedLoadProjects.has(projectIdentity)) return 0;
+    return drainBackgroundBatches(
+        () =>
+            recordActiveEmbeddingIdentity(
+                db,
+                projectIdentity,
+                snapshot.modelId,
+                snapshot.chunkModelId,
+                { memoryEnabled: snapshot.enabled, gitCommitEnabled: snapshot.gitCommitEnabled },
+            ),
+        { budgetMs },
+    );
+}
+
+export async function drainStaleEmbeddingIdentitiesForProject(
+    db: Database,
+    projectIdentity: string,
+    budgetMs = 2000,
+): Promise<StaleEmbeddingSweepResult> {
+    const total: StaleEmbeddingSweepResult = {
+        memoryRowsDeleted: 0,
+        commitRowsDeleted: 0,
+        chunkRowsDeleted: 0,
+        trackingRowsDeleted: 0,
+    };
+    await drainBackgroundBatches(
+        () => {
+            const result = sweepStaleEmbeddingIdentitiesForProject(db, projectIdentity);
+            total.memoryRowsDeleted += result.memoryRowsDeleted;
+            total.commitRowsDeleted += result.commitRowsDeleted;
+            total.chunkRowsDeleted += result.chunkRowsDeleted;
+            total.trackingRowsDeleted += result.trackingRowsDeleted;
+            return (
+                result.memoryRowsDeleted +
+                    result.commitRowsDeleted +
+                    result.chunkRowsDeleted +
+                    result.trackingRowsDeleted >
+                0
+            );
+        },
+        { budgetMs },
+    );
+    return total;
+}
+
 export function registerProjectEmbedding(
     db: Database,
     projectIdentity: string,
@@ -1231,6 +1406,37 @@ export function registerProjectEmbedding(
     sourceDirectory: string,
 ): ProjectEmbeddingRegistrationSnapshot {
     const resolvedConfig = resolveEmbeddingConfig(config);
+    if (resolvedConfig.provider === "local") {
+        const pooling = getCachedLocalEmbeddingPooling(
+            resolvedConfig.model?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL,
+        );
+        if (pooling?.status === "unresolved" || !pooling) {
+            logLocalEmbeddingPoolingUnavailableOnce(
+                resolvedConfig.model?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL,
+                pooling?.reason ??
+                    "pooling metadata has not been resolved by the background embedding bootstrap",
+                log,
+            );
+        } else {
+            logLocalEmbeddingPoolingDecisionOnce(
+                resolvedConfig.model?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL,
+                pooling,
+                log,
+            );
+        }
+        // Only a resolved, unsupported declaration stays inactive; unresolved metadata uses legacy mean vectors.
+        if (pooling?.status === "unsupported") {
+            return registerProjectInObservationMode(
+                db,
+                projectIdentity,
+                sourceDirectory,
+                resolvedConfig,
+                pooling
+                    ? `local model pooling is unsupported: ${pooling.reason}`
+                    : "local model pooling metadata has not been resolved",
+            );
+        }
+    }
     const providerIdentity = getEmbeddingProviderIdentity(resolvedConfig);
     const runtimeFingerprint = getRuntimeFingerprint(resolvedConfig);
     const chunkModelId = getChunkEmbeddingModelId(resolvedConfig, providerIdentity);
@@ -2119,6 +2325,7 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
     const prepared: Array<{
         candidate: (typeof candidates)[number];
         windows: ReturnType<typeof chunkCanonicalText>;
+        windowSourceKey: string;
     }> = [];
     let ftsMappingIncomplete = false;
     let emptyCanonicalText = false;
@@ -2133,13 +2340,20 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
             ftsMappingIncomplete = true;
         } else {
             const text = mappedText || buildCompartmentSummaryFallbackText(db, candidate.id);
+            const shadowMaxInputTokens = shadowMaxInputTokensFor(registration);
             const windows = chunkCanonicalText(
                 text,
                 candidate.start_message,
                 candidate.end_message,
-                shadowMaxInputTokensFor(registration),
+                shadowMaxInputTokens,
             );
-            if (windows.length > 0) prepared.push({ candidate, windows });
+            const windowSourceKey = chunkWindowSourceKey(
+                text,
+                candidate.start_message,
+                candidate.end_message,
+                shadowMaxInputTokens,
+            );
+            if (windows.length > 0) prepared.push({ candidate, windows, windowSourceKey });
             else emptyCanonicalText = true;
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -2184,7 +2398,7 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
                 : [];
         });
         if (rows.length === item.windows.length) {
-            replaceCompartmentChunkEmbeddings(db, rows);
+            replaceCompartmentChunkEmbeddings(db, rows, item.windowSourceKey);
             writes += 1;
         } else {
             partialVectorSet = true;
@@ -2273,6 +2487,7 @@ export function registerProjectInObservationMode(
     sourceDirectory: string,
     failedConfig: EmbeddingConfig,
     failureSummary: string,
+    memoryDisabledReason?: string,
 ): ProjectEmbeddingRegistrationSnapshot {
     void db;
     const prior = projectRegistrations.get(projectIdentity);
@@ -2293,6 +2508,7 @@ export function registerProjectInObservationMode(
         modelId: "off",
         chunkModelId: "off",
         observationMode: true,
+        memoryDisabledReason,
     };
 
     projectRegistrations.set(projectIdentity, registration);
@@ -2341,6 +2557,32 @@ export function getProjectEmbeddingSnapshot(
 ): ProjectEmbeddingRegistrationSnapshot | null {
     const registration = projectRegistrations.get(projectIdentity);
     return registration ? snapshotFor(registration) : null;
+}
+
+/**
+ * Install a worker-local search runtime backed by the owner's provider bridge.
+ * This does not register a project, load configuration, or write descriptors.
+ * The owner supplies the exact generation and model identities used for ranking;
+ * credentials and provider state remain on the owner thread.
+ */
+export function installProjectEmbeddingSearchBridge(
+    snapshot: ProjectEmbeddingRegistrationSnapshot,
+    provider: EmbeddingProvider,
+): void {
+    projectRegistrations.set(snapshot.projectIdentity, {
+        projectIdentity: snapshot.projectIdentity,
+        sourceDirectory: snapshot.sourceDirectory,
+        providerIdentity: snapshot.providerIdentity,
+        runtimeFingerprint: snapshot.runtimeFingerprint,
+        generation: snapshot.generation,
+        features: { ...snapshot.features },
+        modelId: snapshot.modelId,
+        chunkModelId: snapshot.chunkModelId,
+        // The bridge is already constructed; never instantiate a provider here.
+        config: { provider: "off" },
+        provider,
+        observationMode: !snapshot.historyEnabled,
+    });
 }
 
 export function getProjectChunkEmbeddingModelId(projectIdentity: string): string {
@@ -2535,28 +2777,31 @@ export async function embedItemsForProject(
     return { vectors, modelId, generation };
 }
 
-/** Keep domain items bounded to the same per-call window cap used by positional providers. */
-async function embedItemsWindowBounded(
+/** Bound requests to avoid timeouts that could trip the circuit breaker also used by search. */
+export async function embedItemsWindowBounded(
     projectIdentity: string,
     items: readonly { id: string; text: string; contentSha256: string }[],
     signal?: AbortSignal,
     db?: Database,
+    sessionId = projectIdentity,
+    options: { stopOnIncompleteSlice?: boolean } = {},
 ): Promise<Awaited<ReturnType<typeof embedItemsForProject>>> {
     if (items.length <= MAX_WINDOWS_PER_EMBED_CALL) {
-        return embedItemsForProject(projectIdentity, items, signal, db, projectIdentity);
+        return embedItemsForProject(projectIdentity, items, signal, db, sessionId);
     }
     const vectors = new Map<string, Float32Array>();
     let modelId: string | null = null;
     let generation: number | null = null;
     for (let start = 0; start < items.length; start += MAX_WINDOWS_PER_EMBED_CALL) {
-        const result = await embedItemsForProject(
-            projectIdentity,
-            items.slice(start, start + MAX_WINDOWS_PER_EMBED_CALL),
-            signal,
-            db,
-            projectIdentity,
-        );
+        const slice = items.slice(start, start + MAX_WINDOWS_PER_EMBED_CALL);
+        const result = await embedItemsForProject(projectIdentity, slice, signal, db, sessionId);
         if (!result) return null;
+        // Publication is atomic per summary: after a missing vector, more requests
+        // cannot make it storable. The background drain can still persist complete
+        // summaries from a mixed batch, so it retains partial results by default.
+        if (options.stopOnIncompleteSlice && slice.some((item) => !result.vectors.has(item.id))) {
+            return null;
+        }
         if (modelId === null) {
             modelId = result.modelId;
             generation = result.generation;
@@ -2623,6 +2868,7 @@ export async function embedUnembeddedMemoriesForProjectOutcome(
     projectIdentity: string,
     batchSize = 10,
 ): Promise<EmbedMemoriesOutcome> {
+    if (isEmbeddingHostBusy()) return { kind: "unavailable" };
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
     if (!snapshot?.enabled) return { kind: "disabled" };
 
@@ -2757,16 +3003,23 @@ export async function drainCommitBacklogForProject(
 
     let total = 0;
     let leaseLost = false;
-    const renewal = setInterval(() => {
-        try {
-            if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
-        } catch {
-            // A transient database error leaves the current TTL in force.
-        }
-    }, SESSION_EMBED_LEASE_RENEWAL_MS);
+    const renewal = inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
+            } catch {
+                // A transient database error leaves the current TTL in force.
+            }
+        }, SESSION_EMBED_LEASE_RENEWAL_MS),
+    );
     (renewal as { unref?: () => void }).unref?.();
     try {
-        while (!leaseLost && Date.now() < deadline && total < COMMIT_DRAIN_MAX_PER_SWEEP) {
+        while (
+            !leaseLost &&
+            !isEmbeddingHostBusy() &&
+            Date.now() < deadline &&
+            total < COMMIT_DRAIN_MAX_PER_SWEEP
+        ) {
             const embedded = await embedCommitBatch(db, projectIdentity, COMMIT_DRAIN_BATCH_SIZE);
             if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
             if (leaseLost || embedded === 0) break;
@@ -2784,11 +3037,15 @@ async function embedCompartmentChunkBatch(
     db: Database,
     projectIdentity: string,
     batchSize: number,
+    signal?: AbortSignal,
 ): Promise<number> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
     if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") return 0;
 
     repairMisScopedCompartmentChunkEmbeddingsForProject(db, projectIdentity);
+    const priorModels = db.prepare(`SELECT COUNT(*) AS total,
+        COALESCE(MAX(model_id = ?), 0) AS current
+        FROM compartment_chunk_embeddings WHERE compartment_id = ?`);
     const candidates = await loadUnembeddedCompartmentChunkCandidatesPolite(
         db,
         projectIdentity,
@@ -2796,6 +3053,22 @@ async function embedCompartmentChunkBatch(
         batchSize,
         getProjectEmbeddingMaxInputTokens(projectIdentity),
         true,
+        (candidate) => {
+            const activity = activeEmbeddingSessions.get(candidate.sessionId);
+            if (
+                activity?.project === projectIdentity &&
+                activity.model === snapshot.chunkModelId &&
+                !embedPauseBySession.has(candidate.sessionId)
+            )
+                return true;
+            const prior = priorModels.get(snapshot.chunkModelId, candidate.id) as {
+                total: number;
+                current: number;
+            };
+            // Failed first-time publication remains project-wide catch-up work.
+            // Only replacement of old-model-only history requires an active session.
+            return prior.total === 0 || prior.current !== 0;
+        },
     );
     if (candidates.length === 0) return 0;
     // Passive sweep ignores `failed`/`noWork` — it's bounded per tick and re-runs
@@ -2805,6 +3078,7 @@ async function embedCompartmentChunkBatch(
         projectIdentity,
         snapshot.chunkModelId,
         candidates,
+        signal,
     );
     return embedded;
 }
@@ -2841,6 +3115,7 @@ async function embedCandidateChunkBatch(
     modelId: string,
     candidates: CompartmentChunkBackfillCandidate[],
     signal?: AbortSignal,
+    writer?: ReturnType<typeof createChunkEmbeddingWriter>,
 ): Promise<CandidateChunkBatchResult> {
     const noWork: number[] = [];
     const failed: number[] = [];
@@ -2851,6 +3126,7 @@ async function embedCandidateChunkBatch(
     type Prepared = {
         candidate: CompartmentChunkBackfillCandidate;
         windows: ReturnType<typeof chunkCanonicalText>;
+        windowSourceKey: string;
     };
     const prepared: Prepared[] = [];
     for (const candidate of candidates) {
@@ -2868,7 +3144,8 @@ async function embedCandidateChunkBatch(
         if (mappedText === null) continue;
         const canonicalText = mappedText || buildCompartmentSummaryFallbackText(db, candidate.id);
         if (canonicalText.length === 0) {
-            recordChunkEmbedBackoff(db, candidate, projectIdentity, modelId);
+            if (writer) await writer.backoff(candidate, projectIdentity, modelId);
+            else recordChunkEmbedBackoff(db, candidate, projectIdentity, modelId);
             noWork.push(candidate.id);
             continue;
         }
@@ -2885,7 +3162,16 @@ async function embedCandidateChunkBatch(
             noWork.push(candidate.id);
             continue;
         }
-        prepared.push({ candidate, windows });
+        prepared.push({
+            candidate,
+            windows,
+            windowSourceKey: chunkWindowSourceKey(
+                canonicalText,
+                candidate.startMessage,
+                candidate.endMessage,
+                maxInputTokens,
+            ),
+        });
     }
 
     if (prepared.length === 0) return { embedded: 0, noWork, failed, failureReasons };
@@ -2964,6 +3250,11 @@ async function embedCandidateChunkBatch(
             if (result) {
                 let writeSliceStarted = performance.now();
                 for (const item of slice) {
+                    if (
+                        signal?.aborted ||
+                        getProjectChunkEmbeddingModelId(projectIdentity) !== modelId
+                    )
+                        break;
                     if (persistedIds.has(item.candidate.id)) continue;
                     const vectors = item.windows.map((window) =>
                         result.vectors.get(`chunk:${item.candidate.id}:${window.windowIndex}`),
@@ -2981,7 +3272,8 @@ async function embedCandidateChunkBatch(
                             vector: vectors[index] as Float32Array,
                         }),
                     );
-                    replaceCompartmentChunkEmbeddings(db, rows);
+                    if (writer) await writer.replace(rows, item.windowSourceKey);
+                    else replaceCompartmentChunkEmbeddings(db, rows, item.windowSourceKey);
                     persistedIds.add(item.candidate.id);
                     enqueueShadowEmbeddingItems(projectIdentity, "chunk", [
                         String(item.candidate.id),
@@ -3014,7 +3306,8 @@ async function embedCandidateChunkBatch(
         if (!signal?.aborted) {
             for (const item of slice) {
                 if (!persistedIds.has(item.candidate.id)) {
-                    recordChunkEmbedBackoff(db, item.candidate, projectIdentity, modelId);
+                    if (writer) await writer.backoff(item.candidate, projectIdentity, modelId);
+                    else recordChunkEmbedBackoff(db, item.candidate, projectIdentity, modelId);
                     failed.push(item.candidate.id);
                 }
             }
@@ -3039,20 +3332,34 @@ async function drainCompartmentChunkBacklogForProject(
 
     let total = 0;
     let leaseLost = false;
-    const renewal = setInterval(() => {
-        try {
-            if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
-        } catch {
-            // A transient database error leaves the current TTL in force.
-        }
-    }, SESSION_EMBED_LEASE_RENEWAL_MS);
+    const drainAbort = new AbortController();
+    // Leave rate-limited rows for the next sweep instead of holding this lease
+    // beyond its wall-clock budget while waiting for a provider cooldown.
+    const deadlineTimer = setTimeout(() => drainAbort.abort(), Math.max(0, deadline - Date.now()));
+    (deadlineTimer as { unref?: () => void }).unref?.();
+    const renewal = inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
+            } catch {
+                // A transient database error leaves the current TTL in force.
+            }
+        }, SESSION_EMBED_LEASE_RENEWAL_MS),
+    );
     (renewal as { unref?: () => void }).unref?.();
     try {
-        while (!leaseLost && Date.now() < deadline && total < CHUNK_DRAIN_MAX_PER_SWEEP) {
+        while (
+            !leaseLost &&
+            !drainAbort.signal.aborted &&
+            !isEmbeddingHostBusy() &&
+            Date.now() < deadline &&
+            total < CHUNK_DRAIN_MAX_PER_SWEEP
+        ) {
             const embedded = await embedCompartmentChunkBatch(
                 db,
                 projectIdentity,
                 CHUNK_DRAIN_BATCH_SIZE,
+                drainAbort.signal,
             );
             if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
             if (leaseLost || embedded === 0) break;
@@ -3060,6 +3367,7 @@ async function drainCompartmentChunkBacklogForProject(
             if (embedded < CHUNK_DRAIN_BATCH_SIZE) break;
         }
     } finally {
+        clearTimeout(deadlineTimer);
         clearInterval(renewal);
         releaseGitSweepLease(db, projectIdentity, holderId);
     }
@@ -3121,27 +3429,50 @@ export async function embedSessionCompartmentChunks(
         signal?: AbortSignal;
         onProgress?: (p: SessionChunkBackfillProgress) => void;
         batchSize?: number;
+        /** Active-session catch-up delays busy batches instead of abandoning the drain. */
+        automatic?: boolean;
+        /** Shared only by the recursive worker-backed automatic run. */
+        databaseWorker?: NonNullable<ReturnType<typeof createChunkEmbeddingWriter>>;
     },
 ): Promise<SessionChunkBackfillOutcome> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
     if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") {
         return { status: "disabled", embedded: 0, total: 0 };
     }
+    if (options?.automatic && !options.databaseWorker) {
+        const worker = createChunkEmbeddingWriter(db);
+        if (worker) {
+            try {
+                return await embedSessionCompartmentChunks(db, projectIdentity, sessionId, {
+                    ...options,
+                    databaseWorker: worker,
+                });
+            } finally {
+                await worker.close();
+            }
+        }
+    }
+    const writer = options?.databaseWorker ?? null;
     // The session command path resolves this identity from the host session;
     // persist it before counting so stale rows under another project cannot make
     // this session look already embedded forever.
-    recordSessionProjectIdentity(db, sessionId, projectIdentity);
+    if (writer) await writer.project(projectIdentity, sessionId);
+    else recordSessionProjectIdentity(db, sessionId, projectIdentity);
     const maxInputTokens = getProjectEmbeddingMaxInputTokens(projectIdentity);
-    const total = await countUnembeddedSessionCompartmentsPolite(
-        db,
-        projectIdentity,
-        sessionId,
-        snapshot.chunkModelId,
-        maxInputTokens,
-    );
+    const total = writer
+        ? await writer.count(projectIdentity, sessionId, snapshot.chunkModelId, maxInputTokens)
+        : await countUnembeddedSessionCompartmentsPolite(
+              db,
+              projectIdentity,
+              sessionId,
+              snapshot.chunkModelId,
+              maxInputTokens,
+          );
 
     const holderId = `session-embed-${randomUUID()}`;
-    const lease = acquireGitSweepLease(db, projectIdentity, holderId, { ignoreCooldown: true });
+    const lease = writer
+        ? await writer.acquire(projectIdentity, holderId)
+        : acquireGitSweepLease(db, projectIdentity, holderId, { ignoreCooldown: true });
     if (!lease.acquired) return { status: "busy", embedded: 0, total };
 
     // Unbounded run → renew the lease before the TTL lapses so a sibling process
@@ -3152,16 +3483,22 @@ export async function embedSessionCompartmentChunks(
     const forwardCallerAbort = (): void => drainAbort.abort();
     if (options?.signal?.aborted) drainAbort.abort();
     else options?.signal?.addEventListener("abort", forwardCallerAbort, { once: true });
-    const renewal = setInterval(() => {
-        try {
-            if (!renewGitSweepLease(db, projectIdentity, holderId)) {
-                leaseLost = true;
-                drainAbort.abort();
+    const renewal = inRootAsyncContext(() =>
+        setInterval(async () => {
+            try {
+                if (
+                    !(writer
+                        ? await writer.renew(projectIdentity, holderId)
+                        : renewGitSweepLease(db, projectIdentity, holderId))
+                ) {
+                    leaseLost = true;
+                    drainAbort.abort();
+                }
+            } catch {
+                /* best-effort; the current lease remains valid until its TTL */
             }
-        } catch {
-            /* best-effort; the current lease remains valid until its TTL */
-        }
-    }, SESSION_EMBED_LEASE_RENEWAL_MS);
+        }, SESSION_EMBED_LEASE_RENEWAL_MS),
+    );
     (renewal as { unref?: () => void }).unref?.();
 
     const batchSize = Math.max(1, options?.batchSize ?? CHUNK_DRAIN_BATCH_SIZE);
@@ -3187,20 +3524,45 @@ export async function embedSessionCompartmentChunks(
         // denominator; `embedded` is clamped to it in the callback in case the
         // historian published mid-run.
         for (;;) {
-            if (leaseLost || drainAbort.signal.aborted) {
+            if (
+                leaseLost ||
+                drainAbort.signal.aborted ||
+                (!options?.automatic && isEmbeddingHostBusy()) ||
+                getProjectEmbeddingSnapshot(projectIdentity)?.generation !== snapshot.generation
+            ) {
                 aborted = true;
                 break;
             }
-            const candidates = await loadUnembeddedSessionChunkCandidatesPolite(
-                db,
-                projectIdentity,
-                sessionId,
-                snapshot.chunkModelId,
-                batchSize,
-                [...skipIds, ...failedIds],
-                maxInputTokens,
-                true,
-            );
+            // An active agent can stay busy for hours. Give host work a gap before
+            // each eight-compartment batch, but do not require a global idle event
+            // that may never arrive. Provider calls still send at most two chunk
+            // texts each, using the existing token budget per chunk.
+            if (options?.automatic && isEmbeddingHostBusy()) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 100));
+                if (drainAbort.signal.aborted) {
+                    aborted = true;
+                    break;
+                }
+            }
+            const candidates = writer
+                ? await writer.candidates(
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      batchSize,
+                      [...skipIds, ...failedIds],
+                      maxInputTokens,
+                  )
+                : await loadUnembeddedSessionChunkCandidatesPolite(
+                      db,
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      batchSize,
+                      [...skipIds, ...failedIds],
+                      maxInputTokens,
+                      true,
+                  );
             if (candidates.length === 0) break;
             const {
                 embedded: n,
@@ -3213,8 +3575,14 @@ export async function embedSessionCompartmentChunks(
                 snapshot.chunkModelId,
                 candidates,
                 drainAbort.signal,
+                writer,
             );
-            if (leaseLost || !renewGitSweepLease(db, projectIdentity, holderId)) {
+            if (
+                leaseLost ||
+                !(writer
+                    ? await writer.renew(projectIdentity, holderId)
+                    : renewGitSweepLease(db, projectIdentity, holderId))
+            ) {
                 leaseLost = true;
                 drainAbort.abort();
                 aborted = true;
@@ -3253,7 +3621,8 @@ export async function embedSessionCompartmentChunks(
         clearInterval(renewal);
         options?.signal?.removeEventListener("abort", forwardCallerAbort);
         try {
-            releaseGitSweepLease(db, projectIdentity, holderId);
+            if (writer) await writer.release(projectIdentity, holderId);
+            else releaseGitSweepLease(db, projectIdentity, holderId);
         } catch (error) {
             // A release-time SQLite error (e.g. lock contention) must not mask the
             // drain's own result/throw. The lease TTL-expires on its own.
@@ -3269,13 +3638,20 @@ export async function embedSessionCompartmentChunks(
     if (providerDown || failedIds.length > 0) {
         const remaining = Math.max(
             failedIds.length,
-            (await countUnembeddedSessionCompartmentsPolite(
-                db,
-                projectIdentity,
-                sessionId,
-                snapshot.chunkModelId,
-                maxInputTokens,
-            )) - skipIds.length,
+            (writer
+                ? await writer.count(
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      maxInputTokens,
+                  )
+                : await countUnembeddedSessionCompartmentsPolite(
+                      db,
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      maxInputTokens,
+                  )) - skipIds.length,
         );
         if (remaining > 0) {
             return {
@@ -3400,7 +3776,7 @@ export async function sweepAllRegisteredProjects(
     chunksEmbedded: number;
     perProject: Map<string, { memories: number; commits: number; chunks: number }>;
 }> {
-    if (projectSweepInProgress) {
+    if (projectSweepInProgress || isEmbeddingHostBusy()) {
         log("[magic-context] project embedding sweep already in progress, skipping this tick");
         return {
             memoriesEmbedded: 0,
@@ -3425,7 +3801,7 @@ export async function sweepAllRegisteredProjects(
             let chunks = 0;
             let consecutiveEmpty = 0;
 
-            while (Date.now() < deadline) {
+            while (Date.now() < deadline && !isEmbeddingHostBusy()) {
                 const count = await embedUnembeddedMemoriesForProject(
                     db,
                     projectIdentity,
@@ -3484,6 +3860,7 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
         disposeProvider(registration.provider);
     }
     projectRegistrations.clear();
+    projectContextUsers.clear();
     shadowRegistrations.clear();
     shadowQueue.length = 0;
     pendingShadowBackfills.clear();
@@ -3498,3 +3875,5 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
     shadowBackfillNow = () => Date.now();
     setBootQuietPeriodForTests(null);
 }
+
+import { inRootAsyncContext } from "../../shared/sqlite";

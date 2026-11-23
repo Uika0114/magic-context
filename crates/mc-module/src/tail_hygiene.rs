@@ -146,7 +146,7 @@ pub(crate) fn real_user_turn_count(projection: &FlatProjection) -> u64 {
 }
 
 fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes.as_ref()))
+    crate::digest::hex(&Sha256::digest(bytes.as_ref()))
 }
 
 fn strip_channel1_reminder_spans(output: &str) -> &str {
@@ -229,17 +229,34 @@ fn part_measurement(
         TailHygienePartKind::File => "file",
         TailHygienePartKind::Excluded => "excluded",
     };
-    let mut hash_input = String::with_capacity(kind_name.len() + content.len() + 1);
-    hash_input.push_str(kind_name);
-    hash_input.push('\0');
-    hash_input.push_str(content);
+    profile_start!(perf_hash, "rt03_part_hash");
+    let mut hash = Sha256::new();
+    hash.update(kind_name.as_bytes());
+    hash.update([0]);
+    hash.update(content.as_bytes());
+    let content_hash = crate::digest::hex(&hash.finalize());
+    profile_end!(perf_hash);
     let active = tag_number.is_some() && !queued_for_drop;
+    // The reminder that asks the agent to call its `ctx_reduce` tool (which
+    // queues tagged parts for removal) names spent tool output and files, and
+    // the tool's guidance tells the agent to keep conversation text, so only
+    // those kinds count as reclaimable.
+    let reclaimable = matches!(
+        kind,
+        TailHygienePartKind::ToolInput
+            | TailHygienePartKind::ToolOutput
+            | TailHygienePartKind::File
+    );
     TailHygienePartMeasurement {
         key,
-        content_hash: hex_digest(hash_input),
+        content_hash,
         kind,
         tokens,
-        u_tokens: if active && !protected { tokens } else { 0 },
+        u_tokens: if reclaimable && active && !protected {
+            tokens
+        } else {
+            0
+        },
         tag_number,
         tag_status: tag_number.map(|_| "active".to_string()),
         protected,
@@ -505,6 +522,7 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
     protected_block_ids: &HashSet<String>,
     pending_drop_target_ids: &HashSet<String>,
 ) -> TailHygieneMeasurement {
+    profile_start!(perf_indexes, "hygiene_indexes");
     let (tags_by_block, tags_by_arc) = tag_numbers_by_block_and_arc(projection, tag_rows);
     let queued_numbers = queued_tag_numbers(tag_rows, pending_drop_target_ids);
     let protected_arc_ids = projection
@@ -525,17 +543,22 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
         .blocks
         .iter()
         .filter_map(|block| {
-            let mc_store::CkKind::ToolResult { output, .. } = &block.wire.kind else {
+            let mc_store::CkKind::ToolResult { output, .. } = &block.wire_shape().kind else {
                 return None;
             };
-            if is_drop_sentinel(&tool_output_content(&output.kind)) {
+            let text = block
+                .scalar_text()
+                .unwrap_or_else(|| std::borrow::Cow::Owned(tool_output_content(&output.kind)));
+            if is_drop_sentinel(&text) {
                 block.arc_id.as_deref()
             } else {
                 None
             }
         })
         .collect::<HashSet<_>>();
+    profile_end!(perf_indexes);
 
+    profile_start!(perf_parts, "hygiene_parts");
     let mut parts = Vec::with_capacity(projection.blocks.len());
     let mut u = 0i64;
     let mut t = 0i64;
@@ -563,11 +586,10 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
             &protected_arc_ids,
         );
         let queued_for_drop = tag_number.is_some_and(|number| queued_numbers.contains(&number));
-        let measured = match &block.wire.kind {
-            mc_store::CkKind::Text { text }
-                if block.role == "user" || block.role == "assistant" =>
-            {
-                let content = caveman_content(&caveman_payloads, block).unwrap_or(text);
+        let measured = match &block.wire_shape().kind {
+            mc_store::CkKind::Text { .. } if block.role == "user" || block.role == "assistant" => {
+                let text = block.scalar_text().expect("text payload");
+                let content = caveman_content(&caveman_payloads, block).unwrap_or(&text);
                 let content = strip_channel1_reminder_spans(content);
                 if content.is_empty() || is_drop_sentinel(content) {
                     excluded_part(key, content)
@@ -596,7 +618,9 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
                 )
             }
             mc_store::CkKind::ToolResult { output, .. } => {
-                let raw_content = tool_output_content(&output.kind);
+                let raw_content = block
+                    .scalar_text()
+                    .unwrap_or_else(|| std::borrow::Cow::Owned(tool_output_content(&output.kind)));
                 let content = strip_channel1_reminder_spans(&raw_content);
                 if content.is_empty() || is_drop_sentinel(content) {
                     excluded_part(key, content)
@@ -637,6 +661,8 @@ pub(crate) fn measure_tail_hygiene_with_pending_drops(
         u = u.saturating_add(measured.u_tokens.max(0));
         parts.push(measured);
     }
+    profile_end!(perf_parts);
+    profile_start!(_perf_signature, "hygiene_signature");
     let mut signature_input = String::new();
     for part in &parts {
         let _ = write!(signature_input, "{}:{}\0", part.key, part.content_hash);
@@ -842,6 +868,7 @@ pub(crate) fn refresh_tail_hygiene_baseline_calibrated(
     now_ms: i64,
     calibration: HygieneCalibration,
 ) -> TailHygieneRefresh {
+    profile_start!(perf_buckets, "hygiene_refresh_buckets");
     let TailHygieneMeasurement {
         content_signature,
         parts,
@@ -858,17 +885,21 @@ pub(crate) fn refresh_tail_hygiene_baseline_calibrated(
         calibration
     };
     let effective_token_buckets = token_buckets(&parts);
+    profile_end!(perf_buckets);
     // A defer pass cannot attribute an unexplainable change to an append, and this
     // walk measures the rendered tail rather than producing wire bytes, so it
     // re-measures instead of holding the stale baseline until the next cache-busting
     // pass. Holding left the reclaim reminders unevaluable for as long as the session
     // went without a bust.
+    profile_start!(perf_compare, "hygiene_refresh_compare");
     let comparison = match previous {
         Some(previous) if !cache_busting => {
             Some(same_measured_prefix(&previous.baseline_parts, &parts))
         }
         _ => None,
     };
+    profile_end!(perf_compare);
+    profile_start!(_perf_baseline, "hygiene_refresh_baseline");
     let (valid_delta, mismatch) = match comparison {
         Some(PrefixComparison::Valid {
             boundary_advance_u,
@@ -926,6 +957,8 @@ pub(crate) fn refresh_tail_hygiene_baseline_calibrated(
             evaluable: true,
             generation_invalidated: false,
             baseline_parts: frozen.baseline_parts,
+            protected_tools_policy: previous
+                .and_then(|baseline| baseline.protected_tools_policy.clone()),
             content_signature,
             channel1_post_reduce_grace_baseline_u: previous
                 .and_then(|baseline| baseline.channel1_post_reduce_grace_baseline_u),
@@ -1017,6 +1050,90 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
 
+    #[test]
+    fn streamed_part_hash_matches_concatenated_reference_for_every_kind() {
+        for (kind, name, expected_u) in [
+            (TailHygienePartKind::Text, "text", 0),
+            (TailHygienePartKind::ToolInput, "toolInput", 3),
+            (TailHygienePartKind::ToolOutput, "toolOutput", 3),
+            (TailHygienePartKind::File, "file", 3),
+            (TailHygienePartKind::Excluded, "excluded", 0),
+        ] {
+            for content in ["", "\0", "\"\\\n\r", "é漢字🙂§17§", "[dropped §1§]"] {
+                let reference = format!("{name}\0{content}");
+                let expected = format!("{:x}", Sha256::digest(reference.as_bytes()));
+                let actual =
+                    part_measurement("key".into(), kind, content, 3, Some(1), false, false);
+                assert_eq!(actual.content_hash, expected);
+                assert_eq!(actual.tokens, 3);
+                assert_eq!(actual.u_tokens, expected_u, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release-only signature checkpoint prototype; no production cache"]
+    fn signature_checkpoint_prototype_matches_full_hash() {
+        if cfg!(debug_assertions) {
+            panic!("run the prototype with --release");
+        }
+        let parts: Vec<_> = (0_u64..23_000)
+            .map(|i| {
+                (
+                    format!("recorded-shape-{i}#0\0text"),
+                    hex_digest(i.to_le_bytes()),
+                )
+            })
+            .collect();
+        // SHA-256 continuation preserves the existing ordered byte stream. A
+        // tree/Merkle digest would not be a substitute for this content signature.
+        let mut prefix = Sha256::new();
+        let mut prefix_bytes = 0;
+        for (key, hash) in &parts[..parts.len() - 1] {
+            let bytes = format!("{key}:{hash}\0");
+            prefix_bytes += bytes.len();
+            prefix.update(bytes.as_bytes());
+        }
+        let mut full_costs = Vec::new();
+        let mut checkpoint_costs = Vec::new();
+        for pass in 0..23 {
+            let hash = hex_digest(format!("streaming-{pass}"));
+            crate::per_pass_profile::begin_pass();
+            profile_start!(perf_full, "full_signature");
+            let mut input = String::new();
+            for (key, content_hash) in &parts[..parts.len() - 1] {
+                let _ = write!(input, "{}:{}\0", key, content_hash);
+            }
+            let key = &parts.last().unwrap().0;
+            let _ = write!(input, "{}:{}\0", key, hash);
+            let full = hex_digest(input);
+            profile_end!(perf_full);
+            profile_start!(perf_checkpoint, "checkpoint_signature");
+            let mut candidate = prefix.clone();
+            candidate.update(format!("{key}:{hash}\0").as_bytes());
+            let checkpoint = format!("{:x}", candidate.finalize());
+            profile_end!(perf_checkpoint);
+            let costs = crate::per_pass_profile::end_pass();
+            assert_eq!(checkpoint, full, "signature bytes differ on pass {pass}");
+            if pass >= 3 {
+                full_costs.push(costs["full_signature"].thread_cpu_ms);
+                checkpoint_costs.push(costs["checkpoint_signature"].thread_cpu_ms);
+            }
+        }
+        let median = |mut costs: Vec<f64>| {
+            costs.sort_by(f64::total_cmp);
+            (costs[9] + costs[10]) / 2.0
+        };
+        println!(
+            "SIGNATURE_PROTOTYPE {}",
+            json!({"parts":parts.len(), "stable_prefix_bytes":prefix_bytes,
+                "samples":20, "byte_comparisons":23,
+                "checkpoint_bytes":std::mem::size_of::<Sha256>(),
+                "full_cpu_p50_ms":median(full_costs),
+                "checkpoint_cpu_p50_ms":median(checkpoint_costs)})
+        );
+    }
+
     fn message(mid: &str, ordinal: u64, role: &str, blocks: Vec<CkKind>) -> CkIngressMessage {
         CkIngressMessage {
             mid: mid.to_string(),
@@ -1039,6 +1156,20 @@ mod tests {
             vec![CkKind::Text {
                 text: value.to_string(),
             }],
+        )
+    }
+
+    fn file(mid: &str, ordinal: u64, value: &str) -> CkIngressMessage {
+        message(
+            mid,
+            ordinal,
+            "user",
+            vec![CkKind::Media(MediaBlock {
+                kind: MediaKind::File,
+                media_type: "text/plain".to_string(),
+                filename: None,
+                source: Value::String(value.to_string()),
+            })],
         )
     }
 
@@ -1426,7 +1557,7 @@ mod tests {
     #[test]
     fn defer_delta_and_boundary_advance_are_additive() {
         let base = vec![
-            text("old", 1, &"old mass ".repeat(2_000)),
+            file("old", 1, &"old mass ".repeat(2_000)),
             text("recent", 2, "recent"),
         ];
         let tags = vec![tag(1, "old#0"), tag(2, "recent#0")];
@@ -1564,8 +1695,8 @@ mod tests {
     #[test]
     fn queued_drop_mass_uses_a_defer_delta_without_changing_t_or_the_frozen_baseline() {
         let messages = vec![
-            text("queued", 1, &"mass ".repeat(25_000)),
-            text("remaining", 2, &"mass ".repeat(45_000)),
+            file("queued", 1, &"mass ".repeat(25_000)),
+            file("remaining", 2, &"mass ".repeat(45_000)),
             text("untagged", 3, &"mass ".repeat(30_000)),
         ];
         let tags = vec![tag(1, "queued#0"), tag(2, "remaining#0")];
@@ -2144,7 +2275,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_mutant_changes_neither_term_but_tagged_text_mutant_reddens() {
+    fn reasoning_changes_neither_term_and_tagged_prose_only_changes_t() {
         let tags = vec![tag(1, "visible#0")];
         let base = vec![
             text("visible", 1, "kept text"),
@@ -2193,7 +2324,8 @@ mod tests {
             0,
             &HashSet::new(),
         );
-        assert_ne!((text_measured.u, text_measured.t), (measured.u, measured.t));
+        assert_eq!((text_measured.u, measured.u), (0, 0));
+        assert!(text_measured.t > measured.t);
     }
 
     #[test]
@@ -2302,8 +2434,7 @@ mod tests {
             0,
             &HashSet::new(),
         );
-        let tagged_text_tokens = estimated_tokens("before") + estimated_tokens("after");
-        assert_eq!(measured.u, tagged_text_tokens);
-        assert!(measured.t > measured.u);
+        assert_eq!(measured.u, 0);
+        assert!(measured.t > estimated_tokens("before") + estimated_tokens("after"));
     }
 }

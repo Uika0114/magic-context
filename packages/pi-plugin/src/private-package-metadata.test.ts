@@ -19,7 +19,7 @@ const sdkNames = [
 describe("private Pi candidate metadata", () => {
 	it("keeps the private artifact and extension entry identities explicit", () => {
 		expect(manifest.name).toBe("@uika0114/pi-magic-context");
-		expect(manifest.version).toBe("0.44.3-uika.7");
+		expect(manifest.version).toBe("0.49.71-uika.1");
 		expect(manifest.private).toBe(true);
 		expect(manifest.repository.url).toBe(
 			"https://github.com/Uika0114/magic-context",
@@ -75,10 +75,13 @@ describe("private Pi candidate metadata", () => {
 		expect(manifest.peerDependenciesMeta.typebox.optional).toBe(true);
 	});
 
-	it("uses selective script-relative prebuild cleanup and explicit full clean", () => {
+	it("uses upstream selective prebuild cleanup, worker entries and explicit full clean", () => {
 		expect(manifest.scripts.build).toContain(
-			"&& node scripts/clean-dist.mjs &&",
+			"&& bun ../../scripts/clean-dist-chunks.mjs dist ",
 		);
+		expect(manifest.scripts.build).toContain("migration-worker.js");
+		expect(manifest.scripts.build).toContain("auto-search-worker.ts");
+		expect(manifest.scripts.build).toContain("--external @earendil-works/pi-ai");
 		expect(manifest.scripts.build).not.toMatch(/\brm\s|clean-dist\.mjs --all/);
 		expect(manifest.scripts.clean).toBe("node scripts/clean-dist.mjs --all");
 		expect(manifest.scripts["test:clean"]).toBe(

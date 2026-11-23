@@ -16,7 +16,10 @@ import {
 	type ManualRunResult,
 	runManualDream,
 } from "@magic-context/core/features/magic-context/dreamer/task-scheduler";
-import { DreamTokenBudgetExceeded } from "@magic-context/core/features/magic-context/dreamer/token-budget";
+import {
+	DreamTokenBudgetExceeded,
+	type DreamTokenBudgetState,
+} from "@magic-context/core/features/magic-context/dreamer/token-budget";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	isPiMaintenancePaused,
@@ -24,12 +27,21 @@ import {
 } from "@magic-context/core/features/magic-context/pi-maintenance";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { startDreamScheduleTimer as defaultStartDreamScheduleTimer } from "@magic-context/core/plugin/dream-timer";
+import { extractLatestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
 import { log } from "@magic-context/core/shared/logger";
 import type { ModelHarness } from "@magic-context/core/shared/model-resolution";
+import {
+	noteModelActivityMonitored,
+	noteModelOutputReceived,
+} from "@magic-context/core/shared/model-suggestion-retry";
+import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import type { CompletedSubagentToolCall } from "@magic-context/core/shared/subagent-runner";
 import { HiddenAgentStepLimit } from "@magic-context/core/v2/hooks/hidden-child";
 import { ensureProjectRegisteredFromPiDirectory } from "../embedding-bootstrap";
+import { isPiModelRegistered } from "../model-chain-health";
+import { ZEN_FREE_TIER_FAILURE } from "../pi-zen-free-tier";
 import { PiSubagentRunner } from "../subagent-runner";
+import { piEventShowsModelOutput } from "./model-activity";
 import { createPiPrimerRawProviderFactory } from "./primer-raw-provider-pi";
 import { PiRetrospectiveRawProvider } from "./retrospective-raw-provider-pi";
 
@@ -37,6 +49,8 @@ export interface PiDreamerOptions {
 	db: ContextDatabase;
 	projectDir: string;
 	projectIdentity: string;
+	/** Directory selected by the live Pi session manager. */
+	sessionDir?: string;
 	/** One stable token per full Pi extension instance. */
 	registrationOwner: object;
 	/** Resolved runnable DreamerConfig from loadPiConfig(). When disable=true, the caller does not register. */
@@ -44,7 +58,7 @@ export interface PiDreamerOptions {
 	modelRegistry?: { find(provider: string, modelId: string): unknown };
 	sampleDreamRun?: () => {
 		dreamerConfig?: DreamerConfig;
-		mural?: { enabled: boolean; model?: string };
+		mural?: { enabled: boolean };
 		gitCommitIndexing?: PiDreamerOptions["gitCommitIndexing"];
 	};
 	/** Active Pi-compatible host used to select per-harness model configuration. */
@@ -65,7 +79,8 @@ export interface PiDreamerOptions {
 	 */
 	memoryEnabled: boolean;
 	retinaHandoff?: boolean;
-	mural?: { enabled: boolean; model?: string };
+	smartNotesEnabled?: boolean;
+	mural?: { enabled: boolean };
 	language?: string;
 	gitCommitIndexing: {
 		enabled: boolean;
@@ -98,6 +113,7 @@ interface SessionMessagesArgs {
 }
 
 interface SessionPromptArgs extends SessionMessagesArgs {
+	tokenBudget?: number;
 	body?: unknown;
 	signal?: AbortSignal | null;
 }
@@ -125,6 +141,7 @@ interface ProjectRegistration {
 	 *  switch and rebuild against the new checkout + its config instead of
 	 *  silently reusing the first one. */
 	projectDir: string;
+	sessionDir?: string;
 	modelRegistry?: PiDreamerOptions["modelRegistry"];
 }
 
@@ -154,16 +171,20 @@ export function validatePiDreamerModels(
 			if (harness === "omp" && model.startsWith("@")) return true;
 			let available = resolved.get(model);
 			if (available === undefined) {
-				const separator = model.indexOf("/");
-				available =
-					separator > 0 &&
-					Boolean(
-						registry.find(
-							model.slice(0, separator),
-							model.slice(separator + 1),
-						),
-					);
-				resolved.set(model, available);
+				available = isPiModelRegistered(model, registry, harness);
+				// Positives only. OMP hydrates discovery-backed providers such as
+				// `litellm` from a fire-and-forget boot refresh that the startup
+				// path never awaits (config/model-registry.ts
+				// `#refreshRuntimeDiscoveries`, main.ts `refreshInBackground`), and
+				// extension `registerProvider` calls are themselves queued until
+				// after extension loading -- so a miss during registration usually
+				// means "not yet", not "absent". Remembering the miss pinned the
+				// historian off for the whole process even after the model became
+				// visible; OMP's own consumers re-check after awaiting instead
+				// (session/agent-session.ts `#retryInactiveAdvisorAfterModelDiscovery`).
+				// A genuinely absent model costs one extra `find()` per re-resolution,
+				// which happens per transform pass.
+				if (available) resolved.set(model, available);
 			}
 			if (available) return true;
 			if (!warnedUnknownModels.has(model)) {
@@ -236,7 +257,6 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 	if (isPiMaintenancePaused()) return;
 	const directory = resolve(opts.projectDir);
 	if (
-		opts.config.disable === true ||
 		// A directory the identity resolver refuses (home, or a folder inside a
 		// dotfiles repository rooted at home) arrives with an empty identity.
 		// It is not a project, so nothing may be scheduled under that key.
@@ -265,6 +285,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		if (
 			existing.generation &&
 			existing.projectDir === opts.projectDir &&
+			existing.sessionDir === opts.sessionDir &&
 			(!opts.modelRegistry || existing.modelRegistry)
 		) {
 			return;
@@ -316,6 +337,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 			memoryEnabled: opts.memoryEnabled,
 			embeddingConfig: opts.embeddingConfig,
 			retinaHandoff: opts.retinaHandoff,
+			smartNotesEnabled: opts.smartNotesEnabled,
 			mural: opts.mural,
 			ensureRegistered: ensureProjectRegisteredFromPiDirectory,
 			// Pi retrospectives read JSONL messages and context.db activity, not
@@ -324,11 +346,15 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				new PiRetrospectiveRawProvider({
 					projectCwd: opts.projectDir,
 					contextDb: opts.db,
+					hostSessionDir: opts.sessionDir,
 				}),
 			// SCHEDULED refresh-primers likewise needs the Pi JSONL factory so its
 			// open-book seed renders raw U:/TC: lines; without it the scheduled task
 			// silently ran closed-book (the manual /ctx-dream path already wires this).
-			primerRawProviderFactory: createPiPrimerRawProviderFactory(),
+			primerRawProviderFactory: createPiPrimerRawProviderFactory({
+				hostSessionDir: opts.sessionDir,
+				projectCwd: opts.harness === "pi" ? opts.projectDir : undefined,
+			}),
 		}).then((timerCleanup) => {
 			if (cancelled) {
 				// A stale registration must release its timer resource even when a newer
@@ -365,6 +391,11 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		}
 		const sampled = manualOpts.sampleDreamRun?.();
 		const dreamerConfig = sampled?.dreamerConfig ?? manualOpts.config;
+		if (dreamerConfig.disable === true) {
+			throw new Error(
+				`Pi dreamer is disabled for project ${opts.projectIdentity}`,
+			);
+		}
 		const mural = sampled?.mural ?? manualOpts.mural;
 		const manualClient = createPiDreamerClient(
 			manualOpts,
@@ -378,13 +409,15 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		const manualRun = runManualDream({
 			db: manualOpts.db,
 			projectIdentity: manualOpts.projectIdentity,
+			projectMemoryEnabled: manualOpts.memoryEnabled,
+			smartNotesEnabled: manualOpts.smartNotesEnabled,
 			tasks: manualOpts.modelRegistry
 				? validatePiDreamerModels(
 						buildDreamTaskRuntimeConfigs(
 							dreamerConfig,
 							manualOpts.harness,
 							manualOpts.language,
-							mural?.model,
+							manualOpts.smartNotesEnabled,
 						),
 						manualOpts.modelRegistry,
 						manualOpts.harness,
@@ -393,7 +426,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 						dreamerConfig,
 						manualOpts.harness,
 						manualOpts.language,
-						mural?.model,
+						manualOpts.smartNotesEnabled,
 					),
 			executor: createDreamTaskExecutor({
 				client: manualClient as never,
@@ -402,12 +435,18 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				retrospectiveRawProvider: new PiRetrospectiveRawProvider({
 					projectCwd: manualOpts.projectDir,
 					contextDb: manualOpts.db,
+					hostSessionDir: manualOpts.sessionDir,
 				}),
-				primerRawProviderFactory: createPiPrimerRawProviderFactory(),
+				primerRawProviderFactory: createPiPrimerRawProviderFactory({
+					hostSessionDir: manualOpts.sessionDir,
+					projectCwd:
+						manualOpts.harness === "pi" ? manualOpts.projectDir : undefined,
+				}),
 				userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreamerConfig),
 				ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
 				language: manualOpts.language,
 				retinaHandoff: manualOpts.retinaHandoff,
+				smartNotesEnabled: manualOpts.smartNotesEnabled,
 				mural,
 			}),
 			task,
@@ -432,6 +471,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		},
 		runManual,
 		projectDir: opts.projectDir,
+		sessionDir: opts.sessionDir,
 		modelRegistry: opts.modelRegistry,
 	});
 }
@@ -527,6 +567,17 @@ export async function awaitInFlightDreamers(
 	await Promise.allSettled(runs);
 }
 
+/**
+ * Minutes the Pi subprocess may run past its task's own timeout. The executor's
+ * abort signal ends a task at its configured timeout; the subprocess ceiling
+ * sits this far above it, so the signal always fires first and the run is
+ * reported as the task's timeout rather than a killed runner.
+ */
+const RUNNER_TIMEOUT_HEADROOM_MINUTES = 5;
+
+/** Task timeout assumed when the dream session's task can't be identified. */
+const UNKNOWN_TASK_TIMEOUT_MINUTES = 30;
+
 function createPiDreamerClient(
 	opts: PiDreamerOptions,
 	onAdjunctsRefreshNeeded = opts.onAdjunctsRefreshNeeded,
@@ -537,12 +588,16 @@ function createPiDreamerClient(
 	readTokenBudget: (
 		task: string,
 	) => { spent: number; finalizeFired: boolean } | undefined;
+	readChildTokenBudget: (
+		sessionId: string,
+	) => DreamTokenBudgetState | undefined;
 } {
 	const runner = piSubagentRunnerFactory();
 	const budgetStates = new Map<
 		string,
 		{ spent: number; finalizeFired: boolean }
 	>();
+	const childBudgetStates = new Map<string, DreamTokenBudgetState>();
 	const assertRegistrationOwnerActive = (): void => {
 		if (!isRegistrationOwnerActive()) {
 			throw new Error(
@@ -587,8 +642,13 @@ function createPiDreamerClient(
 				// fallbackModels: undefined; passing the dreamer-level chain here would
 				// double-iterate and override a task's own (possibly empty) chain.
 				const perTaskModel = extractBodyModel(args);
-				const requestedAgent =
-					extractBodyAgent(args) ?? "magic-context-dreamer";
+				const requestedAgent = extractBodyAgent(args) ?? "magic-context-dreamer";
+				const accountingTask = accountingTaskFromTitle(dreamSession.title);
+				const taskConfig = accountingTask
+					? buildDreamTaskRuntimeConfigs(getDreamerConfig(), opts.harness).find(
+							(entry) => entry.task === accountingTask,
+						)
+					: undefined;
 				const controller = new AbortController();
 				let controllers = dreamAbortControllers.get(opts.registrationOwner);
 				if (!controllers) {
@@ -596,16 +656,28 @@ function createPiDreamerClient(
 					dreamAbortControllers.set(opts.registrationOwner, controllers);
 				}
 				controllers.add(controller);
+				noteModelActivityMonitored(args.signal ?? undefined);
 				const runPromise = runner.run({
+					onProgress: (progress) => {
+						if (
+							progress.type === "raw_event" &&
+							piEventShowsModelOutput(progress.event)
+						)
+							noteModelOutputReceived(args.signal ?? undefined);
+					},
 					agent: requestedAgent,
 					systemPrompt,
 					userMessage,
 					model: perTaskModel,
 					fallbackModels: undefined,
-					// The executor enforces the per-task timeout via its abort signal;
-					// give the subprocess a generous ceiling so the signal is the
-					// authority (not a second, conflicting wall-clock here).
-					timeoutMs: 30 * 60 * 1000,
+					// The executor enforces the per-task timeout via its abort signal.
+					// The subprocess ceiling follows that timeout plus headroom, so it
+					// never ends a task the signal would still let run.
+					timeoutMs:
+						((taskConfig?.timeoutMinutes ?? UNKNOWN_TASK_TIMEOUT_MINUTES) +
+							RUNNER_TIMEOUT_HEADROOM_MINUTES) *
+						60 *
+						1000,
 					cwd: dreamSession.directory,
 					signal: args.signal
 						? AbortSignal.any([args.signal, controller.signal])
@@ -617,33 +689,80 @@ function createPiDreamerClient(
 					maxOutputTokens: getMaxOutputTokens(),
 					accountingSessionId: opts.projectIdentity,
 					accountingSubagent: "dreamer",
-					accountingTask: accountingTaskFromTitle(dreamSession.title),
-					tokenBudget: (() => {
-						const task = accountingTaskFromTitle(dreamSession.title);
-						if (!task) return undefined;
-						return buildDreamTaskRuntimeConfigs(
-							getDreamerConfig(),
-							opts.harness,
-						).find((entry) => entry.task === task)?.tokenBudget;
-					})(),
+					accountingTask,
+					accountingModelConfigKey: taskConfig?.modelConfigKey,
+					tokenBudget: args.tokenBudget ?? taskConfig?.tokenBudget,
 				});
 				inFlightDreams.set(runPromise, opts.registrationOwner);
 				try {
 					const result = await runPromise;
 					const budget = result.meta?.tokenBudget as
-						| { spent?: number; finalizeFired?: boolean }
+						| DreamTokenBudgetState
 						| undefined;
+					if (budget) {
+						const prior = childBudgetStates.get(sessionId);
+						childBudgetStates.set(sessionId, {
+							...budget,
+							budget: prior?.budget ?? budget.budget,
+							spent: (prior?.spent ?? 0) + budget.spent,
+							finalizeFired:
+								(prior?.finalizeFired ?? false) || budget.finalizeFired,
+						});
+					}
 					const budgetTask = accountingTaskFromTitle(dreamSession.title);
 					if (budgetTask && budget && typeof budget.spent === "number") {
 						const prior = budgetStates.get(budgetTask);
 						budgetStates.set(budgetTask, {
 							spent: (prior?.spent ?? 0) + budget.spent,
 							finalizeFired:
-								(prior?.finalizeFired ?? false) ||
-								budget.finalizeFired === true,
+								(prior?.finalizeFired ?? false) || budget.finalizeFired === true,
 						});
 					}
 					assertRegistrationOwnerActive();
+					const mappingMessages = result.meta?.mappingMessages;
+					const isVerification =
+						budgetTask === "verify" || budgetTask === "verify-broad";
+					const hasMemoryDecisions =
+						(budgetTask === "map-memories" || isVerification) &&
+						result.meta?.failureClass !== ZEN_FREE_TIER_FAILURE &&
+						Array.isArray(mappingMessages);
+					if (hasMemoryDecisions) {
+						// Retain decisions before raising a step/timeout error; the shared
+						// mapper/verifier reads this session to bank closed decisions.
+						dreamSession.messages = mappingMessages
+							.filter(isRecord)
+							.filter((message) => message.role === "assistant")
+							.map((message) =>
+								makeMessage(
+									"assistant",
+									Array.isArray(message.content)
+										? message.content
+												.filter(isRecord)
+												.flatMap((part): SyntheticPart[] =>
+													part.type === "text" && typeof part.text === "string"
+														? [{ type: "text", text: part.text }]
+														: part.type === "toolCall"
+															? syntheticToolParts(1)
+															: [],
+												)
+										: [],
+								),
+							);
+						// Pi may retain only tool turns while its runner keeps the final text separately.
+						if (
+							result.ok &&
+							result.assistantText?.trim() &&
+							!dreamSession.messages.some((message) =>
+								extractLatestAssistantText([message])?.trim(),
+							)
+						) {
+							dreamSession.messages.push(
+								makeMessage("assistant", [
+									{ type: "text", text: result.assistantText },
+								]),
+							);
+						}
+					}
 					if (!result.ok) {
 						if (result.reason === "token_budget") {
 							throw new DreamTokenBudgetExceeded(
@@ -668,21 +787,22 @@ function createPiDreamerClient(
 						}
 						throw error;
 					}
-					dreamSession.messages = [
-						makeMessage("user", [{ type: "text", text: userMessage }]),
-						makeMessage("assistant", [
-							// Synthetic tool parts first so investigationToolCallCount
-							// (refresh-primers grounding gate) sees the agent's tool use,
-							// then the final answer text when the runner produced one.
-							...syntheticToolParts(
-								result.toolCallCount ?? 0,
-								result.completedToolCalls,
-							),
-							...(result.assistantText
-								? [{ type: "text" as const, text: result.assistantText }]
-								: []),
-						]),
-					];
+					if (!hasMemoryDecisions)
+						dreamSession.messages = [
+							makeMessage("user", [{ type: "text", text: userMessage }]),
+							makeMessage("assistant", [
+								// Synthetic tool parts first so investigationToolCallCount
+								// (refresh-primers grounding gate) sees the agent's tool use,
+								// then the final answer text when the runner produced one.
+								...syntheticToolParts(
+									result.toolCallCount ?? 0,
+									result.completedToolCalls,
+								),
+								...(result.assistantText
+									? [{ type: "text" as const, text: result.assistantText }]
+									: []),
+							]),
+						];
 					// G5: fire conservatively after every successful dreamer task. Many
 					// dreamer tasks (verify, curate, docs) don't touch the system-
 					// prompt adjuncts, but improve / maintain-docs / user-memory-review
@@ -704,18 +824,27 @@ function createPiDreamerClient(
 		},
 		delete: async (args: SessionDeleteArgs) => {
 			sessionsById.delete(args.path.id);
+			childBudgetStates.delete(args.path.id);
 			return {};
 		},
 	};
 
 	return {
+		// Pi runs background tasks in --no-session subprocesses, so they never
+		// appear in the user's session list and need no parent to hide them.
+		backgroundSessionsAreHidden: true,
 		session,
 		readTokenBudget: (task: string) => budgetStates.get(task),
+		readChildTokenBudget: (sessionId: string) =>
+			childBudgetStates.get(sessionId),
 		resetDreamTokenBudget: (task: string) => budgetStates.delete(task),
 	} as unknown as DreamTimerClient & {
 		readTokenBudget: (
 			task: string,
 		) => { spent: number; finalizeFired: boolean } | undefined;
+		readChildTokenBudget: (
+			sessionId: string,
+		) => DreamTokenBudgetState | undefined;
 		resetDreamTokenBudget: (task: string) => void;
 	};
 }
@@ -740,7 +869,10 @@ function accountingTaskFromTitle(title: string | undefined): string | null {
 	const task = title.slice("magic-context-dream-".length);
 	if (!title.startsWith("magic-context-dream-") || task.length === 0)
 		return null;
-	return task === "classify" ? "classify-memories" : task;
+	// Two child titles use a shorter name than their configured task.
+	if (task === "classify") return "classify-memories";
+	if (task === "user-memories") return "review-user-memories";
+	return task;
 }
 
 function readSessionTitle(args: { body?: unknown }): string | undefined {
@@ -872,6 +1004,7 @@ function makeMessage(
 }
 
 export const __test = {
+	accountingTaskFromTitle,
 	registeredProjectCount: () => registeredProjects.size,
 	clearRegistrationGeneration: (projectIdentity: string) => {
 		const registration = registeredProjects.get(projectIdentity);

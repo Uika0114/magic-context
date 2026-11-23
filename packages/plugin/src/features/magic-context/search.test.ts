@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { activeEmbeddingSessions } from "../../hooks/magic-context/embed-session-state";
 import { Database } from "../../shared/sqlite";
 
 let queryEmbedding: Float32Array | null = null;
@@ -17,13 +18,22 @@ import {
 } from "./compartment-chunk-embedding";
 import { appendCompartments, getCompartments, replaceSessionFacts } from "./compartment-storage";
 import { getMemoryById, insertMemory, resetEmbeddingCacheForTests, saveEmbedding } from "./memory";
+import {
+    __resetLocalEmbeddingPoolingForTests,
+    __setLocalEmbeddingPoolingForTests,
+} from "./memory/local-embedding-pooling";
 import { ensureMessagesIndexed } from "./message-index";
 import { runMigrations } from "./migrations";
 import {
     _resetProjectEmbeddingRegistryForTests,
     registerProjectEmbedding,
 } from "./project-embedding-registry";
-import { parseIdShapedQuery, type UnifiedSearchOptions, unifiedSearch } from "./search";
+import {
+    formatSearchResults,
+    parseIdShapedQuery,
+    type UnifiedSearchOptions,
+    unifiedSearch,
+} from "./search";
 import { initializeDatabase } from "./storage-db";
 import { addNote, dismissNote, updateNote } from "./storage-notes";
 import { createPrimer } from "./storage-primers";
@@ -102,6 +112,7 @@ afterEach(() => {
     rawMessagesBySession.clear();
     resetEmbeddingCacheForTests();
     _resetProjectEmbeddingRegistryForTests();
+    __resetLocalEmbeddingPoolingForTests();
 });
 
 describe("unifiedSearch", () => {
@@ -113,6 +124,56 @@ describe("unifiedSearch", () => {
 
     afterEach(() => {
         closeQuietly(db);
+    });
+
+    it.each([false, true])("memory hint scores use full text (%s)", async (embeddingEnabled) => {
+        const snapshot = registerEmbeddingProject(db, "/repo/hint-preview");
+        const fullContent = `${"unrelated ".repeat(40)}historian cache wiring`;
+        const memory = insertMemory(db, {
+            projectPath: "/repo/hint-preview",
+            category: "WORKFLOW_RULES",
+            content: fullContent,
+        });
+        saveEmbedding(db, memory.id, new Float32Array([1, 0]), snapshot.modelId);
+        queryEmbedding = new Float32Array([1, 0]);
+        const options: UnifiedSearchOptions = {
+            sources: ["memory"],
+            embeddingEnabled,
+            embedQuery,
+            isEmbeddingRuntimeEnabled,
+            memoryEnabled: true,
+            gitCommitsEnabled: false,
+            countRetrievals: false,
+            measurementDisabled: true,
+        };
+        const explicit = await unifiedSearch(
+            db,
+            "session-1",
+            "/repo/hint-preview",
+            "historian cache wiring",
+            options,
+        );
+        const hints = await unifiedSearch(
+            db,
+            "session-1",
+            "/repo/hint-preview",
+            "historian cache wiring",
+            { ...options, autoHint: true },
+        );
+        expect(explicit).toHaveLength(1);
+        expect(hints).toHaveLength(1);
+        expect(explicit[0]).toMatchObject({
+            source: "memory",
+            memoryId: memory.id,
+            matchType: embeddingEnabled ? "hybrid" : "fts",
+        });
+        expect(explicit[0].content.length).toBe(220);
+        expect(explicit[0].content).not.toContain("historian");
+        const { relevanceScore, ...hintDisplay } = hints[0];
+        expect(relevanceScore).toBe(0.8000000000000002);
+        expect(hintDisplay).toEqual(explicit[0]);
+        expect(JSON.stringify(explicit)).not.toContain("historian");
+        expect(formatSearchResults("query", explicit, "session-1")).not.toContain("historian");
     });
 
     it("returns promoted Primers through explicit recall search", async () => {
@@ -139,6 +200,51 @@ describe("unifiedSearch", () => {
             expect(results[0].question).toBe("How does the cache system work?");
             expect(results[0].support).toBe(2);
         }
+    });
+
+    it.each([
+        ["junction", "fts", false],
+        ["unrelated lexical query", "semantic", true],
+    ] as const)("returns full explicit Primer hits and bounded previews (%s)", async (query, matchType, semantic) => {
+        const answer = `${"Synthetic evidence. ".repeat(70)}PRIMER_ANSWER_TAIL`;
+        const primerId = createPrimer(db, {
+            projectPath: "git:test",
+            question: "How does the junction work?",
+            answer,
+            questionEmbedding: new Float32Array([1, 0]),
+            questionEmbeddingModelId: "synthetic-model",
+            totalSupport: 2,
+            lastObservedAt: 10,
+            sourceCandidateIds: [],
+        });
+        const options: UnifiedSearchOptions = {
+            sources: ["primer"],
+            rerank: false,
+            measurementDisabled: true,
+            embeddingEnabled: semantic,
+            embeddingModelIdOverride: "synthetic-model",
+            isEmbeddingRuntimeEnabled,
+            embedQuery: async () => new Float32Array([1, 0]),
+        };
+        const explicit = await unifiedSearch(db, "s", "git:test", query, {
+            ...options,
+            explicitSearch: true,
+        });
+        expect(explicit).toEqual([
+            expect.objectContaining({
+                source: "primer",
+                primerId,
+                matchType,
+                content: `Q: How does the junction work?\nA: ${answer}`,
+            }),
+        ]);
+        const automatic = await unifiedSearch(db, "s", "git:test", query, {
+            ...options,
+            autoHint: true,
+        });
+        expect(automatic).toHaveLength(1);
+        expect(automatic[0].content).not.toContain("PRIMER_ANSWER_TAIL");
+        expect(automatic[0].content.length).toBeLessThan(answer.length);
     });
 
     it("recovers identifier-bearing questions without embeddings while preserving exact-hit output", async () => {
@@ -541,6 +647,93 @@ describe("unifiedSearch", () => {
                 )
                 .get("ses-dated"),
         ).toEqual({ message_time_ms: null });
+    });
+
+    it("matches message text only, never the indexed role column", async () => {
+        rawMessagesBySession.set("ses-role", [
+            {
+                ordinal: 1,
+                id: "role-only",
+                role: "user",
+                parts: [{ type: "text", text: "login keeps failing on staging" }],
+                createdAt: 2_000,
+            },
+            {
+                ordinal: 2,
+                id: "content-match",
+                role: "assistant",
+                parts: [{ type: "text", text: "the users login flow now retries" }],
+                createdAt: 2_000,
+            },
+            {
+                ordinal: 3,
+                id: "live-tail",
+                role: "user",
+                parts: [{ type: "text", text: "login again please" }],
+                createdAt: 2_000,
+            },
+        ]);
+        ensureMessagesIndexed(db, "ses-role", readMessages);
+        const search = async (query: string, extra: Partial<UnifiedSearchOptions> = {}) => {
+            const results = await unifiedSearch(db, "ses-role", "git:test", query, {
+                sources: ["message"],
+                embeddingEnabled: false,
+                limit: 10,
+                measurementDisabled: true,
+                countRetrievals: false,
+                ...extra,
+            });
+            return results.flatMap((result) =>
+                result.source === "message" ? [result.messageId] : [],
+            );
+        };
+        const diagnostics = {
+            suppressedVisibleMemoryIds: [],
+            suppressedLiveMessageMatches: 0,
+            gitCommitUnavailable: null,
+        };
+
+        // Each variant reaches a different prepared statement: plain, ordinal
+        // cutoff, cutoff with the live-tail diagnostic count, and date range.
+        expect(await search("users login")).toEqual(["content-match"]);
+        expect(await search("users login", { maxMessageOrdinal: 2 })).toEqual(["content-match"]);
+        expect(await search("users login", { maxMessageOrdinal: 2, diagnostics })).toEqual([
+            "content-match",
+        ]);
+        expect(diagnostics.suppressedLiveMessageMatches).toBe(0);
+        expect(await search("users login", { from: 1_000, to: 3_000 })).toEqual(["content-match"]);
+        expect(await search("assistant")).toEqual([]);
+    });
+
+    it("treats a NUL byte in the query as a word break instead of throwing", async () => {
+        createPrimer(db, {
+            projectPath: "git:test",
+            question: "How does the nulprobe cache work?",
+            answer: "It stays stable.",
+            totalSupport: 2,
+            lastObservedAt: 1_000,
+            sourceCandidateIds: [],
+        });
+        rawMessagesBySession.set("ses-nul", [
+            {
+                ordinal: 1,
+                id: "nul-hit",
+                role: "assistant",
+                parts: [{ type: "text", text: "nulprobe cache warmed" }],
+            },
+        ]);
+        ensureMessagesIndexed(db, "ses-nul", readMessages);
+
+        const results = await unifiedSearch(db, "ses-nul", "git:test", "nulprobe\0cache", {
+            sources: ["message", "primer"],
+            embeddingEnabled: false,
+            explicitSearch: true,
+            limit: 10,
+            measurementDisabled: true,
+            countRetrievals: false,
+        });
+
+        expect(results.map((result) => result.source).sort()).toEqual(["message", "primer"]);
     });
 
     it("keeps undated search output byte-identical when both bounds are absent", async () => {
@@ -1515,6 +1708,41 @@ describe("unifiedSearch", () => {
         expect(memoryResults[0]?.matchType).toBe("semantic");
     });
 
+    it("keeps semantic-only memories alongside FTS hits when the embedding cache is cold", async () => {
+        const snapshot = registerEmbeddingProject(db, "/repo/project");
+        const ftsHit = insertMemory(db, {
+            projectPath: "/repo/project",
+            category: "ARCHITECTURE_DECISIONS",
+            content: "coldneedle lexical match",
+        });
+        const semanticTarget = insertMemory(db, {
+            projectPath: "/repo/project",
+            category: "ARCHITECTURE_DECISIONS",
+            content: "durable vector neighbour",
+        });
+        saveEmbedding(db, ftsHit.id, new Float32Array([0, 1]), snapshot.modelId);
+        saveEmbedding(db, semanticTarget.id, new Float32Array([1, 0]), snapshot.modelId);
+        queryEmbedding = new Float32Array([1, 0]);
+        // Nothing has loaded the project's vectors yet, as after the cache TTL.
+        resetEmbeddingCacheForTests();
+
+        const results = await unifiedSearch(db, "ses-cold", "/repo/project", "coldneedle", {
+            limit: 5,
+            memoryEnabled: true,
+            embeddingEnabled: true,
+            readMessages,
+            embedQuery,
+            isEmbeddingRuntimeEnabled,
+            sources: ["memory"],
+        });
+
+        const memoryHits = results.flatMap((result) =>
+            result.source === "memory" ? [[result.memoryId, result.matchType]] : [],
+        );
+        expect(memoryHits).toContainEqual([semanticTarget.id, "semantic"]);
+        expect(memoryHits).toContainEqual([ftsHit.id, "hybrid"]);
+    });
+
     /**
      * Regression for the duplicate-embed bug observed in production LMStudio
      * logs: when both memory and git-commit search ran in parallel, EACH
@@ -1597,6 +1825,74 @@ describe("unifiedSearch", () => {
             endOrdinal: 2,
             matchType: "semantic",
         });
+    });
+
+    it("never returns an inactive history chunk stored under an old pooling identity", async () => {
+        const sessionId = "ses-inactive-pooling";
+        const projectPath = "/repo/inactive-pooling";
+        activeEmbeddingSessions.delete(sessionId);
+        expect(activeEmbeddingSessions.has(sessionId)).toBe(false);
+        rawMessagesBySession.set(sessionId, [
+            {
+                ordinal: 1,
+                id: "u1",
+                role: "user",
+                parts: [{ type: "text", text: "queue saturation problem" }],
+            },
+            {
+                ordinal: 2,
+                id: "a2",
+                role: "assistant",
+                parts: [{ type: "text", text: "bounded drains with backpressure" }],
+            },
+        ]);
+        ensureMessagesIndexed(db, sessionId, readMessages);
+        const localModel = "mock-model";
+        __setLocalEmbeddingPoolingForTests(localModel, {
+            status: "ready",
+            pooling: "mean",
+            normalize: true,
+            declared: true,
+            reason: "fixture mean pooling",
+        });
+        const oldSnapshot = registerEmbeddingProject(db, projectPath);
+        const oldCompartmentId = seedCompartmentChunkEmbedding(
+            db,
+            sessionId,
+            projectPath,
+            new Float32Array([0, 1]),
+            oldSnapshot.chunkModelId,
+        );
+
+        __setLocalEmbeddingPoolingForTests(localModel, {
+            status: "ready",
+            pooling: "cls",
+            normalize: true,
+            declared: true,
+            reason: "fixture CLS pooling",
+        });
+        const currentSnapshot = registerEmbeddingProject(db, projectPath);
+        expect(currentSnapshot.chunkModelId).not.toBe(oldSnapshot.chunkModelId);
+        queryEmbedding = new Float32Array([0, 1]);
+
+        const results = await unifiedSearch(db, sessionId, projectPath, "hydraulic flow", {
+            limit: 5,
+            memoryEnabled: true,
+            embeddingEnabled: true,
+            readMessages,
+            embedQuery,
+            isEmbeddingRuntimeEnabled,
+            sources: ["message"],
+            maxMessageOrdinal: 2,
+        });
+
+        expect(embeddingQueries).toEqual(["hydraulic flow"]);
+        expect(
+            results.some(
+                (result) =>
+                    result.source === "compartment" && result.compartmentId === oldCompartmentId,
+            ),
+        ).toBe(false);
     });
 
     it("deduplicates FTS hits inside semantic compartment ranges and keeps a snippet", async () => {

@@ -24,11 +24,7 @@ import {
     loadUnembeddedCommits,
     saveCommitEmbedding,
 } from "./storage-git-commit-embeddings";
-import {
-    enforceProjectCap,
-    getLatestIndexedCommitTimeMs,
-    upsertCommits,
-} from "./storage-git-commits";
+import { enforceProjectCap, getLatestIndexedCommitSha, upsertCommits } from "./storage-git-commits";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const EMBED_BATCH_SIZE = 16;
@@ -43,6 +39,8 @@ const embedInProgress = new Set<string>();
 export interface IndexCommitsOptions {
     sinceDays: number;
     maxCommits: number;
+    /** A recovered retention cap may bound reads, but must not delete stored commits. */
+    skipRetention?: boolean;
     /** If true, skip the embed step after indexing. Useful when the caller
      *  plans to embed in a separate scheduled pass. Default false. */
     skipEmbed?: boolean;
@@ -83,6 +81,10 @@ export async function indexCommitsForProject(
         embedded: 0,
         nonIndexable: false,
     };
+    if (projectPath.startsWith("dir:")) {
+        result.nonIndexable = true;
+        return result;
+    }
 
     if (indexInProgress.has(projectPath)) {
         log(`[git-commits] index already in progress for ${projectPath}, skipping`);
@@ -91,19 +93,18 @@ export async function indexCommitsForProject(
     indexInProgress.add(projectPath);
 
     try {
-        // Incremental: if we've seen commits before, only fetch anything newer
-        // than the latest indexed commit. Otherwise use since_days cutoff.
-        const latestIndexed = getLatestIndexedCommitTimeMs(db, projectPath);
-        const sinceMs =
-            latestIndexed !== null
-                ? // subtract 1 minute for clock skew across systems
-                  Math.max(latestIndexed - 60_000, Date.now() - options.sinceDays * MS_PER_DAY)
-                : Date.now() - options.sinceDays * MS_PER_DAY;
+        // Incremental: skip history reachable from the latest indexed commit.
+        // A date cutoff (`--since` the latest indexed time) cannot do this: a
+        // merged branch brings in commits dated before that time, and they
+        // would never be read. since_days still bounds the window.
+        const latestIndexed = getLatestIndexedCommitSha(db, projectPath);
+        const sinceMs = Date.now() - options.sinceDays * MS_PER_DAY;
 
         const read = await readGitCommitsResult(directory, {
             sinceMs,
             maxCommits: options.maxCommits,
             projectIdentity: projectPath,
+            excludeReachableFrom: latestIndexed ?? undefined,
         });
         const commits = read.commits;
         result.scanned = commits.length;
@@ -115,21 +116,25 @@ export async function indexCommitsForProject(
 
         if (commits.length === 0) {
             // No new commits. Still enforce the cap in case prior runs overflowed.
-            result.evicted = enforceProjectCap(db, projectPath, options.maxCommits);
+            if (!options.skipRetention) {
+                result.evicted = enforceProjectCap(db, projectPath, options.maxCommits);
+            }
             log(
-                `[git-commits] no new commits for ${projectPath} (sinceMs=${sinceMs} latestIndexed=${latestIndexed ?? "none"} evicted=${result.evicted})`,
+                `[git-commits] no new commits for ${projectPath} (sinceMs=${sinceMs} latestIndexed=${latestIndexed?.slice(0, 7) ?? "none"} evicted=${result.evicted})`,
             );
             return result;
         }
 
         log(
-            `[git-commits] read ${commits.length} commits for ${projectPath} (sinceMs=${sinceMs} latestIndexed=${latestIndexed ?? "none"})`,
+            `[git-commits] read ${commits.length} commits for ${projectPath} (sinceMs=${sinceMs} latestIndexed=${latestIndexed?.slice(0, 7) ?? "none"})`,
         );
 
         const upsert = upsertCommits(db, projectPath, commits);
         result.inserted = upsert.inserted;
         result.updated = upsert.updated;
-        result.evicted = enforceProjectCap(db, projectPath, options.maxCommits);
+        if (!options.skipRetention) {
+            result.evicted = enforceProjectCap(db, projectPath, options.maxCommits);
+        }
 
         const snapshot = getProjectEmbeddingSnapshot(projectPath);
         if (options.skipEmbed || !snapshot?.gitCommitEnabled) {
@@ -166,6 +171,7 @@ export async function embedUnembeddedCommits(db: Database, projectPath: string):
     embedInProgress.add(projectPath);
     const startedAt = Date.now();
     const deadline = startedAt + EMBED_SWEEP_MAX_WALL_CLOCK_MS;
+    const signal = AbortSignal.timeout(EMBED_SWEEP_MAX_WALL_CLOCK_MS);
     let total = 0;
 
     try {
@@ -182,7 +188,7 @@ export async function embedUnembeddedCommits(db: Database, projectPath: string):
                         text: row.message,
                         contentSha256: contentSha256(row.message),
                     })),
-                    undefined,
+                    signal,
                     db,
                     projectPath,
                 );

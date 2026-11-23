@@ -51,6 +51,8 @@ export async function getMemories(params?: {
   status?: string;
   category?: string;
   search?: string;
+  /** Omit archived rows when no exact status is set. Matches the default stats totals. */
+  excludeArchived?: boolean;
   limit?: number;
   offset?: number;
 }): Promise<Memory[]> {
@@ -60,6 +62,7 @@ export async function getMemories(params?: {
     status: params?.status ?? null,
     category: params?.category ?? null,
     search: params?.search ?? null,
+    excludeArchived: params?.excludeArchived ?? false,
     limit: params?.limit ?? 100,
     offset: params?.offset ?? 0,
   });
@@ -68,10 +71,17 @@ export async function getMemories(params?: {
 export async function getMemoryStats(params?: {
   project?: string;
   workspaceId?: number;
+  status?: string;
+  search?: string;
+  /** Category totals include archived rows. Ignored when `status` is set. */
+  includeArchived?: boolean;
 }): Promise<MemoryStats> {
   return invoke("get_memory_stats", {
     project: params?.project ?? null,
     workspaceId: params?.workspaceId ?? null,
+    status: params?.status ?? null,
+    search: params?.search ?? null,
+    includeArchived: params?.includeArchived ?? false,
   });
 }
 
@@ -128,7 +138,9 @@ export async function applyWorkspaceChanges(params: {
   addMembers: WorkspaceMemberChange[];
   removeMembers: string[];
   setDisplayNames: WorkspaceDisplayNameChange[];
-  shareCategories: WorkspaceShareCategory[];
+  /** Omit to leave the stored share categories untouched; send a value only
+   *  when this save actually edits them. */
+  shareCategories?: WorkspaceShareCategory[];
 }): Promise<void> {
   return invoke("apply_workspace_changes", params);
 }
@@ -447,6 +459,10 @@ export async function dismissUserMemory(id: number): Promise<void> {
   return invoke("dismiss_user_memory", { id });
 }
 
+export async function restoreUserMemory(id: number): Promise<void> {
+  return invoke("restore_user_memory", { id });
+}
+
 export async function deleteUserMemory(id: number): Promise<void> {
   return invoke("delete_user_memory", { id });
 }
@@ -506,7 +522,8 @@ export function formatDateTime(ts: number): string {
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function truncate(str: string, max: number): string {

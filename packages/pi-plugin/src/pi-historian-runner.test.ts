@@ -6,19 +6,26 @@ import {
 	getSessionFacts,
 } from "@magic-context/core/features/magic-context/compartment-storage";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
-import { getMemoriesByProject } from "@magic-context/core/features/magic-context/memory/storage-memory";
+import {
+	getMemoriesByProject,
+	insertMemory,
+} from "@magic-context/core/features/magic-context/memory/storage-memory";
 import {
 	getHistorianFailureState,
 	getOverflowState,
+	getPendingOps,
 	getPendingPiCompactionMarkerState,
 	getPersistedNoteNudge,
 	incrementHistorianFailure,
+	insertTag,
 	loadProtectedTailMeta,
 	recordOverflowDetected,
 	reserveProtectedTailDrainTokens,
 } from "@magic-context/core/features/magic-context/storage";
 import { getUserMemoryCandidates } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
+import { producerPromptFailureReason } from "@magic-context/core/hooks/magic-context/producer-window-guard";
 import type { ProtectedTailBoundarySnapshot } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
+import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import type { RawMessage } from "@magic-context/core/hooks/magic-context/read-session-raw";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
@@ -187,6 +194,7 @@ function makeBoundarySnapshot(
 		createdAt: 1,
 		rawRangeFingerprint: "",
 		trueRawEligibleTokens: 1000,
+		summaryRemovedEligibleTokens: 1000,
 		oversizeAtomicUnit: false,
 		boundaryReason: "test",
 		...overrides,
@@ -219,6 +227,16 @@ function attemptedModels(runner: SubagentRunner): Array<string | undefined> {
 			mock: { calls: Array<[Parameters<SubagentRunner["run"]>[0]]> };
 		}
 	).mock.calls.map(([options]) => options.model);
+}
+
+function attemptedUserMessages(
+	runner: SubagentRunner,
+): Array<string | undefined> {
+	return (
+		runner.run as unknown as {
+			mock: { calls: Array<[Parameters<SubagentRunner["run"]>[0]]> };
+		}
+	).mock.calls.map(([options]) => options.userMessage);
 }
 
 async function runHistorianWith(args: {
@@ -311,6 +329,17 @@ async function runHistorianWith(args: {
 	return { db, runner };
 }
 
+function latestHistorianFailureReason(
+	db: ReturnType<typeof createTestDb>,
+): string | null {
+	const row = db
+		.prepare(
+			"SELECT failure_reason FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+		)
+		.get("ses-historian") as { failure_reason: string | null } | undefined;
+	return row?.failure_reason ?? null;
+}
+
 describe("runPiHistorian", () => {
 	for (const gate of ["cooling", "expired", "healthy", "manual"] as const) {
 		it(`G1 persisted cooldown ${gate} preserves automatic and manual boundaries`, async () => {
@@ -345,26 +374,71 @@ describe("runPiHistorian", () => {
 		});
 	}
 
-	it("G1 does not rapidly retry a model_cooldown 429 result before a configured fallback", async () => {
-		const runner = runnerWithSteps([
-			{
-				ok: false,
-				reason: "model_failed",
-				error: "429 model_cooldown: fixture pool cooling down",
-				durationMs: 1,
-			},
-			successXml("Configured fallback preserved."),
-		]);
-		const { db } = await runHistorianWith({
-			runner,
-			fallbackModels: ["fallback/model"],
-			retryBackoffMs: () => 0,
+	for (const delivery of ["result", "throw"] as const) {
+		it(`G1 advances a model_cooldown 429 ${delivery} to the configured fallback`, async () => {
+			const error = "429 model_cooldown: fixture pool cooling down";
+			const runner = runnerWithSteps([
+				delivery === "throw"
+					? new Error(error)
+					: { ok: false, reason: "model_failed", error, durationMs: 1 },
+				successXml("Configured fallback preserved."),
+			]);
+			const { db } = await runHistorianWith({
+				runner,
+				fallbackModels: ["fallback/model"],
+				retryBackoffMs: () => 0,
+			});
+			try {
+				expect(attemptedModels(runner)).toEqual([
+					"test/model",
+					"fallback/model",
+				]);
+				expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+			} finally {
+				closeQuietly(db);
+			}
 		});
+	}
+
+	it("logs only exact UTF-8 section sizes for each request, including repair", async () => {
+		const log = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+		const runner = runnerReturning(["not xml", successXml()]);
 		try {
-			expect(attemptedModels(runner)).toEqual(["test/model", "fallback/model"]);
-			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+			const { db } = await runHistorianWith({
+				runner,
+				beforeRun: (db) =>
+					insertMemory(db, {
+						projectPath: resolveProjectIdentity(process.cwd()),
+						category: "CONSTRAINTS",
+						content: "Unicode marker: café 🧭",
+					}),
+			});
+			try {
+				const requests = (
+					runner.run as unknown as {
+						mock: { calls: Array<[Parameters<SubagentRunner["run"]>[0]]> };
+					}
+				).mock.calls;
+				expect(requests).toHaveLength(2);
+				const measured = log.mock.calls
+					.map(([, line]) => line)
+					.filter((line) => line.startsWith("historian request sizes:"));
+				const expected = requests.map(([{ systemPrompt, userMessage }]) => {
+					const size = (tag: string) =>
+						Buffer.byteLength(
+							userMessage?.match(
+								new RegExp(`<${tag}>[\\s\\S]*?</${tag}>`),
+							)?.[0] ?? "",
+						);
+					expect(size("project-memory")).toBeGreaterThan(0);
+					return `historian request sizes: systemBytes=${Buffer.byteLength(systemPrompt)} userBytes=${Buffer.byteLength(userMessage ?? "")} memoryBytes=${size("project-memory")} seedBytes=${size("compartment_examples_from_other_projects")} referenceBytes=${size("session_references")} newMessageBytes=${size("new_messages")}`;
+				});
+				expect(measured).toEqual(expected);
+			} finally {
+				closeQuietly(db);
+			}
 		} finally {
-			closeQuietly(db);
+			log.mockRestore();
 		}
 	});
 
@@ -421,9 +495,12 @@ describe("runPiHistorian", () => {
 		});
 		try {
 			expect(runner.run).not.toHaveBeenCalled();
-			expect(
-				getHistorianFailureState(db, "ses-historian").lastError,
-			).toBeNull();
+			// A window that cannot hold even the fixed prompt parts is a failure
+			// the next run cannot fix, so it is recorded (and backed off on), but
+			// the prompt is sized before any drain budget is reserved.
+			expect(getHistorianFailureState(db, "ses-historian").lastError).toContain(
+				"producer_prompt_unfit",
+			);
 			expect(
 				loadProtectedTailMeta(db, "ses-historian").protectedTailDrainTokens,
 			).toBe(0);
@@ -450,9 +527,11 @@ describe("runPiHistorian", () => {
 		});
 		try {
 			expect(refusedRunner.run).toHaveBeenCalledTimes(0);
+			// An uncalibrated model counts the historian system prompt double, so
+			// this window cannot hold it: one recorded failure, no spawn.
 			expect(
 				getHistorianFailureState(refused.db, "ses-historian").lastError,
-			).toBeNull();
+			).toContain("producer_prompt_unfit");
 		} finally {
 			closeQuietly(refused.db);
 		}
@@ -583,6 +662,24 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it("reserves summary-removed tokens rather than the full eligible history", async () => {
+		const { db, runner } = await runHistorianWith({
+			outputs: [successXml()],
+			boundarySnapshot: makeBoundarySnapshot({
+				trueRawEligibleTokens: 1000,
+				summaryRemovedEligibleTokens: 10,
+			}),
+		});
+		try {
+			expect(runner.run).toHaveBeenCalled();
+			expect(
+				loadProtectedTailMeta(db, "ses-historian").protectedTailDrainTokens,
+			).toBe(10);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("rolls back reserved drain tokens when the Pi chunk is empty", async () => {
 		const emptyMessages = rawMessages(4).map((message) => ({
 			...message,
@@ -643,6 +740,56 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it.each([
+		{
+			name: "routine force pressure",
+			recovery: false,
+			forceDrainQuota: false,
+			runs: 0,
+		},
+		{
+			name: "overflow recovery",
+			recovery: true,
+			forceDrainQuota: false,
+			runs: 1,
+		},
+		{
+			name: "manual quota override",
+			recovery: false,
+			forceDrainQuota: true,
+			runs: 1,
+		},
+	])("preserves small-head admission on stale refresh for $name", async ({
+		recovery,
+		forceDrainQuota,
+		runs,
+	}) => {
+		const { db, runner } = await runHistorianWith({
+			outputs: [successXml()],
+			boundarySnapshot: makeBoundarySnapshot({
+				recovery,
+				usagePercentage: 87,
+				rawLastMessageIdAtTrigger: "old-m12",
+				rawRangeFingerprint: "stale-fingerprint",
+			}),
+			refreshBoundarySnapshot: () =>
+				makeBoundarySnapshot({
+					protectedTailStart: 3,
+					eligibleEndOrdinal: 3,
+					eligibleEndMessageId: "m2",
+					usagePercentage: 87,
+					summaryRemovedEligibleTokens: 1,
+				}),
+			forceDrainQuota,
+		});
+		try {
+			expect(runner.run).toHaveBeenCalledTimes(runs);
+			expect(getCompartments(db, "ses-historian")).toHaveLength(runs);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("keeps the stale-snapshot no-op fallback when the refreshed boundary is not runnable", async () => {
 		const staleBoundary = makeBoundarySnapshot({
 			rawLastMessageIdAtTrigger: "old-m12",
@@ -655,6 +802,7 @@ describe("runPiHistorian", () => {
 				eligibleEndOrdinal: 1,
 				eligibleEndMessageId: null,
 				trueRawEligibleTokens: 0,
+				summaryRemovedEligibleTokens: 0,
 			}),
 		);
 		const { db, runner } = await runHistorianWith({
@@ -700,6 +848,65 @@ describe("runPiHistorian", () => {
 			closeQuietly(db);
 		}
 	});
+	it("Pi publish selects drop candidates and reads raw messages before taking the writer", async () => {
+		const scanStates: boolean[] = [];
+		const queueStates: boolean[] = [];
+		const rawReadStates: boolean[] = [];
+		let publishingDb: ReturnType<typeof createTestDb> | undefined;
+		let restorePrepare = () => {};
+		const { db } = await runHistorianWith({
+			outputs: [successXml()],
+			memoryEnabled: false,
+			get providerMessages() {
+				if (!publishingDb) throw new Error("Provider ran before fixture setup");
+				rawReadStates.push(publishingDb.inTransaction);
+				return rawMessages();
+			},
+			beforeRun(db) {
+				publishingDb = db;
+				insertTag(db, "ses-historian", "m1:p0", "message", 10, 1);
+				const prepare = db.prepare.bind(db);
+				const prepareSpy = spyOn(db, "prepare").mockImplementation((sql) => {
+					const statement = prepare(sql);
+					if (
+						sql.startsWith("SELECT") &&
+						sql.includes("FROM tags") &&
+						sql.includes("status = 'active'")
+					) {
+						const all = statement.all.bind(statement);
+						spyOn(statement, "all").mockImplementation((...params) => {
+							scanStates.push(db.inTransaction);
+							return all(...params);
+						});
+					}
+					if (sql.startsWith("INSERT INTO pending_ops")) {
+						const run = statement.run.bind(statement);
+						spyOn(statement, "run").mockImplementation((...params) => {
+							queueStates.push(db.inTransaction);
+							return run(...params);
+						});
+					}
+					return statement;
+				});
+				restorePrepare = () => prepareSpy.mockRestore();
+			},
+		});
+		try {
+			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+			expect(getPendingOps(db, "ses-historian").map((op) => op.tagId)).toEqual([
+				1,
+			]);
+			expect(scanStates.length).toBeGreaterThan(0);
+			expect(scanStates.every((inTransaction) => !inTransaction)).toBe(true);
+			expect(rawReadStates.length).toBeGreaterThan(0);
+			expect(rawReadStates.every((inTransaction) => !inTransaction)).toBe(true);
+			expect(queueStates).toEqual([true]);
+		} finally {
+			restorePrepare();
+			closeQuietly(db);
+		}
+	});
+
 	it("runs the Pi subagent and records facts and events that actually publish", async () => {
 		const { db, runner } = await runHistorianWith({
 			outputs: [
@@ -757,25 +964,283 @@ describe("runPiHistorian", () => {
 		}
 	});
 
-	it("tries configured fallbacks before the live session model last resort", async () => {
+	it("passes repair feedback to fallback models after repair validation fails", async () => {
 		const { db, runner } = await runHistorianWith({
-			outputs: ["", "", successXml("Session model recovered Pi history.")],
+			outputs: [
+				"not xml",
+				"still not xml",
+				successXml("Pi fallback recovered the history."),
+			],
 			fallbackModels: ["fallback/model"],
-			fallbackModelId: "session/model",
 		});
 		try {
 			expect(attemptedModels(runner)).toEqual([
 				"test/model",
+				"test/model",
 				"fallback/model",
-				"session/model",
 			]);
-			expect(getCompartments(db, "ses-historian")).toEqual([
-				expect.objectContaining({ title: "Initial Pi slice" }),
-			]);
+			const userMessages = attemptedUserMessages(runner);
+			expect(userMessages).toHaveLength(3);
+			expect(userMessages[1]).toContain("Validation error:");
+			expect(userMessages[1]).toContain("Previous invalid XML:\nnot xml");
+			expect(userMessages[2]).toBe(userMessages[1]);
+			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
 		} finally {
 			closeQuietly(db);
 		}
 	});
+
+	it("records the classified Zen refusal instead of generic empty output", async () => {
+		const { db } = await runHistorianWith({
+			historianModel: "opencode/free",
+			runner: runnerWithSteps([
+				{
+					ok: false,
+					reason: "no_assistant",
+					error:
+						"opencode_zen_free_tier: choose another historian model for Pi (FreeTierError).",
+					durationMs: 1,
+					meta: { failureClass: "opencode_zen_free_tier" },
+				},
+			]),
+		});
+		try {
+			expect(latestHistorianFailureReason(db)).toBe("opencode_zen_free_tier");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("records a classified custom OpenAI-compatible provider error", async () => {
+		const customModel = "local-cpa/gpt-5.6-sol";
+		const { db } = await runHistorianWith({
+			historianModel: customModel,
+			runner: runnerWithSteps([
+				{
+					ok: false,
+					reason: "model_failed",
+					error:
+						"OpenAI API error (404): model not found; private provider details",
+					durationMs: 1,
+				},
+			]),
+		});
+		try {
+			expect(latestHistorianFailureReason(db)).toBe(
+				"provider_error:http_404:model_not_found",
+			);
+			expect(latestHistorianFailureReason(db)).not.toContain(
+				"private provider details",
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("records empty_output when a custom OpenAI-compatible provider returns no text", async () => {
+		const { db } = await runHistorianWith({
+			historianModel: "local-cpa/gpt-5.6-sol",
+			runner: runnerReturning([""]),
+		});
+		try {
+			expect(latestHistorianFailureReason(db)).toBe("empty_output");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("preserves a safe Pi extension-load stderr diagnostic on subprocess exit", async () => {
+		const stderrLine =
+			"Error: Failed to load extension '/tmp/pi/extensions/workspace.js': TypeError: loadAccounts is not a function";
+		const { db } = await runHistorianWith({
+			runner: runnerWithSteps([
+				{
+					ok: false,
+					reason: "non_zero_exit",
+					error: "pi exited (code=1, signal=null) without emitting agent_end",
+					durationMs: 1,
+					meta: {
+						exitCode: 1,
+						stderr: `${stderrLine}\nassistant response text`,
+					},
+				},
+			]),
+		});
+		try {
+			const reason = latestHistorianFailureReason(db);
+			expect(reason).toBe(`subprocess_exit:1:${stderrLine}`);
+			expect(reason).toContain("loadAccounts is not a function");
+			expect(reason).not.toContain("assistant response text");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("does not retain arbitrary stderr after a Pi subprocess exit", async () => {
+		const { db } = await runHistorianWith({
+			runner: runnerWithSteps([
+				{
+					ok: false,
+					reason: "non_zero_exit",
+					error: "pi exited (code=2, signal=null) without emitting agent_end",
+					durationMs: 1,
+					meta: { exitCode: 2, stderr: "model output must not be stored" },
+				},
+			]),
+		});
+		try {
+			expect(latestHistorianFailureReason(db)).toBe("subprocess_exit:2");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	const failureClassCases: Array<{
+		name: string;
+		steps: Array<SubagentRunResult | string>;
+		expected: string;
+	}> = [
+		{
+			name: "provider status and class",
+			steps: Array.from({ length: 3 }, () => ({
+				ok: false as const,
+				reason: "model_failed" as const,
+				error: "OpenAI API error (429): rate_limit_error private details",
+				durationMs: 1,
+			})),
+			expected: "provider_error:http_429:rate_limit_error",
+		},
+		{
+			name: "timeout",
+			steps: Array.from({ length: 3 }, () => ({
+				ok: false as const,
+				reason: "timeout" as const,
+				error: "subagent timed out",
+				durationMs: 1,
+			})),
+			expected: "timeout",
+		},
+		{
+			name: "abort",
+			steps: [
+				{
+					ok: false,
+					reason: "abort",
+					error: "pi subagent aborted by caller",
+					durationMs: 1,
+				},
+			],
+			expected: "aborted",
+		},
+		{
+			name: "parse failure",
+			steps: [
+				{
+					ok: false,
+					reason: "parse_failed",
+					error: "malformed provider event containing private text",
+					durationMs: 1,
+				},
+			],
+			expected: "parse_failed",
+		},
+		{
+			name: "subprocess exit code",
+			steps: [
+				{
+					ok: false,
+					reason: "non_zero_exit",
+					error: "pi exited (code=7, signal=null) without agent_end",
+					durationMs: 1,
+				},
+			],
+			expected: "subprocess_exit:7",
+		},
+	];
+
+	for (const failureCase of failureClassCases) {
+		it(`records a non-empty classified reason for ${failureCase.name}`, async () => {
+			const { db } = await runHistorianWith({
+				runner: runnerWithSteps(failureCase.steps),
+				retryBackoffMs: () => 0,
+			});
+			try {
+				const reason = latestHistorianFailureReason(db);
+				expect(reason).toBe(failureCase.expected);
+				expect(reason?.length).toBeGreaterThan(0);
+				expect(reason?.length).toBeLessThanOrEqual(512);
+				expect(reason).not.toContain("private details");
+				expect(reason).not.toContain("private text");
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+
+	for (const host of ["Pi", "OMP"]) {
+		it(`${host} reports an exhausted configured historian chain without calling the session model`, async () => {
+			clearPiHistorianAlertState("ses-historian");
+			const notices: string[] = [];
+			const { db, runner } = await runHistorianWith({
+				historianModel: `${host.toLowerCase()}/historian`,
+				outputs: [
+					"",
+					"",
+					successXml("Session model must not recover history."),
+				],
+				fallbackModels: ["fallback/model"],
+				fallbackModelId: "session/model",
+				notifyIssue: (message) => {
+					notices.push(message);
+				},
+			});
+			try {
+				expect(attemptedModels(runner)).toEqual([
+					`${host.toLowerCase()}/historian`,
+					"fallback/model",
+				]);
+				const options = (
+					runner.run as unknown as {
+						mock: { calls: Array<[Parameters<SubagentRunner["run"]>[0]]> };
+					}
+				).mock.calls.map(([invocation]) => invocation);
+				expect(options.map((invocation) => invocation.accountingTask)).toEqual([
+					undefined,
+					"fallback",
+				]);
+				expect(getCompartments(db, "ses-historian")).toEqual([]);
+				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+					1,
+				);
+				expect(notices.join("\n")).toContain(
+					"History compression could not finish",
+				);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+
+		it(`${host} keeps a successful configured historian on its configured chain`, async () => {
+			const { db, runner } = await runHistorianWith({
+				historianModel: `${host.toLowerCase()}/historian`,
+				outputs: ["", successXml("Configured fallback recovered history.")],
+				fallbackModels: ["fallback/model"],
+				fallbackModelId: "session/model",
+			});
+			try {
+				expect(attemptedModels(runner)).toEqual([
+					`${host.toLowerCase()}/historian`,
+					"fallback/model",
+				]);
+				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+					0,
+				);
+				expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
 
 	it("uses only each Pi fallback's own thinking level", async () => {
 		const { db, runner } = await runHistorianWith({
@@ -844,6 +1309,13 @@ describe("runPiHistorian", () => {
 		});
 		try {
 			expect(attemptedModels(runner)).toEqual(["test/model", "test/model"]);
+			expect(
+				(
+					runner.run as unknown as {
+						mock: { calls: Array<[{ cacheTail?: string }]> };
+					}
+				).mock.calls.map(([options]) => options.cacheTail),
+			).toEqual(["skip", "write"]);
 			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
 		} finally {
 			closeQuietly(db);
@@ -862,7 +1334,50 @@ describe("runPiHistorian", () => {
 		});
 		try {
 			expect(attemptedModels(runner)).toEqual(["test/model", "fallback/model"]);
+			expect(
+				(
+					runner.run as unknown as {
+						mock: { calls: Array<[{ cacheTail?: string }]> };
+					}
+				).mock.calls.map(([options]) => options.cacheTail),
+			).toEqual(["skip", "skip"]);
 			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("does not retry a request error just because a token count contains 500", async () => {
+		const runner = runnerWithSteps([
+			new Error(
+				"invalid_request_error: prompt is too long: 250000 tokens > 200000 maximum",
+			),
+			successXml("Fallback model recovered Pi history."),
+		]);
+		const { db } = await runHistorianWith({
+			runner,
+			fallbackModels: ["fallback/model"],
+			retryBackoffMs: () => 0,
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual(["test/model", "fallback/model"]);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("retries a provider outage whose text merely contains the letters auth", async () => {
+		const runner = runnerWithSteps([
+			new Error("503 upstream author-profile service unavailable"),
+			successXml("Transient retry recovered Pi history."),
+		]);
+		const { db } = await runHistorianWith({
+			runner,
+			fallbackModels: ["fallback/model"],
+			retryBackoffMs: () => 0,
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual(["test/model", "test/model"]);
 		} finally {
 			closeQuietly(db);
 		}
@@ -1090,6 +1605,35 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it("leaves overflow recovery armed after a publication", async () => {
+		// A publication is progress, not proof that the next request fits; only
+		// a recovery pass that counts its request within its limit ends recovery
+		// (issue 889).
+		const { db } = await runHistorianWith({
+			outputs: [twoCompartmentSuccessXml()],
+			providerMessages: rawMessages(5),
+			boundarySnapshot: makeBoundarySnapshot({
+				protectedTailStart: 5,
+				protectedTailStartMessageId: "m5",
+				eligibleEndOrdinal: 5,
+				eligibleEndMessageId: "m4",
+				rawMessageCountAtTrigger: 5,
+				rawLastMessageIdAtTrigger: "m5",
+			}),
+			beforeRun: (database) => {
+				recordOverflowDetected(database, "ses-historian", 100_000);
+			},
+		});
+		try {
+			expect(getCompartments(db, "ses-historian").length).toBeGreaterThan(0);
+			const overflow = getOverflowState(db, "ses-historian");
+			expect(overflow.needsEmergencyRecovery).toBe(true);
+			expect(overflow.emergencyRecoveryOrigin).toBe("provider_overflow");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("downgrades forced final keep on token-capped chunks so discard-last healing still applies", async () => {
 		const projectPath = resolveProjectIdentity(process.cwd());
 		const longMessages = rawMessages(10).map((message) => ({
@@ -1296,4 +1840,122 @@ it("persists a boundary-only marker for a fully filtered Pi head without spawnin
 	} finally {
 		closeQuietly(db);
 	}
+});
+
+describe("Pi historian prompt sized to the producer window", () => {
+	it("counts a window too small for the fixed prompt as one failure and backs off until the window changes", async () => {
+		const db = createTestDb();
+		const holderId = "unfit-holder";
+		expect(
+			acquireCompartmentLease(db, "ses-historian", holderId),
+		).not.toBeNull();
+		const notices: string[] = [];
+		const runner = runnerReturning([successXml()]);
+		const run = (historianContextLimit: number) =>
+			runPiHistorian({
+				db,
+				sessionId: "ses-historian",
+				directory: process.cwd(),
+				provider: { readMessages: () => rawMessages() },
+				runner,
+				historianModel: "test/model",
+				historianChunkTokens: 20_000,
+				historianContextLimit,
+				producerContextLimits: new Map([["test/model", historianContextLimit]]),
+				maxOutputTokens: 30_000,
+				notifyIssue: async (message) => {
+					notices.push(message);
+				},
+				compartmentLeaseHolderId: holderId,
+			});
+		try {
+			clearPiHistorianAlertState("ses-historian");
+			// 32k window with a 30k output reserve: not even the system prompt fits.
+			await run(32_001);
+			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+				1,
+			);
+			expect(getHistorianFailureState(db, "ses-historian").lastError).toContain(
+				"producer_prompt_unfit",
+			);
+			expect(latestHistorianFailureReason(db)).toContain(
+				"producer_prompt_unfit",
+			);
+			expect(notices.filter((text) => text.includes("(MC-H05)"))).toHaveLength(
+				1,
+			);
+
+			// Nothing changed: no second failure, no spawn.
+			clearPiHistorianAlertState("ses-historian");
+			await run(32_001);
+			await run(32_001);
+			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+				1,
+			);
+			expect(notices).toHaveLength(1);
+			expect(runner.run).not.toHaveBeenCalled();
+
+			// A larger window changes the outcome, so the historian runs again.
+			await run(1_000_000);
+			expect(runner.run).toHaveBeenCalledTimes(1);
+			expect(
+				getCompartments(db, "ses-historian").map((row) => [
+					row.startMessage,
+					row.endMessage,
+				]),
+			).toEqual([[1, 2]]);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("trims the memory block so the chunk fits a window the full prompt would overflow", async () => {
+		const memoryCount = 600;
+		const runner = runnerReturning([successXml()]);
+		const { db } = await runHistorianWith({
+			runner,
+			historianContextLimit: 100_000,
+			maxOutputTokens: 8_000,
+			beforeRun: (database) => {
+				const projectPath = resolveProjectIdentity(process.cwd());
+				for (let index = 0; index < memoryCount; index += 1) {
+					insertMemory(database, {
+						projectPath,
+						category: "ARCHITECTURE",
+						content: `Remembered architecture fact number ${index}: ${"the module keeps a durable ledger of every decision it made ".repeat(4)}`,
+					});
+				}
+			},
+		});
+		try {
+			expect(runner.run).toHaveBeenCalledTimes(1);
+			const options = (
+				runner.run as unknown as {
+					mock: { calls: Array<[Parameters<SubagentRunner["run"]>[0]]> };
+				}
+			).mock.calls[0]?.[0];
+			const user = options?.userMessage ?? "";
+			const keptLines = user
+				.split("\n")
+				.filter((line) => line.startsWith("- Remembered"));
+			expect(keptLines.length).toBeGreaterThan(0);
+			expect(keptLines.length).toBeLessThan(memoryCount);
+			expect(user).toContain("User request 1");
+			expect(
+				producerPromptFailureReason({
+					sourceLocal: estimateTokens(user),
+					systemLocal: estimateTokens(options?.systemPrompt ?? ""),
+					toolsLocal: 0,
+					modelKey: "test/model",
+					contextLimitTokens: 100_000,
+					maxOutputTokens: 8_000,
+				}),
+			).toBeNull();
+			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+				0,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });

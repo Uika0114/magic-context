@@ -1,6 +1,6 @@
 # Magic Context — private Pi candidate
 
-`@uika0114/pi-magic-context@0.44.3-uika.7` is a private candidate based on upstream Magic Context `0.44.3`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. Earlier `.1`/`.2`/`.3`/`.4`/`.5`/`.6` candidates remain frozen history, not substitutes for this target's validation.
+`@uika0114/pi-magic-context@0.49.71-uika.1` is a private candidate based on upstream Magic Context `0.49.71`. Its Pi peer and development baseline is exactly `1.0.0`; the G1 validation target is the fixed C1 `1.0.0+uika.1` SDK artifact, not whichever SDK happens to be installed locally. The previous `0.44.3-uika.1` through `0.44.3-uika.7` candidates remain frozen history, not substitutes for this target's validation.
 
 This fork preserves embedded-host CLI resolution, terminal failure diagnostics, manual two-pass propagation, current-session pending-op soft recovery with batch completion receipts, failure cooldown and recovery admission, bounded tokenization, redaction performance, and opt-in process-local maintenance cooperation. It retains one shared core source for the Pi adapter and future cross-harness work. It does not introduce a Hermes adapter or restore upstream's retired `/ctx-session-upgrade` flow.
 

@@ -150,9 +150,14 @@ export function restoreRow(
     // Magic Context's own storage notices are for the user and are dropped from
     // every request the context hook serves, so a restored copy is dropped too, and
     // boundary lookups see the row as one the request never carries.
-    if (row.type === "synthetic" && isStorageNoticeText(data.text)) return [];
-    if (["synthetic", "skill"].includes(row.type))
-        return [make("user", [{ type: "text", text: data.text ?? "" }])];
+    if (row.type === "synthetic") {
+        if (isStorageNoticeText(data.text)) return [];
+        // OpenCode stores this as a distinct row type. Mark the restored text so
+        // turn counting does not treat it as a human prompt. The payload adapter
+        // removes this internal flag before handing the request to the host.
+        return [make("user", [{ type: "text", text: data.text ?? "", synthetic: true }])];
+    }
+    if (row.type === "skill") return [make("user", [{ type: "text", text: data.text ?? "" }])];
     if (row.type === "location-switched")
         return [
             make("user", [
@@ -180,24 +185,47 @@ export function restoreRow(
     const reuse = sameModel && data.error === undefined;
     const metadata = (state: unknown) =>
         state === undefined ? undefined : { [model.providerID]: state };
+    const reasoningInterrupted = data.content?.some(
+        (part) =>
+            part.type === "reasoning" &&
+            part.time !== undefined &&
+            (part.time as Part).completed === undefined,
+    );
     const content: Part[] = [];
     const results: V2Message[] = [];
     for (const part of data.content ?? []) {
+        // Raw SQL rows bypass the host's legacy decoder. Current names win even
+        // when explicitly undefined; legacy tool results then shallow-merge over
+        // call data, just as OpenCode's SessionLegacy decoder does.
+        let native =
+            "native" in part ? part.native : part.type === "tool" ? part.providerState : part.state;
+        if (
+            part.type === "tool" &&
+            part.providerResultState !== null &&
+            typeof part.providerResultState === "object" &&
+            !Array.isArray(part.providerResultState)
+        )
+            native = {
+                ...(native !== null && typeof native === "object" && !Array.isArray(native)
+                    ? native
+                    : {}),
+                ...part.providerResultState,
+            };
         if (part.type === "text") {
             if (part.text !== "")
                 content.push({
                     type: "text",
                     text: part.text,
-                    providerMetadata: reuse ? metadata(part.state) : undefined,
+                    providerMetadata: reuse ? metadata(native) : undefined,
                 });
             continue;
         }
         if (part.type === "reasoning") {
-            if (part.text !== "" || (reuse && part.state !== undefined))
+            if (part.text !== "" || (reuse && !reasoningInterrupted && native !== undefined))
                 content.push({
-                    type: reuse || data.error === undefined ? "reasoning" : "text",
+                    type: data.error === undefined && !reasoningInterrupted ? "reasoning" : "text",
                     text: part.text,
-                    providerMetadata: reuse ? metadata(part.state) : undefined,
+                    providerMetadata: reuse && !reasoningInterrupted ? metadata(native) : undefined,
                 });
             continue;
         }
@@ -218,7 +246,7 @@ export function restoreRow(
             name: part.name,
             input,
             providerExecuted: part.executed,
-            providerMetadata: toolReuse ? metadata(part.providerState) : undefined,
+            providerMetadata: toolReuse ? metadata(native) : undefined,
         });
         if (!completed) continue;
         const toolContent = (state.content ?? []) as Part[];
@@ -228,18 +256,19 @@ export function restoreRow(
             id: part.id,
             name: part.name,
             providerExecuted: part.executed,
-            providerMetadata: toolReuse
-                ? metadata(part.providerResultState ?? part.providerState)
-                : sameProvider
-                  ? metadata(part.providerResultState)
-                  : undefined,
+            providerMetadata: (part.executed === true ? sameProvider : reuse)
+                ? metadata(native)
+                : undefined,
+            // A finished tool-result part, in the shape `ToolResultPart.make` returns:
+            // `{ type, value }`. `{ result, resultType }` is make's input, and
+            // OpenCode 2.2's request schema rejects it, failing every request that
+            // carries a restored failed call.
             result:
                 state.status === "error"
-                    ? { error: state.error, content: toolContent }
+                    ? { type: "error", value: { error: state.error, content: toolContent } }
                     : single?.type === "text"
                       ? { type: "text", value: single.text }
                       : { type: "content", value: toolContent },
-            ...(state.status === "error" ? { resultType: "error" } : {}),
         };
         if (part.executed === true) content.push(result);
         else results.push({ role: "tool", content: [result] });

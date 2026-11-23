@@ -25,7 +25,7 @@ Add `--force` to auto-fix what it can. Add `--issue` to generate a sanitized bug
    ```bash
    npx @cortexkit/magic-context@latest doctor --force
    ```
-   `--force` clears stale npm plugin caches that sometimes prevent the latest version from loading.
+   `--force` clears stale npm plugin caches that sometimes prevent the latest version from loading. On OpenCode 2, update the plugin as described in [Updating Magic Context on OpenCode 2](/getting-started/opencode-2/#updating-magic-context-on-opencode-2).
 
 3. **Check for version pin conflicts.** If your `opencode.json` or npm config pins the plugin to an older version, the new package may not load. Remove explicit version pins and let `@latest` resolve.
 
@@ -64,7 +64,9 @@ Prefer merging `dir:` into `git:`. For two Git roots, the suggestion uses the cu
 
 The preview lists rows per table, duplicate memory IDs to collapse and potential conflicts to retain for review. Memories with the same category and normalized hash collapse into the target, retaining a superseded source audit row and file references. If a colliding hash contains different normalized text, both memories survive: the source gets a disambiguated hash and retains its original hash in metadata. Distinct memories in an overlapping category stay intact and receive `metadata_json.identity_merge_review`; this conservative marker is not a claim that the contents contradict each other. Notes keep their delivery state. Workspace aliases collapse or transfer. Dreamer retains run history, unions processed windows, deduplicates queued reasons, keeps successful progress and uses the target schedule to recompute the next due time. The earliest open broad-verification cycle remains open so completed checks are not repeated.
 
-Before writing, the command checks host liveness and uses `lsof` to check database holders; an unavailable check refuses rather than assuming safety. Keep all hosts closed throughout the operation. It prints a private backup directory beside `context.db`, copies the database and any WAL/SHM files, and saves identity sidecars. **Save and run both printed restore commands with hosts closed** to restore the database/WAL and the sidecars together. Never copy a database backup over an open database.
+Before writing, the command checks host liveness and uses `lsof` to check database holders; an unavailable check refuses rather than assuming safety. It also checks that the backup volume has enough free space for the database bundle and identity sidecars, with a 10% safety margin. Keep all hosts closed throughout the operation. By default it prints a private backup directory beside `context.db`; use `--backup-root <absolute-dir>` to put the backup under another directory or volume (created with owner-only permissions when missing). It copies the database and any WAL/SHM files, and saves identity sidecars. **Save and run both printed restore commands with hosts closed** to restore the database/WAL and the sidecars together. Never copy a database backup over an open database.
+
+After a successful merge, the command prints the backup path and total size. Keep it until you have confirmed the merge; it is safe to delete afterward. The command never deletes backups automatically.
 
 The merge uses one immediate transaction, bumps the target memory epoch and updates sidecars only after commit. Repeating a successful merge has no further database mutations. Git indexes move with their existing embeddings; sweep leases reset so the next host can rebuild derived state. Existing memory embeddings remain valid because content does not change; FTS indexes follow the normal update triggers. On colliding generated caches/configuration, the target wins.
 
@@ -91,10 +93,18 @@ Both hosts open the same `context.db`, but each keeps its own cached copy of the
 
 `doctor` reads the version and schema fence of each cached copy, compares them with the newest migration in `context.db`, and names any cache directory that is behind. To bring that host up to date:
 
-- **OpenCode 2:** open `/plugins`, select Magic Context and press **ctrl+u** (ctrl+r only re-checks), or run `opencode plugin update`. Then restart OpenCode 2.
+- **OpenCode 2:** follow [Updating Magic Context on OpenCode 2](/getting-started/opencode-2/#updating-magic-context-on-opencode-2).
 - **OpenCode 1:** quit OpenCode 1 and delete the cache directory doctor names (for example `~/.cache/opencode/packages/@cortexkit/opencode-magic-context@latest`). OpenCode 1 installs the current release on its next start.
 
 After each Magic Context release, update both hosts before using either one, so neither is left behind the database.
+
+### Claude rejects a turn: conversation must end with a user message (OpenCode 1)
+
+**The error:** On OpenCode 1, Anthropic sometimes refuses a turn with: “This model does not support assistant message prefill. The conversation must end with a user message.” It happens more often when background subagents or other tools post notices into a session.
+
+**The cause:** OpenCode 1 has a race in its own step loop. Each step reads the history before it creates its reply. A message saved between those events, such as a background-task notice, sorts before the reply. The next request can then end on the model's own reply instead of a user message. This also happens with no plugins installed; Magic Context doesn't cause it and doesn't change the order.
+
+**The fix:** Use OpenCode 2. It holds messages posted mid-step until the step ends and orders history by sequence, so this can't happen there. On OpenCode 1, send the next message to continue.
 
 ---
 
@@ -108,7 +118,7 @@ After each Magic Context release, update both hosts before using either one, so 
 
 1. Check the harness-specific model in `magic-context.jsonc`: `historian.opencode.model` for OpenCode or `historian.pi.model` for Pi.
 2. Run `doctor` to inspect the active configuration and reported provider errors.
-3. Add ordered alternatives under the matching harness block's `fallback_models`. Magic Context does not add a hidden provider-agnostic fallback list; after your explicit list, the live session model is the last resort.
+3. Add ordered alternatives under the matching harness block's `fallback_models`. A configured historian uses only its primary and that list. Exhaustion reports failure; the active session model is never appended. Without a historian model, OpenCode inherits the session model, while Pi and Oh My Pi do not summarize.
 4. If runs succeed but compartments are confusing, choose a stronger historian model. Summary quality comes from the historian model, not the main model. See [Historian → Choose the historian model](/concepts/historian/#choose-the-historian-model).
 
 ---

@@ -1,11 +1,13 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import { getSubagentInvocations } from "../../features/magic-context/storage-subagent-invocations";
 import type { PluginContext } from "../../plugin/types";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
+import { recordPromptSessionError } from "../../shared/prompt-async-transport";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     resolveHiddenCompletionExecutor,
     runValidatedHistorianPass,
@@ -40,7 +42,7 @@ test("missing v2 hidden executor names the historian or dream entry point", () =
 });
 
 test("historian ledger distinguishes empty, reasoning-only, length-capped and valid output", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "mc-historian-ledger-"));
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-ledger-"));
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
     const db = openDatabase();
@@ -82,8 +84,62 @@ test("historian ledger distinguishes empty, reasoning-only, length-capped and va
     }
 });
 
+test("OpenCode 1 records the configured model and session.error when a child has no assistant", async () => {
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-model-refusal-"));
+    tempDirs.push(directory);
+    process.env.XDG_DATA_HOME = directory;
+    const db = openDatabase();
+    const model = "provider-not-configured/model-missing";
+    const suggestion = "provider-not-configured/model-available";
+    const hostError = {
+        name: "ProviderModelNotFoundError",
+        data: {
+            message: `Model not found: ${model}. Did you mean: ${suggestion}?`,
+            prompt: "PRIVATE_PROMPT_SENTINEL",
+        },
+    };
+    const client = {
+        session: {
+            create: async () => ({ data: { id: "child-model-refusal" } }),
+            promptAsync: async () => {
+                setTimeout(() => recordPromptSessionError("child-model-refusal", hostError), 10);
+                return { data: undefined };
+            },
+            status: async () => ({ data: {} }),
+            messages: async () => ({ data: [] }),
+            abort: async () => ({}),
+            update: async () => ({}),
+            delete: async () => ({}),
+        },
+    } as unknown as PluginContext["client"];
+
+    await runValidatedHistorianPass({
+        client,
+        db,
+        parentSessionId: "parent-model-refusal",
+        sessionDirectory: directory,
+        prompt: "Messages 1-1:\n1: U: preserve this",
+        timeoutMs: 5_000,
+        model: { model, sourceConfigKey: "historian.opencode.model" },
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "model-refusal",
+    });
+
+    const [row] = getSubagentInvocations(db, "parent-model-refusal");
+    expect(row).toMatchObject({
+        providerId: "provider-not-configured",
+        modelId: "model-missing",
+        status: "failed",
+    });
+    expect(row?.error).toContain("No reply: OpenCode refused the model");
+    expect(row?.error).toContain(suggestion);
+    expect(row?.error).not.toContain("PRIVATE_PROMPT_SENTINEL");
+});
+
 test("a resolving timed-out historian prompt is archived and recorded as timed_out", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "mc-historian-timeout-"));
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-timeout-"));
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
     const db = openDatabase();
@@ -108,6 +164,7 @@ test("a resolving timed-out historian prompt is archived and recorded as timed_o
         sessionDirectory: directory,
         prompt: "Messages 1-1:\n1: U: preserve this",
         timeoutMs: 20,
+        model: { model: "provider/timeout-model", sourceConfigKey: "historian.opencode.model" },
         chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
         priorCompartments: [],
         sequenceOffset: 0,
@@ -116,6 +173,8 @@ test("a resolving timed-out historian prompt is archived and recorded as timed_o
     const rows = getSubagentInvocations(db, "parent-timeout");
     expect(rows[0]?.status).toBe("timed_out");
     expect(rows[0]?.error).toContain("prompt timed out after 20ms");
+    expect(rows[0]?.providerId).toBe("provider");
+    expect(rows[0]?.modelId).toBe("timeout-model");
     expect(abort).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledTimes(1);
     expect(remove).not.toHaveBeenCalled();
@@ -124,7 +183,7 @@ test("a resolving timed-out historian prompt is archived and recorded as timed_o
 // Both historian lanes share one rule: a timed-out attempt moves on to the next model in
 // the chain (the Rust module's firing loop mirrors this). This pins the TypeScript side.
 test("a timed-out primary historian falls back to the next model and publishes its output", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "mc-historian-timeout-fallback-"));
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-timeout-fallback-"));
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
     const db = openDatabase();
@@ -177,13 +236,170 @@ test("a timed-out primary historian falls back to the next model and publishes i
     expect(attempted).toEqual(["prov/primary", "prov/fallback"]);
     expect(result.ok).toBe(true);
     expect(result.compartments?.[0]?.content).toContain("Fallback kept this.");
-    const statuses = getSubagentInvocations(db, "parent-timeout-fallback").map((row) => row.status);
+    const invocations = getSubagentInvocations(db, "parent-timeout-fallback");
+    const statuses = invocations.map((row) => row.status);
     expect(statuses).toContain("timed_out");
     expect(statuses).toContain("completed");
+    expect(invocations.find((row) => row.status === "completed")?.task).toBe("fallback");
+});
+
+test("a free-model retry error falls back in a fresh historian child without accepting partial output", async () => {
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-provider-fallback-"));
+    tempDirs.push(directory);
+    process.env.XDG_DATA_HOME = directory;
+    const db = openDatabase();
+    const attempted: string[] = [];
+    const messages = new Map<string, unknown[]>();
+    const retrying = new Set<string>();
+    let nextChild = 0;
+    const output = (text: string) =>
+        `<output><compartment start="1" end="1" title="History"><p1>${text}</p1></compartment></output>`;
+    const abort = mock(async ({ path }: { path: { id: string } }) => {
+        retrying.delete(path.id);
+        return {};
+    });
+    const client = {
+        session: {
+            create: async () => ({ data: { id: `provider-child-${nextChild++}` } }),
+            promptAsync: async ({
+                path,
+                body,
+            }: {
+                path: { id: string };
+                body: { model: { providerID: string; modelID: string } };
+            }) => {
+                const model = `${body.model.providerID}/${body.model.modelID}`;
+                attempted.push(model);
+                const primary = model === "opencode/free-model";
+                if (primary) retrying.add(path.id);
+                messages.set(path.id, [
+                    {
+                        info: {
+                            id: `${path.id}-assistant`,
+                            role: "assistant",
+                            time: { created: 1, ...(primary ? {} : { completed: 2 }) },
+                            ...(primary ? {} : { finish: "stop" }),
+                        },
+                        parts: [
+                            {
+                                type: "text",
+                                text: output(
+                                    primary ? "Incomplete primary." : "Fallback kept this.",
+                                ),
+                            },
+                            ...(primary
+                                ? [
+                                      {
+                                          type: "retry",
+                                          error: {
+                                              name: "APIError",
+                                              data: {
+                                                  statusCode: 429,
+                                                  message: "Free usage limit reached",
+                                              },
+                                          },
+                                      },
+                                  ]
+                                : []),
+                        ],
+                    },
+                ]);
+                return { data: undefined };
+            },
+            status: async () => ({
+                data: Object.fromEntries([...retrying].map((id) => [id, { type: "retry" }])),
+            }),
+            messages: async ({ path }: { path: { id: string } }) => ({
+                data: messages.get(path.id) ?? [],
+            }),
+            abort,
+            delete: async () => ({}),
+        },
+    } as unknown as PluginContext["client"];
+    const startedAt = Date.now();
+    const result = await runValidatedHistorianPass({
+        client,
+        db,
+        parentSessionId: "parent-provider-fallback",
+        sessionDirectory: directory,
+        prompt: "Messages 1-1:\n1: U: preserve this",
+        timeoutMs: 5_000,
+        model: { model: "opencode/free-model" },
+        fallbackModels: [{ model: "prov/fallback" }],
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "provider-fallback",
+    });
+    expect(attempted).toEqual(["opencode/free-model", "prov/fallback"]);
+    expect(nextChild).toBe(2);
+    expect(abort).toHaveBeenCalledWith({ path: { id: "provider-child-0" } });
+    expect(result.ok).toBe(true);
+    expect(result.compartments?.[0]?.content).toContain("Fallback kept this.");
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+});
+
+test("a failed historian repair passes its repair prompt to fallback models", async () => {
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-repair-fallback-"));
+    tempDirs.push(directory);
+    process.env.XDG_DATA_HOME = directory;
+    const db = openDatabase();
+    const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const outputs = [
+        "not xml",
+        "still not xml",
+        '<output><compartment start="1" end="1" title="History"><p1>Fallback repaired this.</p1></compartment></output>',
+    ];
+    const prompts: string[] = [];
+    const outputIndexByChild = new Map<string, number>();
+    let nextOutput = 0;
+    const executor: HiddenCompletionExecutor = {
+        capabilities: { tools: false, harness: "opencode" },
+        open: async () => {
+            const index = nextOutput++;
+            const id = `child-repair-fallback-${index}`;
+            outputIndexByChild.set(id, index);
+            return { id, childSessionId: id };
+        },
+        attempt: (_handle, request) => {
+            const parts = (request.body as { parts?: Array<{ text?: string }> }).parts;
+            prompts.push(parts?.[0]?.text ?? "");
+            return Promise.resolve();
+        },
+        collect: async (handle) => ({
+            text: outputs[outputIndexByChild.get(handle.id) ?? -1] ?? "",
+            reasoning: null,
+            lengthCapped: false,
+            usage,
+        }),
+        close: async () => {},
+    };
+
+    const result = await runValidatedHistorianPass({
+        client: undefined,
+        hiddenCompletionExecutor: executor,
+        db,
+        parentSessionId: "parent-repair-fallback",
+        sessionDirectory: directory,
+        prompt: "Messages 1-1:\n1: U: preserve this",
+        model: { model: "prov/primary" },
+        fallbackModels: [{ model: "prov/fallback" }],
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "repair-fallback",
+    });
+
+    expect(prompts).toHaveLength(3);
+    expect(prompts[1]).toContain("Validation error:");
+    expect(prompts[1]).toContain("Previous invalid XML:\nnot xml");
+    expect(prompts[2]).toBe(prompts[1]);
+    expect(result.ok).toBe(true);
+    expect(result.compartments?.[0]?.content).toContain("Fallback repaired this.");
 });
 
 test("32k historian reaches the provider without a configured output cap and surfaces its assistant error", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "mc-historian-assistant-error-"));
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-assistant-error-"));
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
     const db = openDatabase();
@@ -219,7 +435,11 @@ test("32k historian reaches the provider without a configured output cap and sur
                         {
                             id: "google",
                             models: {
-                                "fixture-model": { limit: { context: 32_000, output: 1_024 } },
+                                // Unknown calibration doubles the estimate: the system prompt alone
+                                // costs 30,108 tokens. This reserve leaves a 30,170-token input limit,
+                                // barely enough for the tiny chunk. Keep the fixture near the 32k
+                                // boundary to catch the old implicit 32,768-token output cap.
+                                "fixture-model": { limit: { context: 32_000, output: 896 } },
                             },
                         },
                     ],
@@ -259,7 +479,7 @@ test("32k historian reaches the provider without a configured output cap and sur
 // the same prompt reaches the provider there, which proves the refusal comes
 // from the window value and not from something else in the prompt.
 test("historian refuses a prompt sized for an advertised window larger than the configured limit.context", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "mc-historian-configured-window-"));
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-configured-window-"));
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
     const db = openDatabase();
@@ -319,3 +539,105 @@ test("historian refuses a prompt sized for an advertised window larger than the 
     expect(configured.result.ok).toBe(false);
     expect(configured.result.error).toContain("producer_prompt_exceeds_window");
 }, 60_000);
+
+// Each refused attempt used to open a hidden child session first and then let
+// the transport refuse the prompt, so an over-window session left one hidden
+// session behind per trigger. The refusal now comes before the child is opened.
+test("a prompt refused for the selected model's window opens no child session", async () => {
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-refusal-no-child-"));
+    tempDirs.push(directory);
+    process.env.XDG_DATA_HOME = directory;
+    const db = openDatabase();
+    await refreshModelLimitsFromApi({
+        config: {
+            providers: async () => ({
+                data: {
+                    providers: [
+                        {
+                            id: "small-provider",
+                            models: {
+                                "small-model": { limit: { context: 40_000, output: 4_096 } },
+                            },
+                        },
+                    ],
+                },
+            }),
+        },
+    });
+    const create = mock(async () => ({ data: { id: "child-refused" } }));
+    const prompted = mock(async () => ({ data: { info: { role: "assistant" }, parts: [] } }));
+    const client = {
+        session: {
+            create,
+            prompt: prompted,
+            messages: async () => ({ data: [] }),
+            delete: async () => ({}),
+        },
+    } as unknown as PluginContext["client"];
+
+    const result = await runValidatedHistorianPass({
+        model: "small-provider/small-model",
+        client,
+        db,
+        parentSessionId: "parent-refused-no-child",
+        sessionDirectory: directory,
+        prompt: `Messages 1-1:\n1: U: ${"alpha beta gamma delta ".repeat(20_000)}`,
+        timeoutMs: 500,
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "refused-no-child",
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("producer_prompt_exceeds_window");
+    expect(create).toHaveBeenCalledTimes(0);
+    expect(prompted).toHaveBeenCalledTimes(0);
+});
+
+test("historian cache admission skips fresh prompts, writes transient retries and rebuilds repair", async () => {
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-cache-"));
+    tempDirs.push(directory);
+    process.env.XDG_DATA_HOME = directory;
+    const requests: import("../../shared/model-suggestion-retry").PromptArgs[] = [];
+    let opened = 0;
+    let collected = 0;
+    const executor: HiddenCompletionExecutor = {
+        capabilities: { tools: false, harness: "opencode2" },
+        open: async () => ({ id: `child-${++opened}` }),
+        attempt: async (_handle, request) => {
+            requests.push(request);
+            if (requests.length === 1) throw new Error("503 overloaded");
+        },
+        collect: async () => ({
+            text:
+                ++collected === 1
+                    ? "invalid XML"
+                    : '<output><compartment start="1" end="1" title="History"><p1>Preserve this.</p1></compartment></output>',
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            lengthCapped: false,
+        }),
+        close: async () => {},
+    };
+    const result = await runValidatedHistorianPass({
+        client: undefined,
+        hiddenCompletionExecutor: executor,
+        db: openDatabase(),
+        parentSessionId: "parent-cache",
+        sessionDirectory: directory,
+        prompt: "Messages 1-1:\n1: U: preserve this",
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "cache",
+    });
+    expect(result.ok).toBe(true);
+    expect(opened).toBe(2);
+    expect(requests.map((request) => request.cacheTail)).toEqual(["skip", "write", "skip"]);
+    expect(requests[0]!.body).toEqual(requests[1]!.body);
+    const originalText = (requests[0]!.body.parts as Array<{ text: string }>)[0]!.text;
+    const repairText = (requests[2]!.body.parts as Array<{ text: string }>)[0]!.text;
+    expect(repairText.startsWith(originalText)).toBe(true);
+    expect(repairText).not.toBe(originalText);
+    expect(requests.every((request) => !("cacheTail" in request.body))).toBe(true);
+});

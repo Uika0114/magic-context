@@ -6,6 +6,7 @@ import {
 	getMergedReasoningStrippedIds,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,
@@ -13,7 +14,9 @@ import {
 import {
 	applyPiProactiveThinkingStrip,
 	applyPiThinkingBindingRecovery,
+	recordPiBindingStripEndOrder,
 	resolvePiBindingStripOrder,
+	shouldRunPiProactiveThinkingStrip,
 } from "./provider-error-recovery-pi";
 
 const roots: string[] = [];
@@ -38,11 +41,12 @@ const toolResult = () => ({
 	toolCallId: "call-1",
 	content: [{ type: "text", text: "ok" }],
 });
-const ids = ["assistant-1", "result-1", "assistant-2"];
+const ids = ["assistant-1", "result-1", "assistant-2", "next-user"];
 const input = () => [
 	assistant([thinking(), toolCall()]),
 	toolResult(),
 	assistant([thinking()]),
+	{ role: "user", content: [{ type: "text", text: "Next real turn" }] },
 ];
 
 it("replays strip-all across independent connections, restart, and undo with the same entry ids", () => {
@@ -141,5 +145,65 @@ it("a defer branch-away does not silently switch legacy strip order before undo 
 		).toBe("start");
 	} finally {
 		db.close();
+	}
+});
+
+it("a tools release serves in the end order but records the switch only when the caller reports success", () => {
+	const db = new Database(":memory:");
+	initializeDatabase(db);
+	try {
+		const sessionId = "legacy-release";
+		addMergedReasoningStrippedIds(db, sessionId, [
+			"binding_mismatch:assistant-1",
+		]);
+		const resolve = (releasesAllThinking: boolean) =>
+			resolvePiBindingStripOrder({
+				db,
+				sessionId,
+				messages: [{ role: "user", content: "other branch" }],
+				entryIds: ["user-other"],
+				bustPermittedAtStart: false,
+				releasesAllThinking,
+			});
+		// The release pass strips in the end order, without recording it.
+		expect(resolve(true)).toBe("end");
+		expect(getMergedReasoningStrippedIds(db, sessionId)).not.toContain(
+			"binding_mismatch_order:end",
+		);
+		// That pass failed, and the tools reverted: the next pass keeps the
+		// order the session last served in.
+		expect(resolve(false)).toBe("start");
+		// A release pass that succeeds records the switch for later passes.
+		expect(resolve(true)).toBe("end");
+		expect(recordPiBindingStripEndOrder(db, sessionId)).toBe(true);
+		expect(resolve(false)).toBe("end");
+	} finally {
+		db.close();
+	}
+});
+
+it("runs the proactive strip for subagents as for primaries, never under compaction-off or start order", () => {
+	for (const isSubagent of [false, true]) {
+		expect(
+			shouldRunPiProactiveThinkingStrip({
+				compactionOff: false,
+				bindingStripOrder: "end",
+				isSubagent,
+			}),
+		).toBe(true);
+		expect(
+			shouldRunPiProactiveThinkingStrip({
+				compactionOff: true,
+				bindingStripOrder: "end",
+				isSubagent,
+			}),
+		).toBe(false);
+		expect(
+			shouldRunPiProactiveThinkingStrip({
+				compactionOff: false,
+				bindingStripOrder: "start",
+				isSubagent,
+			}),
+		).toBe(false);
 	}
 });

@@ -5,6 +5,7 @@ import { resolveCortexKitUserConfigPath } from "@magic-context/core/config/migra
 import {
     getMagicContextHistorianDir as getMagicContextHistorianDirCore,
     getMagicContextLogPath as getMagicContextLogPathCore,
+    getProjectMagicContextDir,
 } from "@magic-context/core/shared/data-path";
 import type { HarnessId } from "@magic-context/core/shared/harness";
 
@@ -110,7 +111,8 @@ export function detectConfigPaths(): ConfigPaths {
 // Pi paths
 // ============================================================================
 
-function envFirstHomeDir(): string {
+/** `$HOME` when set, else the OS home directory. */
+export function envFirstHomeDir(): string {
     const home = process.env.HOME?.trim();
     return home || homedir();
 }
@@ -240,7 +242,18 @@ export function getOmpPackageDir(): string | undefined {
  * global settings in response to values owned by either higher-precedence layer.
  */
 export function getOmpNonGlobalConfigSources(cwd = process.cwd()): string[] {
-    const sources =
+    const sources = getOmpConfigOverlayPaths(cwd);
+    const projectConfig = resolve(cwd, ".omp", "config.yml");
+    if (existsSync(projectConfig)) sources.push(projectConfig);
+    return [...new Set(sources)];
+}
+
+/**
+ * `PI_CONFIG_FILES` overlay paths in the order OMP merges them (later wins),
+ * resolved against `cwd` with `~` expanded, whether or not the files exist.
+ */
+export function getOmpConfigOverlayPaths(cwd = process.cwd()): string[] {
+    return (
         process.env.PI_CONFIG_FILES?.split(delimiter)
             .map((entry) => entry.trim())
             .filter(Boolean)
@@ -251,10 +264,8 @@ export function getOmpNonGlobalConfigSources(cwd = process.cwd()): string[] {
                         ? join(envFirstHomeDir(), entry.slice(2))
                         : entry;
                 return resolve(cwd, expanded);
-            }) ?? [];
-    const projectConfig = resolve(cwd, ".omp", "config.yml");
-    if (existsSync(projectConfig)) sources.push(projectConfig);
-    return [...new Set(sources)];
+            }) ?? []
+    );
 }
 
 /** OMP's npm/link plugin root, including profile and XDG data layout. */
@@ -281,9 +292,22 @@ export function getMagicContextLogPath(harness: HarnessId): string {
     return getMagicContextLogPathCore(harness);
 }
 
-/** Historian dump + state-file dir under the harness-scoped temp dir. */
+/**
+ * Root of the historian dump dirs under the harness-scoped temp dir. Current
+ * plugins write each session's dumps into its own subdirectory; plugins before
+ * 0.18 wrote dumps directly into this directory.
+ */
 export function getMagicContextHistorianDir(harness: HarnessId): string {
     return getMagicContextHistorianDirCore(harness);
+}
+
+/**
+ * `<project>/.cortexkit/magic-context/historian/`, where plugins up to 0.49.57
+ * wrote historian dumps. Doctor still reads it so users who have old dumps
+ * there see them; nothing writes to it any more.
+ */
+export function getProjectHistorianDumpDir(directory: string): string {
+    return join(getProjectMagicContextDir(directory), "historian");
 }
 
 /**

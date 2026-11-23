@@ -1,8 +1,16 @@
 import { Buffer } from "node:buffer";
 import { getHarness } from "../../shared/harness";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
-import type { Database } from "../../shared/sqlite";
+import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
 import type { SessionMeta } from "./types";
+
+/** Read the boundary's coverage in the same SELECT as the cached summary. */
+export const CACHED_TRIM_PARTIAL_SQL = `EXISTS (
+    SELECT 1 FROM compartments
+    WHERE compartments.session_id = session_meta.session_id
+      AND compartments.end_message_id = session_meta.cached_m0_last_baseline_end_message_id
+      AND compartments.end_block_index IS NOT NULL
+)`;
 
 export interface SessionMetaRow {
     session_id: string;
@@ -12,7 +20,7 @@ export interface SessionMetaRow {
     last_nudge_tokens: number;
     last_nudge_band: string;
     last_transform_error: string;
-    is_subagent: number;
+    is_subagent: number | null;
     last_context_percentage: number;
     last_input_tokens: number;
     observed_safe_input_tokens: number;
@@ -32,6 +40,8 @@ export interface SessionMetaRow {
     cached_m0_mural_data_url: string | null;
     cached_m0_mural_hash: string | null;
     cached_m1_bytes: Buffer | Uint8Array | null;
+    cached_m0_last_baseline_end_message_id: string | null;
+    cached_trim_partial?: number;
     cached_m0_project_memory_epoch: number | null;
     cached_m0_workspace_fingerprint: string | null;
     cached_m0_project_user_profile_version: number | null;
@@ -90,6 +100,7 @@ export const SESSION_META_SELECT_COLUMNS = [
     "cached_m0_mural_data_url",
     "cached_m0_mural_hash",
     "cached_m1_bytes",
+    "cached_m0_last_baseline_end_message_id",
     "cached_m0_project_memory_epoch",
     "cached_m0_workspace_fingerprint",
     "cached_m0_project_user_profile_version",
@@ -250,7 +261,7 @@ export function isSessionMetaRow(row: unknown): row is SessionMetaRow {
         typeof r.last_nudge_tokens === "number" &&
         isStringOrNull(r.last_nudge_band) &&
         isStringOrNull(r.last_transform_error) &&
-        typeof r.is_subagent === "number" &&
+        isNumberOrNull(r.is_subagent) &&
         typeof r.last_context_percentage === "number" &&
         typeof r.last_input_tokens === "number" &&
         isNumberOrNull(r.observed_safe_input_tokens) &&
@@ -332,6 +343,8 @@ export function getDefaultSessionMeta(sessionId: string): SessionMeta {
         cachedM0MuralDataUrl: null,
         cachedM0MuralHash: null,
         cachedM1Bytes: null,
+        cachedM0TrimBoundaryId: null,
+        cachedM0TrimBoundaryPartial: false,
         cachedM0ProjectMemoryEpoch: null,
         cachedM0WorkspaceFingerprint: null,
         cachedM0ProjectUserProfileVersion: null,
@@ -363,7 +376,24 @@ export function getDefaultSessionMeta(sessionId: string): SessionMeta {
     };
 }
 
-export function ensureSessionMetaRow(db: Database, sessionId: string): void {
+const sessionMetaExistsStatements = new WeakMap<Database, Statement>();
+
+export function ensureSessionMetaRow(
+    db: Database,
+    sessionId: string,
+    initialIsSubagent: boolean | null = getHarness() === "opencode2" ? null : false,
+): void {
+    // OC2 callers that only write metadata have not read the host parent yet.
+    // Keep that classification unknown until getOrCreateSessionMeta resolves it.
+    let exists = sessionMetaExistsStatements.get(db);
+    if (!exists) {
+        exists = prepareCachedStatement(db, "SELECT 1 FROM session_meta WHERE session_id = ?");
+        sessionMetaExistsStatements.set(db, exists);
+    }
+    // Most callers already have a row. Even INSERT OR IGNORE takes the writer
+    // lock, so a read must not wait on sibling hosts merely to ensure it exists.
+    // Keep INSERT OR IGNORE for the race where another host creates it first.
+    if (exists.get(sessionId)) return;
     const defaults = getDefaultSessionMeta(sessionId);
     // Note-nudge persistence columns rely on session_meta defaults and are updated
     // through storage-meta-persisted helpers, not SessionMeta writes.
@@ -378,7 +408,7 @@ export function ensureSessionMetaRow(db: Database, sessionId: string): void {
         defaults.lastNudgeTokens,
         defaults.lastNudgeBand ?? "",
         defaults.lastTransformError ?? "",
-        defaults.isSubagent ? 1 : 0,
+        initialIsSubagent === null ? null : initialIsSubagent ? 1 : 0,
         defaults.lastContextPercentage,
         defaults.lastInputTokens,
         defaults.observedSafeInputTokens,
@@ -452,6 +482,8 @@ export function toSessionMeta(row: SessionMetaRow): SessionMeta {
         cachedM0MuralDataUrl: stringOrNull(row.cached_m0_mural_data_url),
         cachedM0MuralHash: stringOrNull(row.cached_m0_mural_hash),
         cachedM1Bytes: toBufferOrNull(row.cached_m1_bytes),
+        cachedM0TrimBoundaryId: row.cached_m0_last_baseline_end_message_id || null,
+        cachedM0TrimBoundaryPartial: row.cached_trim_partial === 1,
         cachedM0ProjectMemoryEpoch: numOrNull(row.cached_m0_project_memory_epoch),
         cachedM0WorkspaceFingerprint: stringOrNull(row.cached_m0_workspace_fingerprint),
         cachedM0ProjectUserProfileVersion: numOrNull(row.cached_m0_project_user_profile_version),

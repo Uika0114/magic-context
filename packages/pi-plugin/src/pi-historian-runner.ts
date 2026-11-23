@@ -47,11 +47,14 @@ import {
 	getCompartments,
 } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
+	externalHistorianFailureReason,
+	subprocessExitHistorianFailureReason,
+} from "@magic-context/core/features/magic-context/historian-failure-reason";
+import {
 	embedPromotedFacts,
 	promoteSessionFactsDurable,
 } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
-import { getMemoriesByProject } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import { withPiMaintenanceWork } from "@magic-context/core/features/magic-context/pi-maintenance";
 import {
 	clearEmergencyDrainLatch,
@@ -84,11 +87,16 @@ import {
 	buildHistorianEditorPrompt,
 	COMPARTMENT_AGENT_SYSTEM_PROMPT,
 	HISTORIAN_EDITOR_SYSTEM_PROMPT,
+	logHistorianPromptSizes,
 } from "@magic-context/core/hooks/magic-context/compartment-prompt";
-import { queueDropsForCompartmentalizedMessages } from "@magic-context/core/hooks/magic-context/compartment-runner-drop-queue";
+import {
+	prepareCompartmentDrops,
+	queuePreparedCompartmentDrops,
+} from "@magic-context/core/hooks/magic-context/compartment-runner-drop-queue";
 import {
 	buildHistorianFailureNotice,
 	buildHistorianRepairPrompt,
+	buildHistorianWindowTooSmallNotice,
 	HISTORIAN_BOUNDARY_HEALING_SLACK,
 	shouldDiscardLastHistorianCompartment,
 	validateChunkCoverage,
@@ -100,7 +108,21 @@ import {
 	resolveHistorianProducerLimits,
 	resolveKnownHistorianContextLimit,
 } from "@magic-context/core/hooks/magic-context/derive-budgets";
-import { renderHistorianMemoryBlock } from "@magic-context/core/hooks/magic-context/inject-compartments";
+import {
+	clearRepeatedHistorianFailureWarning,
+	type HistorianChunkRange,
+	takeRepeatedHistorianFailureWarning,
+} from "@magic-context/core/hooks/magic-context/historian-failure-report";
+import {
+	clearHistorianHistoryWait,
+	recordHistorianNoProgress,
+	shouldWaitForNewHistorianHistory,
+} from "@magic-context/core/hooks/magic-context/historian-history-wait";
+import {
+	describeHistorianPromptTrim,
+	fitHistorianPrompt,
+	PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
+} from "@magic-context/core/hooks/magic-context/historian-prompt-fit";
 import { onNoteTrigger } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { persistFilteredNoise } from "@magic-context/core/hooks/magic-context/persist-filtered-noise";
 import {
@@ -126,9 +148,9 @@ import {
 	withRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
-import { buildReferenceBlocks } from "@magic-context/core/hooks/magic-context/reference-retrieval";
 import { describeError } from "@magic-context/core/shared/error-message";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
+import { isTransientHistorianPromptError } from "@magic-context/core/shared/historian-transient-error";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type {
 	ModelInput,
@@ -143,11 +165,17 @@ import type {
 } from "@magic-context/core/shared/subagent-runner";
 import { summarizeChildStderr } from "@magic-context/core/shared/summarize-child-stderr";
 import { logSlowWriteTransaction } from "@magic-context/core/shared/write-transaction-timing";
-
 import { ensureProjectRegisteredFromPiDirectory } from "./embedding-bootstrap";
 import { resolvePiHarnessKind } from "./pi-harness-kind";
+import { resolvePiMarkerKeptEntry } from "./pi-history-cut";
+import { acknowledgePiHistoryRetirement } from "./pi-history-retirement";
 import {
-	convertEntriesToRawMessages,
+	isPiOrdinalAlignmentUnanchored,
+	resolvePiOrdinalAlignment,
+} from "./pi-ordinal-alignment";
+import { ZEN_FREE_TIER_FAILURE } from "./pi-zen-free-tier";
+import {
+	iterateEntriesToRawMessageRange,
 	SYNTH_USER_ID_PREFIX,
 } from "./read-session-pi";
 import { isPiSystemEntry } from "./system-entry-pi";
@@ -164,6 +192,12 @@ export function getPiHistorianRetryDelayMs(
 	now = Date.now(),
 ): number {
 	if (failure.failureCount <= 0 || failure.lastFailureAt === null) return 0;
+	// Prompt sizing rechecks the model/window locally and suppresses unchanged failures.
+	if (
+		failure.lastError?.startsWith("producer_prompt_unfit ") ||
+		failure.lastError?.startsWith("producer_prompt_fit_unavailable ")
+	)
+		return 0;
 	const backoff = Math.min(
 		MAX_HISTORIAN_FAILURE_BACKOFF_MS,
 		HISTORIAN_FAILURE_BACKOFF_MS * 2 ** Math.min(failure.failureCount - 1, 4),
@@ -183,42 +217,13 @@ function getHistorianRetryBackoffMs(retryIndex: number): number {
 	return 6_000 + Math.floor(Math.random() * 2_001);
 }
 
-function isTransientHistorianPromptError(message: string): boolean {
-	const normalized = message.toLowerCase();
-	// A reported credential-pool cooldown is not a short transient failure.
-	// Continue through the existing configured fallback chain instead.
-	if (normalized.includes("model_cooldown")) return false;
-	if (
-		normalized.includes("invalid request") ||
-		normalized.includes("bad request") ||
-		normalized.includes("unauthorized") ||
-		normalized.includes("forbidden") ||
-		normalized.includes("authentication") ||
-		normalized.includes("auth") ||
-		normalized.includes(" 400") ||
-		normalized.startsWith("400")
-	) {
-		return false;
-	}
-
-	return [
-		"429",
-		"rate limit",
-		"timeout",
-		"econnreset",
-		"etimedout",
-		"503",
-		"502",
-		"500",
-		"overloaded",
-	].some((token) => normalized.includes(token));
-}
-
-function isTransientHistorianRunFailure(
+export function isTransientHistorianRunFailure(
 	result: Extract<SubagentRunResult, { ok: false }>,
 ): boolean {
 	if (result.reason === "abort") return false;
 	if (result.reason === "timeout") return true;
+	// A reported pool cooldown must advance to the configured fallback, not rapid retries.
+	if (result.error.toLowerCase().includes("model_cooldown")) return false;
 	return isTransientHistorianPromptError(result.error);
 }
 
@@ -314,8 +319,15 @@ async function runHistorianSubagentWithTransientRetriesGuarded(args: {
 			});
 			if (failure) throw new Error(failure);
 			args.onDispatch?.();
+			logHistorianPromptSizes(
+				args.sessionId,
+				args.options.systemPrompt,
+				args.options.userMessage,
+			);
 			result = await args.runner.run({
 				...args.options,
+				cacheTail:
+					retryIndex > 0 ? "write" : (args.options.cacheTail ?? "skip"),
 				// The historian runner owns fallback iteration because every candidate's
 				// output must be parsed and validated before the chain can stop.
 				fallbackModels: undefined,
@@ -325,7 +337,9 @@ async function runHistorianSubagentWithTransientRetriesGuarded(args: {
 			result = {
 				ok: false,
 				reason: "model_failed",
-				error: desc.brief,
+				error: PRODUCER_PROMPT_FIT_FAILURE_PATTERN.test(desc.message)
+					? desc.message
+					: desc.brief,
 				durationMs: Date.now() - attemptStart,
 			};
 		}
@@ -360,27 +374,18 @@ function buildHistorianFallbackChain(
 	primaryModel: string,
 	primaryThinkingLevel: string | undefined,
 	fallbackModels?: readonly ModelInput[],
-	fallbackModelId?: string,
-): Array<{ entry: ResolvedModelEntry; kind: "configured" | "session" }> {
+): ResolvedModelEntry[] {
 	const seen = new Set<string>([
 		`${primaryModel}\u0000${primaryThinkingLevel ?? ""}`,
 	]);
-	const chain: Array<{
-		entry: ResolvedModelEntry;
-		kind: "configured" | "session";
-	}> = [];
+	const chain: ResolvedModelEntry[] = [];
 	for (const candidate of fallbackModels ?? []) {
 		const entry =
 			typeof candidate === "string" ? { model: candidate } : candidate;
 		const key = `${entry.model}\u0000${entry.qualifier ?? ""}`;
 		if (!entry.model || seen.has(key)) continue;
 		seen.add(key);
-		chain.push({ entry, kind: "configured" });
-	}
-	if (fallbackModelId) {
-		const entry = { model: fallbackModelId };
-		const key = `${entry.model}\u0000`;
-		if (!seen.has(key)) chain.push({ entry, kind: "session" });
+		chain.push(entry);
 	}
 	return chain;
 }
@@ -424,7 +429,9 @@ function shouldSuppressHistorianAlert(sessionId: string): boolean {
 
 /** Cleanup module-scope state on session deletion. */
 export function clearPiHistorianAlertState(sessionId: string): void {
+	clearHistorianHistoryWait(sessionId);
 	lastHistorianAlertBySession.delete(sessionId);
+	clearRepeatedHistorianFailureWarning(sessionId);
 }
 
 export interface PiHistorianDeps {
@@ -440,9 +447,11 @@ export interface PiHistorianDeps {
 	runner: SubagentRunner;
 	/** Historian model id (provider/model) — required for PiSubagentRunner. */
 	historianModel: string;
+	/** Config key supplying the selected historian model. */
+	modelConfigKey?: string;
 	/** Optional ordered fallback chain, retaining each entry's Pi thinking level. */
 	fallbackModels?: readonly ModelInput[];
-	/** Live session model used as the final fallback after configured fallbacks. */
+	/** Live session model for host context; never appended to the configured chain. */
 	fallbackModelId?: string;
 	/** Historian chunk budget derived from its context window. */
 	historianChunkTokens: number;
@@ -457,8 +466,12 @@ export interface PiHistorianDeps {
 	/**
 	 * Optional live boundary resolver used only to recover a stale trigger snapshot.
 	 * It must recompute against the currently registered Pi raw-message provider.
+	 * It receives the stale snapshot so it can carry that snapshot's one-pass
+	 * live-prompt floor lift into the re-resolved boundary.
 	 */
-	refreshBoundarySnapshot?: () => ProtectedTailBoundarySnapshot;
+	refreshBoundarySnapshot?: (
+		stale: ProtectedTailBoundarySnapshot,
+	) => ProtectedTailBoundarySnapshot;
 	/** Current resolved context limit used to reject stale snapshots after model switches. */
 	currentContextLimit?: number;
 	/** Optional per-call timeout (default 600s). */
@@ -476,12 +489,15 @@ export interface PiHistorianDeps {
 	 *  OpenCode's `historian.two_pass` config. Editor validation falls back
 	 *  to the first-pass result on failure. Default: false. */
 	twoPass?: boolean;
+	expandTools?: Record<string, string | false>;
 	/** Pi and OMP: explicit thinking level passed as --thinking <level> to
 	 *  historian subagent invocations. When unset, Pi's own resolution runs
 	 *  (works for most providers; may fail for e.g. github-copilot/gpt-5.4). */
 	thinkingLevel?: string;
 	/** Cross-session memory feature gate (`memory.enabled`). */
 	memoryEnabled?: boolean;
+	memoryInjectionBudgetTokens?: number;
+	recoveryTriggerReason?: "history_retirement" | "startup_recovery";
 	/** Allow a session started exactly in the canonical home directory only when user-level configuration enables it. */
 	allowHomeProject?: boolean;
 	/** Automatic-promotion gate (`memory.auto_promote`). */
@@ -489,6 +505,9 @@ export interface PiHistorianDeps {
 	/** User-memory feature gate (`dreamer.user_memories.enabled`). Gates whether
 	 *  historian-extracted user observations are persisted as candidates. */
 	userMemoriesEnabled?: boolean;
+	/** False when the dreamer is not runnable, so the historian prompt asks it to
+	 *  skip user observations nothing could review. Undefined counts as true. */
+	userObservationsRequested?: boolean;
 	language?: string;
 	/** Optional callback invoked on successful publication for cache-bust signaling. */
 	onPublished?: () => void;
@@ -506,6 +525,12 @@ export interface PiHistorianDeps {
 	readBranchEntries?: () => unknown[];
 	/** Optional callback for surfacing failure notices (Pi UI / logs). */
 	notifyIssue?: (message: string) => void | Promise<void>;
+	/**
+	 * Called once the run has read its chunk, with the chunk's raw message
+	 * ordinals. A pass that waits for the run names the chunk if the wait
+	 * runs out.
+	 */
+	onChunkSelected?: (chunk: HistorianChunkRange) => void;
 	/** Test seam / embedding bootstrap override. Defaults to Pi directory registration. */
 	ensureProjectRegistered?: (
 		directory: string,
@@ -547,6 +572,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 		allowHomeProject,
 		autoPromote,
 		userMemoriesEnabled,
+		userObservationsRequested,
 		onPublished,
 		compartmentLeaseHolderId,
 		readBranchEntries,
@@ -569,10 +595,36 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					undefined,
 					deps.resolveHostOutputLimit?.(primaryModelKey) ?? 32_000,
 				));
+	const historianSystemPrompt = withContentLanguageDirective(
+		COMPARTMENT_AGENT_SYSTEM_PROMPT,
+		deps.language,
+		{ preserveUserQuotes: true },
+	);
 	const historianChunkTokens = producerSourceLocalBudget(
 		providerHistorianChunkTokens,
 		piModelRefToCanonical(historianModel ?? fallbackModelId ?? ""),
 	);
+	const resolveProducerContextLimit = (model: string): number | undefined => {
+		const hostWindow = deps.resolveHostContextLimit?.(model);
+		const primaryWindow =
+			model === piModelRefToCanonical(historianModel)
+				? historianContextLimit
+				: undefined;
+		const suppliedWindow = deps.producerContextLimits?.get(model);
+		const cachedWindow = resolveKnownHistorianContextLimit(model);
+		const window =
+			hostWindow ?? primaryWindow ?? suppliedWindow ?? cachedWindow;
+		if (!loggedProducerWindows.has(model)) {
+			loggedProducerWindows.add(model);
+			sessionLog(
+				sessionId,
+				window === undefined
+					? `producer window unknown for ${model}: sending unguarded`
+					: `historian producer window for ${model}: ${window} (${hostWindow !== undefined ? "host registry" : primaryWindow !== undefined ? "configured" : suppliedWindow !== undefined ? "supplied" : "persisted cache"})`,
+			);
+		}
+		return window;
+	};
 	const runHistorianSubagentWithTransientRetries = (
 		args: Parameters<typeof runHistorianSubagentWithTransientRetriesGuarded>[0],
 	) =>
@@ -582,27 +634,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				producerDispatched = true;
 			},
 			resolveOutputLimit: deps.resolveHostOutputLimit,
-			resolveContextLimit: (model) => {
-				const hostWindow = deps.resolveHostContextLimit?.(model);
-				const primaryWindow =
-					model === piModelRefToCanonical(historianModel)
-						? historianContextLimit
-						: undefined;
-				const suppliedWindow = deps.producerContextLimits?.get(model);
-				const cachedWindow = resolveKnownHistorianContextLimit(model);
-				const window =
-					hostWindow ?? primaryWindow ?? suppliedWindow ?? cachedWindow;
-				if (!loggedProducerWindows.has(model)) {
-					loggedProducerWindows.add(model);
-					sessionLog(
-						sessionId,
-						window === undefined
-							? `producer window unknown for ${model}: sending unguarded`
-							: `historian producer window for ${model}: ${window} (${hostWindow !== undefined ? "host registry" : primaryWindow !== undefined ? "configured" : suppliedWindow !== undefined ? "supplied" : "persisted cache"})`,
-					);
-				}
-				return window;
-			},
+			resolveContextLimit: resolveProducerContextLimit,
 		});
 
 	let issueNotified = false;
@@ -614,6 +646,50 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 		}
 		try {
 			await notifyIssue?.(message);
+		} catch (error) {
+			sessionLog(sessionId, "historian notify failed", {
+				error: describeError(error).brief,
+			});
+		}
+	};
+	// The chunk this run reads, once read; named by the repeated-failure warning.
+	let selectedChunk: HistorianChunkRange | undefined;
+	/**
+	 * The notice for a failure this run has just counted: the repeated-failure
+	 * warning when one is due (it has its own spacing, so the per-failure
+	 * cooldown does not hold it back), otherwise `notice`.
+	 */
+	const notifyCountedFailure = async (
+		failureCount: number,
+		notice: string,
+	): Promise<void> => {
+		let warning: string | null = null;
+		try {
+			warning = takeRepeatedHistorianFailureWarning({
+				db,
+				sessionId,
+				failureCount,
+				chunk: selectedChunk,
+				// This run writes its run record when it ends, after this notice.
+				unrecordedFailures: 1,
+			});
+		} catch (error) {
+			sessionLog(sessionId, "historian repeated-failure warning failed", {
+				error: describeError(error).brief,
+			});
+		}
+		if (!warning) {
+			await notify(notice);
+			return;
+		}
+		issueNotified = true;
+		lastHistorianAlertBySession.set(sessionId, Date.now());
+		sessionLog(
+			sessionId,
+			`historian repeated-failure warning sent: count=${failureCount}`,
+		);
+		try {
+			await notifyIssue?.(warning);
 		} catch (error) {
 			sessionLog(sessionId, "historian notify failed", {
 				error: describeError(error).brief,
@@ -668,6 +744,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			const existingValidationError =
 				validateStoredCompartments(priorCompartments);
 			if (existingValidationError) {
+				telemetry.failureReason = existingValidationError;
 				sessionLog(
 					sessionId,
 					`historian failure: source=existing-validation reason="${existingValidationError}"`,
@@ -678,7 +755,8 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 						sessionId,
 						existingValidationError,
 					);
-					await notify(
+					await notifyCountedFailure(
+						failCount,
 						buildHistorianFailureNotice(failCount, existingValidationError),
 					);
 				}
@@ -697,6 +775,8 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					? createDefaultBoundarySnapshotForTests(sessionId)
 					: null);
 			if (!boundarySnapshot) {
+				telemetry.status = "noop";
+				telemetry.failureReason = "missing protected-tail boundary snapshot";
 				sessionLog(
 					sessionId,
 					"historian no-op: missing protected-tail boundary snapshot from Pi trigger decision",
@@ -724,7 +804,10 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				refreshBoundarySnapshot
 			) {
 				try {
-					const refreshed = refreshBoundarySnapshot();
+					const refreshed = {
+						...refreshBoundarySnapshot(boundarySnapshot),
+						recovery: boundarySnapshot.recovery || forceDrainQuota,
+					};
 					if (hasRunnableCompartmentWindow(refreshed)) {
 						sessionLog(
 							sessionId,
@@ -742,6 +825,8 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				}
 			}
 			if (!validation.ok) {
+				telemetry.status = "noop";
+				telemetry.failureReason = "stale protected-tail boundary snapshot";
 				sessionLog(
 					sessionId,
 					`historian no-op: stale protected-tail snapshot (${validation.detail ?? validation.reason ?? "unknown"})`,
@@ -749,11 +834,28 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				return;
 			}
 			const protectedTailStart = boundarySnapshot.protectedTailStart;
+			if (
+				!forceDrainQuota &&
+				shouldWaitForNewHistorianHistory(boundarySnapshot, {
+					emergency: getOverflowState(db, sessionId).needsEmergencyRecovery,
+				})
+			) {
+				telemetry.status = "noop";
+				telemetry.failureReason =
+					"waiting for new history after no forward progress";
+				sessionLog(
+					sessionId,
+					"historian no-op: waiting for new history after no forward progress",
+				);
+				return;
+			}
 			const eligibleEndOrdinal = Math.min(
 				boundarySnapshot.eligibleEndOrdinal,
 				protectedTailStart,
 			);
 			if (protectedTailStart <= offset || eligibleEndOrdinal <= offset) {
+				telemetry.status = "noop";
+				telemetry.failureReason = "nothing to compact before protected tail";
 				sessionLog(
 					sessionId,
 					`historian no-op: protectedTailStart=${protectedTailStart} eligibleEnd=${eligibleEndOrdinal} <= offset=${offset} — nothing to compact; ${describeBoundaryDiagnostics(boundarySnapshot)}`,
@@ -767,6 +869,102 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				// Tail exhausted — clear the emergency catch-up latch (see OpenCode).
 				clearEmergencyDrainLatch(db, sessionId);
 				return;
+			}
+
+			// Size the prompt to the producer model before reserving drain budget or
+			// reading the chunk: the fixed prompt parts and the output reserve come
+			// off the window first, and the chunk gets what is left. The window is
+			// resolved the way the dispatch guard resolves it for the primary model.
+			const projectPath = resolveProjectIdentityForSession(
+				directory,
+				allowHomeProject,
+			);
+			const fitModelKey = piModelRefToCanonical(historianModel ?? "");
+			const fitContext = fitModelKey
+				? resolveProducerContextLimit(fitModelKey)
+				: undefined;
+			// Every attempt in the chain (configured fallbacks, then the session
+			// model as the last resort) sends this same prompt, so size it for each
+			// of their windows too, resolved as the dispatch guard resolves them.
+			const fallbackWindows = [
+				...(fallbackModels ?? []).map((entry) =>
+					typeof entry === "string" ? entry : entry.model,
+				),
+				fallbackModelId,
+			]
+				.map((model) => (model ? piModelRefToCanonical(model) : ""))
+				.filter((key) => key.length > 0 && key !== fitModelKey)
+				.map((key) => {
+					const context = resolveProducerContextLimit(key);
+					return {
+						modelKey: key,
+						contextLimitTokens: context,
+						maxOutputTokens: historianProducerReserve(
+							context,
+							maxOutputTokens,
+							deps.resolveHostOutputLimit?.(key),
+						),
+					};
+				});
+			const promptFit = fitHistorianPrompt({
+				window: {
+					modelKey: fitModelKey || undefined,
+					contextLimitTokens: fitContext,
+					maxOutputTokens: historianProducerReserve(
+						fitContext,
+						maxOutputTokens,
+						deps.resolveHostOutputLimit?.(fitModelKey),
+					),
+				},
+				fallbackWindows,
+				systemPrompt: historianSystemPrompt,
+				requestedChunkTokens: historianChunkTokens,
+				sessionId,
+				chunkStart: Math.max(1, offset),
+				lastOrdinal: eligibleEndOrdinal - 1,
+				sessionCompartments: priorCompartments,
+				memoryProject: { db, projectPath: projectPath ?? undefined },
+				memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
+				memoryEnabled: memoryEnabled !== false,
+				userObservationsRequested,
+			});
+			if (!promptFit.ok) {
+				telemetry.failureReason = promptFit.reason;
+				if (
+					getHistorianFailureState(db, sessionId).lastError === promptFit.reason
+				) {
+					// The same model and window already failed this way. Nothing but
+					// a model, window or instruction change alters the reason, so
+					// running again would only repeat the failure and its notice.
+					telemetry.status = "noop";
+					sessionLog(
+						sessionId,
+						`historian no-op: prompt still cannot fit the historian model (${promptFit.reason}); waiting for a model or window change`,
+					);
+					return;
+				}
+				sessionLog(
+					sessionId,
+					`historian failure: source=prompt-fit reason="${promptFit.reason}"`,
+				);
+				const failCount = incrementHistorianFailure(
+					db,
+					sessionId,
+					promptFit.reason,
+				);
+				retainDrainReservationForRetryThrottle = true;
+				await notifyCountedFailure(
+					failCount,
+					buildHistorianWindowTooSmallNotice(),
+				);
+				return;
+			}
+			const chunkTokens = promptFit.chunkTokens;
+			if (promptFit.trimmed || chunkTokens < historianChunkTokens) {
+				sessionLog(
+					sessionId,
+					`historian prompt fit: sized to ${fitModelKey || "unknown"} (${describeHistorianPromptTrim(promptFit)}; requestedChunkTokens=${historianChunkTokens})`,
+				);
 			}
 
 			const perRunCap = selectPerRunCap(boundarySnapshot);
@@ -784,7 +982,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 						db,
 						sessionId,
 						runId: crypto.randomUUID(),
-						trueRawTokens: boundarySnapshot.trueRawEligibleTokens,
+						trueRawTokens: boundarySnapshot.summaryRemovedEligibleTokens,
 						usagePercentage: boundarySnapshot.usagePercentage,
 						usable,
 						perRunCap,
@@ -801,12 +999,15 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 
 			const chunk = readSessionChunk(
 				sessionId,
-				historianChunkTokens,
+				chunkTokens,
 				offset,
 				eligibleEndOrdinal,
+				{ expandTools: deps.expandTools },
 			);
 			const forceKeepLastCompartmentForChunk =
 				forceKeepLastCompartment === true && !chunk.hasMore;
+			selectedChunk = { start: chunk.startIndex, end: chunk.endIndex };
+			deps.onChunkSelected?.(selectedChunk);
 			if (!chunk.text || chunk.messageCount === 0) {
 				if (persistFilteredNoise(db, sessionId, chunk, eligibleEndOrdinal)) {
 					telemetry.status = "noop";
@@ -836,6 +1037,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 
 			const chunkCoverageError = validateChunkCoverage(chunk);
 			if (chunkCoverageError) {
+				telemetry.failureReason = chunkCoverageError;
 				sessionLog(
 					sessionId,
 					`historian failure: source=chunk-coverage reason="${chunkCoverageError}" chunkRange=${chunk.startIndex}-${chunk.endIndex}`,
@@ -846,7 +1048,8 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 						sessionId,
 						chunkCoverageError,
 					);
-					await notify(
+					await notifyCountedFailure(
+						failCount,
 						buildHistorianFailureNotice(failCount, chunkCoverageError),
 					);
 				}
@@ -854,59 +1057,40 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				return;
 			}
 
-			// Build prompt: include prior compartments, facts, AND read-only
-			// memory block so historian can dedup new facts against existing
-			// project memories. Cross-harness coherence comes free here —
-			// memories written by OpenCode show up in this Pi historian run.
-			const projectPath = resolveProjectIdentityForSession(
-				directory,
-				allowHomeProject,
-			);
 			if (!projectPath) {
+				telemetry.status = "noop";
+				telemetry.failureReason = "project path unavailable";
 				rollbackDrainReservation();
 				return;
 			}
-			const memories = getMemoriesByProject(db, projectPath, [
-				"active",
-				"permanent",
-			]);
-			// The historian dedups facts by content and never addresses a memory
-			// by id, so its block uses the id-free historian renderer (not the
-			// m0/m1 `#id` wire that <memory-updates> corrections address).
-			// Byte-parity with the Rust port is pinned by the historian prompt
-			// golden. Mirrors the OpenCode incremental runner.
-			const memoryBlock = renderHistorianMemoryBlock(memories) ?? undefined;
 
 			// v2 (E6 parity): bounded reference blocks replace the unbounded
-			// existing-state dump. The historian no longer sees ALL prior
-			// compartments — it gets 4 rotating cross-project seed examples
-			// (importance-band calibration) + the last 6 same-session
-			// compartments (continuity) + <project-memory> for fact dedup.
-			// Bounded forever regardless of session age, so no temp-file
-			// offload is needed. Mirrors the OpenCode incremental runner.
-			const projectMemory = memoryBlock ?? "";
-			const references = buildReferenceBlocks({
-				sessionId,
-				chunkStart: chunk.startIndex,
-				sessionCompartments: priorCompartments,
-			});
-
+			// existing-state dump: 3 seeds + 3 diverse older + 4 recent session
+			// examples. Recent scores are hidden to prevent anchoring in
+			// one-compartment runs. Add <project-memory> for fact dedup, so
+			// memories written by OpenCode show up in this Pi historian run. The
+			// memory block is id-free because the historian dedups by content;
+			// byte-parity with the Rust port is pinned by the historian prompt
+			// golden. The prompt fit above rendered these blocks, trimmed if the
+			// producer window needed room for the chunk. Mirrors the OpenCode
+			// incremental runner.
 			const fittedAtomicSource = chunk.oversizeAtomicUnit
 				? fitAtomicHistorianSourceToProducerWindow({
 						text: chunk.text,
 						resultBoundaries: chunk.toolResultBoundaries,
 						contextLimitTokens: historianContextLimit,
 						maxOutputTokens,
+						maxSourceTokens: promptFit.roomTokens,
 					})
 				: null;
 			const chunkText = chunk.oversizeAtomicUnit
 				? (fittedAtomicSource?.text ?? chunk.text)
-				: truncateHistorianInputIfNeeded(chunk.text, historianChunkTokens);
+				: truncateHistorianInputIfNeeded(chunk.text, chunkTokens);
 			const producerSourceTokens = estimateTokens(chunkText);
 			if (boundarySnapshot.oversizeAtomicUnit || chunk.oversizeAtomicUnit) {
 				sessionLog(
 					sessionId,
-					`historian oversize admission: range=${chunk.startIndex}-${chunk.endIndex} rawComponentTokens=${boundarySnapshot.diagnostics?.head.completedFence.tokenMass ?? "unknown"} perRunCap=${perRunCap} producerSourceTokens=${producerSourceTokens} historianChunkTokens=${historianChunkTokens}; ${describeBoundaryDiagnostics(boundarySnapshot)}`,
+					`historian oversize admission: range=${chunk.startIndex}-${chunk.endIndex} rawComponentTokens=${boundarySnapshot.diagnostics?.head.completedFence.tokenMass ?? "unknown"} perRunCap=${perRunCap} producerSourceTokens=${producerSourceTokens} historianChunkTokens=${chunkTokens}; ${describeBoundaryDiagnostics(boundarySnapshot)}`,
 				);
 			}
 			if (fittedAtomicSource && fittedAtomicSource.removedTokens > 0) {
@@ -932,16 +1116,23 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			if (chunkText !== chunk.text) {
 				sessionLog(
 					sessionId,
-					`historian pre-flight: truncated formatted input for ${chunk.startIndex}-${chunk.endIndex} to fit ${historianChunkTokens} tokens`,
+					`historian pre-flight: truncated formatted input for ${chunk.startIndex}-${chunk.endIndex} to fit ${chunkTokens} tokens`,
 				);
 			}
 
+			if (deps.recoveryTriggerReason) {
+				sessionLog(
+					sessionId,
+					`historian recovery fire: admittedBy=${deps.recoveryTriggerReason} trueRawTokens=${boundarySnapshot.trueRawEligibleTokens} formattedChunkTokens=${chunk.tokenEstimate}`,
+				);
+			}
 			const prompt = buildCompartmentAgentPrompt({
-				seedExamples: references.seedExamples,
-				sessionReferences: references.sessionReferences,
-				projectMemory,
+				seedExamples: promptFit.seedExamples,
+				sessionReferences: promptFit.sessionReferences,
+				projectMemory: promptFit.projectMemory,
 				inputSource: `Messages ${chunk.startIndex}-${chunk.endIndex}:\n\n${chunkText}`,
 				memoryEnabled: memoryEnabled !== false,
+				userObservationsRequested,
 			});
 
 			// Defensive: use MAX(sequence) + 1 over .length to survive any old
@@ -1025,11 +1216,6 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			};
 
 			retainDrainReservationForRetryThrottle = true;
-			const historianSystemPrompt = withContentLanguageDirective(
-				COMPARTMENT_AGENT_SYSTEM_PROMPT,
-				deps.language,
-				{ preserveUserQuotes: true },
-			);
 			const historianEditorSystemPrompt = withContentLanguageDirective(
 				HISTORIAN_EDITOR_SYSTEM_PROMPT,
 				deps.language,
@@ -1037,6 +1223,12 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			);
 
 			// First pass.
+			if (!forceDrainQuota) {
+				shouldWaitForNewHistorianHistory(boundarySnapshot, {
+					emergency: getOverflowState(db, sessionId).needsEmergencyRecovery,
+					claim: true,
+				});
+			}
 			const firstResult = await runHistorianSubagentWithTransientRetries({
 				runner,
 				sessionId,
@@ -1056,6 +1248,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					onProgress: buildProgressLogger("first"),
 					accountingSessionId: sessionId,
 					accountingSubagent: "historian",
+					accountingModelConfigKey: deps.modelConfigKey,
 				},
 			});
 
@@ -1077,6 +1270,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			let validatedDraftText: string | null = firstResult.ok
 				? firstResult.assistantText
 				: null;
+			let fallbackPrompt = prompt;
 
 			// Repair retry on validation failure (mirrors OpenCode behavior).
 			if (validatedPass.kind === "validation-failed") {
@@ -1090,6 +1284,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					validatedPass.error,
 					deps.language,
 				);
+				fallbackPrompt = repairPrompt;
 				const repairResult = await runHistorianSubagentWithTransientRetries({
 					runner,
 					sessionId,
@@ -1129,13 +1324,12 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 
 			// Escalate through the fallback chain on empty/invalid output. Each
 			// candidate is run and validated explicitly because a model can complete
-			// successfully while producing no usable compartments. The live session's
-			// current model is appended as the final last-resort candidate.
+			// successfully while producing no usable compartments. Only explicitly
+			// configured fallback models may receive these summarization requests.
 			const fallbackChain = buildHistorianFallbackChain(
 				historianModel,
 				thinkingLevel,
 				fallbackModels,
-				fallbackModelId,
 			);
 			if (
 				validatedPass.kind !== "ok" &&
@@ -1149,28 +1343,30 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					const candidate = fallbackChain[i];
 					sessionLog(
 						sessionId,
-						`historian: escalating to ${candidate.kind === "session" ? "session-model last resort" : "configured fallback model"} ${candidate.entry.model}`,
+						`historian: escalating to configured fallback model ${candidate.model}`,
 					);
 					const fbResult = await runHistorianSubagentWithTransientRetries({
 						runner,
 						sessionId,
-						passLabel:
-							candidate.kind === "session" ? "fallback-session" : "fallback",
+						passLabel: "fallback",
 						retryBackoffMs,
 						options: {
 							agent: HISTORIAN_AGENT_NAME,
 							systemPrompt: historianSystemPrompt,
-							userMessage: prompt,
-							model: candidate.entry.model,
+							userMessage: fallbackPrompt,
+							model: candidate.model,
 							timeoutMs: historianTimeoutMs,
 							cwd: directory,
 							signal,
-							thinkingLevel: candidate.entry.qualifier,
+							thinkingLevel: candidate.qualifier,
 							temperature,
 							maxOutputTokens,
 							onProgress: buildProgressLogger("fallback"),
 							accountingSessionId: sessionId,
 							accountingSubagent: "historian",
+							accountingModelConfigKey:
+								candidate.sourceConfigKey ?? deps.modelConfigKey,
+							accountingTask: "fallback",
 						},
 					});
 					const fbPass = await validateHistorianResult(
@@ -1193,29 +1389,34 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			}
 
 			if (validatedPass.kind !== "ok") {
-				if (!producerDispatched) retainDrainReservationForRetryThrottle = false;
 				const errorMsg =
 					validatedPass.kind === "validation-failed"
 						? validatedPass.error
 						: validatedPass.kind === "spawn-failed"
 							? `subagent run failed (${validatedPass.reason}): ${validatedPass.error}`
 							: "historian returned no usable text";
+				telemetry.failureReason =
+					validatedPass.kind === "validation-failed"
+						? validatedPass.error
+						: validatedPass.kind === "no-output"
+							? "empty_output"
+							: piSubagentFailureReason(validatedPass);
+				// A window refusal here comes from a fallback model (the primary was
+				// fitted above). Treat it like any other failed pass: count it, notify,
+				// and keep the reserved drain budget spent even though nothing was
+				// dispatched, so the next trigger does not retry at once.
 				if (
 					!producerDispatched &&
-					/producer_prompt_(?:exceeds_window|fit_unavailable)/.test(errorMsg)
-				) {
+					!PRODUCER_PROMPT_FIT_FAILURE_PATTERN.test(errorMsg)
+				)
 					retainDrainReservationForRetryThrottle = false;
-					rollbackDrainReservation();
-					sessionLog(
-						sessionId,
-						`historian producer admission refused: ${errorMsg}`,
-					);
-					return;
-				}
 				sessionLog(sessionId, `historian failure: ${errorMsg}`);
 				{
 					const failCount = incrementHistorianFailure(db, sessionId, errorMsg);
-					await notify(buildHistorianFailureNotice(failCount, errorMsg));
+					await notifyCountedFailure(
+						failCount,
+						buildHistorianFailureNotice(failCount, errorMsg),
+					);
 				}
 				return;
 			}
@@ -1258,6 +1459,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 							onProgress: buildProgressLogger("editor"),
 							accountingSessionId: sessionId,
 							accountingSubagent: "historian_editor",
+							accountingModelConfigKey: deps.modelConfigKey,
 						},
 					});
 					const editorPass = await validateHistorianResult(
@@ -1323,14 +1525,19 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				newCompartments[newCompartments.length - 1]?.endMessage ?? 0;
 			if (lastNewEnd + 1 <= offset) {
 				const errorMsg = `historian returned compartments that did not advance past raw message ${offset - 1}`;
+				telemetry.failureReason = errorMsg;
 				sessionLog(
 					sessionId,
 					`historian failure: source=no-progress newCompartmentCount=${newCompartments.length} lastNewEnd=${lastNewEnd} priorEnd=${offset - 1}`,
 				);
 				{
 					const failCount = incrementHistorianFailure(db, sessionId, errorMsg);
-					await notify(buildHistorianFailureNotice(failCount, errorMsg));
+					await notifyCountedFailure(
+						failCount,
+						buildHistorianFailureNotice(failCount, errorMsg),
+					);
 				}
+				recordHistorianNoProgress(boundarySnapshot, inEmergency);
 				rollbackDrainReservation();
 				return;
 			}
@@ -1341,10 +1548,15 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			let firstKeptEntryId: string | null = null;
 			if (readBranchEntries) {
 				try {
-					firstKeptEntryId = findFirstKeptEntryId(
-						readBranchEntries(),
-						lastNewEnd,
-					);
+					firstKeptEntryId = lastNewEndMessageId
+						? placePiMarkerKeptEntry(
+								db,
+								sessionId,
+								readBranchEntries(),
+								lastNewEndMessageId,
+								lastNewEnd,
+							)
+						: null;
 					if (!firstKeptEntryId) {
 						sessionLog(
 							sessionId,
@@ -1412,6 +1624,8 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			// marker for the deferred materializing drain. BEGIN IMMEDIATE keeps the
 			// holder check and writes on one fresh write-locked snapshot.
 			if (!compartmentLeaseHolderId) {
+				telemetry.status = "noop";
+				telemetry.failureReason = "missing compartment lease holder";
 				sessionLog(
 					sessionId,
 					"historian publish skipped: missing compartment lease holder",
@@ -1424,12 +1638,20 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				lastNewEnd,
 				{ db },
 			);
+			const preparedDrops = prepareCompartmentDrops(
+				db,
+				sessionId,
+				lastNewEnd,
+				compartmentTagKeys,
+			);
 			let published = false;
-			const transactionStartedAt = performance.now();
 			db.exec("BEGIN IMMEDIATE");
+			const transactionStartedAt = performance.now();
 			try {
 				if (!isCompartmentLeaseHeld(db, sessionId, compartmentLeaseHolderId)) {
 					db.exec("ROLLBACK");
+					telemetry.status = "noop";
+					telemetry.failureReason = "compartment lease no longer held";
 					sessionLog(
 						sessionId,
 						"historian publish skipped: compartment lease no longer held",
@@ -1480,21 +1702,25 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					}
 				}
 
-				queueDropsForCompartmentalizedMessages(
+				queuePreparedCompartmentDrops(db, preparedDrops);
+
+				clearHistorianFailureState(db, sessionId);
+				// Healthy historian progress clears the drain-failure backoff. A
+				// publication is progress, not proof that the next request fits, so
+				// the overflow recovery flag stays armed until a recovery pass counts
+				// its request under the line (context-handler.ts) or another disarm
+				// proves it stale. The floor below also resets the no-eligible-head
+				// count, since the run made progress.
+				clearHistorianDrainFailure(db, sessionId);
+				recordProtectedTailPublicationFloor(db, sessionId, lastNewEnd + 1);
+				acknowledgePiHistoryRetirement(
 					db,
 					sessionId,
 					lastNewEnd,
-					compartmentTagKeys,
+					(id) =>
+						provider.readMessages().find((message) => message.id === id)
+							?.ordinal,
 				);
-
-				clearHistorianFailureState(db, sessionId);
-				// Healthy historian progress clears the drain-failure backoff. Normal
-				// runs also clear overflow recovery; wrapup keeps it armed until the loop
-				// reaches the keep watermark.
-				clearHistorianDrainFailure(db, sessionId);
-				recordProtectedTailPublicationFloor(db, sessionId, lastNewEnd + 1);
-				if (!isWrapupInProgress(db, sessionId))
-					clearEmergencyRecovery(db, sessionId);
 				// userObservations are inserted POST-COMMIT
 				// (best-effort, below), not inside this publish transaction. An
 				// auxiliary user_memory_candidates failure must never roll back
@@ -1511,6 +1737,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				}
 				db.exec("COMMIT");
 				published = true;
+				clearHistorianHistoryWait(sessionId);
 				logSlowWriteTransaction("pi_historian_publish", transactionStartedAt);
 			} finally {
 				if (!published) {
@@ -1727,14 +1954,21 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 		});
 	} catch (error) {
 		const desc = describeError(error);
-		telemetry.failureReason = `exception: ${desc.brief}`;
+		telemetry.failureReason = PRODUCER_PROMPT_FIT_FAILURE_PATTERN.test(
+			desc.message,
+		)
+			? desc.message
+			: externalHistorianFailureReason(error, "exception");
 		sessionLog(
 			sessionId,
 			`historian failure: source=exception ${desc.brief}${desc.stackHead ? ` stackHead="${desc.stackHead}"` : ""}`,
 		);
 		if (!issueNotified) {
 			const failCount = incrementHistorianFailure(db, sessionId, desc.brief);
-			await notify(buildHistorianFailureNotice(failCount, desc.brief));
+			await notifyCountedFailure(
+				failCount,
+				buildHistorianFailureNotice(failCount, desc.brief),
+			);
 		}
 	} finally {
 		if (!completedSuccessfully) {
@@ -1763,7 +1997,11 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				subagentInvocationId: invocationId,
 				runKind: telemetry.runKind ?? "incremental",
 				status: telemetry.status ?? "failed",
-				failureReason: telemetry.failureReason ?? null,
+				failureReason:
+					telemetry.failureReason ??
+					((telemetry.status ?? "failed") === "failed"
+						? "provider_error"
+						: null),
 				chunkStartOrdinal: telemetry.chunkStartOrdinal ?? null,
 				chunkEndOrdinal: telemetry.chunkEndOrdinal ?? null,
 				unprocessedFrom: telemetry.unprocessedFrom ?? null,
@@ -1815,8 +2053,48 @@ type ValidationOutcome =
 				: never;
 	  }
 	| { kind: "validation-failed"; error: string; rawText: string }
-	| { kind: "spawn-failed"; reason: string; error: string }
+	| {
+			kind: "spawn-failed";
+			reason: string;
+			error: string;
+			meta?: Record<string, unknown>;
+	  }
 	| { kind: "no-output" };
+
+function piSubagentFailureReason(
+	failure: Extract<ValidationOutcome, { kind: "spawn-failed" }>,
+): string {
+	if (failure.meta?.failureClass === ZEN_FREE_TIER_FAILURE)
+		return ZEN_FREE_TIER_FAILURE;
+	if (PRODUCER_PROMPT_FIT_FAILURE_PATTERN.test(failure.error))
+		return failure.error;
+	if (
+		["step_limit", "token_budget", "invalid_prompt"].includes(failure.reason)
+	) {
+		return failure.error;
+	}
+	if (failure.reason === "abort") return "aborted";
+	if (failure.reason === "timeout") {
+		return externalHistorianFailureReason(failure.error, "timeout");
+	}
+	if (failure.reason === "parse_failed") return "parse_failed";
+	if (failure.reason === "non_zero_exit") {
+		const exitCode =
+			failure.meta?.exitCode ??
+			/\bcode\s*=\s*(-?\d+|null)\b/i.exec(failure.error)?.[1];
+		return subprocessExitHistorianFailureReason(exitCode, failure.meta?.stderr);
+	}
+	if (failure.reason === "no_assistant") {
+		const providerReason = externalHistorianFailureReason(failure.error);
+		return providerReason === "provider_error"
+			? "empty_output"
+			: providerReason;
+	}
+	return externalHistorianFailureReason(
+		failure.error,
+		failure.reason === "spawn_failed" ? "exception" : "provider_error",
+	);
+}
 
 async function validateHistorianResult(
 	result: SubagentRunResult,
@@ -1830,6 +2108,7 @@ async function validateHistorianResult(
 			kind: "spawn-failed",
 			reason: result.reason,
 			error: result.error,
+			...(result.meta ? { meta: result.meta } : {}),
 		};
 	}
 	if (result.assistantText.trim().length === 0) {
@@ -1894,6 +2173,29 @@ export function buildPiCompactionSummary(
 }
 
 /**
+ * The entry a Pi compaction marker for a summary ending at `endMessageId`
+ * (stored ordinal `endOrdinal`) keeps first, or null while there is none yet:
+ * the first message the history cut keeps (resolvePiMarkerKeptEntry). A
+ * boundary this branch does not hold falls back to the stored ordinal, placed
+ * as every raw reader places it. Null while the stored ordinals cannot be
+ * placed on the branch at all, as before.
+ */
+export function placePiMarkerKeptEntry(
+	db: Database,
+	sessionId: string,
+	branchEntries: readonly unknown[],
+	endMessageId: string,
+	endOrdinal: number,
+): string | null {
+	const alignment = resolvePiOrdinalAlignment(db, sessionId, branchEntries);
+	if (isPiOrdinalAlignmentUnanchored(alignment)) return null;
+	const kept = resolvePiMarkerKeptEntry(branchEntries, endMessageId);
+	if (kept.kind === "resolved") return kept.entryId;
+	if (kept.kind === "waiting") return null;
+	return findFirstKeptEntryId(branchEntries, endOrdinal, alignment.offset);
+}
+
+/**
  * Resolve the first real Pi SessionEntry id at or after the raw ordinal that
  * follows the newest compartment. Historian boundaries use RawMessage ordinals,
  * so this must use the same conversion rather than counting branch entries.
@@ -1901,20 +2203,62 @@ export function buildPiCompactionSummary(
  * Empty-id slots cannot anchor Pi's native compaction marker, but may be followed
  * by a real entry that can. Folded tool-result slots are different: their
  * synthesized id represents kept-tail content, so advancing past one would drop
- * that content; leave the marker pending until a safe boundary is available.
+ * that content. resolvePiFirstKeptEntry distinguishes a trailing result group that
+ * can merge into a future user entry from an interior group that needs a newer
+ * summary boundary before a native marker can be placed.
  * System slots keep their ordinals but cannot anchor the kept conversation tail;
  * Pi's compaction snapshot preserves their effective state instead.
+ *
+ * `ordinalOffset` places the stored ordinal on this branch when the walk no
+ * longer starts where the stored coordinates were written (see
+ * pi-ordinal-alignment.ts).
  */
 export function findFirstKeptEntryId(
 	entries: readonly unknown[],
 	lastCompactedOrdinal: number,
+	ordinalOffset = 0,
 ): string | null {
+	const boundary = resolvePiFirstKeptEntry(
+		entries,
+		lastCompactedOrdinal,
+		ordinalOffset,
+	);
+	return boundary.kind === "resolved" ? boundary.entryId : null;
+}
+
+export function resolvePiFirstKeptEntry(
+	entries: readonly unknown[],
+	lastCompactedOrdinal: number,
+	ordinalOffset = 0,
+):
+	| { kind: "resolved"; entryId: string }
+	| { kind: "waiting" }
+	| { kind: "unplaceable"; rawId: string } {
 	const target = lastCompactedOrdinal + 1;
-	for (const message of convertEntriesToRawMessages(entries)) {
+	const afterOrdinal = Number.isNaN(lastCompactedOrdinal)
+		? 0
+		: Math.max(0, lastCompactedOrdinal);
+	let syntheticKeptId: string | undefined;
+	for (const message of iterateEntriesToRawMessageRange(
+		entries,
+		afterOrdinal,
+		Number.MAX_SAFE_INTEGER,
+		Number.MAX_SAFE_INTEGER,
+		ordinalOffset,
+	)) {
 		if (message.ordinal < target || isPiSystemEntry(message)) continue;
-		if (message.id.startsWith(SYNTH_USER_ID_PREFIX)) return null;
+		// iterateEntriesToRawMessageRange groups consecutive tool results into a
+		// generated user message without a real SessionEntry id. A real user appended
+		// at the session tail can carry those results instead. Once another chat
+		// message follows the group, appends cannot change it. Skipping the group
+		// would discard tool results outside the summary.
+		if (syntheticKeptId) return { kind: "unplaceable", rawId: syntheticKeptId };
+		if (message.id.startsWith(SYNTH_USER_ID_PREFIX)) {
+			syntheticKeptId = message.id;
+			continue;
+		}
 		if (message.id.length === 0) continue;
-		return message.id;
+		return { kind: "resolved", entryId: message.id };
 	}
-	return null;
+	return { kind: "waiting" };
 }

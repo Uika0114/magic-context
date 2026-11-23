@@ -20,7 +20,7 @@ export interface SessionContext {
     system: Array<Record<string, unknown>>;
     tools: Record<string, { description: string; input: unknown }>;
     options: Record<string, unknown>;
-    result?: { summary: string };
+    result?: { summary: string; metadata?: { keepID?: string } };
 }
 export interface V2AgentEditor {
     update(
@@ -78,7 +78,8 @@ export interface V2CommandDomain {
 }
 
 export interface V2Context {
-    location: { directory: string };
+    /** OpenCode 2 keys a location by directory and, when one is set, workspace. */
+    location: { directory: string; workspaceID?: string };
     agent: V2AgentDomain;
     /** Absent on hosts predating the command domain; registration is then skipped. */
     command?: V2CommandDomain;
@@ -115,6 +116,11 @@ export interface V2Context {
     storage: {
         get(key: string): Promise<unknown>;
         set(key: string, value: unknown): Promise<void>;
+        remove?(key: string): Promise<void>;
+        scan?(options: { prefix: string; after?: string; limit?: number }): Promise<{
+            entries: readonly { key: string; value: unknown }[];
+            next?: string;
+        }>;
     };
     tool: {
         transform?(
@@ -142,6 +148,8 @@ export interface V2Context {
             callback: (draft: {
                 tool: string;
                 sessionID: string;
+                /** The agent the calling session runs. */
+                agent?: string;
                 input: unknown;
                 status?: string;
                 result?: { content?: unknown };
@@ -155,17 +163,28 @@ export interface V2Context {
             model: { providerID: string; id: string; variant?: string };
             location: { directory: string };
             metadata: { magic_context: "hidden-run"; role: "historian" | "dreamer" };
+            /** Kept only by hosts that also have the optional `session.remove` declared below. */
+            parentID?: string;
+            /** Session rules, evaluated after every rule of the session's agent. */
+            permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" }>;
         }): Promise<{ id: string }>;
         get(input: { sessionID: string }): Promise<{
             model?: { providerID: string; id: string; variant?: string };
-            /** The directory the host bound the session to when it was created. */
-            location?: { directory?: string };
+            parentID?: string;
+            /** The location the host bound the session to when it was created. */
+            location?: { directory?: string; workspaceID?: string };
         }>;
         switchModel(input: {
             sessionID: string;
             model: { providerID: string; id: string; variant?: string };
         }): Promise<void>;
         prompt(input: { sessionID: string; text: string }): Promise<unknown>;
+        /** Present on OpenCode 2.0.22+; automatic folding first checks that compact is a function. */
+        compact?(input: {
+            sessionID: string;
+            id?: string;
+            delivery?: "steer" | "queue";
+        }): Promise<unknown>;
         wait(input: { sessionID: string }): Promise<void>;
         update(input: { sessionID: string; title: string }): Promise<void>;
         synthetic(input: {
@@ -184,9 +203,22 @@ export interface V2Context {
             }) => Promise<void>,
         ): Promise<unknown>;
         hook(
+            name: "http.request",
+            callback: (draft: {
+                sessionID: string;
+                kind: string;
+                request: Request;
+            }) => Promise<void>,
+        ): Promise<unknown>;
+        hook(
             name: "context" | "compaction" | "generate",
             callback: (draft: SessionContext) => Promise<void>,
         ): Promise<unknown>;
         interrupt(input: { sessionID: string }): Promise<{ interrupted: boolean }>;
+        /**
+         * Present only on OpenCode 2 builds newer than 2.0.21, so it is optional and must be
+         * feature-checked (`typeof remove === "function"`), never inferred from a version.
+         */
+        remove?(input: { sessionID: string }): Promise<void>;
     };
 }

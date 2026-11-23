@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parsePluginConfig } from "../config";
 
 import {
     normalizeModelEntry,
@@ -9,6 +10,27 @@ import {
 } from "./model-resolution";
 
 describe("model-resolution", () => {
+    test("loader defaults and historian metadata do not configure a primary model", () => {
+        for (const harness of ["opencode", "pi", "omp"] as const) {
+            for (const input of [
+                {},
+                { historian: {} },
+                { historian: { temperature: 0, [harness]: {} } },
+            ]) {
+                expect(
+                    resolveHistorianModel(parsePluginConfig(input), harness).primary,
+                ).toBeUndefined();
+            }
+            for (const model of [" provider/explicit ", { model: "provider/explicit" }]) {
+                expect(
+                    resolveHistorianModel(
+                        parsePluginConfig({ historian: { [harness]: { model } } }),
+                        harness,
+                    ).primary?.model,
+                ).toBe("provider/explicit");
+            }
+        }
+    });
     test("keeps historian temperature opt-in while preserving explicit overrides", () => {
         const fixtures = [
             { temperature: undefined, expected: undefined },
@@ -96,12 +118,22 @@ describe("model-resolution", () => {
         // Inheritance is deliberately absent because a fallback model may not support the
         // qualifier selected for the primary model.
         expect(resolveHistorianModel(config, "opencode")).toEqual({
-            primary: { model: "open/primary", qualifier: "primary-only" },
-            fallbacks: [{ model: "open/fallback" }],
+            primary: {
+                model: "open/primary",
+                qualifier: "primary-only",
+                sourceConfigKey: "historian.opencode.model",
+            },
+            fallbacks: [
+                { model: "open/fallback", sourceConfigKey: "historian.opencode.fallback_models" },
+            ],
         });
         expect(resolveHistorianModel(config, "pi")).toEqual({
-            primary: { model: "pi/primary", qualifier: "high" },
-            fallbacks: [{ model: "pi/fallback" }],
+            primary: {
+                model: "pi/primary",
+                qualifier: "high",
+                sourceConfigKey: "historian.pi.model",
+            },
+            fallbacks: [{ model: "pi/fallback", sourceConfigKey: "historian.pi.fallback_models" }],
         });
     });
 
@@ -121,12 +153,32 @@ describe("model-resolution", () => {
         };
 
         expect(resolveHistorianModel(config, "opencode")).toEqual({
-            primary: { model: "open/code", qualifier: "oc-primary" },
-            fallbacks: [{ model: "open/fallback", qualifier: "oc-fallback" }],
+            primary: {
+                model: "open/code",
+                qualifier: "oc-primary",
+                sourceConfigKey: "historian.opencode.model",
+            },
+            fallbacks: [
+                {
+                    model: "open/fallback",
+                    qualifier: "oc-fallback",
+                    sourceConfigKey: "historian.opencode.fallback_models",
+                },
+            ],
         });
         expect(resolveHistorianModel(config, "pi")).toEqual({
-            primary: { model: "pi/model", qualifier: "high" },
-            fallbacks: [{ model: "pi/fallback", qualifier: "max" }],
+            primary: {
+                model: "pi/model",
+                qualifier: "high",
+                sourceConfigKey: "historian.pi.model",
+            },
+            fallbacks: [
+                {
+                    model: "pi/fallback",
+                    qualifier: "max",
+                    sourceConfigKey: "historian.pi.fallback_models",
+                },
+            ],
         });
     });
 
@@ -160,8 +212,18 @@ describe("model-resolution", () => {
         };
 
         expect(resolveHistorianModel(configured, "omp")).toEqual({
-            primary: { model: "omp/historian", qualifier: "auto" },
-            fallbacks: [{ model: "omp/historian-fallback", qualifier: "max" }],
+            primary: {
+                model: "omp/historian",
+                qualifier: "auto",
+                sourceConfigKey: "historian.omp.model",
+            },
+            fallbacks: [
+                {
+                    model: "omp/historian-fallback",
+                    qualifier: "max",
+                    sourceConfigKey: "historian.omp.fallback_models",
+                },
+            ],
         });
         expect(
             resolveDreamerTaskModel({ config: configured, harness: "omp", task: "verify" }),
@@ -175,6 +237,7 @@ describe("model-resolution", () => {
         expect(resolveHistorianModel(piFallback, "omp")?.primary).toEqual({
             model: "pi/historian",
             qualifier: "high",
+            sourceConfigKey: "historian.pi.model",
         });
         expect(
             resolveDreamerTaskModel({ config: piFallback, harness: "omp", task: "verify" }),
@@ -223,49 +286,100 @@ describe("model-resolution", () => {
         };
 
         expect(resolveDreamerTaskModel({ config, harness: "opencode", task: "curate" })).toEqual({
-            primary: { model: "open/task", qualifier: "task-variant" },
-            fallbacks: [{ model: "open/bare" }, { model: "open/qualified", qualifier: "fb" }],
+            primary: {
+                model: "open/task",
+                qualifier: "task-variant",
+                sourceConfigKey: "dreamer.opencode.tasks.curate.model",
+            },
+            fallbacks: [
+                {
+                    model: "open/bare",
+                    sourceConfigKey: "dreamer.opencode.tasks.curate.fallback_models",
+                },
+                {
+                    model: "open/qualified",
+                    qualifier: "fb",
+                    sourceConfigKey: "dreamer.opencode.tasks.curate.fallback_models",
+                },
+            ],
             schedule: "0 4 * * *",
             timeoutMinutes: 12,
             promotionThreshold: 3,
         });
     });
 
-    test("uses mural model between compress-cues task and harness default", () => {
+    test("resolves compress-cues to each harness's dreamer default and ignores mural.model", () => {
+        // The retired shared mural.model sits in the same config to prove it
+        // no longer feeds resolution on any harness.
         const config = {
+            mural: { enabled: true, model: "google/antigravity-gemini-3.8-flash" },
             dreamer: {
                 tasks: { "compress-cues": { schedule: "0 4 * * *" } },
                 opencode: {
                     model: { model: "open/default", variant: "default-variant" },
-                    tasks: { "compress-cues": { variant: "task-local-must-not-leak" } },
                 },
                 pi: {
-                    model: { model: "pi/default", thinking_level: "high" },
+                    model: {
+                        model: "google-antigravity/antigravity-gemini-3.8-flash",
+                        thinking_level: "high",
+                    },
                     tasks: { "compress-cues": {} },
                 },
             },
         };
 
         expect(
-            resolveDreamerTaskModel({
-                config,
-                harness: "opencode",
-                task: "compress-cues",
-                muralModel: "mural/model",
-            }),
+            resolveDreamerTaskModel({ config, harness: "opencode", task: "compress-cues" }),
         ).toMatchObject({
-            primary: { model: "mural/model", qualifier: "default-variant" },
+            primary: { model: "open/default", qualifier: "default-variant" },
             fallbacks: [],
+            schedule: "0 4 * * *",
         });
         expect(
-            resolveDreamerTaskModel({
-                config,
-                harness: "pi",
-                task: "compress-cues",
-                muralModel: "mural/model",
-            }),
+            resolveDreamerTaskModel({ config, harness: "pi", task: "compress-cues" }),
         ).toMatchObject({
-            primary: { model: "mural/model", qualifier: "high" },
+            primary: {
+                model: "google-antigravity/antigravity-gemini-3.8-flash",
+                qualifier: "high",
+            },
+            fallbacks: [],
+            schedule: "0 4 * * *",
+        });
+    });
+
+    test("a per-harness compress-cues task override wins over the harness default", () => {
+        const config = {
+            mural: { enabled: true, model: "shared/must-not-win" },
+            dreamer: {
+                opencode: {
+                    model: "open/default",
+                    fallback_models: ["open/default-fallback"],
+                    tasks: {
+                        "compress-cues": {
+                            model: { model: "open/cues", variant: "low" },
+                            fallback_models: ["open/cues-fallback"],
+                        },
+                    },
+                },
+                pi: {
+                    model: "pi/default",
+                    thinking_level: "high",
+                    tasks: { "compress-cues": { model: "pi/cues" } },
+                },
+            },
+        };
+
+        expect(
+            resolveDreamerTaskModel({ config, harness: "opencode", task: "compress-cues" }),
+        ).toMatchObject({
+            primary: { model: "open/cues", qualifier: "low" },
+            fallbacks: [{ model: "open/cues-fallback" }],
+        });
+        // A task override without its own qualifier uses the harness default's qualifier.
+        expect(
+            resolveDreamerTaskModel({ config, harness: "pi", task: "compress-cues" }),
+        ).toMatchObject({
+            primary: { model: "pi/cues", qualifier: "high" },
             fallbacks: [],
         });
     });

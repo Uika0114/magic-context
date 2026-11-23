@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import { COMPACTION_ENABLED_PATH } from "../../config/agent-disable";
 import type { DreamerConfig, MagicContextConfig } from "../../config/schema/magic-context";
 import type { ResolvedTransformMode } from "../../config/transform-mode";
-import type { MagicContextBuiltinCommandName } from "../../features/builtin-commands/commands";
 import { summarizeManualDream } from "../../features/magic-context/dreamer/manual-summary";
-import { getFailingDreamTasks } from "../../features/magic-context/dreamer/storage-task-schedule";
+import {
+    getFailingDreamTasks,
+    getSkippedDreamTasks,
+} from "../../features/magic-context/dreamer/storage-task-schedule";
 import { getDreamTaskBacklogs } from "../../features/magic-context/dreamer/task-gates";
 import {
     CANONICAL_DREAM_TASKS,
@@ -17,6 +19,7 @@ import type { ManualRunResult } from "../../features/magic-context/dreamer/task-
 import { getCompartments, getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import type { RustSessionStatus } from "../../plugin/rpc-handlers";
 import { sessionLog } from "../../shared";
+import type { MagicContextBuiltinCommandName } from "../../shared/builtin-commands";
 import type { ConfigParseFailure } from "../../shared/config-diagnostics";
 import { isTuiConnected, pushNotification } from "../../shared/rpc-notifications";
 import type { StatusDetail } from "../../shared/rpc-types";
@@ -214,15 +217,19 @@ const ERROR_REPORTER_IGNORE = "~effect/ErrorReporter/ignore";
  *  An official `command.execute.before` handled/cancel/noReply contract remains
  *  the real fix; this is a duck-typed shim until then. */
 function throwSentinel(command: string): never {
-    const sentinel = new Error(`${SENTINEL_PREFIX}${command.toUpperCase()}_HANDLED__`) as Error &
-        Record<string, unknown>;
-    sentinel[HTTP_SERVER_RESPONSE_TYPE_ID] = HTTP_SERVER_RESPONSE_TYPE_ID;
-    sentinel[ERROR_REPORTER_IGNORE] = true;
-    sentinel.status = 204;
-    sentinel.statusText = undefined;
-    sentinel.headers = {};
-    sentinel.cookies = { [HTTP_COOKIES_TYPE_ID]: HTTP_COOKIES_TYPE_ID, cookies: {} };
-    sentinel.body = { [HTTP_BODY_TYPE_ID]: HTTP_BODY_TYPE_ID, _tag: "Empty" };
+    const fields: Record<string, unknown> = {
+        [HTTP_SERVER_RESPONSE_TYPE_ID]: HTTP_SERVER_RESPONSE_TYPE_ID,
+        [ERROR_REPORTER_IGNORE]: true,
+        status: 204,
+        statusText: undefined,
+        headers: {},
+        cookies: { [HTTP_COOKIES_TYPE_ID]: HTTP_COOKIES_TYPE_ID, cookies: {} },
+        body: { [HTTP_BODY_TYPE_ID]: HTTP_BODY_TYPE_ID, _tag: "Empty" },
+    };
+    const sentinel = Object.assign(
+        new Error(`${SENTINEL_PREFIX}${command.toUpperCase()}_HANDLED__`),
+        fields,
+    );
     throw sentinel;
 }
 
@@ -336,9 +343,10 @@ function readDreamTaskBacklogsSafely(
     db: Database,
     projectPath: string,
     tasks: readonly DreamTaskName[],
+    display = false,
 ) {
     try {
-        return getDreamTaskBacklogs(db, projectPath, tasks);
+        return getDreamTaskBacklogs(db, projectPath, tasks, { display });
     } catch {
         // Command handling must remain available while an older/empty database is migrating.
         return {};
@@ -350,6 +358,15 @@ function readFailingDreamTasksSafely(db: Database, projectPath: string): DreamTa
         return getFailingDreamTasks(db, projectPath);
     } catch {
         // Same reason as the backlog read: status must survive an older/empty database.
+        return [];
+    }
+}
+
+function readSkippedDreamTasksSafely(db: Database, projectPath: string): string[] {
+    try {
+        return getSkippedDreamTasks(db, projectPath);
+    } catch {
+        // Status must remain available before the task schedule tables exist.
         return [];
     }
 }
@@ -370,6 +387,9 @@ async function executeDreaming(
             /** Run dream tasks NOW (Dreamer v2 per-task scheduler manual path).
              *  `task` forces one task ignoring its gate; omitted runs all enabled. */
             runManual: (task?: DreamTaskName) => Promise<ManualDreamSummary>;
+            /** Whether the current configuration sets `dreamer.disable`, re-read
+             *  on every call because the key applies without a restart. */
+            isDisabled?: () => boolean;
         };
     },
     sessionId: string,
@@ -379,7 +399,7 @@ async function executeDreaming(
         toastDurationMs: deps.sampleToastDurationMs?.() ?? deps.toastDurationMs ?? 5000,
     };
 
-    if (!deps.dreamer) {
+    if (!deps.dreamer || deps.dreamer.isDisabled?.() === true) {
         await deps.sendNotification(
             sessionId,
             "## /ctx-dream\n\nDreaming is not configured for this project.",
@@ -460,6 +480,7 @@ export function createMagicContextCommandHandler(deps: {
     db: Database;
     /** Boot-resolved mode; command paths must not re-read configuration. */
     compactionOff?: boolean;
+    smartNotesEnabled?: boolean;
     executeThresholdPercentage?: number | { default: number; [modelKey: string]: number };
     executeThresholdTokens?: { default?: number; [modelKey: string]: number | undefined };
     historyBudgetPercentage?: number;
@@ -505,6 +526,8 @@ export function createMagicContextCommandHandler(deps: {
     sampleToastDurationMs?: () => number | undefined;
     transformMode?: ResolvedTransformMode;
     rustModeModuleClient?: RustModeModuleClient;
+    /** Rust mode: the historian settings resolved from the current config, sent with /ctx-wrapup. */
+    resolveRustWrapupHistorianFields?: () => Record<string, unknown>;
     projectRoot?: string;
     dreamer?: {
         config: DreamerConfig;
@@ -512,6 +535,8 @@ export function createMagicContextCommandHandler(deps: {
         /** Dreamer v2 manual `/ctx-dream` entry — runs tasks now via the per-task
          *  scheduler (one forced task, or all enabled). Wired in hook.ts. */
         runManual: (task?: DreamTaskName) => Promise<ManualRunResult>;
+        /** Whether the current configuration sets `dreamer.disable`. */
+        isDisabled?: () => boolean;
     };
 }) {
     // Notification delivery MUST NOT bypass the sentinel. Every command path
@@ -748,12 +773,29 @@ export function createMagicContextCommandHandler(deps: {
                                       backlog: readDreamTaskBacklogsSafely(
                                           deps.db,
                                           deps.dreamer.projectPath,
-                                          CANONICAL_DREAM_TASKS,
+                                          CANONICAL_DREAM_TASKS.filter(
+                                              (task) =>
+                                                  deps.smartNotesEnabled !== false ||
+                                                  task !== "evaluate-smart-notes",
+                                          ),
+                                          true,
                                       ),
                                       progress: deps.getDreamerProgress?.() ?? null,
+                                      skipped: readSkippedDreamTasksSafely(
+                                          deps.db,
+                                          deps.dreamer.projectPath,
+                                      ).filter(
+                                          (task) =>
+                                              deps.smartNotesEnabled !== false ||
+                                              task !== "evaluate-smart-notes",
+                                      ),
                                       failures: readFailingDreamTasksSafely(
                                           deps.db,
                                           deps.dreamer.projectPath,
+                                      ).filter(
+                                          (state) =>
+                                              deps.smartNotesEnabled !== false ||
+                                              state.task !== "evaluate-smart-notes",
                                       ),
                                   }
                                 : undefined,
@@ -810,9 +852,22 @@ export function createMagicContextCommandHandler(deps: {
                                 session_id: sessionId,
                                 keep,
                                 command_id: rustCommandId("wrapup"),
+                                ...deps.resolveRustWrapupHistorianFields?.(),
                             },
                             MAX_WRAPUP_REQUEST_BUDGET_MS,
                         );
+                        if (
+                            value.disposition !== "completed" &&
+                            value.disposition !== "nothing_to_compact"
+                        ) {
+                            // The user sees one generic line for every retryable reason
+                            // (a transform still applying, a historian failure backoff, a
+                            // spent budget); the log keeps which one it was.
+                            sessionLog(
+                                sessionId,
+                                `ctx-wrapup not completed disposition=${String(value.disposition)} reason=${String(value.reason ?? "none")} summary=${JSON.stringify(value.summary ?? "")}`,
+                            );
+                        }
                         result = formatRustOperationMessage("wrapup", value);
                     } catch (error) {
                         sessionLog(

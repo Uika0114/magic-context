@@ -15,13 +15,17 @@
  * 2. The host's own schema, reached from the draft message's class:
  *    `Message.fields.content.value` (the content-part union) → the member whose `type` is
  *    the literal "media" → `fields.media` (`Media.AssetSchema`) → `ast.encoding[0]
- *    .transformation.decode`, whose `run(some(encoded))` returns `Success(some(asset))`.
- *    That transformation is the host's `new Asset(encoded)`. It depends on Effect Schema
- *    internals, so every step is checked and any mismatch counts as unavailable.
+ *    .transformation.decode`. OpenCode 2.0.22 (Effect 4.0.0-rc.112) exposes a getter whose
+ *    `run(some(encoded), {})` returns `Success(some(asset))`. OpenCode 2.2.3 (Effect 4.0.6)
+ *    uses a plain `{ _tag: "Transform", transform }` getter whose `transform(encoded)`
+ *    returns the asset directly. Both invoke the host's `new Asset(encoded)`. Other getter
+ *    tags are unavailable: they need optional/effectful evaluation rather than a direct
+ *    synchronous transform. This depends on Effect Schema internals, so every step is
+ *    checked and any mismatch counts as unavailable.
  */
 
 type Part = Record<string, unknown>;
-type AssetConstructor = new (input: { source: Part }) => object;
+type AssetConstructor = new (input: Part & { source: Part }) => object;
 
 const isRecord = (value: unknown): value is Part =>
     typeof value === "object" && value !== null && !Array.isArray(value);
@@ -82,7 +86,8 @@ export function hostUsesMediaAssets(): boolean {
     return uses;
 }
 
-function decodeThroughHostSchema(source: Part): object | string {
+function decodeThroughHostSchema(encoded: Part & { source: Part }): object | string {
+    const source = encoded.source;
     const messageClass = rememberedMessageClass as Part | undefined;
     if (!messageClass) return "no host message class seen";
     const fields = messageClass.fields as Part | undefined;
@@ -99,11 +104,21 @@ function decodeThroughHostSchema(source: Part): object | string {
     const decode = Array.isArray(encoding)
         ? ((encoding[0] as Part | undefined)?.transformation as Part | undefined)?.decode
         : undefined;
-    const run = (decode as Part | undefined)?.run;
-    if (typeof run !== "function") return "host media schema has no decode transformation";
-    const result = run.call(decode, { _tag: "Some", value: { source } }, {}) as Part | undefined;
-    const option = result?._tag === "Success" ? (result.value as Part | undefined) : undefined;
-    const asset = option?._tag === "Some" ? option.value : undefined;
+    const getter = decode as Part | undefined;
+    let asset: unknown;
+    if (getter?._tag === "Transform") {
+        if (typeof getter.transform !== "function")
+            return "host media schema has no decode transformation";
+        asset = getter.transform(encoded);
+    } else {
+        if (getter?._tag !== undefined)
+            return `host media schema has unsupported decode transformation: ${String(getter._tag)}`;
+        const run = getter?.run;
+        if (typeof run !== "function") return "host media schema has no decode transformation";
+        const result = run.call(decode, { _tag: "Some", value: encoded }, {}) as Part | undefined;
+        const option = result?._tag === "Success" ? (result.value as Part | undefined) : undefined;
+        asset = option?._tag === "Some" ? option.value : undefined;
+    }
     if (!isClassInstance(asset) || (asset as Part).source !== source)
         return "host media schema decode did not return an asset";
     return asset;
@@ -114,18 +129,30 @@ function decodeThroughHostSchema(source: Part): object | string {
  * produced one.
  */
 export function hostMediaAsset(data: string, mediaType: string): object | string {
-    const source = { type: "base64", data, mediaType };
+    return hostMediaFromEncoded({ source: { type: "base64", data, mediaType } });
+}
+
+/** Decode the complete host codec record, including caller-owned bindings/info. */
+export function hostMediaFromEncoded(value: Part): object | string {
+    if (!isRecord(value.source)) return "missing Media.Asset source";
+    const encoded = structuredClone(value) as Part & { source: Part };
+    if (encoded.source.type === "bytes") {
+        if (typeof encoded.source.data !== "string") return "bytes media has no JSON codec payload";
+        encoded.source.data = new Uint8Array(Buffer.from(encoded.source.data, "base64"));
+    }
+    if (!["bytes", "base64", "url", "ref"].includes(String(encoded.source.type)))
+        return "unknown Media.Asset source";
     let first = "no Media.Asset seen in this process";
     if (rememberedAssetClass) {
         try {
-            return new rememberedAssetClass({ source });
+            return new rememberedAssetClass(encoded);
         } catch (error) {
             first = `remembered asset class threw: ${String(error)}`;
         }
     }
     let second: string;
     try {
-        const decoded = decodeThroughHostSchema(source);
+        const decoded = decodeThroughHostSchema(encoded);
         if (typeof decoded !== "string") return decoded;
         second = decoded;
     } catch (error) {

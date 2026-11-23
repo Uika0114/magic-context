@@ -21,6 +21,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getLastCompartmentEndMessage } from "@magic-context/core/features/magic-context/compartment-storage";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
+	hasRawMessageProvider,
 	readSessionChunk,
 	setRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -30,25 +31,39 @@ import {
 } from "@magic-context/core/tools/ctx-expand/constants";
 import { resolveCtxExpandMode } from "@magic-context/core/tools/ctx-expand/mode";
 import {
+	renderItemByTag,
 	renderMessageByOrdinal,
 	renderVerboseRange,
 } from "@magic-context/core/tools/ctx-expand/render";
+import { renderSearchArchive } from "@magic-context/core/tools/ctx-expand/search-archive";
 import { unwrapImitatedReducedArgs } from "@magic-context/core/tools/unwrap-imitated-reduced-args";
 import { type Static, Type } from "typebox";
+import {
+	isPiOrdinalAlignmentUnanchored,
+	piRawOrdinalOffsetSource,
+	resolvePiOrdinalAlignmentForContext,
+} from "../pi-ordinal-alignment";
 import { readPiSessionMessages } from "../read-session-pi";
+import { piRecoveryAttachments } from "./expand-attachments";
 
 const ParamsSchema = Type.Object(
 	{
+		tag: Type.Optional(
+			Type.Union([Type.Number(), Type.String()], {
+				description:
+					"Tag number from a §N§ tag or a [dropped §N§] placeholder, not a message ordinal. Returns that one item in full. Use alone.",
+			}),
+		),
 		start: Type.Optional(
 			Type.Number({
 				description:
-					"First ordinal of the range — a compartment's start, or an ordinal from a ctx_search hit.",
+					"First message ordinal of the range (a <session-history> heading's start, or a ctx_search hit), not a tag number.",
 			}),
 		),
 		end: Type.Optional(
 			Type.Number({
 				description:
-					"Last ordinal of the range, inclusive — a compartment's end.",
+					"Last message ordinal of the range, inclusive, not a tag number.",
 			}),
 		),
 		verbose: Type.Optional(
@@ -60,7 +75,7 @@ const ParamsSchema = Type.Object(
 		message: Type.Optional(
 			Type.Number({
 				description:
-					"Recover ONE message in full by ordinal (all text, all tool inputs and outputs). Use alone, without start/end.",
+					"Message ordinal from a <session-history> heading or a ctx_search hit, not a tag number. Returns that one message in full. Use alone.",
 			}),
 		),
 	},
@@ -83,6 +98,7 @@ function err(text: string) {
 
 export interface CtxExpandToolDeps {
 	db: ContextDatabase;
+	expandTools?: Record<string, string | false>;
 }
 
 export function createCtxExpandTool(
@@ -100,7 +116,7 @@ export function createCtxExpandTool(
 			_onUpdate,
 			ctx,
 		) {
-			params = unwrapImitatedReducedArgs(params, ["message", "start"], {
+			params = unwrapImitatedReducedArgs(params, ["tag", "message", "start"], {
 				start: "number",
 				end: "number",
 				verbose: "boolean",
@@ -112,22 +128,84 @@ export function createCtxExpandTool(
 			}
 
 			// All raw reads go through the shared provider-aware helpers, so
-			// register Pi's source for the duration of this single call.
-			// setRawMessageProvider returns an unregister fn so we don't leak the
-			// binding into concurrent transform passes.
-			const unregister = setRawMessageProvider(sessionId, {
-				readMessages: () => readPiSessionMessages(ctx),
-			});
+			// they need a Pi source for this session. One is usually registered
+			// already: each transform pass registers its branch snapshot, and a
+			// background historian or recomp holds one for its whole run. Use it
+			// rather than replacing it: a session has one provider slot, and
+			// releasing a replacement empties the slot, which would leave that
+			// background run reading the wrong store. Only when nothing is
+			// registered does this call install a live source of its own.
+			const unregister = hasRawMessageProvider(sessionId)
+				? () => {}
+				: setRawMessageProvider(sessionId, {
+						readMessages: () =>
+							readPiSessionMessages(
+								ctx,
+								piRawOrdinalOffsetSource(deps.db, sessionId),
+							),
+					});
 
 			try {
+				const attachments = piRecoveryAttachments(
+					ctx.sessionManager.getBranch(),
+				);
 				const mode = resolveCtxExpandMode(params, "positive");
 				if (mode.kind === "error") {
 					return err(mode.message);
 				}
-				if (mode.kind === "message") {
-					return ok(renderMessageByOrdinal(sessionId, mode.message));
+				// Tags resolve through message ids, not stored ordinals, so they
+				// expand whatever the alignment below says.
+				if (mode.kind === "tag") {
+					return ok(
+						renderItemByTag(deps.db, sessionId, mode.tag, "text", attachments),
+					);
 				}
-				const { start, end, verbose } = mode;
+				// Stored ordinals must be aligned before reading branch messages, or
+				// the same number could show a different message. Archived text keeps
+				// its stored coordinates and can be recovered without branch alignment.
+				const alignment = resolvePiOrdinalAlignmentForContext(
+					deps.db,
+					sessionId,
+					ctx,
+				);
+				if (isPiOrdinalAlignmentUnanchored(alignment)) {
+					const archived = renderSearchArchive(
+						deps.db,
+						sessionId,
+						mode.kind === "message" ? mode.message : mode.start,
+						mode.kind === "message" ? mode.message : mode.end,
+						CTX_EXPAND_TOKEN_BUDGET,
+						true,
+					);
+					if (archived) return ok(archived);
+					return err(
+						"This session's history numbering can't be verified right now, so message ordinals can't be expanded. Tags (ctx_expand tag=N) still work.",
+					);
+				}
+				// Ordinals 1..offset belong to messages the session's branch no
+				// longer reaches; say so instead of rendering their empty slots.
+				const lostThrough = alignment.offset;
+				const firstAvailable = lostThrough + 1;
+				if (mode.kind === "message") {
+					const archived = renderSearchArchive(
+						deps.db,
+						sessionId,
+						mode.message,
+						mode.message,
+						CTX_EXPAND_TOKEN_BUDGET,
+					);
+					if (archived) return ok(archived);
+					if (mode.message <= lostThrough) {
+						return ok(
+							`No message at ordinal ${mode.message}: it is no longer in this session's history, which now starts at message ${firstAvailable}.`,
+						);
+					}
+					return ok(
+						renderMessageByOrdinal(sessionId, mode.message, attachments),
+					);
+				}
+				const { end, verbose } = mode;
+				const requestedStart = mode.start;
 
 				// Clamp to the last compartment boundary (parity with OpenCode +
 				// ctx_search): messages after it are the live tail already visible
@@ -137,13 +215,31 @@ export function createCtxExpandTool(
 					deps.db,
 					sessionId,
 				);
-				if (lastCompartmentEnd >= 0 && start > lastCompartmentEnd) {
+				if (lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd) {
 					return ok(
-						`Range ${start}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
+						`Range ${requestedStart}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
 					);
 				}
 				const effectiveEnd =
 					lastCompartmentEnd >= 0 ? Math.min(end, lastCompartmentEnd) : end;
+				const archived = renderSearchArchive(
+					deps.db,
+					sessionId,
+					requestedStart,
+					effectiveEnd,
+					CTX_EXPAND_TOKEN_BUDGET,
+				);
+				if (archived) return ok(archived);
+				if (effectiveEnd <= lostThrough) {
+					return ok(
+						`No messages found in range ${requestedStart}-${effectiveEnd}: those messages are no longer in this session's history, which now starts at message ${firstAvailable}.`,
+					);
+				}
+				const start = Math.max(requestedStart, firstAvailable);
+				const lostNote =
+					start > requestedStart
+						? `Messages ${requestedStart}-${lostThrough} are no longer in this session's history; showing from ${start}.\n\n`
+						: "";
 
 				// Verbose mode: each message separate, with ids + per-part previews.
 				if (verbose) {
@@ -152,6 +248,8 @@ export function createCtxExpandTool(
 						start,
 						effectiveEnd,
 						CTX_EXPAND_TOKEN_BUDGET,
+						deps.expandTools,
+						attachments,
 					);
 					if (!v.text) {
 						return ok(
@@ -159,7 +257,7 @@ export function createCtxExpandTool(
 						);
 					}
 					const out = [
-						`Messages ${start}-${v.lastOrdinal} (verbose). Recover any one in full with ctx_expand(message=<ordinal>):`,
+						`${lostNote}Messages ${start}-${v.lastOrdinal} (verbose). Recover any one in full with ctx_expand(message=<ordinal>):`,
 						"",
 						v.text,
 					];
@@ -177,6 +275,7 @@ export function createCtxExpandTool(
 					CTX_EXPAND_TOKEN_BUDGET,
 					start,
 					effectiveEnd + 1, // readSessionChunk uses exclusive end
+					{ expand: false },
 				);
 
 				if (!chunk.text || chunk.messageCount === 0) {
@@ -187,7 +286,7 @@ export function createCtxExpandTool(
 
 				const lines: string[] = [];
 				lines.push(
-					`Messages ${chunk.startIndex}-${chunk.endIndex} (${chunk.messageCount} messages, ~${chunk.tokenEstimate} tokens):`,
+					`${lostNote}Messages ${chunk.startIndex}-${chunk.endIndex} (${chunk.messageCount} messages, ~${chunk.tokenEstimate} tokens):`,
 				);
 				lines.push("");
 				lines.push(chunk.text);

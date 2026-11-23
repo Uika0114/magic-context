@@ -17,25 +17,21 @@ import {
     compareOpenCodeMessagesByCanonicalOrder,
     findBoundaryUserMessage,
     getOpenCodeMessageById,
+    isOpenCodeGapHistorianAbsent,
     listSessionCompactionMarkers,
     removeCompactionMarker,
     removeForeignCompactionMarker,
-    replaceCompactionMarker,
 } from "../../features/magic-context/compaction-marker";
 import {
-    getCompartments,
     getCompartmentsByEndMessageId,
+    getUncoveredCompartmentEndsThrough,
 } from "../../features/magic-context/compartment-storage";
 import {
+    getCompactionMarkerPublicationState,
     getPersistedCompactionMarkerState,
     type PendingCompactionMarker,
-    type PersistedCompactionMarkerState,
     setPersistedCompactionMarkerState,
 } from "../../features/magic-context/storage-meta-persisted";
-import {
-    getTagNumberByMessageId,
-    updateTagStatus,
-} from "../../features/magic-context/storage-tags";
 import { getHarness } from "../../shared/harness";
 import { log, sessionLog } from "../../shared/logger";
 import {
@@ -46,32 +42,11 @@ import {
 import type { Database } from "../../shared/sqlite";
 import { Database as SqliteDb } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
-import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+import { publishRecoverableCompactionMarker } from "./compaction-marker-publication";
 
 /** Static placeholder. The real session-history comes from transform injection. */
 export const MARKER_SUMMARY_TEXT =
     "[Compacted by magic-context — session history is managed by the plugin]";
-
-function dropMarkerSummaryTag(db: Database, sessionId: string, summaryMessageId: string): void {
-    const tagNumber = getTagNumberByMessageId(db, sessionId, `${summaryMessageId}:p0`);
-    if (tagNumber !== null) updateTagStatus(db, sessionId, tagNumber, "dropped");
-}
-
-function persistMarkerStateAndDropReplacedTag(
-    db: Database,
-    sessionId: string,
-    state: PersistedCompactionMarkerState | null,
-    replacedSummaryMessageId: string | null,
-): void {
-    const transactionStartedAt = performance.now();
-    db.transaction(() => {
-        setPersistedCompactionMarkerState(db, sessionId, state);
-        if (replacedSummaryMessageId !== null) {
-            dropMarkerSummaryTag(db, sessionId, replacedSummaryMessageId);
-        }
-    }).immediate();
-    logSlowWriteTransaction("marker-drain", transactionStartedAt);
-}
 
 /**
  * Result of draining one persisted marker request.
@@ -86,11 +61,31 @@ export type MarkerUpdateOutcome =
           markerOrdinal: number;
       }
     | { kind: "already-current" }
+    | { kind: "deferred"; reason: "candidate-preparation" }
     | {
           kind: "stale-skip";
-          reason: "compartment-removed" | "target-superseded";
+          reason: "compartment-removed" | "target-superseded" | "partial-message-boundary";
       }
-    | { kind: "retryable-failure"; error: Error };
+    | {
+          kind: "retryable-failure";
+          error: Error;
+          /**
+           * Omitted means the host marker's commit status is unknown. Only a confirmed
+           * unchanged marker keeps the previous last-known-good request (LKG)
+           * eligible for replay, and lets a rebuilding pass serve its own request
+           * and retry the move later instead of being refused.
+           */
+          cut?: "definitely-no-cut" | "uncertain";
+      };
+
+export function markerUpdateDefinitelyDidNotCut(outcome: MarkerUpdateOutcome): boolean {
+    return (
+        outcome.kind === "already-current" ||
+        outcome.kind === "deferred" ||
+        outcome.kind === "stale-skip" ||
+        (outcome.kind === "retryable-failure" && outcome.cut === "definitely-no-cut")
+    );
+}
 
 /**
  * Validate that a deferred pending-marker target is still the right thing to
@@ -128,22 +123,7 @@ function validatePendingTarget(
     }
 
     // 2. SECONDARY: compartment row keyed by endMessageId.
-    const exactCompartments = getCompartmentsByEndMessageId(db, sessionId, pending.endMessageId);
-    // Rust stores compartment anchors as flat block ids (`<mid>#<index>`), while
-    // OpenCode marker rows and the shared pending blob address the owning message.
-    // Accept that vocabulary only when the suffix is a canonical numeric block index.
-    const compartments =
-        exactCompartments.length > 0
-            ? exactCompartments
-            : getCompartments(db, sessionId).filter((compartment) => {
-                  const separator = compartment.endMessageId.lastIndexOf("#");
-                  if (separator < 1) return false;
-                  const blockIndex = compartment.endMessageId.slice(separator + 1);
-                  return (
-                      compartment.endMessageId.slice(0, separator) === pending.endMessageId &&
-                      /^\d+$/.test(blockIndex)
-                  );
-              });
+    const compartments = getCompartmentsByEndMessageId(db, sessionId, pending.endMessageId);
     if (compartments.length === 0) {
         return "compartment-removed";
     }
@@ -231,6 +211,56 @@ function existingMarkerAlreadyCoversTarget(
     return true;
 }
 
+function boundaryWouldDiscardUncoveredMessage(
+    db: Database,
+    sessionId: string,
+    ordinal: number,
+    boundaryMessageId: string,
+): boolean {
+    const current = getPersistedCompactionMarkerState(db, sessionId);
+    const partials = getUncoveredCompartmentEndsThrough(db, sessionId, ordinal);
+    // OpenCode keeps the boundary user message and everything after it. A partly
+    // summarized message at or after that user stays visible, so it need not
+    // prevent this marker move. Unknown message order is not proof of safety.
+    for (const partial of partials) {
+        // boundaryOrdinal is the summary target, not where OpenCode starts its input.
+        // For an assistant target, OpenCode also retains the preceding user and rest
+        // of that turn. Ignore an old summary end only if timestamp/ID order proves
+        // it is strictly before the old retained user; equal or unknown order stays checked.
+        if (
+            current &&
+            compareOpenCodeMessagesByCanonicalOrder(
+                sessionId,
+                partial.endMessageId,
+                current.boundaryMessageId,
+            ) === -1
+        )
+            continue;
+        const ordering = compareOpenCodeMessagesByCanonicalOrder(
+            sessionId,
+            boundaryMessageId,
+            partial.endMessageId,
+        );
+        if (ordering !== null && ordering <= 0) continue;
+        // The next summary can start beyond end+1 because the historian skips
+        // synthetic messages. Require both recorded message IDs to exist, and
+        // check that every intervening message would be skipped by the historian.
+        if (
+            partial.successorStartMessageId &&
+            partial.successorStartMessage !== null &&
+            partial.successorStartMessage > partial.endMessage + 1 &&
+            isOpenCodeGapHistorianAbsent(
+                sessionId,
+                partial.endMessageId,
+                partial.successorStartMessageId,
+            )
+        )
+            continue;
+        return true;
+    }
+    return false;
+}
+
 /**
  * Apply a deferred compaction-marker mutation owned by a specific pending
  * blob. Called from the transform postprocess drain — see
@@ -260,8 +290,38 @@ export function applyDeferredCompactionMarker(
     pending: PendingCompactionMarker,
     directory?: string,
     trustedBoundary?: TrustedMaterializedCompactionBoundary,
+    /** validateOnly: run only the checks that need no summary discovery and stop
+     * before the cut. A stale or already-covered target is then reported as
+     * usual; every other outcome means the cut is still to be done. */
+    options: { validateOnly?: boolean } = {},
 ): MarkerUpdateOutcome {
+    let cut: "definitely-no-cut" | "uncertain" = "uncertain";
+    // Step timings for the applied-drain log line. The drain reads both stores
+    // and writes OpenCode's under its lock; one slow step must be attributable.
+    let stepStartedAt = performance.now();
+    const stepMs: string[] = [];
+    const endStep = (name: string): void => {
+        const now = performance.now();
+        stepMs.push(`${name}Ms=${(now - stepStartedAt).toFixed(1)}`);
+        stepStartedAt = now;
+    };
     try {
+        cut = getCompactionMarkerPublicationState(db, sessionId).pending
+            ? "uncertain"
+            : "definitely-no-cut";
+        const unresolvedIntentFailure = (): MarkerUpdateOutcome | null => {
+            const alreadyUncertain = cut === "uncertain";
+            cut = "uncertain";
+            if (getCompactionMarkerPublicationState(db, sessionId).pending || alreadyUncertain) {
+                return {
+                    kind: "retryable-failure",
+                    cut,
+                    error: new Error("unresolved marker publication intent; retaining retry state"),
+                };
+            }
+            cut = "definitely-no-cut";
+            return null;
+        };
         // Rust may fence the target with the exact durable boundary returned by the
         // materializing response. Other callers validate against local compartment rows.
         // Validation failures happen before any marker state mutation.
@@ -274,7 +334,10 @@ export function applyDeferredCompactionMarker(
         const validation = responseFencesTarget
             ? "ok"
             : validatePendingTarget(db, sessionId, pending);
+        endStep("validate");
         if (validation !== "ok") {
+            const unresolved = unresolvedIntentFailure();
+            if (unresolved) return unresolved;
             sessionLog(
                 sessionId,
                 `compaction-marker drain: stale-skip (${validation}) for ordinal ${pending.ordinal} endMessageId=${pending.endMessageId}`,
@@ -292,8 +355,8 @@ export function applyDeferredCompactionMarker(
                 pending.endMessageId,
             )
         ) {
-            // Marker already at this boundary (or further). Nothing to do.
-            return { kind: "already-current" };
+            // The finalized marker's coverage does not resolve ownership of pending host rows.
+            if (!unresolvedIntentFailure()) return { kind: "already-current" };
         }
 
         // Resolve the replacement boundary BEFORE removing the existing marker.
@@ -301,48 +364,70 @@ export function applyDeferredCompactionMarker(
         // under us), leave the old marker intact so OpenCode keeps its current
         // cache boundary instead of seeing a needless no-marker/full-history pass.
         const boundary = findBoundaryUserMessage(sessionId, pending.endMessageId);
+        // Covers the existing-marker coverage check above and this lookup.
+        endStep("boundary");
         if (!boundary) {
-            return {
-                kind: "retryable-failure",
-                error: new Error(
-                    `no user boundary found at or before endMessageId ${pending.endMessageId} (ordinal ${pending.ordinal}); preserving existing marker`,
-                ),
-            };
+            return (
+                unresolvedIntentFailure() ?? {
+                    kind: "retryable-failure",
+                    cut: "definitely-no-cut",
+                    error: new Error(
+                        `no user boundary found at or before endMessageId ${pending.endMessageId} (ordinal ${pending.ordinal}); preserving existing marker`,
+                    ),
+                }
+            );
         }
+
+        // Keep the user at or before a partly summarized message so its entire tool
+        // turn remains visible. Reject a later user boundary if it would discard parts
+        // not covered by a following summary. Rust records the final block of fully
+        // summarized messages too; a block index alone does not prove missing coverage.
+        if (boundaryWouldDiscardUncoveredMessage(db, sessionId, pending.ordinal, boundary.id)) {
+            const unresolved = unresolvedIntentFailure();
+            if (unresolved) return unresolved;
+            sessionLog(
+                sessionId,
+                `compaction-marker drain: stale-skip (partial-message-boundary) for ordinal ${pending.ordinal} endMessageId=${pending.endMessageId}`,
+            );
+            return { kind: "stale-skip", reason: "partial-message-boundary" };
+        }
+        endStep("discardCheck");
+        if (options.validateOnly) return { kind: "deferred", reason: "candidate-preparation" };
 
         // Replace both host-store row sets under one BEGIN IMMEDIATE. A busy
         // store fails before deletion; any later failure rolls the deletion back.
-        const removedSummaryMessageId = existing?.summaryMessageId ?? null;
-        const result = replaceCompactionMarker(existing, {
-            sessionId,
-            endOrdinal: pending.ordinal,
-            endMessageId: pending.endMessageId,
-            summaryText: MARKER_SUMMARY_TEXT,
-            directory: directory ?? process.cwd(),
-            resolvedBoundary: boundary,
-        });
-        if (!result) {
+        cut = "uncertain";
+        const replacement = publishRecoverableCompactionMarker(
+            db,
+            {
+                sessionId,
+                endOrdinal: pending.ordinal,
+                endMessageId: pending.endMessageId,
+                summaryText: MARKER_SUMMARY_TEXT,
+                directory: directory ?? process.cwd(),
+                resolvedBoundary: boundary,
+            },
+            () =>
+                JSON.stringify(getPersistedCompactionMarkerState(db, sessionId)) ===
+                    JSON.stringify(existing) &&
+                (responseFencesTarget || validatePendingTarget(db, sessionId, pending) === "ok"),
+        );
+        endStep("replace");
+        if (replacement.kind === "deferred")
+            return { kind: "deferred", reason: "candidate-preparation" };
+        if (replacement.kind !== "committed") {
             return {
                 kind: "retryable-failure",
-                error: new Error(
-                    `atomic marker replacement failed for ordinal ${pending.ordinal}; will retry`,
-                ),
+                cut: replacement.kind,
+                error: replacement.error,
             };
         }
-
-        persistMarkerStateAndDropReplacedTag(
-            db,
-            sessionId,
-            {
-                ...result,
-                boundaryOrdinal: pending.ordinal,
-                targetEndMessageId: pending.endMessageId,
-            },
-            removedSummaryMessageId,
-        );
+        endStep("persist");
+        // End-to-end checks and diagnostics match this exact line to count marker
+        // moves; keep its wording when changing the drain.
         sessionLog(
             sessionId,
-            `compaction-marker drain: applied at ordinal ${pending.ordinal}, boundary user msg ${result.boundaryMessageId}`,
+            `compaction-marker drain: applied at ordinal ${pending.ordinal}, boundary user msg ${replacement.marker.boundaryMessageId} ${stepMs.join(" ")}`,
         );
         return {
             kind: "applied",
@@ -363,7 +448,7 @@ export function applyDeferredCompactionMarker(
             `compaction-marker drain: retryable failure for ordinal ${pending.ordinal}:`,
             error,
         );
-        return { kind: "retryable-failure", error };
+        return { kind: "retryable-failure", error, cut };
     }
 }
 
@@ -406,9 +491,8 @@ export function updateCompactionMarkerAfterPublication(
     }
 
     const existing = getPersistedCompactionMarkerState(db, sessionId);
-    const removedSummaryMessageId = existing?.summaryMessageId ?? null;
 
-    if (existing) {
+    if (existing && !getCompactionMarkerPublicationState(db, sessionId).pending) {
         if (
             existingMarkerAlreadyCoversTarget(
                 sessionId,
@@ -435,30 +519,28 @@ export function updateCompactionMarkerAfterPublication(
         return false;
     }
 
-    const result = replaceCompactionMarker(existing, {
-        sessionId,
-        endOrdinal: lastCompartmentEnd,
-        endMessageId: targetEndMessageId,
-        summaryText: MARKER_SUMMARY_TEXT,
-        directory: directory ?? process.cwd(),
-        resolvedBoundary: boundary,
-    });
+    if (boundaryWouldDiscardUncoveredMessage(db, sessionId, lastCompartmentEnd, boundary.id)) {
+        return false;
+    }
 
-    if (result) {
-        persistMarkerStateAndDropReplacedTag(
-            db,
+    const replacement = publishRecoverableCompactionMarker(
+        db,
+        {
             sessionId,
-            {
-                ...result,
-                boundaryOrdinal: lastCompartmentEnd,
+            endOrdinal: lastCompartmentEnd,
+            endMessageId: targetEndMessageId,
+            summaryText: MARKER_SUMMARY_TEXT,
+            directory: directory ?? process.cwd(),
+            resolvedBoundary: boundary,
+        },
+        () =>
+            JSON.stringify(getPersistedCompactionMarkerState(db, sessionId)) ===
+                JSON.stringify(existing) &&
+            getCompartmentEndMessageIdForOrdinal(db, sessionId, lastCompartmentEnd) ===
                 targetEndMessageId,
-            },
-            removedSummaryMessageId,
-        );
-        sessionLog(
-            sessionId,
-            `compaction-marker: injected at ordinal ${lastCompartmentEnd}, boundary user msg ${result.boundaryMessageId}`,
-        );
+    );
+
+    if (replacement.kind === "committed") {
         return true;
     }
     // Injection failed after boundary preflight (e.g. OpenCode DB write error).
@@ -533,19 +615,20 @@ export interface OrphanMarkerReconcileResult {
  * Removal is idempotent (plain DELETEs) so concurrent processes racing on the
  * same orphan converge on the same end state; the only guarded invariant is
  * never deleting our own marker, re-checked against freshly-read persisted
- * state below.
+ * state under the host writer lock below. An unresolved publication intent
+ * protects its entire row set until publication verifies or retires it.
  *
- * Cost gate: callers invoke this only when degraded mode fires (never on every
- * pass), so steady state pays nothing. Any failure is swallowed and reported
- * via the result so the next degraded pass retries.
+ * Cost gate: callers invoke this only on rebuilding degraded passes, never on
+ * cached-request replay. Failures can retry on the next rebuilding degraded pass.
  */
 export function reconcileForkOrphanedCompactionMarkers(
     db: Database,
     sessionId: string,
+    isCacheBusting: boolean,
 ): OrphanMarkerReconcileResult {
     // Markers live in opencode.db; Pi writes its native marker via a separate
     // path and has no rows here to reconcile.
-    if (getHarness() !== "opencode") {
+    if (!isCacheBusting || getHarness() !== "opencode") {
         return { removed: 0, failed: false };
     }
 
@@ -553,7 +636,7 @@ export function reconcileForkOrphanedCompactionMarkers(
         // Our own marker must exist in durable state; without it we have no
         // ownership anchor to diff against (and nothing to defend).
         const owned = getPersistedCompactionMarkerState(db, sessionId);
-        if (!owned) {
+        if (!owned || getCompactionMarkerPublicationState(db, sessionId).pending) {
             return { removed: 0, failed: false };
         }
 
@@ -593,11 +676,37 @@ export function reconcileForkOrphanedCompactionMarkers(
                 continue;
             }
 
+            let protectedByState = false;
             const ok = removeForeignCompactionMarker(
                 sessionId,
                 marker,
                 currentOwned.summaryMessageId,
+                () =>
+                    db
+                        .transaction(() => {
+                            // Publication stages intent under the same host lock. Re-read
+                            // ownership so a stale scan cannot delete a new compaction part
+                            // or its summary message and text part.
+                            const publication = getCompactionMarkerPublicationState(db, sessionId);
+                            const latestOwned = getPersistedCompactionMarkerState(db, sessionId);
+                            protectedByState = Boolean(
+                                publication.pending ||
+                                    !latestOwned ||
+                                    marker.compactionPartId === latestOwned.compactionPartId ||
+                                    marker.summaryMessageIds.includes(
+                                        latestOwned.summaryMessageId,
+                                    ) ||
+                                    compareOpenCodeMessagesByCanonicalOrder(
+                                        sessionId,
+                                        marker.boundaryMessageId,
+                                        latestOwned.boundaryMessageId,
+                                    ) !== 1,
+                            );
+                            return !protectedByState;
+                        })
+                        .deferred(),
             );
+            if (protectedByState) continue;
             if (ok) {
                 removed += 1;
                 sessionLog(

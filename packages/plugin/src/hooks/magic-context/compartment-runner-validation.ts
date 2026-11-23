@@ -1,5 +1,6 @@
 import { withContentLanguageDirective } from "../../agents/language-directive";
 import { renderUserFacingFailure } from "../../shared/user-facing-codes";
+import { removeUnsupportedCommitHashes } from "./compartment-commit-hashes";
 import { parseCompartmentOutput } from "./compartment-parser";
 import { mapParsedCompartmentsToChunk } from "./compartment-runner-mapping";
 import type {
@@ -18,7 +19,7 @@ export const HISTORIAN_BOUNDARY_HEALING_SLACK = 2;
 export interface HistorianValidationChunk {
     startIndex: number;
     endIndex: number;
-    lines: Array<{ ordinal: number; messageId: string }>;
+    lines: Array<{ ordinal: number; messageId: string; commitHashes?: string[] }>;
     /** Optional — when provided, gaps inside these ranges heal at any size. */
     toolOnlyRanges?: ReadonlyArray<{ start: number; end: number }>;
     /** Completed invocation/result arcs visible in the raw snapshot. */
@@ -202,6 +203,26 @@ export function validateHistorianOutput(
         });
     }
 
+    // A chunk can contain several compartments. A hash from later raw messages
+    // is unsupported in an earlier compartment's title, content and P1–P4 fields.
+    for (const compartment of mapped.compartments) {
+        const supported = new Set(
+            chunk.lines
+                .filter(
+                    (line) =>
+                        line.ordinal >= compartment.startMessage &&
+                        line.ordinal <= compartment.endMessage,
+                )
+                .flatMap((line) => line.commitHashes ?? []),
+        );
+        for (const field of ["title", "content", "p1", "p2", "p3", "p4"] as const) {
+            const value = compartment[field];
+            if (typeof value === "string") {
+                compartment[field] = removeUnsupportedCommitHashes(value, supported);
+            }
+        }
+    }
+
     return finish({
         ok: true,
         compartments: mapped.compartments,
@@ -264,6 +285,19 @@ export function buildStoredCompartmentsInvalidNotice(): string {
     ].join("\n");
 }
 
+/**
+ * User-facing notice for a historian model whose window cannot hold even the
+ * fixed instructions plus a minimal chunk. Retrying cannot help, so the notice
+ * names the model setting instead of promising an automatic retry.
+ */
+export function buildHistorianWindowTooSmallNotice(): string {
+    return [
+        "## Magic Context — History compression",
+        "",
+        renderUserFacingFailure("historian_window_too_small"),
+    ].join("\n");
+}
+
 export function buildHistorianRepairPrompt(
     originalPrompt: string,
     previousOutput: string,
@@ -278,6 +312,7 @@ export function buildHistorianRepairPrompt(
         "Return a corrected full XML response for the same existing state and new messages.",
         "Do not skip any displayed raw ordinal or displayed raw range, even if the message looks trivial.",
         "Every displayed message range must belong to exactly one compartment unless it is intentionally left in one trailing suffix marked by <unprocessed_from>.",
+        "If every message in the chunk is covered by a compartment, nothing is unprocessed: set `<unprocessed_from>` to the chunk's last message index + 1.",
         "",
         "Previous invalid XML:",
         previousOutput,
@@ -346,18 +381,24 @@ function validateParsedCompartments(
     }
 
     if (unprocessedFrom !== null) {
-        // Treat unprocessed_from === chunkEnd + 1 as "fully processed" —
-        // historian consumed all messages and reported the next ordinal.
+        // Same order as the Rust validator: when the compartments leave a trailing
+        // suffix uncovered, <unprocessed_from> must name its first message, so
+        // chunkEnd + 1 cannot claim completion over an uncovered tail.
+        if (expectedStart <= chunkEnd) {
+            if (unprocessedFrom !== expectedStart) {
+                return `<unprocessed_from> ${unprocessedFrom} does not match next uncovered message ${expectedStart}`;
+            }
+            return null;
+        }
+        // Every message is covered. The historian prompt tells the model to report
+        // chunkEnd + 1 here, meaning nothing is left unprocessed.
         if (unprocessedFrom === chunkEnd + 1) {
             return null;
         }
         if (unprocessedFrom < chunkStart || unprocessedFrom > chunkEnd) {
             return `<unprocessed_from> ${unprocessedFrom} is outside chunk ${chunkStart}-${chunkEnd}`;
         }
-        if (unprocessedFrom !== expectedStart) {
-            return `<unprocessed_from> ${unprocessedFrom} does not match next uncovered message ${expectedStart}`;
-        }
-        return null;
+        return `<unprocessed_from> ${unprocessedFrom} does not match completed chunk boundary ${chunkEnd + 1}`;
     }
 
     if (expectedStart <= chunkEnd) {

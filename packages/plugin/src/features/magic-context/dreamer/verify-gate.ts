@@ -13,6 +13,7 @@ import {
 import { runLeaseGuardedWrite } from "./lease";
 import { getTaskScheduleState, writeTaskScheduleState } from "./storage-task-schedule";
 import type { VerifyPromptMemory } from "./verify-prompt";
+import { verificationFilesFingerprint, verificationMetadata } from "./verify-state";
 
 /**
  * Per-memory verify scope (DreamerV2 rework).
@@ -22,6 +23,8 @@ import type { VerifyPromptMemory } from "./verify-prompt";
  *  - partial progress STICKS: a timed-out verify banks the memories it checked;
  *    the next run skips them and continues (the cold-start trap is gone).
  *  - there is no watermark to advance and no coverage check.
+ * Inconclusive skips carry a separate backing-file fingerprint, not a successful
+ * verification time. Both modes leave them alone until the claim or files change.
  *
  * Scope = active memories that have a REAL backing-file mapping (recorded by the
  * map-memories backfill). Excluded:
@@ -111,7 +114,27 @@ export async function partitionVerifyScope(args: {
     // Candidates: active memories WITH a real backing-file mapping. A memory with
     // only the no-file sentinel (file-independent) or no mapping row at all is
     // excluded — see the doc comment.
-    const candidates = active.filter((m) => (verById.get(m.id)?.files.length ?? 0) > 0);
+    const candidates = [] as typeof active;
+    const unchangedSkippedIds: number[] = [];
+    const changedSkippedIds = new Set<number>();
+    for (const memory of active) {
+        const files = verById.get(memory.id)?.files ?? [];
+        if (!files.length) continue;
+        const skip = verificationMetadata(memory).dreamerVerifySkip as
+            | { contentHash?: unknown; fingerprint?: unknown }
+            | undefined;
+        if (
+            skip &&
+            skip.contentHash === memory.normalizedHash &&
+            typeof skip.fingerprint === "string" &&
+            skip.fingerprint === (await verificationFilesFingerprint(args.projectDirectory, files))
+        ) {
+            unchangedSkippedIds.push(memory.id);
+        } else {
+            candidates.push(memory);
+            if (skip) changedSkippedIds.add(memory.id);
+        }
+    }
 
     const toPrompt = (m: (typeof active)[number]): VerifyPromptMemory => {
         const verifiedAt = verById.get(m.id)?.verifiedAt ?? 0;
@@ -147,20 +170,26 @@ export async function partitionVerifyScope(args: {
             runStartedAt,
         });
         const broadCandidates = candidates
-            .filter((m) => (verById.get(m.id)?.verifiedAt ?? 0) < broadCycleStartAt)
+            .filter(
+                (m) =>
+                    changedSkippedIds.has(m.id) ||
+                    (verById.get(m.id)?.verifiedAt ?? 0) < broadCycleStartAt,
+            )
             .sort((a, b) => {
                 const verifiedAtA = verById.get(a.id)?.verifiedAt ?? 0;
                 const verifiedAtB = verById.get(b.id)?.verifiedAt ?? 0;
                 return verifiedAtA - verifiedAtB || a.id - b.id;
             });
+        const broadIds = new Set(broadCandidates.map((m) => m.id));
         return {
             runStartedAt,
             mode: "broad",
             inScope: broadCandidates.map(toPrompt),
             inScopeIds: broadCandidates.map((m) => m.id),
-            skippedIds: candidates
-                .filter((m) => !broadCandidates.some((candidate) => candidate.id === m.id))
-                .map((m) => m.id),
+            skippedIds: [
+                ...unchangedSkippedIds,
+                ...candidates.filter((m) => !broadIds.has(m.id)).map((m) => m.id),
+            ],
             broadCycleStartAt,
             reason: `broad cycle (${broadCandidates.length} remain; started ${broadCycleStartAt})`,
         };
@@ -172,7 +201,7 @@ export async function partitionVerifyScope(args: {
             mode: "incremental",
             inScope: [],
             inScopeIds: [],
-            skippedIds: [],
+            skippedIds: unchangedSkippedIds,
             reason: "no file-mapped memories in scope",
         };
     }
@@ -182,12 +211,12 @@ export async function partitionVerifyScope(args: {
         mode,
         inScope: candidates.map(toPrompt),
         inScopeIds: candidates.map((m) => m.id),
-        skippedIds: [],
+        skippedIds: unchangedSkippedIds,
         reason,
     });
 
-    const gitRoot =
-        (await resolveGitTopLevel(args.projectDirectory)) ?? path.resolve(args.projectDirectory);
+    const resolvedGitRoot = await resolveGitTopLevel(args.projectDirectory);
+    const gitRoot = resolvedGitRoot ?? path.resolve(args.projectDirectory);
 
     // Oldest verified time among already-verified candidates bounds the git-log
     // window. Never-verified candidates (verified_at = 0) are always in scope.
@@ -196,7 +225,11 @@ export async function partitionVerifyScope(args: {
         .filter((t) => t > 0);
     const sinceMs = verifiedTimes.length > 0 ? minOf(verifiedTimes) : runStartedAt;
 
-    const changeTimes = await readGitFileChangeTimesSince(args.projectDirectory, sinceMs);
+    const changeTimes = await readGitFileChangeTimesSince(
+        args.projectDirectory,
+        sinceMs,
+        resolvedGitRoot ?? undefined,
+    );
     if (changeTimes === null) {
         // git unavailable → verify everything (safe direction: re-check vs skip).
         return allInScope("full", "git change-times unavailable; full verification");
@@ -205,16 +238,20 @@ export async function partitionVerifyScope(args: {
     // a mapped file with a pending edit is "changed now" → re-verify.
     const head = await readGitHead(args.projectDirectory);
     const uncommitted = head
-        ? ((await readGitChangedFilesSince(args.projectDirectory, head)) ?? new Set<string>())
+        ? ((await readGitChangedFilesSince(
+              args.projectDirectory,
+              head,
+              resolvedGitRoot ?? undefined,
+          )) ?? new Set<string>())
         : new Set<string>();
 
     const inScope: VerifyPromptMemory[] = [];
-    const skippedIds: number[] = [];
+    const skippedIds: number[] = [...unchangedSkippedIds];
     for (const m of candidates) {
         const v = verById.get(m.id);
         const verifiedAt = v?.verifiedAt ?? 0;
-        if (verifiedAt === 0) {
-            inScope.push(toPrompt(m)); // never content-verified
+        if (verifiedAt === 0 || changedSkippedIds.has(m.id)) {
+            inScope.push(toPrompt(m)); // never verified, or skipped evidence changed
             continue;
         }
         const files = v?.files ?? [];

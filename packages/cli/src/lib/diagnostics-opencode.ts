@@ -1,13 +1,4 @@
-// NOTE: bun:sqlite is loaded lazily inside collectHistorianFailures() via a
-// runtime-gated dynamic import. The CLI runs under Node (npx invocation), so
-// `bun:sqlite` is normally unavailable; we only attempt the import when running
-// under Bun (e.g. someone runs `bun x @cortexkit/magic-context doctor`). A
-// static `import { Database } from "bun:sqlite"` would crash the CLI under
-// Node before any try/catch could intervene because Node's ESM loader rejects
-// `bun:` specifiers during resolution. Historian-failure diagnostics are
-// best-effort: if the DB can't be read, the report still produces all other
-// information.
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { loadPluginConfig } from "@magic-context/core/config";
@@ -16,7 +7,7 @@ import { parseCompartmentOutput } from "@magic-context/core/hooks/magic-context/
 import { detectConflicts } from "@magic-context/core/shared/conflict-detector";
 import {
     getMagicContextStorageResolution,
-    getProjectMagicContextHistorianDir,
+    isMagicContextStorageOutsideEngram,
 } from "@magic-context/core/shared/data-path";
 import {
     assertOpenCodeStoreGeneration,
@@ -29,6 +20,12 @@ import {
 } from "@magic-context/core/shared/opencode-db-path";
 import { parse as parseJsonc } from "comment-json";
 import { pluginEntryPackage } from "../adapters/opencode";
+import { compareSemverPrecedence } from "../commands/doctor-opencode2-cache";
+import {
+    type HistorianDumpFile,
+    scanHistorianDumpFiles,
+    scanHistorianSessionDumpDirs,
+} from "./historian-dump-dirs";
 import { inspectMagicContextLogs, type LogFileInspection } from "./log-lines";
 import { detectOpenCodeInstallations } from "./opencode-detect";
 import { describeOpenCodeInstallations, type OpenCodeInstallationReport } from "./opencode-helpers";
@@ -36,6 +33,7 @@ import {
     getOpenCodePluginCacheRoots,
     getOpenCodePluginPackageJsonPath,
     getOpenCodeV2PluginCacheSlot,
+    isOpenCodePluginDistTag,
     listOpenCodeV2PluginCacheSlots,
     OPENCODE_PLUGIN_ENTRY_WITH_VERSION,
     OPENCODE_PLUGIN_NAME,
@@ -43,7 +41,12 @@ import {
     readOpenCodeV2CachedPluginVersion,
 } from "./opencode-plugin-cache";
 import { readPluginEntries } from "./opencode-plugin-registration";
-import { type ConfigPaths, detectConfigPaths, getMagicContextHistorianDir } from "./paths";
+import {
+    type ConfigPaths,
+    detectConfigPaths,
+    getMagicContextHistorianDir,
+    getProjectHistorianDumpDir,
+} from "./paths";
 import { sanitizeConfigValue, sanitizeDiagnosticText, sanitizePathString } from "./redaction";
 
 export interface DiagnosticReport {
@@ -69,6 +72,12 @@ export interface DiagnosticReport {
         path: string;
         cached?: string;
         latest?: string;
+        /**
+         * Where `latest` came from: `npm` when the newest published version of
+         * the tag the install follows was fetched, `cli` when that fetch failed
+         * and `latest` is only this CLI's own version.
+         */
+        latestSource?: "npm" | "cli";
         /** Every Magic Context install found across OpenCode 1 and OpenCode 2 cache layouts. */
         installs?: PluginCacheInstall[];
     };
@@ -103,24 +112,22 @@ export interface DiagnosticReport {
      * real project directories and to power the session picker in the `--issue`
      * flow.
      *
-     * Populated only when bun:sqlite is available (under Bun) and the resolved
-     * OpenCode session DB exists. Empty array on Node-only runs (and the
-     * diagnostics report falls back to the legacy tmp-dir historian listing).
+     * Availability is reported separately so unreadable stores never look empty.
      */
-    recentSessions: RecentSessionSummary[];
+    recentSessions: DiagnosticRows<RecentSessionSummary>;
     /**
-     * Historian dumps grouped by project directory. Older dumps under the
-     * legacy harness-scoped tmp dir are surfaced separately as `legacyDumps`
-     * so users with old artifacts still see them in doctor.
+     * Historian dumps from all three places plugins have written them: the
+     * current per-session temp dirs, the project directories older plugins
+     * used, and the flat temp dir of plugins before 0.18.
      */
     historianDumps: HistorianDumpsReport;
     /** Most recent historian-failure rows from session_meta across all sessions. */
-    historianFailures: HistorianFailureSummary[];
+    historianFailures: DiagnosticRows<HistorianFailureSummary>;
     /**
      * Per-session rollup of the durable `historian_runs` telemetry. Surfaces the
      * fail/success/noop history that the self-clearing session_meta counter hides.
      */
-    historianRuns: HistorianRunSummary[];
+    historianRuns: DiagnosticRows<HistorianRunSummary>;
 }
 
 export interface PluginCacheInstall {
@@ -136,8 +143,9 @@ export interface PluginCacheInstall {
  * Per-project historian-dump bucket built from the recent-sessions list.
  *
  * One entry per unique project directory that has at least one dump under
- * `<directory>/.cortexkit/magic-context/historian/`. Sessions sharing a
- * directory roll into the same bucket. Empty buckets are omitted.
+ * `<directory>/.cortexkit/magic-context/historian/`, where plugins up to
+ * 0.49.57 wrote dumps. Sessions sharing a directory roll into the same bucket.
+ * Empty buckets are omitted.
  */
 export interface ProjectHistorianBucket {
     /** Project directory the bucket represents. */
@@ -152,13 +160,39 @@ export interface ProjectHistorianBucket {
     recent: HistorianDumpSummary[];
 }
 
+/** One session's dump directory under the harness temp dir. */
+export interface SessionHistorianBucket {
+    /** Name of the session's directory: the session id, reduced to filename-safe characters. */
+    sessionId: string;
+    /** Total dump count in the session's directory. */
+    count: number;
+    /** Up to 5 newest dumps with parsed metadata. */
+    recent: HistorianDumpSummary[];
+}
+
 export interface HistorianDumpsReport {
-    /** Per-project dump buckets, ordered by latest activity. */
+    /**
+     * Dumps written by current plugins: one subdirectory per session under
+     * `${tmpdir}/opencode/magic-context/historian/`.
+     */
+    sessionDumps: {
+        dir: string;
+        /** Dump files across every session directory. */
+        count: number;
+        /** Session directories holding at least one dump. */
+        sessionCount: number;
+        /** The sessions with the newest dumps, newest first, capped at 10. */
+        sessions: SessionHistorianBucket[];
+    };
+    /**
+     * Dumps older plugins wrote into project directories, found through the
+     * recent sessions' directories and ordered by latest activity.
+     */
     byProject: ProjectHistorianBucket[];
     /**
-     * Legacy harness-scoped tmp-dir listing, kept so users with pre-Phase-3
-     * dumps under `${tmpdir}/opencode/magic-context/historian/` still see
-     * them in doctor output. Empty on fresh installs.
+     * Dumps that plugins before 0.18 wrote directly into
+     * `${tmpdir}/opencode/magic-context/historian/`, without a session
+     * subdirectory. Empty on fresh installs.
      */
     legacyDumps: {
         dir: string;
@@ -166,6 +200,10 @@ export interface HistorianDumpsReport {
         recent: HistorianDumpSummary[];
     };
 }
+
+export type DiagnosticRows<T> =
+    | { available: true; rows: T[] }
+    | { available: false; reason: string };
 
 export interface RecentSessionSummary {
     sessionId: string;
@@ -232,7 +270,7 @@ export interface HistorianRunSummary {
     success: number;
     failed: number;
     noop: number;
-    /** Sanitized last failure reason in the window, or empty if none. */
+    /** Sanitized classified reason, marker for a legacy failure with no reason, or empty if none failed. */
     lastFailureReason: string;
     /** ISO timestamp of the most recent run in the window. */
     lastRunAt: string;
@@ -278,6 +316,7 @@ function readLegacyCachedVersion(root: string): string | undefined {
 export function collectOpenCodePluginCacheReport(
     hostGeneration: OpenCodeHostGeneration,
     opencodeConfig: Record<string, unknown> | null,
+    npmVersions: NpmPluginVersions = {},
 ): DiagnosticReport["pluginCache"] {
     const installs: PluginCacheInstall[] = [];
     for (const root of getOpenCodePluginCacheRoots()) {
@@ -301,19 +340,45 @@ export function collectOpenCodePluginCacheReport(
 
     let path: string;
     let cached: string | undefined;
+    // The dist-tag whose newest version the reported install is compared with:
+    // an OpenCode 2 entry may follow `@beta` or `@next`, OpenCode 1 only `latest`.
+    let distTag = "latest";
     if (hostGeneration === "v2") {
-        path = getOpenCodeV2PluginCacheSlot(
-            undefined,
-            readConfiguredOpenCodePluginSpec(opencodeConfig),
-        );
+        const spec = readConfiguredOpenCodePluginSpec(opencodeConfig);
+        path = getOpenCodeV2PluginCacheSlot(undefined, spec);
         cached = readOpenCodeV2CachedPluginVersion(path);
+        if (isOpenCodePluginDistTag(spec)) distTag = spec;
     } else {
         [path = ""] = getOpenCodePluginCacheRoots();
         cached = installs.find(
             (install) => install.layout === "opencode1" && install.cached,
         )?.cached;
     }
-    return { path, cached, latest: getSelfVersion(), installs };
+    const newest = npmVersions[distTag];
+    return newest
+        ? { path, cached, latest: newest, latestSource: "npm", installs }
+        : { path, cached, latest: getSelfVersion(), latestSource: "cli", installs };
+}
+
+/**
+ * Newest published plugin versions by dist-tag (`latest`, `beta`, ...), as
+ * fetched from npm by the caller. A tag that could not be fetched is absent.
+ */
+export type NpmPluginVersions = Readonly<Record<string, string>>;
+
+/**
+ * The plain-language line an issue shows when the reported plugin install is
+ * older than the newest published version, or null when it is current, when
+ * either version is unknown, or when `latest` is only the CLI's own version.
+ */
+export function describeOutdatedPluginInstall(
+    pluginCache: DiagnosticReport["pluginCache"],
+): string | null {
+    const { cached, latest, latestSource } = pluginCache;
+    if (latestSource !== "npm" || !cached || !latest) return null;
+    const comparison = compareSemverPrecedence(cached, latest);
+    if (comparison === null || comparison >= 0) return null;
+    return `Plugin is outdated: installed ${cached}, newest ${latest}.`;
 }
 
 function getStorageResolution(): ReturnType<typeof getMagicContextStorageResolution> {
@@ -399,67 +464,69 @@ function parseHistorianDumpMeta(path: string): HistorianDumpMeta | { error: stri
 }
 
 /**
+ * Summarize the newest `limit` of a directory's dump files, newest first, with
+ * structural metadata parsed from each one's XML.
+ */
+function summarizeDumps(
+    dir: string,
+    files: HistorianDumpFile[],
+    limit: number,
+): HistorianDumpSummary[] {
+    const now = Date.now();
+    return files.slice(0, limit).map((entry) => {
+        const meta = parseHistorianDumpMeta(join(dir, entry.name));
+        const summary: HistorianDumpSummary = {
+            name: entry.name,
+            ageMinutes: Math.round((now - entry.mtime) / 60000),
+            sizeKb: entry.sizeKb,
+        };
+        if ("error" in meta) {
+            summary.parseError = meta.error;
+        } else {
+            summary.meta = meta;
+        }
+        return summary;
+    });
+}
+
+/**
  * Walk a directory's `*.xml` files and return them as HistorianDumpSummary
  * entries, sorted newest-first. Returns up to `limit` entries.
  *
- * Shared by both the project-local walker (one bucket per project) and the
- * legacy tmp-dir fallback walker, so changes to the dump-listing shape live
- * in one place.
+ * Shared by the session, project and legacy walkers, so changes to the
+ * dump-listing shape live in one place.
  */
 function listDumpsInDir(
     dir: string,
     limit: number,
 ): { count: number; recent: HistorianDumpSummary[] } {
-    if (!existsSync(dir)) return { count: 0, recent: [] };
-    try {
-        const entries = readdirSync(dir)
-            .filter((name) => name.endsWith(".xml"))
-            .map((name) => {
-                const stat = statSync(join(dir, name));
-                return {
-                    name,
-                    mtime: stat.mtimeMs,
-                    sizeKb: Math.round(stat.size / 1024),
-                };
-            })
-            .sort((a, b) => b.mtime - a.mtime);
-
-        const now = Date.now();
-        const recent: HistorianDumpSummary[] = entries.slice(0, limit).map((entry) => {
-            const meta = parseHistorianDumpMeta(join(dir, entry.name));
-            const summary: HistorianDumpSummary = {
-                name: entry.name,
-                ageMinutes: Math.round((now - entry.mtime) / 60000),
-                sizeKb: entry.sizeKb,
-            };
-            if ("error" in meta) {
-                summary.parseError = meta.error;
-            } else {
-                summary.meta = meta;
-            }
-            return summary;
-        });
-        return { count: entries.length, recent };
-    } catch {
-        return { count: 0, recent: [] };
-    }
+    const files = scanHistorianDumpFiles(dir);
+    return { count: files.length, recent: summarizeDumps(dir, files, limit) };
 }
 
+const SESSION_DUMP_BUCKET_LIMIT = 10;
+const DUMPS_PER_BUCKET_LIMIT = 5;
+
 /**
- * Group historian dumps by project directory using the recent-sessions list as
- * the lookup index. For each unique directory, opens
- * `<directory>/.cortexkit/magic-context/historian/` and lists dumps there.
+ * Collect historian dumps from every place a plugin version has written them:
+ *   - `sessionDumps`: one subdirectory per session under the harness temp dir,
+ *     where current plugins write. Every session directory is counted; the
+ *     ten with the newest dumps are listed.
+ *   - `byProject`: `<directory>/.cortexkit/magic-context/historian/`, where
+ *     plugins up to 0.49.57 wrote. Project directories are only known through
+ *     the recent sessions, so this is empty when the OpenCode DB could not be
+ *     read (Node runs without bun:sqlite, Pi-only machines).
+ *   - `legacyDumps`: files directly in the harness historian dir, from plugins
+ *     before 0.18.
  *
- * Falls back to the legacy harness-scoped tmp-dir layout when recentSessions
- * is empty (Node runs without bun:sqlite) OR when the project-local dir is
- * missing/empty. This keeps doctor useful on:
- *   - Fresh installs where no historian has run yet under the new path
- *   - Pi-only machines (Node, no bun:sqlite, no OpenCode DB)
- *   - Old machines with pre-Phase-3 dumps still in tmp
+ * `historianRoot` is the harness historian dir; tests pass a scratch dir.
  */
-function collectHistorianDumps(
+export function collectHistorianDumps(
     recentSessions: RecentSessionSummary[],
+    historianRoot: string = getMagicContextHistorianDir("opencode"),
 ): DiagnosticReport["historianDumps"] {
+    const sessionDirs = scanHistorianSessionDumpDirs(historianRoot);
+
     // Build per-project buckets from unique directories. We iterate the recent
     // sessions in time-DESC order, so the first session that touches a given
     // directory becomes the bucket's primarySessionId.
@@ -467,8 +534,8 @@ function collectHistorianDumps(
     for (const session of recentSessions) {
         const dir = session.directory;
         if (!dir) continue;
-        const projectHistorianDir = getProjectMagicContextHistorianDir(dir);
-        const listing = listDumpsInDir(projectHistorianDir, 5);
+        const projectHistorianDir = getProjectHistorianDumpDir(dir);
+        const listing = listDumpsInDir(projectHistorianDir, DUMPS_PER_BUCKET_LIMIT);
         const existing = buckets.get(dir);
         if (existing) {
             // Same directory, multiple sessions — append session id, keep
@@ -488,13 +555,22 @@ function collectHistorianDumps(
         });
     }
 
-    const legacyDir = getMagicContextHistorianDir("opencode");
-    const legacyListing = listDumpsInDir(legacyDir, 5);
+    const legacyListing = listDumpsInDir(historianRoot, DUMPS_PER_BUCKET_LIMIT);
 
     return {
+        sessionDumps: {
+            dir: historianRoot,
+            count: sessionDirs.reduce((sum, session) => sum + session.files.length, 0),
+            sessionCount: sessionDirs.length,
+            sessions: sessionDirs.slice(0, SESSION_DUMP_BUCKET_LIMIT).map((session) => ({
+                sessionId: session.sessionId,
+                count: session.files.length,
+                recent: summarizeDumps(session.dir, session.files, DUMPS_PER_BUCKET_LIMIT),
+            })),
+        },
         byProject: [...buckets.values()],
         legacyDumps: {
-            dir: legacyDir,
+            dir: historianRoot,
             count: legacyListing.count,
             recent: legacyListing.recent,
         },
@@ -585,116 +661,55 @@ export function collectRecentSessionsFromDatabase(
     });
 }
 
-/**
- * Read recent active OpenCode sessions from OpenCode's own SQLite DB.
- *
- * OpenCode's database is only available in the Bun runtime used by OpenCode
- * itself. The published CLI normally runs under Node, so it returns [] there
- * and the rest of doctor continues with its other diagnostics.
- */
-async function collectRecentSessions(
-    resolution: OpenCodeDbPathResolution,
-    hostGeneration: OpenCodeHostGeneration,
-): Promise<RecentSessionSummary[]> {
-    const opencodeDbPath = resolution.path;
-    if (!openCodeDbPathExists(resolution)) return [];
-
-    if (typeof (globalThis as { Bun?: unknown }).Bun === "undefined") {
-        return [];
-    }
-
-    type DatabaseCtor = new (
-        path: string,
-        opts?: { readonly?: boolean },
-    ) => {
-        prepare: (sql: string) => { all: () => unknown[] };
-        close: () => void;
-    };
-
-    let DatabaseClass: DatabaseCtor;
+/** Read a diagnostic store without creating it or upgrading its schema. */
+async function collectDatabaseRows<T>(
+    path: string,
+    read: (db: InstanceType<typeof import("@magic-context/core/shared/sqlite").Database>) => T[],
+): Promise<DiagnosticRows<T>> {
+    if (!existsSync(path)) return { available: false, reason: "path missing" };
+    let backend: typeof import("@magic-context/core/shared/sqlite");
     try {
-        const mod = (await new Function("p", "return import(p)")("bun:sqlite")) as {
-            Database: DatabaseCtor;
-        };
-        DatabaseClass = mod.Database;
-    } catch {
-        return [];
+        backend = await import("@magic-context/core/shared/sqlite");
+    } catch (error) {
+        return { available: false, reason: `runtime unavailable: ${diagnosticError(error)}` };
     }
-
-    let db: (RecentSessionDatabase & { close: () => void }) | null = null;
+    let db: InstanceType<typeof backend.Database> | undefined;
     try {
-        db = new DatabaseClass(opencodeDbPath, { readonly: true });
-        assertOpenCodeStoreGeneration(db, hostGeneration, opencodeDbPath);
-        return collectRecentSessionsFromDatabase(db);
-    } catch {
-        return [];
+        db = new backend.Database(path, { readonly: true });
+        return { available: true, rows: read(db) };
+    } catch (error) {
+        const message = diagnosticError(error);
+        const category = /no such (table|column)/i.test(message) ? "schema too old" : "query error";
+        return { available: false, reason: `${category}: ${message}` };
     } finally {
         try {
             db?.close();
         } catch {
-            // ignore close errors
+            // A close failure must not hide the diagnostic query result.
         }
     }
 }
 
-/**
- * Read the most recent historian-failure rows from session_meta.
- *
- * `bun:sqlite` is loaded lazily via a runtime-gated dynamic import so the
- * CLI works under both Bun and Node:
- *
- *   - Under Bun (typeof Bun !== "undefined"): import("bun:sqlite") succeeds
- *     and we read the failures.
- *   - Under Node (the default for `npx @cortexkit/magic-context doctor`):
- *     we never attempt the import, so Node's ESM loader doesn't see a `bun:`
- *     specifier. The function returns `[]` and the rest of the diagnostics
- *     report builds normally.
- *
- * A static `import { Database } from "bun:sqlite"` at module top would crash
- * the CLI before any try/catch could catch it: Node throws
- * `ERR_UNSUPPORTED_ESM_URL_SCHEME` on `bun:` specifiers during module
- * resolution, which happens before user code runs. The dynamic-import-with-
- * function-string trick (`new Function(...)`) defeats Bun's static analysis
- * so the bundler doesn't try to resolve `bun:sqlite` at build time either.
- */
-async function collectHistorianFailures(
+function diagnosticError(error: unknown): string {
+    return sanitizeDiagnosticText(error instanceof Error ? error.message : String(error));
+}
+
+/** Read recent active sessions from the resolved OpenCode store on Bun or Node. */
+export async function collectRecentSessions(
+    resolution: OpenCodeDbPathResolution,
+    hostGeneration: OpenCodeHostGeneration,
+): Promise<DiagnosticRows<RecentSessionSummary>> {
+    return collectDatabaseRows(resolution.path, (db) => {
+        assertOpenCodeStoreGeneration(db, hostGeneration, resolution.path);
+        return collectRecentSessionsFromDatabase(db);
+    });
+}
+
+/** Read historian failure counters, which reset to zero after a successful run. */
+export async function collectHistorianFailures(
     storageDirPath: string,
-): Promise<HistorianFailureSummary[]> {
-    const contextDbPath = join(storageDirPath, "context.db");
-    if (!existsSync(contextDbPath)) return [];
-
-    // Runtime gate: only attempt the import under Bun. The historian-failure
-    // section is best-effort diagnostics — losing it under Node is acceptable
-    // because the rest of the report (config, conflicts, log tail, dumps)
-    // already gives users and us enough to triage most issues.
-    if (typeof (globalThis as { Bun?: unknown }).Bun === "undefined") {
-        return [];
-    }
-
-    type DatabaseCtor = new (
-        path: string,
-        opts?: { readonly?: boolean },
-    ) => {
-        prepare: (sql: string) => { all: () => unknown[] };
-        close: () => void;
-    };
-
-    let DatabaseClass: DatabaseCtor;
-    try {
-        // `new Function(...)` defeats the bundler's static-analysis pass so
-        // no resolver tries to load `bun:sqlite` at build time. At runtime
-        // under Bun this resolves to the built-in `bun:sqlite` module.
-        const mod = (await new Function("p", "return import(p)")("bun:sqlite")) as {
-            Database: DatabaseCtor;
-        };
-        DatabaseClass = mod.Database;
-    } catch {
-        return [];
-    }
-
-    let db: { prepare: (sql: string) => { all: () => unknown[] }; close: () => void } | null = null;
-    try {
-        db = new DatabaseClass(contextDbPath, { readonly: true });
+): Promise<DiagnosticRows<HistorianFailureSummary>> {
+    return collectDatabaseRows(join(storageDirPath, "context.db"), (db) => {
         const rows = db
             .prepare(
                 "SELECT session_id, historian_failure_count, historian_last_error, historian_last_failure_at FROM session_meta WHERE historian_failure_count > 0 ORDER BY historian_last_failure_at DESC LIMIT 10",
@@ -720,55 +735,14 @@ async function collectHistorianFailures(
             );
             return { sessionId, failureCount, lastError, lastFailureAt: lastAt };
         });
-    } catch {
-        return [];
-    } finally {
-        try {
-            db?.close();
-        } catch {
-            // ignore close errors
-        }
-    }
+    });
 }
 
-/**
- * Per-session rollup of the durable `historian_runs` telemetry (migration v24).
- * Unlike `collectHistorianFailures` (which reads the self-clearing session_meta
- * counter), these rows persist across successes — so a flaky historian that
- * fails repeatedly then occasionally succeeds is still visible here. Best-effort
- * + Bun-gated, mirroring `collectHistorianFailures`.
- */
-async function collectHistorianRuns(storageDirPath: string): Promise<HistorianRunSummary[]> {
-    const contextDbPath = join(storageDirPath, "context.db");
-    if (!existsSync(contextDbPath)) return [];
-    if (typeof (globalThis as { Bun?: unknown }).Bun === "undefined") return [];
-
-    type DatabaseCtor = new (
-        path: string,
-        opts?: { readonly?: boolean },
-    ) => {
-        prepare: (sql: string) => { all: (...params: unknown[]) => unknown[] };
-        close: () => void;
-    };
-
-    let DatabaseClass: DatabaseCtor;
-    try {
-        const mod = (await new Function("p", "return import(p)")("bun:sqlite")) as {
-            Database: DatabaseCtor;
-        };
-        DatabaseClass = mod.Database;
-    } catch {
-        return [];
-    }
-
-    let db: {
-        prepare: (sql: string) => { all: (...p: unknown[]) => unknown[] };
-        close: () => void;
-    } | null = null;
-    try {
-        db = new DatabaseClass(contextDbPath, { readonly: true });
-        // Defensive: the table only exists at schema v24+. A pre-v24 DB throws
-        // "no such table" → caught below → empty section (best-effort).
+/** Read durable historian telemetry, which persists across successful runs. */
+export async function collectHistorianRuns(
+    storageDirPath: string,
+): Promise<DiagnosticRows<HistorianRunSummary>> {
+    return collectDatabaseRows(join(storageDirPath, "context.db"), (db) => {
         const aggRows = db
             .prepare(
                 `SELECT session_id,
@@ -814,31 +788,26 @@ async function collectHistorianRuns(storageDirPath: string): Promise<HistorianRu
         const asNum = (v: unknown): number => (typeof v === "number" ? v : 0);
         return aggRows.map((row) => {
             const sessionId = typeof row.session_id === "string" ? row.session_id : "<unknown>";
+            const failed = asNum(row.failed);
             const rawReason = latestReasonBySession.get(sessionId) ?? "";
             return {
                 sessionId,
                 total: asNum(row.total),
                 success: asNum(row.success),
-                failed: asNum(row.failed),
+                failed,
                 noop: asNum(row.noop),
-                lastFailureReason: sanitizeDiagnosticText(
-                    rawReason.replace(/\s+/g, " ").trim().slice(0, 400),
-                ),
+                lastFailureReason: rawReason.trim()
+                    ? sanitizeDiagnosticText(rawReason.replace(/\s+/g, " ").trim().slice(0, 400))
+                    : failed > 0
+                      ? "no reason recorded (older version)"
+                      : "",
                 lastRunAt:
                     typeof row.last_run_at === "number"
                         ? new Date(row.last_run_at).toISOString()
                         : "",
             };
         });
-    } catch {
-        return [];
-    } finally {
-        try {
-            db?.close();
-        } catch {
-            // ignore close errors
-        }
-    }
+    });
 }
 
 /**
@@ -855,7 +824,14 @@ export function openCodeIssueLogHarnesses(
 
 // ── Main entry ─────────────────────────────────────────────────────
 
-export async function collectDiagnostics(): Promise<DiagnosticReport> {
+export interface CollectDiagnosticsOptions {
+    /** Newest published plugin versions the caller already fetched from npm. */
+    npmVersions?: NpmPluginVersions;
+}
+
+export async function collectDiagnostics(
+    options: CollectDiagnosticsOptions = {},
+): Promise<DiagnosticReport> {
     const pluginVersion = getSelfVersion();
     const configPaths = detectConfigPaths();
     const opencodeConfig = readConfig(configPaths.opencodeConfig);
@@ -913,7 +889,11 @@ export async function collectDiagnostics(): Promise<DiagnosticReport> {
             ...(magicContextConfig.error ? { parseError: magicContextConfig.error } : {}),
             flags: (sanitizeValue(magicContextConfig.value ?? {}) as Record<string, unknown>) ?? {},
         },
-        pluginCache: collectOpenCodePluginCacheReport(hostGeneration, opencodeConfig.value),
+        pluginCache: collectOpenCodePluginCacheReport(
+            hostGeneration,
+            opencodeConfig.value,
+            options.npmVersions,
+        ),
         storageDir: {
             path: storageDirPath,
             source: storageResolution.source,
@@ -937,7 +917,7 @@ export async function collectDiagnostics(): Promise<DiagnosticReport> {
         },
         logFiles,
         recentSessions,
-        historianDumps: collectHistorianDumps(recentSessions),
+        historianDumps: collectHistorianDumps(recentSessions.available ? recentSessions.rows : []),
         historianFailures: await collectHistorianFailures(storageDirPath),
         historianRuns: await collectHistorianRuns(storageDirPath),
     };
@@ -967,6 +947,7 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
         path: sanitizeString(report.pluginCache.path),
         cached: report.pluginCache.cached ?? null,
         latest: report.pluginCache.latest ?? null,
+        latest_source: report.pluginCache.latestSource ?? "cli",
         installs: (report.pluginCache.installs ?? []).map((install) => ({
             ...install,
             path: sanitizeString(install.path),
@@ -980,6 +961,9 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
         exists: report.storageDir.exists,
         context_db_size: formatBytes(report.storageDir.contextDbSizeBytes),
     };
+    const storageBackupWarning = isMagicContextStorageOutsideEngram(report.storageDir.path)
+        ? `- Warning: Magic Context storage is at ${sanitizeString(report.storageDir.path)}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`
+        : null;
 
     const openCodeInstallations = report.opencodeInstallations ?? [];
     const openCodeInstallationTable =
@@ -997,6 +981,12 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
             : [];
 
     const historianDumps = {
+        sessionDumps: {
+            dir: sanitizeString(report.historianDumps.sessionDumps.dir),
+            count: report.historianDumps.sessionDumps.count,
+            sessionCount: report.historianDumps.sessionDumps.sessionCount,
+            sessions: report.historianDumps.sessionDumps.sessions,
+        },
         byProject: report.historianDumps.byProject.map((bucket) => ({
             directory: sanitizeString(bucket.directory),
             primarySessionId: bucket.primarySessionId,
@@ -1011,17 +1001,19 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
         },
     };
 
-    const recentSessions = report.recentSessions.map((session) => ({
-        sessionId: session.sessionId,
-        title: sanitizeDiagnosticText(session.title),
-        directory: sanitizeString(session.directory),
-        lastActiveAt: session.lastActiveAt,
-        parentSessionId: session.parentSessionId ?? null,
-    }));
+    const recentSessions = (report.recentSessions.available ? report.recentSessions.rows : []).map(
+        (session) => ({
+            sessionId: session.sessionId,
+            title: sanitizeDiagnosticText(session.title),
+            directory: sanitizeString(session.directory),
+            lastActiveAt: session.lastActiveAt,
+            parentSessionId: session.parentSessionId ?? null,
+        }),
+    );
 
     return [
         `- Timestamp: ${report.timestamp}`,
-        `- Plugin: v${report.pluginVersion}`,
+        `- magic-context CLI: v${report.pluginVersion}`,
         `- OS: ${report.platform} ${report.arch}`,
         `- Node: ${report.nodeVersion}`,
         `- OpenCode installed: ${report.opencodeInstalled} [${report.opencodeInstallKind}]${report.opencodeVersion ? ` (${report.opencodeVersion})` : ""}`,
@@ -1056,41 +1048,48 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
         "```",
         "",
         "### Storage",
+        ...(storageBackupWarning ? [storageBackupWarning] : []),
         "```json",
         JSON.stringify(storage, null, 2),
         "```",
         "",
         "### Recent sessions",
-        recentSessions.length === 0
-            ? "_No recent OpenCode sessions found (or OpenCode DB unavailable on this runtime)._"
-            : ["```json", JSON.stringify(recentSessions, null, 2), "```"].join("\n"),
+        !report.recentSessions.available
+            ? `Recent sessions: unavailable (${sanitizeDiagnosticText(report.recentSessions.reason)})`
+            : recentSessions.length === 0
+              ? "_No recent OpenCode sessions found._"
+              : ["```json", JSON.stringify(recentSessions, null, 2), "```"].join("\n"),
         "",
         "### Historian dumps",
         "(Metadata only — XML content is not included in this report.)",
-        "Dumps are stored per-project under `<project>/.cortexkit/magic-context/historian/`.",
+        "`sessionDumps` lists the per-session directories under `<temp dir>/opencode/magic-context/historian/` that current plugins write to. `byProject` lists dumps that plugins up to 0.49.57 wrote under `<project>/.cortexkit/magic-context/historian/`, and `legacyDumps` those from plugins before 0.18.",
         "```json",
         JSON.stringify(historianDumps, null, 2),
         "```",
         "",
         "### Historian failures (session_meta)",
         "_Note: this counter RESETS to 0 on every successful run — see 'Historian runs' below for the durable history._",
-        report.historianFailures.length === 0
-            ? "_No sessions with historian failures._"
-            : [
-                  "```json",
-                  JSON.stringify(sanitizeConfigValue(report.historianFailures), null, 2),
-                  "```",
-              ].join("\n"),
+        !report.historianFailures.available
+            ? `Historian failures: unavailable (${sanitizeDiagnosticText(report.historianFailures.reason)})`
+            : report.historianFailures.rows.length === 0
+              ? "_No sessions with historian failures._"
+              : [
+                    "```json",
+                    JSON.stringify(sanitizeConfigValue(report.historianFailures.rows), null, 2),
+                    "```",
+                ].join("\n"),
         "",
         "### Historian runs (durable telemetry)",
         "Per-session success/failure/no-op counts from `historian_runs` (never reset).",
-        report.historianRuns.length === 0
-            ? "_No historian runs recorded (or schema predates v24)._"
-            : [
-                  "```json",
-                  JSON.stringify(sanitizeConfigValue(report.historianRuns), null, 2),
-                  "```",
-              ].join("\n"),
+        !report.historianRuns.available
+            ? `Historian runs: unavailable (${sanitizeDiagnosticText(report.historianRuns.reason)})`
+            : report.historianRuns.rows.length === 0
+              ? "_No historian runs recorded._"
+              : [
+                    "```json",
+                    JSON.stringify(sanitizeConfigValue(report.historianRuns.rows), null, 2),
+                    "```",
+                ].join("\n"),
         "",
         "### Log files",
         ...(report.logFiles ?? [report.logFile]).map(

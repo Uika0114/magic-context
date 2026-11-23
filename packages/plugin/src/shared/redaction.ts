@@ -69,7 +69,18 @@ const SECRET_QUALIFIERS = new Set([
     "huggingface",
     "aws",
     "azure",
+    // OpenID Connect `id_token`.
+    "id",
 ]);
+
+/**
+ * Words that name a secret on their own. `key` and `token` need a qualifier
+ * (`api_key`, `access_token`) because `max_tokens` or `cache_key` are not
+ * secrets, but `db_password`, `secret_value` or `aws_credentials` are secrets
+ * whatever comes before them.
+ */
+const UNQUALIFIED_SECRET_SEGMENT_PATTERN =
+    /^(?:password|secret|credential|bearer|authorization)s?$/;
 
 export function isSecretKey(key: string): boolean {
     const segments = key
@@ -84,13 +95,19 @@ export function isSecretKey(key: string): boolean {
         return Boolean(first && SECRET_SEGMENT_PATTERN.test(first));
     }
 
-    // Only the last non-descriptor segment can be the rightmost secret word.
-    // Earlier candidates cannot repair an invalid suffix. Scan once instead of
-    // re-walking the suffix/prefix for every occurrence in a long key.
-    let last = segments.length - 1;
-    while (last >= 0 && TRAILING_DESCRIPTORS.has(segments[last])) last--;
-    if (last < 0 || !SECRET_SEGMENT_PATTERN.test(segments[last])) return false;
-    return segments.slice(0, last).some((segment) => SECRET_QUALIFIERS.has(segment));
+    // A secret candidate remains valid through descriptors and other secret words.
+    // A different suffix invalidates it; earlier qualifiers still count for later candidates.
+    let hasQualifier = false;
+    let sensitive = false;
+    for (const segment of segments) {
+        if (SECRET_SEGMENT_PATTERN.test(segment)) {
+            if (hasQualifier || UNQUALIFIED_SECRET_SEGMENT_PATTERN.test(segment)) sensitive = true;
+        } else if (!TRAILING_DESCRIPTORS.has(segment)) {
+            sensitive = false;
+        }
+        if (SECRET_QUALIFIERS.has(segment)) hasQualifier = true;
+    }
+    return sensitive;
 }
 
 export function sanitizePathString(value: string): string {
@@ -129,7 +146,7 @@ const SECRET_TEXT_PATTERNS: Array<{
         replacement: "<GITHUB_PAT_REDACTED>",
     },
     {
-        pattern: /\b(?:gh[opsu]|ghr)_[A-Za-z0-9]{30,}/g,
+        pattern: /\b(?:gh[opsu]|ghr)_[A-Za-z0-9_-]{30,}/g,
         replacement: "<GITHUB_TOKEN_REDACTED>",
     },
     {
@@ -151,6 +168,34 @@ const SECRET_TEXT_PATTERNS: Array<{
     {
         pattern: /\b(Authorization\s*:\s*Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi,
         replacement: (_full: string, prefix: string) => `${prefix}<REDACTED:bearer>`,
+    },
+    {
+        // Other Authorization schemes carry credentials too; Basic is just
+        // base64 of user:password.
+        pattern:
+            /\b((?:Proxy-)?Authorization\s*:\s*(?:Basic|Digest|Token|Negotiate|NTLM)\s+)([A-Za-z0-9._~+/=-]{4,})/gi,
+        replacement: (_full: string, prefix: string) => `${prefix}<REDACTED:authorization>`,
+    },
+    {
+        // API-key style headers (`x-api-key: ...`), which the `name=value`
+        // pattern below does not reach because of the colon separator.
+        pattern:
+            /\b((?:x-)?(?:api-?key|api-?token|auth-?token|access-?token)\s*:\s*)([^\s'"`,;<>]{6,})/gi,
+        replacement: (full: string, prefix: string, value: string) =>
+            isNonSecretScalarValue(value) ? full : `${prefix}<REDACTED:api_key>`,
+    },
+    {
+        // Unquoted diagnostic prose also uses colon-delimited credentials.
+        pattern:
+            /\b((?:api[_-]?key|client[_-]?secret|access[_-]?token|token|secret|password|passwd|pwd)\s*:\s*)([^\s'"`,;<>]{6,})/gi,
+        replacement: (full: string, prefix: string, value: string) =>
+            isNonSecretScalarValue(value) ? full : `${prefix}<REDACTED:credential>`,
+    },
+    {
+        // Credentials embedded in a URL: scheme://user:password@host.
+        pattern: /\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)([^\s/@]+)(@)/gi,
+        replacement: (_full: string, prefix: string, _password: string, at: string) =>
+            `${prefix}<REDACTED:password>${at}`,
     },
     {
         pattern: /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,

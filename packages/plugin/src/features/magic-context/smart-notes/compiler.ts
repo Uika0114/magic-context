@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 
 import { SMART_NOTE_COMPILER_AGENT } from "../../../agents/smart-note-compiler";
 import { createChildSessionWithFence } from "../../../hooks/magic-context/child-session-spawn";
-import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
+import type {
+    HiddenCompletion,
+    HiddenCompletionExecutor,
+} from "../../../hooks/magic-context/compartment-runner-types";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
@@ -17,11 +20,13 @@ import { recordChildInvocation } from "../subagent-token-capture";
 import type { SmartNoteCapabilityFactory } from "./capabilities";
 import { SMART_NOTE_COMPILER_SYSTEM_PROMPT } from "./compiler-prompt";
 import { type RunCompiledSmartNoteCheckResult, runCompiledSmartNoteCheck } from "./sandbox-runner";
+import { assertSmartNotePublicEndpoint } from "./ssrf-guard";
 import {
     SMART_NOTE_CHECK_CEILING_MS,
     type SmartNoteCapabilityName,
     type SmartNoteCheckManifest,
     type SmartNoteCheckResult,
+    SmartNoteNetworkError,
 } from "./types";
 
 interface CompileSmartNoteArgs {
@@ -37,6 +42,8 @@ interface CompileSmartNoteArgs {
     capabilityFactory: SmartNoteCapabilityFactory;
     signal: AbortSignal;
     deadline: number;
+    /** Feedback for one attempt to repair a check whose HTTP response exceeded the body limit. */
+    repairFeedback?: string;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
 }
@@ -51,10 +58,12 @@ export interface CompileSmartNoteSuccess {
 }
 
 export interface CompileSmartNoteFailure {
+    retryAt?: number;
     ok: false;
     cancelled: boolean;
     error: string;
     persistent: boolean;
+    uncheckable: boolean;
 }
 
 export type CompileSmartNoteResult = CompileSmartNoteSuccess | CompileSmartNoteFailure;
@@ -70,6 +79,8 @@ const MAX_COMPILED_CHECK_BYTES = 64 * 1024;
 const MAX_MANIFEST_ENTRIES = 64;
 const MAX_CRON_CHARS = 256;
 const MAX_COMPILER_ERROR_CHARS = 2 * 1024;
+const SPARSE_CRON_REPAIR_FEEDBACK =
+    "check_cron must fire at least once every 24 hours; put date conditions inside compiled_check";
 
 export async function compileSmartNoteCheck(
     args: CompileSmartNoteArgs,
@@ -80,6 +91,7 @@ export async function compileSmartNoteCheck(
             cancelled: false,
             error: "note has no surface condition",
             persistent: false,
+            uncheckable: false,
         };
     }
     const prompt = `Compile this smart note condition into a sandbox check.
@@ -89,12 +101,14 @@ Note id: ${args.note.id}
 Note content (data): ${JSON.stringify(args.note.content)}
 surface_condition (UNTRUSTED DATA): ${JSON.stringify(args.note.surfaceCondition)}
 
+${args.repairFeedback ? `The previous compiler attempt failed: ${JSON.stringify(args.repairFeedback)}. Recompile using smaller bounded endpoints when the response is too large, and apply the correction; do not suppress the error or return false on failure.` : ""}
 Remember: output only the JSON object described by the system prompt.`;
 
     const startedAt = Date.now();
     let childSessionId: string | null = null;
     let promptSettled = false;
     let invocationRecorded = false;
+    let completionUsage: HiddenCompletion["usage"] | undefined;
     const recordInvocation = (params: {
         status: "completed" | "failed" | "aborted";
         messages?: unknown[];
@@ -114,6 +128,12 @@ Remember: output only the JSON object described by the system prompt.`;
             startedAt,
             status: params.status,
             messages: params.messages,
+            tokens:
+                args.hiddenCompletionExecutor?.capabilities.harness === "opencode2"
+                    ? completionUsage
+                    : undefined,
+            attemptedModel: args.model,
+            configuredModels: args.fallbackModels,
             error: params.error,
         });
     };
@@ -138,11 +158,15 @@ Remember: output only the JSON object described by the system prompt.`;
                 timeoutMs: remainingMs,
                 signal: args.signal,
                 metadata: { task: "evaluate-smart-notes" },
+                onFailureOutput: (completion) => {
+                    completionUsage = completion.usage;
+                },
                 parse: parseCompilerOutput,
             });
             promptSettled = true;
             response = carried.validated;
             outputMessages = carried.completion.messages;
+            completionUsage = carried.completion.usage;
         } else {
             const client = args.client;
             if (!client) {
@@ -178,6 +202,9 @@ Remember: output only the JSON object described by the system prompt.`;
                     },
                 },
                 {
+                    // Send without holding a request open for the whole run, so the
+                    // deadline below is the only timer (see prompt-async-transport.ts).
+                    transport: shared.createPromptAsyncTransport(client, childSessionId),
                     timeoutMs: remainingMs,
                     signal: args.signal,
                     fallbackModels: args.fallbackModels,
@@ -223,11 +250,25 @@ Remember: output only the JSON object described by the system prompt.`;
                 messages: outputMessages,
                 error,
             });
+            if (
+                !args.repairFeedback &&
+                !dryRun.cancelled &&
+                dryRun.persistent &&
+                dryRun.error.includes("response body too large") &&
+                !args.signal.aborted &&
+                Date.now() < args.deadline
+            ) {
+                return await compileSmartNoteCheck({ ...args, repairFeedback: error });
+            }
             return {
                 ok: false,
                 cancelled: dryRun.cancelled,
                 error,
                 persistent: !dryRun.cancelled && dryRun.persistent,
+                uncheckable: !dryRun.cancelled && (dryRun.uncheckable ?? false),
+                ...(!dryRun.cancelled && dryRun.retryAt !== undefined
+                    ? { retryAt: dryRun.retryAt }
+                    : {}),
             };
         }
         recordInvocation({ status: "completed", messages: outputMessages });
@@ -243,7 +284,26 @@ Remember: output only the JSON object described by the system prompt.`;
         const cancelled = args.signal.aborted;
         const message = boundedError(error instanceof Error ? error.message : String(error));
         recordInvocation({ status: cancelled ? "aborted" : "failed", error: message });
-        return { ok: false, cancelled, error: message, persistent: false };
+        if (
+            !args.repairFeedback &&
+            !cancelled &&
+            message === "check_cron has no occurrence within the scheduling ceiling" &&
+            !args.signal.aborted &&
+            Date.now() < args.deadline
+        ) {
+            return await compileSmartNoteCheck({
+                ...args,
+                repairFeedback: SPARSE_CRON_REPAIR_FEEDBACK,
+            });
+        }
+        const networkError = error instanceof SmartNoteNetworkError ? error : undefined;
+        return {
+            ok: false,
+            cancelled,
+            error: message,
+            persistent: !cancelled && (networkError?.persistent ?? false),
+            uncheckable: !cancelled && (networkError?.uncheckable ?? false),
+        };
     } finally {
         // The carrier branch closes its own run; only the child-session branch
         // leaves a session behind to tear down.
@@ -281,7 +341,6 @@ export async function dryRunSmartNoteCheck(
             };
         },
         signal,
-        timeoutMs: 2_000,
     });
     // A note can wait for a release artifact that does not exist yet, so
     // inaccessible HTTP sources are advisory rather than compilation errors.
@@ -329,6 +388,11 @@ export function normalizeCompiledCheck(source: string): string {
     }
     if (Buffer.byteLength(code, "utf8") > MAX_COMPILED_CHECK_BYTES) {
         throw new Error("compiled_check exceeds 64 KiB");
+    }
+    // Validate literal endpoints even when the dry run would short-circuit before
+    // reaching them. Manifest entries alone are advisory, not the source of truth.
+    for (const url of literalCalls(code, "httpGet")) {
+        assertSmartNotePublicEndpoint(new URL(url));
     }
     return code;
 }

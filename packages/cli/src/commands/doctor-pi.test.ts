@@ -1,11 +1,16 @@
-import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { parse as parseJsonc } from "comment-json";
+import {
+    createTestTempDirFromPath,
+    getOriginalTempDirForTests,
+    setProcessTempDirForTests,
+} from "../../../plugin/src/shared/test-temp-dir";
 import { openExistingContextDatabase } from "../lib/database-access";
 import type { PiDiagnosticReport } from "../lib/diagnostics-pi";
 import type { PromptIO, PromptSpinner, SelectOption } from "../lib/prompts";
@@ -19,11 +24,52 @@ const originalPiDir = process.env.PI_CODING_AGENT_DIR;
 const originalDataHome = process.env.XDG_DATA_HOME;
 const originalCacheHome = process.env.XDG_CACHE_HOME;
 const originalConfigHome = process.env.XDG_CONFIG_HOME;
+// The process temp directory outside the current test, where other tests in
+// this run may have left historian dumps and logs.
+let sharedTempDir = tmpdir();
+let restoreTempDir: (() => void) | undefined;
 
 function makeTempRoot(prefix = "mc-pi-doctor-"): string {
-    const path = mkdtempSync(join(tmpdir(), prefix));
+    const path = createTestTempDirFromPath(join(tmpdir(), prefix));
     tempRoots.push(path);
     return path;
+}
+
+// Doctor reads historian dumps and plugin logs under os.tmpdir(). Each test gets
+// its own temp root, so files another test or an earlier run left in the shared
+// temp directory cannot change what doctor reports.
+beforeEach(() => {
+    sharedTempDir = tmpdir();
+    const testTempDir = makeTempRoot("mc-pi-doctor-tmp-");
+    const restoreEnv = setProcessTempDirForTests(testTempDir);
+    // Once any test in this process has assigned a new object to process.env,
+    // Bun's os.tmpdir() stops seeing later TMPDIR changes, so stub it as well.
+    const tmpdirStub = spyOn(os, "tmpdir").mockReturnValue(testTempDir);
+    restoreTempDir = () => {
+        tmpdirStub.mockRestore();
+        restoreEnv();
+    };
+});
+
+/**
+ * Writes a historian dump for an unrelated session where the Pi plugin would
+ * put it under `tempDir`, and returns a function that removes everything it
+ * created, including the parent directories that did not exist before.
+ */
+function writeForeignHistorianDump(tempDir: string, sessionId: string): () => void {
+    const segments = ["pi", "magic-context", "historian", sessionId];
+    let firstCreated: string | undefined;
+    let current = tempDir;
+    for (const segment of segments) {
+        current = join(current, segment);
+        if (firstCreated === undefined && !existsSync(current)) firstCreated = current;
+    }
+    mkdirSync(current, { recursive: true });
+    const dumpPath = join(current, "historian-initial-1.xml");
+    writeFileSync(dumpPath, "<output>dump left by another test</output>\n");
+    return () => {
+        rmSync(firstCreated ?? dumpPath, { recursive: true, force: true });
+    };
 }
 
 class MockPrompts implements PromptIO {
@@ -194,6 +240,7 @@ function baseOptions(root: string, cwd: string, prompts: MockPrompts): RunDoctor
                 source: "home",
             }),
             getPiVersion: () => "0.74.0",
+            listPiModels: () => [],
             getLatestNpmVersion: () => "0.1.0",
             openExistingContextDatabase: () => createMockDb(),
             now: () => new Date("2026-04-28T12:34:56Z"),
@@ -201,11 +248,14 @@ function baseOptions(root: string, cwd: string, prompts: MockPrompts): RunDoctor
                 throw new Error("gh unavailable");
             },
             spawnSync: () => ({ status: 1, stdout: "", stderr: "not expected" }) as never,
+            probeCacheUse: () => ({ status: "free" }),
         },
     };
 }
 
 afterEach(() => {
+    restoreTempDir?.();
+    restoreTempDir = undefined;
     if (originalHome === undefined) delete process.env.HOME;
     else process.env.HOME = originalHome;
     if (originalPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -280,8 +330,84 @@ describe("Pi doctor", () => {
         expect(output).toContain("PASS Pi 0.74.0 detected");
         expect(output).toContain("PASS npm:@cortexkit/pi-magic-context is registered");
         expect(output).toContain("PASS SQLite integrity_check: ok");
+        expect(output).toContain(
+            `WARN Magic Context storage is at ${join(root, ".local", "share", "cortexkit", "magic-context")}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`,
+        );
         expect(output).toContain("Summary: PASS");
         expect(output).toContain("FAIL 0");
+    });
+
+    it("does not fail or run Pi checks when Magic Context is not installed", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        writeFileSync(
+            join(agentDir, "settings.json"),
+            JSON.stringify({ packages: ["npm:other-pi-extension"] }),
+        );
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        if (!options.deps) throw new Error("expected doctor dependencies");
+        options.deps.getPiVersion = () => "0.70.0";
+
+        const code = await runDoctor(options);
+
+        expect(code).toBe(0);
+        expect(prompts.messages).toContain(
+            "info:INFO Pi 0.70.0 found; Magic Context is not installed there (run setup to add it)",
+        );
+        expect(
+            prompts.messages.filter((message) => message.startsWith("info:INFO Pi ")),
+        ).toHaveLength(1);
+        expect(prompts.messages.filter((message) => message.startsWith("error:"))).toHaveLength(0);
+        expect(prompts.messages.join("\n")).toContain("FAIL 0");
+        expect(prompts.messages.join("\n")).not.toContain("older than required 0.74.0");
+    });
+
+    it("still fails when Magic Context is installed on an old Pi version", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        if (!options.deps) throw new Error("expected doctor dependencies");
+        options.deps.getPiVersion = () => "0.70.0";
+
+        const code = await runDoctor(options);
+
+        expect(code).toBe(1);
+        expect(prompts.messages.join("\n")).toContain("Pi 0.70.0 is older than required 0.74.0");
+    });
+
+    it("reports the retired mural.model as one config warning", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const configHome = process.env.XDG_CONFIG_HOME ?? join(root, ".config");
+        writeFileSync(
+            join(configHome, "cortexkit", "magic-context.jsonc"),
+            JSON.stringify({
+                embedding: { provider: "local" },
+                mural: { enabled: true, model: "google/antigravity-gemini-3.8-flash" },
+            }),
+        );
+        const prompts = new MockPrompts();
+
+        await runDoctor(baseOptions(root, cwd, prompts));
+
+        const output = prompts.messages.join("\n");
+        const muralWarnings = output
+            .split("\n")
+            .filter((line) => line.includes("mural.model is deprecated and ignored"));
+        expect(muralWarnings).toHaveLength(1);
+        expect(muralWarnings[0]).toContain("WARN");
+        expect(muralWarnings[0]).toContain(
+            "compress-cues now uses the dreamer model for each harness",
+        );
+        expect(output).not.toContain("PASS Pi Magic Context config loads successfully");
     });
 
     it("names the database and repair command when integrity_check fails", async () => {
@@ -371,7 +497,37 @@ describe("Pi doctor", () => {
         );
         expect(output).toContain("postinstall likely failed");
         expect(output).toContain("Stale Pi extension cache found");
-        expect(output).toContain("WARN 2");
+        expect(output).toContain("WARN 3");
+    });
+
+    it("does not count historian dumps left in the shared or the machine's temp directory", async () => {
+        // Tests that make the historian dump a response write under os.tmpdir(),
+        // and the machine's temp directory can hold dumps from earlier runs.
+        // Doctor must report neither in this test's otherwise clean setup.
+        const sessionId = `pi-doctor-foreign-${process.pid}-${Date.now()}`;
+        const tempDirs = [...new Set([sharedTempDir, getOriginalTempDirForTests()])];
+        const removers: Array<() => void> = [];
+        try {
+            for (const tempDir of tempDirs) {
+                removers.push(writeForeignHistorianDump(tempDir, sessionId));
+            }
+            const root = makeTempRoot();
+            const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+            const agentDir = setEnv(root, cwd);
+            writeHealthyFiles(agentDir, cwd);
+            createInstalledPiPlugin(agentDir, false);
+            const prompts = new MockPrompts();
+
+            const code = await runDoctor(baseOptions(root, cwd, prompts));
+
+            expect(code).toBe(0);
+            const output = prompts.messages.join("\n");
+            expect(output).not.toContain("Historian debug dumps");
+            expect(output).not.toContain(sessionId);
+            expect(output).toContain("WARN 3");
+        } finally {
+            for (const remove of removers) remove();
+        }
     });
 
     it("skips unrelated local dev-path packages and broken trees when probing the embedding runtime", async () => {
@@ -615,9 +771,23 @@ describe("Pi doctor", () => {
             packages?: string[];
         };
         expect(settings.packages).toContain("npm:@cortexkit/pi-magic-context");
-        expect(existsSync(join(root, ".config", "cortexkit", "magic-context.jsonc"))).toBe(true);
+        // Only $schema is written: explicit copies of every schema default would
+        // pin them, so later default changes would never reach this user.
+        expect(
+            parseJsonc(
+                readFileSync(join(root, ".config", "cortexkit", "magic-context.jsonc"), "utf-8"),
+            ),
+        ).toEqual({
+            $schema:
+                "https://raw.githubusercontent.com/cortexkit/magic-context/master/assets/magic-context.schema.json",
+        });
         const output = prompts.messages.join("\n");
-        expect(output).toContain("FAIL npm:@cortexkit/pi-magic-context is missing from packages[]");
+        expect(output).toContain(
+            "INFO Pi 0.74.0 found; Magic Context is not installed there (run setup to add it)",
+        );
+        expect(output).not.toContain(
+            "FAIL npm:@cortexkit/pi-magic-context is missing from packages[]",
+        );
         expect(output).toContain("Added npm:@cortexkit/pi-magic-context");
         expect(output).toContain("Wrote default Magic Context config");
         expect(output).toContain("Repair attempted; 2 item(s) changed");
@@ -651,7 +821,12 @@ describe("Pi doctor", () => {
         expect(existsSync(legacyPath)).toBe(false);
         expect(existsSync(`${legacyPath}.MOVED_READPLEASE`)).toBe(true);
         const output = prompts.messages.join("\n");
-        expect(output).toContain("FAIL npm:@cortexkit/pi-magic-context is missing from packages[]");
+        expect(output).toContain(
+            "INFO Pi 0.74.0 found; Magic Context is not installed there (run setup to add it)",
+        );
+        expect(output).not.toContain(
+            "FAIL npm:@cortexkit/pi-magic-context is missing from packages[]",
+        );
         expect(output).toContain("Migrated Magic Context user config");
         expect(output).not.toContain("Wrote default Magic Context config");
     });
@@ -753,7 +928,7 @@ describe("Pi doctor", () => {
             logged.push(...args);
         };
         const prompts = new MockPrompts({
-            texts: ["Bug title", `Failure in ${root}`],
+            texts: ["Bug title", "Failure after running the command"],
         });
         const diagnosticReport: PiDiagnosticReport = {
             timestamp: "2026-04-28T12:34:56.000Z",
@@ -800,6 +975,12 @@ describe("Pi doctor", () => {
             },
             recentSessions: [],
             historianDumps: {
+                sessionDumps: {
+                    dir: join(tmpdir(), "pi", "magic-context", "historian"),
+                    count: 0,
+                    sessionCount: 0,
+                    sessions: [],
+                },
                 byProject: [],
                 legacyDumps: {
                     dir: join(tmpdir(), "pi", "magic-context", "historian"),
@@ -834,11 +1015,13 @@ describe("Pi doctor", () => {
 
         expect(ghCreateCalled).toBe(false);
         expect(logged.join("\n")).toContain("[pi] Bug title");
+        expect(logged.join("\n")).toContain("Failure after running the command");
         const reportPath = join(cwd, "magic-context-pi-issue-20260428-123456.md");
         expect(existsSync(reportPath)).toBe(true);
         const report = readFileSync(reportPath, "utf-8");
         expect(report).toContain("[pi] Bug title");
-        expect(report).toContain("<HOME>");
+        expect(report).toContain("Failure after running the command");
+        expect(report).toContain("~/path-");
         expect(report).not.toContain(root);
         expect(report).not.toContain("abc123");
         expect(report).not.toContain("sk-12345678901234567890");
@@ -863,6 +1046,122 @@ describe("Pi doctor", () => {
         expect(
             nonInteractivePrompts.messages.some((message) => message.startsWith("spinner-start:")),
         ).toBe(false);
+    });
+
+    it("clears only stale Pi caches with --fix and also clears current caches with --force", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const stale = writePiCachePackage(join(root, ".pi", "cache"), "0.0.9");
+        const current = writePiCachePackage(join(root, ".cache", "pi"), "0.1.0");
+        const options = baseOptions(root, cwd, new MockPrompts());
+
+        await runDoctor(options);
+        expect(existsSync(stale)).toBe(true);
+        await runDoctor({ ...options, ...parseDoctorArgs(["--fix"]) });
+        expect(existsSync(stale)).toBe(false);
+        expect(existsSync(current)).toBe(true);
+        await runDoctor({ ...options, ...parseDoctorArgs(["--force"]) });
+        expect(existsSync(current)).toBe(false);
+    });
+
+    it("keeps unverifiable Pi caches with --fix when npm is unavailable", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const cache = writePiCachePackage(join(root, ".pi", "cache"), "0.0.9");
+        writeFileSync(join(cache, "package.json"), '{"name":"@cortexkit/pi-magic-context"}');
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+
+        await runDoctor({
+            ...options,
+            ...parseDoctorArgs(["--fix"]),
+            deps: { ...options.deps, getLatestNpmVersion: () => null },
+        });
+
+        expect(existsSync(cache)).toBe(true);
+        expect(prompts.messages.join("\n")).toContain(
+            "Pi extension cache version check unavailable",
+        );
+    });
+
+    it.each([
+        ["cache file", null, "/usr/bin/node", "node"],
+        ["Pi database", "Pi", "node\u0000/bin/pi\u0000", "Pi"],
+        ["Oh My Pi database", "Oh My Pi", "/usr/bin/omp", "Oh My Pi"],
+    ])("keeps Pi caches when a %s is in use", async (_target, dbHost, command, name) => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const cache = writePiCachePackage(join(root, ".pi", "cache"), "0.0.9");
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        const db = join(root, ".local", "share", "cortexkit", "magic-context", "context.db");
+
+        await runDoctor({
+            ...options,
+            force: true,
+            deps: {
+                ...options.deps,
+                probeCacheUse: (targets) => {
+                    if (targets.directories.length) {
+                        expect(targets).toEqual({ files: [], directories: [cache] });
+                        return dbHost ? { status: "free" } : { status: "in_use", pids: [1234] };
+                    }
+                    expect(targets).toEqual({
+                        files: [db, `${db}-wal`, `${db}-shm`],
+                        directories: [],
+                    });
+                    return { status: "in_use", pids: [1234] };
+                },
+                readProcessCommand: () => command,
+            },
+        });
+
+        expect(existsSync(cache)).toBe(true);
+        expect(prompts.messages.join("\n")).toContain(`${name} (PID 1234)`);
+        expect(prompts.messages.join("\n")).toContain("Quit Pi");
+    });
+
+    it.each([
+        "OpenCode holder",
+        "unavailable lsof",
+    ])("handles an %s without mistaking it for a running Pi", async (scenario) => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const cache = writePiCachePackage(join(root, ".pi", "cache"), "0.0.9");
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        const unavailable = scenario === "unavailable lsof";
+        const lookedUpPids: number[] = [];
+
+        await runDoctor({
+            ...options,
+            force: true,
+            deps: {
+                ...options.deps,
+                probeCacheUse: ({ files }) => {
+                    if (!files.length) return { status: "free" };
+                    return unavailable
+                        ? { status: "unknown", reason: "could not run lsof (ENOENT)" }
+                        : { status: "in_use", pids: [4321] };
+                },
+                readProcessCommand: (pid) => {
+                    lookedUpPids.push(pid);
+                    return "/usr/bin/opencode serve";
+                },
+            },
+        });
+
+        expect(existsSync(cache)).toBe(unavailable);
+        expect(lookedUpPids).toEqual(unavailable ? [] : [4321]);
+        if (unavailable) expect(prompts.messages.join("\n")).toContain("could not run lsof");
     });
 
     it("clears stale caches under PI_CODING_AGENT_DIR's parent without touching HOME/.pi/cache", async () => {
@@ -892,7 +1191,7 @@ describe("Pi doctor", () => {
         expect(existsSync(isolatedCachePlugin)).toBe(false);
         expect(existsSync(homeCachePlugin)).toBe(true);
         expect(prompts.messages.join("\n")).toContain(
-            `Cleared stale Pi extension cache: ${isolatedCachePlugin}`,
+            `Cleared Pi extension cache: ${isolatedCachePlugin}`,
         );
     });
 
@@ -982,6 +1281,81 @@ describe("Pi doctor", () => {
             'WARN historian.model "github-copilot/gpt-5.4" is a GitHub Copilot reasoning model',
         );
         expect(output).not.toContain('github-copilot/opencode-only" is a GitHub Copilot');
+    });
+
+    it("reports a Pi historian chain with no listed model, naming the closest listed model", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        writeFileSync(
+            join(root, ".config", "cortexkit", "magic-context.jsonc"),
+            JSON.stringify({
+                embedding: { provider: "local" },
+                historian: {
+                    pi: {
+                        model: "google/antigravity-gemini-3.8-flash",
+                        fallback_models: ["ollama-cloud/deepseek-v4-flash:0731"],
+                    },
+                },
+                dreamer: {
+                    pi: { model: "google/antigravity-gemini-3.8-flash" },
+                    tasks: { curate: { schedule: "0 4 * * 0" }, verify: { schedule: "" } },
+                },
+            }),
+        );
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        options.deps = {
+            ...options.deps,
+            listPiModels: () => [
+                "google-antigravity/antigravity-gemini-3.8-flash",
+                "ollama-cloud/deepseek-v4.1-flash",
+            ],
+        };
+
+        const code = await runDoctor(options);
+
+        expect(code).toBe(1);
+        const output = prompts.messages.join("\n");
+        expect(output).toContain(
+            "FAIL Pi historian has no model Pi lists, so it will not run: historian: google/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?), ollama-cloud/deepseek-v4-flash:0731 (did you mean ollama-cloud/deepseek-v4.1-flash?)",
+        );
+        expect(output).toContain("WARN Pi dreamer task curate has no model Pi lists");
+        // An unscheduled task cannot run, so its chain is not reported.
+        expect(output).not.toContain("dreamer task verify");
+    });
+
+    it("reports the historian chain that resolves in Pi's model list", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        writeFileSync(
+            join(root, ".config", "cortexkit", "magic-context.jsonc"),
+            JSON.stringify({
+                embedding: { provider: "local" },
+                historian: {
+                    pi: {
+                        model: "google/antigravity-gemini-3.8-flash",
+                        fallback_models: ["google-antigravity/antigravity-gemini-3.8-flash"],
+                    },
+                },
+                dreamer: { disable: true },
+            }),
+        );
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        options.deps = {
+            ...options.deps,
+            listPiModels: () => ["google-antigravity/antigravity-gemini-3.8-flash"],
+        };
+
+        await runDoctor(options);
+
+        expect(prompts.messages.join("\n")).toContain(
+            "PASS Pi historian model chain resolves: google-antigravity/antigravity-gemini-3.8-flash",
+        );
     });
 
     it("sanitizes thrown embedding probe errors before printing them", async () => {

@@ -2,8 +2,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getMagicContextLogPath } from "./data-path";
 import { sanitizeConfigValue, sanitizeDiagnosticText } from "./redaction";
+import { stalePluginBuildDiagnostic } from "./stale-plugin-build";
 
 const isTestEnv = process.env.NODE_ENV === "test";
+const syncLogWrites = process.env.MAGIC_CONTEXT_LOG_SYNC === "1";
 
 let buffer: string[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -162,8 +164,16 @@ function flush(): void {
         let currentSize = getCurrentLogSize(logFile);
         const dataSize = Buffer.byteLength(data);
         if (currentSize > 0 && currentSize + dataSize > MAX_LOG_FILE_BYTES) {
-            rotateLogFile(logFile, currentSize);
-            currentSize = 0;
+            // Several processes share this file and each caches its size. A stale
+            // cache must not rotate a file another process already rotated: that
+            // second rotation would overwrite the full predecessor with the few
+            // lines written since. Decide on the file's real size instead.
+            flushesSinceSizeCheck = SIZE_CHECK_INTERVAL_FLUSHES;
+            currentSize = getCurrentLogSize(logFile);
+            if (currentSize > 0 && currentSize + dataSize > MAX_LOG_FILE_BYTES) {
+                rotateLogFile(logFile, currentSize);
+                currentSize = 0;
+            }
         }
         fs.appendFileSync(logFile, data, { encoding: "utf8", mode: 0o600 });
         buffer = [];
@@ -189,9 +199,47 @@ function scheduleFlush(): void {
     }, FLUSH_INTERVAL_MS);
 }
 
-export function log(message: string, data?: unknown): void {
+function appendLine(line: string): void {
+    buffer.push(line);
+    bufferedBytes += Buffer.byteLength(line);
+    boundBuffer();
+    if (syncLogWrites || buffer.length >= BUFFER_SIZE_LIMIT) flush();
+    else scheduleFlush();
+}
+
+// Set inside a worker thread so its lines reach the main thread's log file. The
+// log path depends on which host (OpenCode or Pi) the main thread registered,
+// and only the main thread's buffer and flush timer write that file.
+let lineForwarder: ((line: string) => void) | null = null;
+
+/**
+ * Hand every formatted log line to `forward` instead of this thread's buffer.
+ * Pass null to log locally again.
+ */
+export function setLogLineForwarder(forward: ((line: string) => void) | null): void {
+    lineForwarder = forward;
+}
+
+/** Append a line formatted by `log` on another thread, keeping its timestamp. */
+export function writeForwardedLogLine(line: string): void {
     if (isTestEnv) return;
     try {
+        appendLine(line);
+    } catch {
+        // Intentional: logging must never throw
+    }
+}
+
+export function log(message: string, data?: unknown): void {
+    try {
+        let diagnostic = stalePluginBuildDiagnostic(data);
+        if (diagnostic === undefined) diagnostic = stalePluginBuildDiagnostic(message);
+        if (diagnostic === null) return;
+        if (diagnostic !== undefined) {
+            message = diagnostic;
+            data = undefined;
+        }
+        if (isTestEnv) return;
         const timestamp = new Date().toISOString();
         const serialized =
             data === undefined
@@ -202,14 +250,11 @@ export function log(message: string, data?: unknown): void {
                     )}`
                   : ` ${JSON.stringify(sanitizeConfigValue(data))}`;
         const line = `[${timestamp}] ${sanitizeDiagnosticText(message)}${serialized}\n`;
-        buffer.push(line);
-        bufferedBytes += Buffer.byteLength(line);
-        boundBuffer();
-        if (buffer.length >= BUFFER_SIZE_LIMIT) {
-            flush();
-        } else {
-            scheduleFlush();
+        if (lineForwarder) {
+            lineForwarder(line);
+            return;
         }
+        appendLine(line);
     } catch {
         // Intentional: logging must never throw
     }

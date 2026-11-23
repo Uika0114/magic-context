@@ -1,12 +1,16 @@
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import type { MagicContextPluginConfig } from "../config";
-import { isCompactionEnabled, isDreamerRunnable } from "../config/agent-disable";
+import {
+    isCompactionEnabled,
+    isDreamerRunnable,
+    isSmartNoteSurfaceAvailable,
+} from "../config/agent-disable";
 import { resolveProjectIdentityForSession } from "../features/magic-context/memory/project-identity";
 import { getProtectionWindowForSession } from "../features/magic-context/protection-window";
 import {
     getDatabasePersistenceError,
     isDatabasePersisted,
-    openDatabase,
+    openCurrentDatabase as openDatabase,
 } from "../features/magic-context/storage";
 import { getObservedEpochFloor } from "../features/magic-context/storage-meta-persisted";
 import { setCtxReduceRegisteredGlobally } from "../hooks/magic-context/ctx-reduce-availability";
@@ -23,12 +27,15 @@ import {
     createCtxMemoryTools,
 } from "../tools/ctx-memory";
 import { createCtxNoteTools } from "../tools/ctx-note";
+import { withoutSmartNoteText } from "../tools/ctx-note/constants";
 import { createCtxReduceTools } from "../tools/ctx-reduce";
 import { createCtxSearchTools } from "../tools/ctx-search";
+import { CTX_NOTE_LIGHT_DESCRIPTION } from "../tools/light-descriptions";
 import { parameterDescriptionsFor } from "../tools/parameter-descriptions";
 import { ensureProjectRegisteredFromOpenCodeDirectory } from "./embedding-bootstrap";
 import { normalizeToolArgSchemas } from "./normalize-tool-arg-schemas";
 import type { RustToolBackends } from "./rust-tool-backends";
+import { guardSubagentTools } from "./subagent-tool-policy";
 import type { PluginContext } from "./types";
 
 /**
@@ -64,6 +71,7 @@ export function createToolRegistry(args: {
     promptSurfaceRuntime?: PromptSurfaceRuntime;
     registrationPromptSurface?: PromptSurfaceConfig;
     includeDreamerOnlyTools?: boolean;
+    internalChildSessions?: ReadonlySet<string>;
 }): Record<string, ToolDefinition> {
     const { ctx, pluginConfig, rustToolBackends } = args;
 
@@ -142,6 +150,7 @@ export function createToolRegistry(args: {
             ? {}
             : createCtxReduceTools({
                   db,
+                  protectedTools: pluginConfig.protected_tools,
                   getProtectionWindow: (sessionId) =>
                       getProtectionWindowForSession(
                           db,
@@ -150,15 +159,22 @@ export function createToolRegistry(args: {
                       ),
                   rustToolBackends,
               })),
-        ...createCtxExpandTools({ db }),
+        ...createCtxExpandTools({
+            db,
+            expandTools: pluginConfig.historian?.expand_tools,
+            transformMode: pluginConfig.transform_mode,
+        }),
         ...createCtxNoteTools({
             db,
             dreamerEnabled: isDreamerRunnable(pluginConfig),
+            smartNotesEnabled: pluginConfig.smart_notes?.enabled,
             resolveProjectPath,
             rustToolBackends,
         }),
         ...createCtxSearchTools({
             db,
+            rerankConnectionFile: pluginConfig.subc?.connection_file,
+            rerankConfig: pluginConfig.rerank,
             resolveProjectPath,
             ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
         }),
@@ -191,7 +207,7 @@ export function createToolRegistry(args: {
         createPromptSurfaceRuntime({
             harness: "opencode",
             directory: ctx.directory,
-            warn: (message) => console.warn(`[magic-context] config warning: ${message}`),
+            warn: (message) => log(`[magic-context] config warning: ${message}`),
         });
     // OpenCode materializes this map once per plugin process. Resolve only the
     // registration owner's default here: model/session routes cannot safely swap
@@ -199,9 +215,17 @@ export function createToolRegistry(args: {
     const registration = promptSurfaceRuntime.resolveRegistration(
         args.registrationPromptSurface ?? pluginConfig.prompt_surface,
     );
+    // Smart notes need both smart_notes.enabled and a runnable dreamer, which
+    // evaluates their conditions; without either, ctx_note is surfaced without
+    // its surface_condition argument and smart-note text.
+    const smartNotesAvailable = isSmartNoteSurfaceAvailable(pluginConfig);
     const surfacedTools = Object.fromEntries(
         Object.entries(allTools).map(([toolId, definition]) => {
-            const parameterDescriptions = parameterDescriptionsFor(toolId, registration.preset);
+            const parameterDescriptions = parameterDescriptionsFor(
+                toolId,
+                registration.preset,
+                smartNotesAvailable,
+            );
             const argsWithPresetDescriptions = parameterDescriptions
                 ? Object.fromEntries(
                       Object.entries(definition.args).map(([name, schema]) => [
@@ -221,7 +245,14 @@ export function createToolRegistry(args: {
                 {
                     ...definition,
                     args: argsWithPresetDescriptions,
-                    description: registration.descriptionFor(toolId, definition.description ?? ""),
+                    description:
+                        toolId === "ctx_note" && !smartNotesAvailable
+                            ? withoutSmartNoteText(
+                                  registration.preset === "light"
+                                      ? CTX_NOTE_LIGHT_DESCRIPTION
+                                      : (definition.description ?? ""),
+                              )
+                            : registration.descriptionFor(toolId, definition.description ?? ""),
                 },
             ];
         }),
@@ -233,5 +264,9 @@ export function createToolRegistry(args: {
         normalizeToolArgSchemas(toolDefinition);
     }
 
-    return surfacedTools;
+    return guardSubagentTools(
+        surfacedTools,
+        db,
+        (id) => args.internalChildSessions?.has(id) === true,
+    );
 }

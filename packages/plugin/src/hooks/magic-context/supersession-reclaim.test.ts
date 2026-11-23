@@ -1,7 +1,7 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CTX_REDUCE_KEEP } from "../../features/magic-context/reclaim-protection";
@@ -12,6 +12,7 @@ import {
     queuePendingOp,
 } from "../../features/magic-context/storage";
 import { createTagger } from "../../features/magic-context/tagger";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     buildEditSupersessionReclaim,
     buildSupersessionReclaimOps,
@@ -37,7 +38,7 @@ afterEach(() => {
 });
 
 function freshDb(): ReturnType<typeof openDatabase> & object {
-    const dir = mkdtempSync(join(tmpdir(), "supersession-"));
+    const dir = createTestTempDirFromPath(join(tmpdir(), "supersession-"));
     tempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
     const db = openDatabase();
@@ -199,6 +200,7 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
             [3, target({ filePath: "B.ts", content: "z" })],
         ]);
         const { ops, editMarkerTagIds } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
             db,
             sessionId: SES,
             targets,
@@ -218,6 +220,7 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
         ]);
 
         const { ops } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
             db,
             sessionId: SES,
             targets,
@@ -235,7 +238,12 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
             [1, target(undefined)], // no input → no filePath
             [2, target(undefined)],
         ]);
-        const { ops } = buildEditSupersessionReclaim({ db, sessionId: SES, targets });
+        const { ops } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
+            db,
+            sessionId: SES,
+            targets,
+        });
         expect(ops).toHaveLength(0);
     });
 
@@ -247,7 +255,12 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
             [1, target({ filePath: "A.ts" })],
             [2, target({ filePath: "A.ts" })],
         ]);
-        const { ops } = buildEditSupersessionReclaim({ db, sessionId: SES, targets });
+        const { ops } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
+            db,
+            sessionId: SES,
+            targets,
+        });
         expect(ops).toHaveLength(0);
     });
 
@@ -264,6 +277,7 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
             [3, target({ filePath: "A.ts" })],
         ]);
         const { ops, editMarkerTagIds } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
             db,
             sessionId: SES,
             targets,
@@ -281,6 +295,7 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
             [2, target({ filePath: "A.ts" })],
         ]);
         const { ops } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
             db,
             sessionId: SES,
             targets,
@@ -320,6 +335,7 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
         expect(newerId).toBeDefined();
 
         const { editMarkerTagIds } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
             db,
             sessionId: SES,
             targets,
@@ -362,6 +378,7 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
         // Tag 1 is older edit to A.ts, normally compressed. But protectedTagNumbers protects tag 1.
         const protectedTagNumbers: ReadonlySet<number> = new Set([1]);
         const { ops, editMarkerTagIds } = buildEditSupersessionReclaim({
+            watermark: Number.MAX_SAFE_INTEGER,
             db,
             sessionId: SES,
             targets,

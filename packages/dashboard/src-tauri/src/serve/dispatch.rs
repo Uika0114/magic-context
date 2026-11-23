@@ -24,15 +24,19 @@ struct GetMemoriesArgs {
     status: Option<String>,
     category: Option<String>,
     search: Option<String>,
+    exclude_archived: Option<bool>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProjectWorkspaceArgs {
+struct MemoryStatsArgs {
     project: Option<String>,
     workspace_id: Option<i64>,
+    status: Option<String>,
+    search: Option<String>,
+    include_archived: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -68,7 +72,10 @@ struct ApplyWorkspaceChangesArgs {
     add_members: Vec<workspaces::WorkspaceMemberChange>,
     remove_members: Vec<String>,
     set_display_names: Vec<workspaces::WorkspaceDisplayNameChange>,
-    share_categories: Vec<String>,
+    /// Absent means "this save does not speak for the share categories"; only a
+    /// save that actually edits them should send a value.
+    #[serde(default)]
+    share_categories: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +263,7 @@ struct TestEmbeddingEndpointArgs {
     api_key: Option<String>,
     input_type: Option<String>,
     truncate: Option<String>,
+    dimensions: Option<u32>,
     source: Option<String>,
 }
 
@@ -289,13 +297,14 @@ pub async fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value,
             let a: GetMemoriesArgs = parse_args(args)?;
             let conn = open_readonly(state)?;
             json(
-                db::get_memories(
+                db::get_memories_filtered(
                     &conn,
                     a.project.as_deref(),
                     a.workspace_id,
                     a.status.as_deref(),
                     a.category.as_deref(),
                     a.search.as_deref(),
+                    a.exclude_archived.unwrap_or(false),
                     a.limit.unwrap_or(100),
                     a.offset.unwrap_or(0),
                 )
@@ -303,11 +312,20 @@ pub async fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value,
             )
         }
         "get_memory_stats" => {
-            let a: ProjectWorkspaceArgs = parse_args(args)?;
+            let a: MemoryStatsArgs = parse_args(args)?;
             let conn = open_readonly(state)?;
             json(
-                db::get_memory_stats(&conn, a.project.as_deref(), a.workspace_id)
-                    .map_err(to_command)?,
+                db::get_memory_stats_scoped(
+                    &conn,
+                    db::MemoryStatsScope {
+                        project: a.project.as_deref(),
+                        workspace_id: a.workspace_id,
+                        status: a.status.as_deref().filter(|value| !value.is_empty()),
+                        search: a.search.as_deref().filter(|value| !value.trim().is_empty()),
+                        include_archived: a.include_archived.unwrap_or(false),
+                    },
+                )
+                .map_err(to_command)?,
             )
         }
         "get_primers" => {
@@ -660,7 +678,7 @@ pub async fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value,
         }
         "get_project_configs" => {
             parse_args::<NoArgs>(args)?;
-            let db_path = state.db_path.lock().ok().and_then(|guard| guard.clone());
+            let db_path = state.get_db_path().ok();
             json(config::discover_project_configs_with_db(
                 db_path.as_ref(),
                 &crate::db::data_home(),
@@ -709,6 +727,7 @@ pub async fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value,
                 a.api_key,
                 a.input_type,
                 a.truncate,
+                a.dimensions,
                 a.source,
             ) {
                 Ok(options) => options,
@@ -730,6 +749,11 @@ pub async fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value,
             let a: IdArgs = parse_args(args)?;
             let mut conn = open_readwrite(state)?;
             json(db::dismiss_user_memory(&mut conn, a.id).map_err(to_command)?)
+        }
+        "restore_user_memory" => {
+            let a: IdArgs = parse_args(args)?;
+            let mut conn = open_readwrite(state)?;
+            json(db::restore_user_memory(&mut conn, a.id).map_err(to_command)?)
         }
         "delete_user_memory" => {
             let a: IdArgs = parse_args(args)?;
@@ -805,13 +829,10 @@ fn to_command<E: ToString>(err: E) -> DispatchError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use tempfile::tempdir;
 
     fn state_without_db() -> AppState {
-        AppState {
-            db_path: Mutex::new(None),
-        }
+        AppState::with_resolver(|| None)
     }
 
     #[tokio::test]

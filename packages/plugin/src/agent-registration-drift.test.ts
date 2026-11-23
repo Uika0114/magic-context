@@ -15,6 +15,7 @@ import {
 import {
     buildHiddenAgentConfig,
     buildHiddenAgentRegistrations,
+    buildZenReadAgentRegistrations,
     HIDDEN_AGENT_DESCRIPTION_MARKER,
 } from "./agents/hidden-agent-registrations";
 import {
@@ -33,6 +34,7 @@ import {
 import { SMART_NOTE_COMPILER_AGENT } from "./agents/smart-note-compiler";
 import { permissionDisabled } from "./hooks/magic-context/ctx-reduce-availability";
 import { resolveHistorianAgentOverrides } from "./shared/model-resolution";
+import { hiddenAgentAllowedTools, hiddenChildPermissions } from "./v2/hooks/hidden-child";
 
 function taskRules(task: Record<string, string>) {
     return Object.entries(task).map(([pattern, action]) => ({
@@ -64,6 +66,23 @@ describe("hidden-agent registration drift guard", () => {
     });
     const byId = (id: string) => regs.find((r) => r.id === id);
 
+    for (const [id, tools] of [
+        [DREAMER_MEMORY_MAPPER_AGENT, DREAMER_MEMORY_MAPPER_ALLOWED_TOOLS],
+        [DREAMER_PRIMER_INVESTIGATOR_AGENT, DREAMER_PRIMER_INVESTIGATOR_ALLOWED_TOOLS],
+    ] as const) {
+        test(`OpenCode 2 ${id} navigation tools match the canonical registration`, () => {
+            expect(hiddenAgentAllowedTools(id)).toEqual([...tools]);
+            expect(hiddenAgentAllowedTools(id)).toEqual(byId(id)?.allowedTools);
+            expect(
+                hiddenChildPermissions(id)
+                    .filter((rule) => rule.effect === "allow")
+                    .map((rule) => rule.action),
+            ).toEqual([...tools]);
+            for (const tool of ["aft_outline", "aft_zoom", "aft_search"])
+                expect(hiddenAgentAllowedTools(id)).toContain(tool);
+        });
+    }
+
     test("registers hidden agents with canonical ids", () => {
         expect(regs.map((r) => r.id).sort()).toEqual(
             [
@@ -80,6 +99,41 @@ describe("hidden-agent registration drift guard", () => {
                 HISTORIAN_RECOMP_AGENT,
             ].sort(),
         );
+    });
+
+    test("Zen compatibility carriers remain hidden primary agents with Task routing denied", () => {
+        const carriers = buildZenReadAgentRegistrations(regs);
+        expect(carriers.map((carrier) => carrier.id).sort()).toEqual(
+            [
+                "dreamer-classifier-zen-blocked-read",
+                "dreamer-reviewer-zen-blocked-read",
+                "smart-note-compiler-zen-blocked-read",
+                "historian-zen-blocked-read",
+                "historian-recomp-zen-blocked-read",
+                "historian-editor-zen-blocked-read",
+            ].sort(),
+        );
+        for (const carrier of carriers) {
+            expect(carrier.mode).toBe("primary");
+            expect(carrier.hidden).toBe(true);
+            const config = buildHiddenAgentConfig(
+                carrier.prompt ?? "prompt",
+                carrier.allowedTools,
+                carrier.maxSteps,
+                carrier.overrides,
+                carrier.id,
+                true,
+                carrier.description,
+            );
+            expect(config.mode).toBe("primary");
+            expect(config.hidden).toBe(true);
+            const routed = denyTaskRoutingToCallerAgents(
+                { [carrier.id]: config },
+                carriers.map((item) => item.id),
+            );
+            const task = (routed.build.permission as { task: Record<string, string> }).task;
+            expect(task[carrier.id]).toBe("deny");
+        }
     });
 
     test("registers opt-in historian temperature on every historian agent", () => {
@@ -221,6 +275,48 @@ describe("hidden-agent registration drift guard", () => {
         expect(permissionDisabled("task", taskRules(merged.task))).toBe(true);
     });
 
+    test("named task allows survive an ambient wildcard deny (#777)", () => {
+        const internalAgentIds = [DREAMER_REVIEWER_AGENT, HISTORIAN_AGENT];
+        const merged = denyTaskRoutingToAgents(
+            { task: { "*": "deny", "my-scout": "allow" } },
+            internalAgentIds,
+        ) as { task: Record<string, string> };
+
+        // The agent's own ordering is kept: the wildcard stays where the user
+        // put it, so the named allow after it still wins under OpenCode's
+        // last-matching-rule evaluation instead of being overridden by a
+        // re-appended wildcard.
+        expect(merged.task).toEqual({
+            "*": "deny",
+            "my-scout": "allow",
+            [DREAMER_REVIEWER_AGENT]: "deny",
+            [HISTORIAN_AGENT]: "deny",
+        });
+
+        const rules = taskRules(merged.task);
+        const lastMatching = (target: string) =>
+            [...rules].reverse().find((rule) => rule.pattern === target || rule.pattern === "*");
+        expect(lastMatching("my-scout")?.action).toBe("allow");
+        expect(lastMatching("other-agent")?.action).toBe("deny");
+
+        // A mixed map must not hide the whole Task tool: the last rule is a
+        // named deny, not the wildcard.
+        expect(permissionDisabled("task", rules)).toBe(false);
+    });
+
+    test("mixed wildcard-deny task maps re-merge idempotently (#777)", () => {
+        const internalAgentIds = [DREAMER_REVIEWER_AGENT, HISTORIAN_AGENT];
+        const first = denyTaskRoutingToAgents(
+            { task: { "*": "deny", "my-scout": "allow" } },
+            internalAgentIds,
+        );
+        const second = denyTaskRoutingToAgents(first, internalAgentIds);
+
+        expect(second).toEqual(first);
+        const task = (second as { task: Record<string, string> }).task;
+        expect(Object.keys(task).filter((pattern) => pattern === "*")).toHaveLength(1);
+    });
+
     test("Task wildcard re-emission is idempotent across repeated registration", () => {
         const internalAgentIds = [DREAMER_REVIEWER_AGENT, HISTORIAN_AGENT];
         const first = denyTaskRoutingToAgents({ task: { "*": "deny" } }, internalAgentIds);
@@ -337,11 +433,10 @@ describe("hidden-agent registration drift guard", () => {
         expect(byId(SMART_NOTE_COMPILER_AGENT)?.lockPermissions).toBe(true);
     });
 
-    test("every scoped dreamer task agent locks permissions; historian agents do not", () => {
+    test("every scoped dreamer and historian agent locks permissions", () => {
         // All dreamer task agents run unsupervised on a per-task tool budget, so a
         // user `dreamer.tools`/`permission` override must not be able to broaden
-        // them. The historian agents are not locked (they take their
-        // allow-list as-is and have no per-task scoping to protect).
+        // them. Historians likewise keep their zero-tool capability boundary.
         const lockedDreamerAgents = new Set<string>([
             DREAMER_AGENT,
             DREAMER_DOCS_AGENT,
@@ -351,6 +446,9 @@ describe("hidden-agent registration drift guard", () => {
             DREAMER_MEMORY_MAPPER_AGENT,
             DREAMER_CLASSIFIER_AGENT,
             SMART_NOTE_COMPILER_AGENT,
+            HISTORIAN_AGENT,
+            HISTORIAN_RECOMP_AGENT,
+            HISTORIAN_EDITOR_AGENT,
         ]);
         for (const reg of regs) {
             expect(reg.lockPermissions === true).toBe(lockedDreamerAgents.has(reg.id));
@@ -398,39 +496,59 @@ describe("hidden-agent registration drift guard", () => {
         expect(cfg.tools).toEqual({ aft_search: false });
     });
 
-    test("historian + editor inline allow-list matches canonical HISTORIAN_ALLOWED_TOOLS (no disallowed)", () => {
-        expect(byId(HISTORIAN_AGENT)?.allowedTools).toEqual([...HISTORIAN_ALLOWED_TOOLS]);
-        expect(byId(HISTORIAN_RECOMP_AGENT)?.allowedTools).toEqual([...HISTORIAN_ALLOWED_TOOLS]);
-        expect(byId(HISTORIAN_EDITOR_AGENT)?.allowedTools).toEqual([...HISTORIAN_ALLOWED_TOOLS]);
+    test("all historian variants have empty canonical tool lists and locked permissions", () => {
+        expect([...HISTORIAN_ALLOWED_TOOLS]).toEqual([]);
+        for (const id of [HISTORIAN_AGENT, HISTORIAN_RECOMP_AGENT, HISTORIAN_EDITOR_AGENT]) {
+            expect(byId(id)?.allowedTools).toEqual([]);
+            expect(byId(id)?.lockPermissions).toBe(true);
+        }
     });
 
-    test("historian disallowed_tools filter is applied to the inline allow-list", () => {
-        const filtered = buildHiddenAgentRegistrations({
+    test("historian user overrides cannot re-grant tools or raise the step cap", () => {
+        const regs = buildHiddenAgentRegistrations({
             dreamerPrompt: "d",
             historianPrompt: "h",
             historianEditorPrompt: "he",
-            historianDisallowed: ["aft_search"],
+            historianDisallowed: [],
+            historianOverrides: {
+                tools: { read: true, aft_search: true },
+                permission: { "*": "allow", read: "allow" },
+                steps: 40,
+                maxSteps: 40,
+                model: "mock/model",
+            },
         });
-        const hist = filtered.find((r) => r.id === HISTORIAN_AGENT);
-        expect(hist?.allowedTools).toEqual(
-            HISTORIAN_ALLOWED_TOOLS.filter((t) => t !== "aft_search"),
-        );
-        // "*" removes everything.
-        const all = buildHiddenAgentRegistrations({
-            dreamerPrompt: "d",
-            historianPrompt: "h",
-            historianEditorPrompt: "he",
-            historianDisallowed: ["*"],
-        });
-        expect(all.find((r) => r.id === HISTORIAN_AGENT)?.allowedTools).toEqual([]);
+        for (const reg of regs.filter((r) => r.id.startsWith("historian"))) {
+            const cfg = buildHiddenAgentConfig(
+                reg.prompt!,
+                reg.allowedTools,
+                reg.maxSteps,
+                reg.overrides,
+                reg.id,
+                reg.lockPermissions,
+            );
+            expect(cfg.permission).toEqual({ "*": "deny", task: "deny" });
+            const routed = denyTaskRoutingToCallerAgents(
+                { [reg.id]: cfg },
+                regs.map((r) => r.id),
+            );
+            expect((routed[reg.id].permission as { task: Record<string, string> }).task["*"]).toBe(
+                "deny",
+            );
+            expect(cfg).not.toHaveProperty("tools");
+            expect(cfg.steps).toBe(4);
+            expect(cfg.maxSteps).toBe(4);
+            expect(cfg.model).toBe("mock/model");
+        }
     });
 
     test("step caps match the documented values", () => {
         expect(byId(DREAMER_AGENT)?.maxSteps).toBe(150);
         expect(byId(DREAMER_RETROSPECTIVE_AGENT)?.maxSteps).toBe(40);
         expect(byId(SMART_NOTE_COMPILER_AGENT)?.maxSteps).toBe(8);
-        expect(byId(HISTORIAN_AGENT)?.maxSteps).toBe(40);
-        expect(byId(HISTORIAN_EDITOR_AGENT)?.maxSteps).toBe(40);
+        expect(byId(HISTORIAN_AGENT)?.maxSteps).toBe(4);
+        expect(byId(HISTORIAN_RECOMP_AGENT)?.maxSteps).toBe(4);
+        expect(byId(HISTORIAN_EDITOR_AGENT)?.maxSteps).toBe(4);
     });
 
     test("smart-note compiler uses only its own prompt", () => {

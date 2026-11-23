@@ -6,39 +6,16 @@ import pins from "../../src/opencode2-runner/sha256-pins.json";
 
 test("v1_untouched and captured fixture bytes remain sha256 pinned", () => {
 	const root = resolve(import.meta.dir, "../../../..");
+	// The server entry's version marker is part of host detection and stays pinned.
+	// The v1 entry also registers background-only Zen agents. Native primary-request
+	// tests verify that those registrations do not affect ordinary prompts or tools.
 	for (const [path, expected] of Object.entries(pins)) {
 		let bytes = readFileSync(resolve(root, path), "utf8");
 		if (path === "packages/plugin/src/index.ts") {
-			// The dual-loader composition is additive. Keep the original whole
-			// v1 entry golden after removing only those three exact additions.
-			// The updated v1 entry records tool parameters when refusing input
-			// that was dropped; the v2 loader does not add this behavior.
-			// The pin was re-minted again when the v1 `chat.message` hook began
-			// measuring tool definitions under the "default" agent key when
-			// OpenCode 1 omits the agent (6a7158a407, "preserve LKG after host
-			// adds empty summaries"); that is a deliberate v1 change, not v2 leakage.
-			// It was re-minted once more when the v1 `config` hook began turning
-			// off OpenCode 1's automatic compaction while Magic Context manages
-			// compaction (8487f845c5, "keep the final step's usage and stop native
-			// auto-compaction under Magic Context"); also a deliberate v1 change.
-			// It was re-minted again when the v1 entry began applying the historian
-			// and dreamer output caps sampled for each child run (7e00707c55,
-			// "reload historian and dreamer output caps per child run"); also v1.
-			// It was re-minted again when the v1 entry began telling the user and
-			// aborting the turn when busy storage refuses a pass instead of serving
-			// it raw (38a6a6cd12, "refuse unmanaged prompts on storage contention
-			// and Rust outages"); also a deliberate v1 change.
-			// It was re-minted again when the v1 entry's session-project backfill
-			// took a lease key and the home-project setting, so sessions whose rows
-			// an earlier pass missed are discovered once; also v1.
-			// It was re-minted again when the v1 entry began backfilling each
-			// session's latest message time so retrospective picks sessions by
-			// their own activity (7340ca7d11, "gate retrospective on per-session
-			// activity"); also v1.
-			// It was re-minted again when the v1 entry began applying the configured
-			// `allow_home_project` setting at startup, so every project-identity caller
-			// honours it (86a598a3a5, "honor home project permission across identity
-			// callers"); also v1.
+			// The v1 entry shares this file with three v2-only additions: a setup
+			// import, a setup type on the plugin object, and its setup property.
+			// Remove only those additions so the hash protects v1; retain its version
+			// registration because host detection depends on it.
 			bytes = bytes
 				.replace('import { setup } from "./v2/server";\n', "")
 				.replace("PluginModule & { setup: typeof setup }", "PluginModule")
@@ -48,4 +25,30 @@ test("v1_untouched and captured fixture bytes remain sha256 pinned", () => {
 			expected,
 		);
 	}
+});
+
+
+test("native session API release pins agree across CI, Docker and packages", () => {
+    const root = resolve(import.meta.dir, "../../../..");
+    const read = (path: string) => readFileSync(resolve(root, path), "utf8");
+    const plugin = JSON.parse(read("packages/plugin/package.json")).devDependencies;
+    const e2e = JSON.parse(read("packages/e2e-tests/package.json")).devDependencies;
+    for (const name of ["@opencode/cli", "@opencode/plugin", "@opencode/ai", "@opencode/client"]) {
+        expect(plugin[name], name).toBe("2.0.22");
+    }
+    for (const name of ["@opencode/ai", "@opencode/client"]) expect(e2e[name], name).toBe("2.0.22");
+    const ci = read(".github/workflows/ci.yml");
+    expect(ci).toContain("version: [2.0.22, 2.1.0]");
+    expect(ci).toContain("bash scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh");
+    expect(read("scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh")).toContain("if (version !== 'opencode v' + process.env.MC_E2E_OPENCODE2_VERSION)");
+    expect(ci).toContain('bash scripts/ci/e2e-host-opencode2-run-host-e2e-suite-opencode-2-tests-from-mode-manifest.sh "${{ matrix.shard }}"');
+    expect(read("scripts/ci/e2e-host-opencode2-run-host-e2e-suite-opencode-2-tests-from-mode-manifest.sh")).toContain('select-host-shard.ts opencode2 "${1:?missing workflow argument}/2"');
+    expect(ci).not.toContain("OpenCode 2.0.15");
+    const docker = read("tests/docker/opencode2/Dockerfile");
+    expect(docker).toContain("ARG OPENCODE2_VERSION=2.0.22");
+    for (const name of ["@opencode/cli", "@opencode/cli-linux-x64", "@opencode/client"]) {
+        expect(docker).toContain(`${name}@\${OPENCODE2_VERSION}`);
+    }
+    expect(read("tests/docker/opencode2/run.sh")).toContain("for version in 2.0.22 2.1.0");
+    expect(e2e["@opencode/ai-2-1"]).toBe("npm:@opencode/ai@2.1.0");
 });

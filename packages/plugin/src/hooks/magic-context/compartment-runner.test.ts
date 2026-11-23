@@ -2,12 +2,14 @@ import {
     __resetNotificationStateForTests,
     drainNotifications,
 } from "../../shared/rpc-notifications";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { parsePluginConfig } from "../../config";
 import {
     acquireCompartmentLease,
     releaseCompartmentLease,
@@ -19,7 +21,10 @@ import {
     replaceAllCompartments,
 } from "../../features/magic-context/compartment-storage";
 import { resolveProjectIdentity } from "../../features/magic-context/memory/project-identity";
-import { getMemoriesByProject } from "../../features/magic-context/memory/storage-memory";
+import {
+    getMemoriesByProject,
+    insertMemory,
+} from "../../features/magic-context/memory/storage-memory";
 import {
     acquireWrapupInProgress,
     closeDatabase,
@@ -27,18 +32,26 @@ import {
     getOrCreateSessionMeta,
     getPendingOps,
     getTagsBySession,
-    incrementHistorianFailure,
     loadProtectedTailMeta,
     openDatabase,
     recordOverflowDetected,
+    recordProtectedTailNoEligibleHead,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
+import {
+    getOverflowState,
+    isEmergencyRecoveryArmed,
+    resetEmergencyRecoveryRegistryForTest,
+} from "../../features/magic-context/storage-meta-persisted";
 import { rebaseSessionCoordinates } from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
 import type { PluginContext } from "../../plugin/types";
 import * as shared from "../../shared";
+import { resolveHistorianModel } from "../../shared/model-resolution";
+import { refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { Database, withPrivilegedWriter, withSqliteTransformPass } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
 import {
     executeContextRecomp as executeContextRecompImpl,
     executeContextRecompWithResult as executeContextRecompWithResultImpl,
@@ -47,6 +60,11 @@ import {
     runCompartmentAgent as runCompartmentAgentImpl,
     startCompartmentAgent as startCompartmentAgentImpl,
 } from "./compartment-runner";
+import { runValidatedHistorianPass } from "./compartment-runner-historian";
+import { clearHistorianAlertState } from "./compartment-runner-incremental";
+import { resolveHistorianProducerWindow } from "./historian-prompt-fit";
+import { renderHistorianMemoryBlock } from "./inject-compartments";
+import { producerPromptFailureReason } from "./producer-window-guard";
 import {
     clearProducerModelObservations,
     observeProducerModelsForTest,
@@ -56,7 +74,8 @@ import {
     hasRunnableCompartmentWindow,
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
-import { readRawSessionMessages } from "./read-session-chunk";
+import { prepareRawSessionOrdinals, readRawSessionMessages } from "./read-session-chunk";
+import { estimateTokens } from "./read-session-formatting";
 import { __ignoredNotificationTest } from "./send-session-notification";
 import { tagMessages } from "./tag-messages";
 
@@ -119,6 +138,89 @@ afterEach(() => {
         rmSync(dumpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     } catch {
         // Ignore EBUSY on Windows
+    }
+});
+
+describe("OpenCode 1 historian chain policy", () => {
+    for (const scenario of ["exhausted", "success", "unconfigured"] as const) {
+        it(`OpenCode 1 historian ${scenario} respects configured model ownership`, async () => {
+            useTempDataHome("historian-chain-policy-");
+            const db = openDatabase();
+            const config = parsePluginConfig(
+                scenario === "unconfigured"
+                    ? {}
+                    : {
+                          historian: {
+                              opencode: {
+                                  model: "test/fixture-historian",
+                                  fallback_models: ["test/allowed-fallback"],
+                              },
+                          },
+                      },
+            );
+            const resolved = resolveHistorianModel(config, "opencode");
+            if (scenario === "unconfigured") expect(resolved.primary).toBeUndefined();
+            await observeProducerModelsForTest(["test/allowed-fallback", "test/session"]);
+            const models: string[] = [];
+            const prompt = mock(
+                async (request: { body?: { model?: { providerID: string; modelID: string } } }) => {
+                    const model = request.body?.model;
+                    models.push(model ? `${model.providerID}/${model.modelID}` : "test/session");
+                    return {};
+                },
+            );
+            const client = {
+                session: {
+                    create: mock(async () => ({ data: { id: `child-${models.length}` } })),
+                    prompt,
+                    messages: mock(async () => ({
+                        data: [
+                            {
+                                info: { role: "assistant", time: { created: 1 } },
+                                parts: [
+                                    {
+                                        type: "text",
+                                        text:
+                                            scenario === "exhausted"
+                                                ? ""
+                                                : '<compartment start="1" end="2" title="Allowed"><p1>Summary</p1></compartment>',
+                                    },
+                                ],
+                            },
+                        ],
+                    })),
+                    delete: mock(async () => ({})),
+                },
+            } as unknown as PluginContext["client"];
+            const result = await runValidatedHistorianPass({
+                client,
+                db,
+                parentSessionId: "chain-policy",
+                sessionDirectory: "/tmp",
+                prompt: "Summarize this history",
+                chunk: {
+                    startIndex: 1,
+                    endIndex: 2,
+                    lines: [
+                        { ordinal: 1, messageId: "m1" },
+                        { ordinal: 2, messageId: "m2" },
+                    ],
+                },
+                priorCompartments: [],
+                sequenceOffset: 0,
+                dumpLabelBase: "chain-policy",
+                model: resolved.primary,
+                fallbackModels: resolved.fallbacks,
+                fallbackModelId: "test/session",
+            });
+            expect(models).toEqual(
+                scenario === "exhausted"
+                    ? ["test/fixture-historian", "test/allowed-fallback"]
+                    : [scenario === "unconfigured" ? "test/session" : "test/fixture-historian"],
+            );
+            expect(result.ok).toBe(scenario !== "exhausted");
+            if (!result.ok) expect(result.error).toBeTruthy();
+        });
     }
 });
 
@@ -548,6 +650,66 @@ describe("executeContextRecomp", () => {
         ]);
     });
 
+    it("reports a published recomp complete and signaled when post-publish project registration throws", async () => {
+        useTempDataHome("magic-recomp-post-publish-throw-");
+        const sessionId = "ses-recomp-post-publish-throw";
+        createOpenCodeDb(sessionId, [
+            { id: "m-1", role: "user", text: "eligible one" },
+            { id: "m-2", role: "assistant", text: "eligible two" },
+            { id: "m-3", role: "user", text: "eligible three" },
+            { id: "m-4", role: "assistant", text: "eligible four" },
+            { id: "m-5", role: "user", text: "protected 1" },
+            { id: "m-6", role: "user", text: "protected 2" },
+            { id: "m-7", role: "user", text: "protected 3" },
+            { id: "m-8", role: "user", text: "protected 4" },
+            { id: "m-9", role: "user", text: "protected 5" },
+        ]);
+        const db = openDatabase();
+        const client = {
+            session: {
+                get: mock(async () => ({ data: { directory: "/tmp/post-publish-throw" } })),
+                create: mock(async () => ({ data: { id: "ses-agent-post-publish" } })),
+                prompt: mock(async () => ({})),
+                messages: mock(async (input: { query?: { directory?: string } }) => {
+                    if (!input.query?.directory) return { data: [] };
+                    return {
+                        data: [
+                            {
+                                info: { role: "assistant", time: { created: 1 } },
+                                parts: [
+                                    {
+                                        type: "text",
+                                        text: `<output><compartment start="1" end="4" title="rebuilt"><p1>summary</p1></compartment></output>`,
+                                    },
+                                ],
+                            },
+                        ],
+                    };
+                }),
+                delete: mock(async () => ({})),
+            },
+        } as unknown as PluginContext["client"];
+        const onPublished = mock(() => undefined);
+
+        const result = await executeContextRecomp({
+            client,
+            db,
+            sessionId,
+            historianChunkTokens: 10_000,
+            directory: "/tmp",
+            ensureProjectRegistered: async () => {
+                throw new Error("embedding provider unavailable");
+            },
+            onCompartmentStatePublished: onPublished,
+        });
+
+        expect(result).toContain("## Magic Recomp — Complete");
+        expect(onPublished).toHaveBeenCalledWith(sessionId);
+        expect(getCompartments(db, sessionId)).toEqual([
+            expect.objectContaining({ title: "rebuilt", endMessage: 4 }),
+        ]);
+    });
+
     it("records exhausted flat v1 output without writing legacy rows", async () => {
         useTempDataHome("magic-recomp-flat-exhausted-");
         const sessionId = "ses-recomp-flat-exhausted";
@@ -737,6 +899,7 @@ describe("executeContextRecomp", () => {
 
         let result = "";
         try {
+            expect(await prepareRawSessionOrdinals("ses-recomp-timeout")).toBe(true);
             result = await withImmediateTimeouts(async () => {
                 return executeContextRecomp({
                     client,
@@ -1046,7 +1209,7 @@ describe("executeContextRecomp", () => {
 });
 
 function useTempDataHome(prefix: string): void {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = createTestTempDirFromPath(join(tmpdir(), prefix));
     tempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
 }
@@ -1448,6 +1611,65 @@ describe("runCompartmentAgent", () => {
         ).toEqual([{ harness: "opencode" }]);
     });
 
+    it("asks the historian to skip user observations only when the dreamer is not runnable", async () => {
+        const directive = "<user_observation_extraction>disabled</user_observation_extraction>";
+        for (const userObservationsRequested of [undefined, true, false]) {
+            useTempDataHome("compartment-runner-observations-");
+            const sessionId = `ses-observations-${String(userObservationsRequested)}`;
+            createOpenCodeDb(sessionId, [
+                { id: "m-1", role: "user", text: "First" },
+                { id: "m-2", role: "assistant", text: "Second" },
+                { id: "m-3", role: "user", text: "protected 1" },
+                { id: "m-4", role: "user", text: "protected 2" },
+                { id: "m-5", role: "user", text: "protected 3" },
+                { id: "m-6", role: "user", text: "protected 4" },
+                { id: "m-7", role: "user", text: "protected 5" },
+            ]);
+            const db = openDatabase();
+            updateSessionMeta(db, sessionId, { timesExecuteThresholdReached: 3 });
+            const promptSession = mock(
+                async (_input: { body: { agent: string; parts: Array<{ text: string }> } }) => ({}),
+            );
+            const client = {
+                session: {
+                    get: mock(async () => ({ data: { directory: "/tmp/parent" } })),
+                    create: mock(async () => ({ data: { id: "ses-agent" } })),
+                    prompt: promptSession,
+                    messages: mock(async () => ({
+                        data: [
+                            {
+                                info: { role: "assistant", time: { created: 1 } },
+                                parts: [
+                                    {
+                                        type: "text",
+                                        text: `<compartment start="1" end="2" title="Setup"><p1>Summary content</p1></compartment>`,
+                                    },
+                                ],
+                            },
+                        ],
+                    })),
+                    delete: mock(async () => ({})),
+                },
+            } as unknown as PluginContext["client"];
+            await runCompartmentAgentWithLease({
+                client,
+                db,
+                sessionId,
+                historianChunkTokens: 10_000,
+                directory: "/tmp",
+                userObservationsRequested,
+            });
+            const sent = promptSession.mock.calls
+                .flatMap((call) => call[0]?.body.parts ?? [])
+                .map((part) => part.text)
+                .join("\n");
+            expect(sent).toContain("<new_messages>");
+            if (userObservationsRequested === false) expect(sent).toContain(directive);
+            else expect(sent).not.toContain(directive);
+            closeDatabase();
+        }
+    });
+
     it("keeps both chunk-edge compartments when emergency recovery is armed", async () => {
         useTempDataHome("compartment-runner-emergency-discard-last-");
         const sessionId = "ses-emergency-discard-last";
@@ -1505,6 +1727,77 @@ describe("runCompartmentAgent", () => {
                 )
                 .get(sessionId),
         ).toEqual({ discarded_last: 0 });
+    });
+
+    it("leaves overflow recovery armed after a publication, and resets the no-eligible-head count", async () => {
+        // A publication is progress, not proof that the next request fits: after
+        // a switch to a much smaller model one summary can leave the request
+        // several times over the window. Only a recovery pass that counts its
+        // request under the line ends recovery (issue 889).
+        useTempDataHome("compartment-runner-publication-keeps-recovery-");
+        const sessionId = "ses-publication-keeps-recovery";
+        createOpenCodeDb(sessionId, [
+            { id: "m-1", role: "user", text: "First eligible message" },
+            { id: "m-2", role: "assistant", text: "Second eligible message" },
+            { id: "m-3", role: "user", text: "protected 1" },
+            { id: "m-4", role: "user", text: "protected 2" },
+            { id: "m-5", role: "user", text: "protected 3" },
+            { id: "m-6", role: "user", text: "protected 4" },
+            { id: "m-7", role: "user", text: "protected 5" },
+        ]);
+        const db = openDatabase();
+        recordOverflowDetected(
+            db,
+            sessionId,
+            undefined,
+            "anthropic/test",
+            "proactive_model_shrink",
+        );
+        recordProtectedTailNoEligibleHead(db, sessionId);
+        expect(loadProtectedTailMeta(db, sessionId).recoveryNoEligibleHeadCount).toBe(1);
+
+        const client = {
+            session: {
+                get: mock(async () => ({ data: { directory: "/tmp/publication-keeps-recovery" } })),
+                create: mock(async () => ({
+                    data: { id: "ses-agent-publication-keeps-recovery" },
+                })),
+                prompt: mock(async () => ({})),
+                messages: mock(async () => ({
+                    data: [
+                        {
+                            info: { role: "assistant", time: { created: 1 } },
+                            parts: [
+                                {
+                                    type: "text",
+                                    text: '<compartment start="1" end="2" title="First"><p1>First summary</p1></compartment>',
+                                },
+                            ],
+                        },
+                    ],
+                })),
+                delete: mock(async () => ({})),
+            },
+        } as unknown as PluginContext["client"];
+
+        await runCompartmentAgentWithLease({
+            client,
+            db,
+            sessionId,
+            historianChunkTokens: 10_000,
+            directory: "/tmp",
+        });
+
+        try {
+            expect(getCompartments(db, sessionId)).toHaveLength(1);
+            const overflow = getOverflowState(db, sessionId);
+            expect(overflow.needsEmergencyRecovery).toBe(true);
+            expect(overflow.emergencyRecoveryOrigin).toBe("proactive_model_shrink");
+            expect(isEmergencyRecoveryArmed(sessionId)).toBe(true);
+            expect(loadProtectedTailMeta(db, sessionId).recoveryNoEligibleHeadCount).toBe(0);
+        } finally {
+            resetEmergencyRecoveryRegistryForTest();
+        }
     });
 
     it("keeps a committed publish succeeded and signaled when post-commit project registration throws", async () => {
@@ -1579,6 +1872,97 @@ describe("runCompartmentAgent", () => {
                 .get("ses-post-commit-registration"),
         ).toEqual({ status: "success" });
     });
+
+    for (const variant of [
+        {
+            name: "the compaction-marker update throws",
+            // Caught where it is raised, so the steps after it still run.
+            laterStepsRun: true,
+            deps: () => ({
+                compactionMarkerStrategy: {
+                    publish: () => {
+                        throw Object.assign(new Error("database is locked"), {
+                            code: "SQLITE_BUSY",
+                        });
+                    },
+                },
+            }),
+        },
+        {
+            // Not caught where it is raised, so this exercises the run's outer handler.
+            name: "the deferred-marker signal throws",
+            laterStepsRun: false,
+            deps: () => ({
+                preserveInjectionCacheUntilConsumed: true,
+                onDeferredMarkerPending: () => {
+                    throw new Error("signal consumer failed");
+                },
+            }),
+        },
+    ]) {
+        it(`keeps a committed publish succeeded when ${variant.name} after COMMIT`, async () => {
+            useTempDataHome("compartment-runner-post-commit-step-throw-");
+            const sessionId = "ses-post-commit-step";
+            createOpenCodeDb(sessionId, [
+                { id: "m-1", role: "user", text: "First" },
+                { id: "m-2", role: "assistant", text: "Second" },
+                { id: "m-3", role: "user", text: "protected 1" },
+                { id: "m-4", role: "user", text: "protected 2" },
+                { id: "m-5", role: "user", text: "protected 3" },
+                { id: "m-6", role: "user", text: "protected 4" },
+                { id: "m-7", role: "user", text: "protected 5" },
+            ]);
+            const db = openDatabase();
+            const onPublished = mock(() => undefined);
+            const prompt = mock(async () => ({}));
+            const client = {
+                session: {
+                    get: mock(async () => ({ data: { directory: "/tmp/post-commit-step" } })),
+                    create: mock(async () => ({ data: { id: "ses-agent-post-commit-step" } })),
+                    prompt,
+                    messages: mock(async () => ({
+                        data: [
+                            {
+                                info: { role: "assistant", time: { created: 1 } },
+                                parts: [
+                                    {
+                                        type: "text",
+                                        text: `<compartment start="1" end="2" title="Published"><p1>Summary</p1></compartment>`,
+                                    },
+                                ],
+                            },
+                        ],
+                    })),
+                    delete: mock(async () => ({})),
+                },
+            } as unknown as PluginContext["client"];
+
+            await runCompartmentAgentWithLease({
+                client,
+                db,
+                sessionId,
+                historianChunkTokens: 10_000,
+                directory: "/tmp",
+                onCompartmentStatePublished: onPublished,
+                ...variant.deps(),
+            });
+
+            expect(getCompartments(db, sessionId)).toHaveLength(1);
+            expect(onPublished).toHaveBeenCalledWith(sessionId);
+            // A post-publish step failing must not count as a historian failure or be
+            // announced as one.
+            expect(getHistorianFailureState(db, sessionId).failureCount).toBe(0);
+            expect(getRpcNotificationTexts(prompt).join("\n")).not.toContain("failed");
+            expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(false);
+            const run = db
+                .prepare(
+                    "SELECT status, compartments_produced FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                )
+                .get(sessionId) as { status: string; compartments_produced: number };
+            expect(run.status).toBe("success");
+            if (variant.laterStepsRun) expect(run.compartments_produced).toBe(1);
+        });
+    }
 
     it("rolls back compartments and boundary when durable fact insertion fails inside publish tx", async () => {
         useTempDataHome("compartment-runner-fact-insert-rollback-");
@@ -1692,6 +2076,7 @@ describe("runCompartmentAgent", () => {
         });
 
         try {
+            expect(await prepareRawSessionOrdinals("ses-retry")).toBe(true);
             await withImmediateTimeouts(async () => {
                 await runCompartmentAgentWithLease({
                     client,
@@ -1764,7 +2149,12 @@ describe("runCompartmentAgent", () => {
 
         expect(createSession).toHaveBeenCalledTimes(0);
         expect(promptSession).toHaveBeenCalledTimes(0);
-        expect(getHistorianFailureState(db, "ses-window-refuse").lastError).toBeNull();
+        // A window that cannot hold even the fixed prompt parts is a failure the
+        // next run cannot fix, so it is recorded (and backed off on), but no drain
+        // budget is spent because nothing was read or sent.
+        expect(getHistorianFailureState(db, "ses-window-refuse").lastError).toContain(
+            "producer_prompt_unfit",
+        );
         expect(loadProtectedTailMeta(db, "ses-window-refuse").protectedTailDrainTokens).toBe(0);
 
         await runCompartmentAgentWithLease({
@@ -1782,9 +2172,12 @@ describe("runCompartmentAgent", () => {
         expect(promptSession).toHaveBeenCalledTimes(1);
     });
 
-    it("does not reserve an unsent default output cap for a 32k producer", async () => {
+    it("does not reserve an unsent default output cap for a 64k producer", async () => {
         // With no configured output cap and no catalog output metadata, the
         // hidden carrier sends no cap; reserving 32k would reject every run.
+        // The window is 64k because an uncalibrated model counts the ~15k-token
+        // historian system prompt at twice its size, so a 32k window cannot hold
+        // a historian prompt at all; with a 32k reserve this one cannot either.
         useTempDataHome("compartment-runner-producer-window-default-");
         createOpenCodeDb("ses-window-default", [
             { id: "default-1", role: "user", text: "producer source token ".repeat(2_000) },
@@ -1813,13 +2206,18 @@ describe("runCompartmentAgent", () => {
             db,
             sessionId: "ses-window-default",
             historianChunkTokens: 100_000,
-            historianContextLimit: 32_001,
+            historianContextLimit: 64_001,
             model: "test/model",
             directory: "/tmp",
         });
 
         expect(createSession).toHaveBeenCalledTimes(1);
-        expect(getHistorianFailureState(db, "ses-window-default").lastError).toBeNull();
+        expect(promptSession).toHaveBeenCalledTimes(1);
+        // The mock returns no assistant output, so the run fails after sending;
+        // what matters is that the prompt was admitted and sent.
+        expect(getHistorianFailureState(db, "ses-window-default").lastError ?? "").not.toMatch(
+            /producer_prompt/,
+        );
     });
 
     it("records length-capped reasoning-only output with the actionable error and drain backoff", async () => {
@@ -1984,7 +2382,7 @@ describe("runCompartmentAgent", () => {
         });
     });
 
-    it("falls back to the primary session model after historian and repair output both fail validation", async () => {
+    it("reports failure after configured historian and repair fail without calling the session model", async () => {
         useTempDataHome("compartment-runner-fallback-");
         createOpenCodeDb("ses-fallback", [
             { id: "m-1", role: "user", text: "First" },
@@ -2063,18 +2461,12 @@ describe("runCompartmentAgent", () => {
         >;
         expect(fallbackPrompts[0]?.[0]?.body?.agent).toBe("historian");
         expect(fallbackPrompts[1]?.[0]?.body?.agent).toBe("historian");
-        // Fallback now includes both agent (for system prompt) and model (for override)
-        expect(fallbackPrompts[2]?.[0]?.body?.agent).toBe("historian");
-        expect(fallbackPrompts[2]?.[0]?.body?.model).toEqual({
-            providerID: "openai",
-            modelID: "gpt-4o",
-        });
-        expect(getCompartments(db, "ses-fallback")).toEqual([
-            expect.objectContaining({ title: "Fallback", startMessage: 1, endMessage: 2 }),
-        ]);
+        expect(fallbackPrompts).toHaveLength(2);
+        expect(getCompartments(db, "ses-fallback")).toEqual([]);
+        expect(getHistorianFailureState(db, "ses-fallback").failureCount).toBe(1);
     });
 
-    it("escalates through configured fallback_models before the session-model last resort", async () => {
+    it("recovers with a configured fallback without calling the session model", async () => {
         useTempDataHome("compartment-runner-chain-");
         createOpenCodeDb("ses-chain", [
             { id: "m-1", role: "user", text: "First" },
@@ -2089,8 +2481,7 @@ describe("runCompartmentAgent", () => {
 
         // Primary (call 0) + repair (call 1) both return invalid output → escalate.
         // First configured fallback "anthropic/claude-sonnet-4-6" (call 2) returns
-        // a VALID compartment. The session-model last resort "openai/gpt-4o" must
-        // therefore NEVER be reached.
+        // a valid compartment. The unrelated session model must never run.
         const promptSession = mock(async () => ({}));
         const messages = mock(async () => {
             const callIndex = messages.mock.calls.length;
@@ -2162,7 +2553,7 @@ describe("runCompartmentAgent", () => {
             providerID: "anthropic",
             modelID: "claude-sonnet-4-6",
         });
-        // Session-model last resort (gpt-4o) must never be reached.
+        // The session model is not part of the configured chain.
         const usedGpt4o = calls.some(
             (c) =>
                 c[0]?.body?.model?.providerID === "openai" &&
@@ -2265,7 +2656,7 @@ describe("runCompartmentAgent", () => {
         expect(sentPrompt).toContain("[4] A: three");
         expect(sentPrompt).not.toContain("msg_");
         // v2: the unbounded existing_state dump is gone. Prior compartments now
-        // appear in the bounded <session_references> recency block (last 6),
+        // appear in <session_references> (3 diverse older + 4 recent examples),
         // and facts are no longer dumped/replaced — they dedup against
         // <project-memory>. The prior compartment is still shown for continuity.
         expect(sentPrompt).toContain("<session_references>");
@@ -2335,6 +2726,8 @@ describe("runCompartmentAgent", () => {
                 ],
             },
         ];
+        // A pre-existing file row must still be queued with its summarized message.
+        createTagger().assignTag("ses-tag-drops", "m-1:file1", "file", 20, db);
         tagMessages("ses-tag-drops", messages, createTagger(), db);
 
         const client = {
@@ -2656,9 +3049,14 @@ describe("runCompartmentAgent", () => {
         ).toContain("(mc-h01)");
     });
 
-    it("escalates the historian alert to an actionable notice after persistent failures", async () => {
+    it("keeps the generic notice without the raw error for failures 1-2 and shows only the repeated-failure warning at the 3rd", async () => {
+        // The 3rd failure in a row shows the repeated-failure warning instead
+        // of escalating the generic notice (one toast, never both). The warning
+        // names the last error (redacted) and the config file; the first two
+        // failures keep the generic notice.
+        const sessionId = "ses-persistent-failure";
         useTempDataHome("compartment-runner-persistent-failure-");
-        createOpenCodeDb("ses-persistent-failure", [
+        createOpenCodeDb(sessionId, [
             { id: "m-1", role: "user", text: "eligible one" },
             { id: "m-2", role: "assistant", text: "eligible two" },
             { id: "m-3", role: "user", text: "protected 1" },
@@ -2668,9 +3066,6 @@ describe("runCompartmentAgent", () => {
             { id: "m-7", role: "user", text: "protected 5" },
         ]);
         const db = openDatabase();
-        // Pre-seed prior failures so this run crosses the persistent threshold.
-        incrementHistorianFailure(db, "ses-persistent-failure", "earlier failure");
-        incrementHistorianFailure(db, "ses-persistent-failure", "earlier failure");
 
         const promptSession = mock(async (input: { body?: { noReply?: boolean } }) => {
             if (input.body?.noReply === true) return {};
@@ -2685,22 +3080,47 @@ describe("runCompartmentAgent", () => {
                 delete: mock(async () => ({})),
             },
         } as unknown as PluginContext["client"];
+        const toasts = () =>
+            drainNotifications(0, sessionId)
+                .filter((n) => n.type === "toast")
+                .map((n) => String(n.payload.message));
+        const failOnce = async () => {
+            // Each failure's toast is observable only past the 60-second
+            // per-failure cooldown; clearing the session's alert state stands in.
+            clearHistorianAlertState(sessionId);
+            await runCompartmentAgentWithLease({
+                client,
+                db,
+                sessionId,
+                historianChunkTokens: 10_000,
+                directory: "/tmp",
+            });
+        };
 
-        await runCompartmentAgentWithLease({
-            client,
-            db,
-            sessionId: "ses-persistent-failure",
-            historianChunkTokens: 10_000,
-            directory: "/tmp",
-        });
+        try {
+            await failOnce();
+            await failOnce();
+            expect(getHistorianFailureState(db, sessionId).failureCount).toBe(2);
+            const generic = toasts();
+            expect(generic).toHaveLength(2);
+            for (const notice of generic) {
+                expect(notice).toContain("(MC-H01)");
+                expect(notice).not.toContain("magic-context.jsonc");
+                expect(notice).not.toContain("historian model unavailable");
+            }
 
-        const notice = String(
-            drainNotifications(0, "ses-persistent-failure").find((n) => n.type === "toast")?.payload
-                .message,
-        );
-        expect(notice).toContain("(MC-H01)");
-        expect(notice).not.toContain("magic-context.jsonc");
-        expect(notice).not.toContain("historian model unavailable");
+            await failOnce();
+            expect(getHistorianFailureState(db, sessionId).failureCount).toBe(3);
+            const third = toasts().slice(2);
+            expect(third).toHaveLength(1);
+            expect(third[0]).toStartWith("## Magic Context — History summaries keep failing");
+            expect(third[0]).not.toContain("(MC-H01)");
+            expect(third[0]).toContain("Summary runs failed in a row: 3");
+            expect(third[0]).toContain("historian model unavailable");
+            expect(third[0]).toContain("magic-context.jsonc (user or project config)");
+        } finally {
+            clearHistorianAlertState(sessionId);
+        }
     });
 
     it("re-reads narrative-gap ordinals after validation rejection", async () => {
@@ -2897,7 +3317,7 @@ describe("runCompartmentAgent", () => {
     // reads `getActiveCompartmentRun` synchronously in the same pass and would
     // defer queued drop ops for a run that already finished. The no-op must clear
     // the registration synchronously.
-    it("clears the active-run registration synchronously when the runner no-ops", async () => {
+    it("clears the scheduled active-run registration when a background runner no-ops", async () => {
         useTempDataHome("compartment-runner-sync-noop-clear-");
         createOpenCodeDb("ses-sync-noop", [
             { id: "m-1", role: "user", text: "only protected 1" },
@@ -2934,6 +3354,7 @@ describe("runCompartmentAgent", () => {
             createdAt: Date.now(),
             rawRangeFingerprint: "",
             trueRawEligibleTokens: 0,
+            summaryRemovedEligibleTokens: 0,
             oversizeAtomicUnit: false,
             boundaryReason: "size-walk",
         };
@@ -2958,15 +3379,12 @@ describe("runCompartmentAgent", () => {
             currentContextLimit: 128_000,
         });
 
-        // SYNCHRONOUS assertion (no await): the no-op already cleared the
-        // registration, so the same transform pass sees no active run and can
-        // materialize queued drops instead of deferring them forever.
-        expect(getActiveCompartmentRun("ses-sync-noop")).toBeUndefined();
+        // Startup is deferred, so even a no-op owns a registration until it has
+        // inspected the history. Once it finishes, later passes can apply drops.
+        const scheduled = getActiveCompartmentRun("ses-sync-noop");
+        expect(scheduled).toBeDefined();
+        await scheduled?.promise;
         expect(getOrCreateSessionMeta(db, "ses-sync-noop").compartmentInProgress).toBe(false);
-
-        // Let the fire-and-forget promise settle so its finally clears the lease
-        // renewal interval before the db closes.
-        await new Promise((resolve) => setTimeout(resolve, 0));
         expect(getActiveCompartmentRun("ses-sync-noop")).toBeUndefined();
     });
 });
@@ -3081,15 +3499,23 @@ it("rolls back protected-tail drain reservation when publish throws after histor
         createdAt: Date.now(),
         rawRangeFingerprint: "",
         trueRawEligibleTokens: 500,
+        summaryRemovedEligibleTokens: 7,
         oversizeAtomicUnit: false,
         boundaryReason: "size-walk",
     };
 
+    let reservedAtDispatch = 0;
     const client = {
         session: {
             get: mock(async () => ({ data: { directory: "/tmp/parent" } })),
             create: mock(async () => ({ data: { id: "ses-agent" } })),
-            prompt: mock(async () => ({})),
+            prompt: mock(async () => {
+                reservedAtDispatch = loadProtectedTailMeta(
+                    db,
+                    "ses-drain-rollback",
+                ).protectedTailDrainTokens;
+                return {};
+            }),
             messages: mock(async () => ({
                 data: [
                     {
@@ -3117,6 +3543,7 @@ it("rolls back protected-tail drain reservation when publish throws after histor
         currentContextLimit: 8_000,
     });
 
+    expect(reservedAtDispatch).toBe(7);
     expect(loadProtectedTailMeta(db, "ses-drain-rollback").protectedTailDrainTokens).toBe(0);
 });
 
@@ -3334,5 +3761,270 @@ describe("stored compartments a store-projection rebase left unresolved", () => 
         });
         expect(getHistorianFailureState(db, sessionId).failureCount).toBe(1);
         expect(getHistorianPromptCount(prompt)).toBe(0);
+    });
+});
+
+describe("historian prompt sized to the producer window", () => {
+    const sevenMessages = (prefix: string, firstText: string) => [
+        { id: `${prefix}-1`, role: "user", text: firstText },
+        { id: `${prefix}-2`, role: "assistant", text: "Second eligible message" },
+        { id: `${prefix}-3`, role: "user", text: "protected 1" },
+        { id: `${prefix}-4`, role: "user", text: "protected 2" },
+        { id: `${prefix}-5`, role: "user", text: "protected 3" },
+        { id: `${prefix}-6`, role: "user", text: "protected 4" },
+        { id: `${prefix}-7`, role: "user", text: "protected 5" },
+    ];
+    const markup =
+        '<compartment start="1" end="2" title="Sized"><p1>Summary of both messages.</p1></compartment>';
+
+    function sizedClient(label: string) {
+        const prompt = mock(async () => ({}));
+        const create = mock(async () => ({ data: { id: `ses-agent-${label}` } }));
+        const client = {
+            session: {
+                get: mock(async () => ({ data: { directory: `/tmp/${label}` } })),
+                create,
+                prompt,
+                messages: mock(async () => ({
+                    data: [
+                        {
+                            info: { role: "assistant", time: { created: 1 } },
+                            parts: [{ type: "text", text: markup }],
+                        },
+                    ],
+                })),
+                delete: mock(async () => ({})),
+            },
+        } as unknown as PluginContext["client"];
+        return { client, prompt, create };
+    }
+
+    it("counts a window too small for the fixed prompt as one failure and backs off until the window changes", async () => {
+        useTempDataHome("compartment-runner-prompt-unfit-backoff-");
+        const sessionId = "ses-prompt-unfit-backoff";
+        createOpenCodeDb(sessionId, sevenMessages("unfit", "First eligible message"));
+        const db = openDatabase();
+        const { client, prompt, create } = sizedClient("unfit");
+        // 33k window with a 32k output reserve leaves ~1k input: not even the
+        // historian system prompt fits.
+        const tooSmall = {
+            client,
+            db,
+            sessionId,
+            historianChunkTokens: 10_000,
+            historianContextLimit: 33_000,
+            historianMaxOutputTokens: 32_000,
+            model: "test/model",
+            directory: "/tmp",
+        };
+
+        await runCompartmentAgentWithLease(tooSmall);
+        const first = getHistorianFailureState(db, sessionId);
+        expect(first.failureCount).toBe(1);
+        expect(first.lastError).toContain("producer_prompt_unfit");
+        expect(create).toHaveBeenCalledTimes(0);
+        const firstNotices = getRpcNotificationTexts(prompt);
+        expect(firstNotices.filter((text) => text.includes("(MC-H05)"))).toHaveLength(1);
+
+        // Nothing changed, so the next triggers neither fail again, notify, nor
+        // open a child session.
+        await runCompartmentAgentWithLease(tooSmall);
+        await runCompartmentAgentWithLease(tooSmall);
+        expect(getHistorianFailureState(db, sessionId).failureCount).toBe(1);
+        // Delivery is at-least-once, so the queue still holds the first notice
+        // until a client acknowledges it; no second notice joined it.
+        expect(
+            getRpcNotificationTexts(prompt).filter((text) => text.includes("(MC-H05)")),
+        ).toHaveLength(1);
+        expect(create).toHaveBeenCalledTimes(0);
+
+        // A larger window changes the outcome, so the historian runs again.
+        await runCompartmentAgentWithLease({ ...tooSmall, historianContextLimit: 1_000_000 });
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(getHistorianPromptCount(prompt)).toBe(1);
+        expect(
+            getCompartments(db, sessionId).map((row) => [row.startMessage, row.endMessage]),
+        ).toEqual([[1, 2]]);
+    });
+
+    it("trims the memory block so the chunk fits a window the full prompt would overflow", async () => {
+        useTempDataHome("compartment-runner-prompt-fit-memory-");
+        const sessionId = "ses-prompt-fit-memory";
+        createOpenCodeDb(
+            sessionId,
+            sevenMessages("memory", `${"session source token ".repeat(1_500)}SOURCE_END`),
+        );
+        const db = openDatabase();
+        const projectPath = resolveProjectIdentity("/tmp");
+        const memoryCount = 400;
+        for (let index = 0; index < memoryCount; index += 1) {
+            insertMemory(db, {
+                projectPath,
+                category: "ARCHITECTURE",
+                content: `Remembered architecture fact number ${index}: ${"the module keeps a durable ledger of every decision it made ".repeat(4)}`,
+            });
+        }
+        const { client, prompt, create } = sizedClient("memory");
+        const contextLimit = 100_000;
+        const model = "test/fixture-historian";
+
+        // Control: the untrimmed prompt cannot fit this window, so before the
+        // prompt was sized the transport refused it on every run.
+        const memories = getMemoriesByProject(db, projectPath, ["active", "permanent"]);
+        expect(memories).toHaveLength(memoryCount);
+        await observeProducerModelsForTest([model], contextLimit);
+        const window = resolveHistorianProducerWindow(model, undefined, contextLimit);
+        const fullBlock = renderHistorianMemoryBlock(memories);
+        const admit = (user: string) =>
+            producerPromptFailureReason({
+                sourceLocal: estimateTokens(user),
+                systemLocal: estimateTokens(COMPARTMENT_AGENT_SYSTEM_PROMPT),
+                toolsLocal: 0,
+                modelKey: model,
+                contextLimitTokens: window.contextLimitTokens,
+                inputLimitTokens: window.inputLimitTokens,
+                maxOutputTokens: window.maxOutputTokens,
+            });
+        expect(admit(`${fullBlock}\n\n${"session source token ".repeat(1_500)}`)).toContain(
+            "producer_prompt_exceeds_window",
+        );
+
+        await runCompartmentAgentWithLease({
+            client,
+            db,
+            sessionId,
+            historianChunkTokens: 10_000,
+            historianContextLimit: contextLimit,
+            model,
+            directory: "/tmp",
+        });
+
+        expect(create).toHaveBeenCalledTimes(1);
+        const sent = prompt.mock.calls
+            .map(
+                (call) =>
+                    call[0] as { body?: { noReply?: boolean; parts?: Array<{ text?: string }> } },
+            )
+            .filter((input) => input.body?.noReply !== true)
+            .map((input) => input.body?.parts?.map((part) => part.text ?? "").join("\n") ?? "");
+        expect(sent).toHaveLength(1);
+        const user = sent[0] ?? "";
+        // The whole chunk went out; the memory block made room for it.
+        expect(user).toContain("SOURCE_END");
+        expect(user).toContain("<project-memory>");
+        const keptLines = user.split("\n").filter((line) => line.startsWith("- Remembered"));
+        expect(keptLines.length).toBeGreaterThan(0);
+        expect(keptLines.length).toBeLessThan(memoryCount);
+        expect(admit(user)).toBeNull();
+        expect(
+            getCompartments(db, sessionId).map((row) => [row.startMessage, row.endMessage]),
+        ).toEqual([[1, 2]]);
+        expect(getHistorianFailureState(db, sessionId).failureCount).toBe(0);
+    });
+
+    it("sizes the prompt for a fallback whose window is smaller than the primary's", async () => {
+        useTempDataHome("compartment-runner-prompt-fit-fallback-");
+        const sessionId = "ses-prompt-fit-fallback";
+        createOpenCodeDb(
+            sessionId,
+            sevenMessages("fallback", `${"session source token ".repeat(1_500)}SOURCE_END`),
+        );
+        const db = openDatabase();
+        const projectPath = resolveProjectIdentity("/tmp");
+        const memoryCount = 400;
+        for (let index = 0; index < memoryCount; index += 1) {
+            insertMemory(db, {
+                projectPath,
+                category: "ARCHITECTURE",
+                content: `Remembered architecture fact number ${index}: ${"the module keeps a durable ledger of every decision it made ".repeat(4)}`,
+            });
+        }
+        const { client, prompt, create } = sizedClient("fallback");
+        const primary = "test/fixture-historian";
+        const fallback = "small/fallback-historian";
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: "test",
+                                models: {
+                                    "fixture-historian": {
+                                        limit: { context: 1_000_000, output: 32_000 },
+                                    },
+                                },
+                            },
+                            {
+                                id: "small",
+                                models: {
+                                    "fallback-historian": {
+                                        limit: { context: 100_000, output: 32_000 },
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                }),
+            },
+        });
+        // The pre-send check the fallback attempt applies to the prompt.
+        const fallbackWindow = resolveHistorianProducerWindow(fallback, undefined);
+        const admitFallback = (user: string) =>
+            producerPromptFailureReason({
+                sourceLocal: estimateTokens(user),
+                systemLocal: estimateTokens(COMPARTMENT_AGENT_SYSTEM_PROMPT),
+                toolsLocal: 0,
+                modelKey: fallback,
+                contextLimitTokens: fallbackWindow.contextLimitTokens,
+                inputLimitTokens: fallbackWindow.inputLimitTokens,
+                maxOutputTokens: fallbackWindow.maxOutputTokens,
+            });
+        // Control: the full memory block alone overflows the fallback.
+        const fullBlock = renderHistorianMemoryBlock(
+            getMemoriesByProject(db, projectPath, ["active", "permanent"]),
+        );
+        expect(admitFallback(`${fullBlock}\n\n${"session source token ".repeat(1_500)}`)).toContain(
+            "producer_prompt_exceeds_window",
+        );
+
+        // Run without the fixture wrapper, which would register every chain model
+        // at one shared window and hide the fallback's smaller one.
+        const holderId = `test-holder-${Math.random()}`;
+        expect(acquireCompartmentLease(db, sessionId, holderId)).not.toBeNull();
+        try {
+            await runCompartmentAgentImpl({
+                client,
+                db,
+                sessionId,
+                historianChunkTokens: 10_000,
+                model: primary,
+                fallbackModels: [fallback],
+                directory: "/tmp",
+                compartmentLeaseHolderId: holderId,
+            });
+        } finally {
+            releaseCompartmentLease(db, sessionId, holderId);
+        }
+
+        expect(create).toHaveBeenCalledTimes(1);
+        const sent = prompt.mock.calls
+            .map(
+                (call) =>
+                    call[0] as { body?: { noReply?: boolean; parts?: Array<{ text?: string }> } },
+            )
+            .filter((input) => input.body?.noReply !== true)
+            .map((input) => input.body?.parts?.map((part) => part.text ?? "").join("\n") ?? "");
+        // The primary answered on the first attempt with a prompt the fallback
+        // would also have accepted.
+        expect(sent).toHaveLength(1);
+        const user = sent[0] ?? "";
+        expect(user).toContain("SOURCE_END");
+        expect(admitFallback(user)).toBeNull();
+        const keptLines = user.split("\n").filter((line) => line.startsWith("- Remembered"));
+        expect(keptLines.length).toBeLessThan(memoryCount);
+        expect(
+            getCompartments(db, sessionId).map((row) => [row.startMessage, row.endMessage]),
+        ).toEqual([[1, 2]]);
     });
 });

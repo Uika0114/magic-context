@@ -13,6 +13,7 @@ import {
     type StoreRow,
     type V2StoreReader,
 } from "../store-reader";
+import { toolStateContent } from "../tool-result";
 
 const rawMessageTypes = new Set<MessageType>(RAW_MESSAGE_TYPES);
 const isRawRow = (row: StoreRow) => rawMessageTypes.has(row.type);
@@ -41,7 +42,8 @@ function projectRawMessages(
         const message: RawMessage = {
             id: row.id,
             ordinal: ordinalFor(row, index),
-            role: row.type === "assistant" ? "assistant" : "user",
+            role:
+                row.type === "assistant" ? "assistant" : row.type === "system" ? "system" : "user",
             createdAt: row.time_created ?? row.data.time?.created,
             parts:
                 row.type === "assistant"
@@ -58,10 +60,12 @@ function projectRawMessages(
                               state: {
                                   ...state,
                                   output:
-                                      content
-                                          ?.filter((p) => p.type === "text")
-                                          .map((p) => p.text)
-                                          .join("\n") ?? "",
+                                      state.status === "error"
+                                          ? toolStateContent(state)
+                                          : (content
+                                                ?.filter((p) => p.type === "text")
+                                                .map((p) => p.text)
+                                                .join("\n") ?? ""),
                               },
                           };
                       })
@@ -96,16 +100,21 @@ export function rawMessagePage(rows: readonly StoreRow[], afterOrdinal: number):
 }
 
 export interface V2RawMessageReader {
+    storePath?: string;
+    getRevision(sessionID: string): number;
+    getCountAfterRevision(sessionID: string, after: number, through: number): number;
     readPage(
         sessionID: string,
         afterOrdinal: number,
         limit: number,
         finalWatermark: number,
+        after?: RawMessageOrdinalAnchor,
     ): RawMessage[];
     findById(sessionID: string, messageID: string): RawMessage | null;
     findPartsById(sessionID: string, messageID: string): RawMessageParts | null;
     hasById(sessionID: string, messageID: string): boolean;
     ordinalOf(sessionID: string, messageID: string): number | null;
+    orderOf?(sessionID: string, messageID: string): number | null;
     ordinalMapForRange(
         sessionID: string,
         fromOrdinal: number,
@@ -219,24 +228,50 @@ export function* readV2RawMessagePagesForConversion(
     }
 }
 
-/** Build the SQL-bounded reader used by context, indexing, and historian passes. */
-export function createV2RawMessageReader(openReader: () => V2StoreReader): V2RawMessageReader {
+/**
+ * Build the SQL-bounded reader used by context, indexing, and historian passes.
+ * A caller that retains one lease for a whole request can override releaseReader;
+ * that caller must close the lease when the request ends.
+ */
+export function createV2RawMessageReader(
+    openReader: () => V2StoreReader,
+    storePath?: string,
+    releaseReader: (reader: V2StoreReader) => void = (reader) => reader.close(),
+): V2RawMessageReader {
     const servedBoundaryCache = new Map<string, string | null>();
     return {
+        storePath,
+        getRevision: (sessionID) => {
+            const reader = openReader();
+            try {
+                return reader.latestSequence(sessionID);
+            } finally {
+                releaseReader(reader);
+            }
+        },
+        getCountAfterRevision: (sessionID, after, through) => {
+            const reader = openReader();
+            try {
+                return reader.messageCountAfterSequence(sessionID, after, through);
+            } finally {
+                releaseReader(reader);
+            }
+        },
         readPage: (
             sessionID: string,
             afterOrdinal: number,
             limit: number,
             finalWatermark: number,
+            after?: RawMessageOrdinalAnchor,
         ) => {
             const reader = openReader();
             try {
                 return rawMessagePage(
-                    reader.messagePage(sessionID, afterOrdinal, limit, finalWatermark),
+                    reader.messagePage(sessionID, afterOrdinal, limit, finalWatermark, after),
                     afterOrdinal,
                 );
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         findById: (sessionID: string, messageID: string) => {
@@ -247,7 +282,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
                 if (ordinal === null || row === null) return null;
                 return rawMessagePage([row], ordinal - 1)[0] ?? null;
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         findPartsById: (sessionID: string, messageID: string) => {
@@ -256,7 +291,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
                 const row = reader.messageById(sessionID, messageID);
                 return row ? (rawMessagePage([row], 0)[0] ?? null) : null;
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         hasById: (sessionID: string, messageID: string) => {
@@ -264,7 +299,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
             try {
                 return reader.messageExistsById(sessionID, messageID);
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         ordinalOf: (sessionID: string, messageID: string) => {
@@ -272,7 +307,15 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
             try {
                 return reader.messageOrdinalById(sessionID, messageID);
             } finally {
-                reader.close();
+                releaseReader(reader);
+            }
+        },
+        orderOf: (sessionID: string, messageID: string) => {
+            const reader = openReader();
+            try {
+                return reader.sequenceForId(sessionID, messageID) ?? null;
+            } finally {
+                releaseReader(reader);
             }
         },
         ordinalMapForRange: (sessionID: string, fromOrdinal: number, toOrdinal: number) => {
@@ -280,7 +323,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
             try {
                 return reader.messageIdOrdinals(sessionID, fromOrdinal, toOrdinal);
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         readOrdinalPage: (
@@ -292,7 +335,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
             try {
                 return reader.messageOrdinalPage(sessionID, after, limit);
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         getCount: (sessionID: string) => {
@@ -300,7 +343,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
             try {
                 return reader.messageCount(sessionID);
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         getStoredCount: (sessionID: string) => {
@@ -308,7 +351,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
             try {
                 return reader.storedMessageCount(sessionID);
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
         servedBoundaryIdOf: (sessionID: string, messageID: string) => {
@@ -324,7 +367,7 @@ export function createV2RawMessageReader(openReader: () => V2StoreReader): V2Raw
                 if (served !== null) servedBoundaryCache.set(key, served);
                 return served;
             } finally {
-                reader.close();
+                releaseReader(reader);
             }
         },
     };
@@ -335,12 +378,21 @@ export function createV2RawMessageProvider(
     sessionID: string,
 ): BoundedRawMessageProvider {
     return {
-        readMessagePage: (afterOrdinal, limit, finalWatermark) =>
-            reader.readPage(sessionID, afterOrdinal, limit, finalWatermark),
+        ...(reader.storePath
+            ? { workerSource: { kind: "opencode2" as const, path: reader.storePath } }
+            : {}),
+        readMessagePage: (afterOrdinal, limit, finalWatermark, after) =>
+            reader.readPage(sessionID, afterOrdinal, limit, finalWatermark, after),
         readMessageById: (messageID) => reader.findById(sessionID, messageID),
         readMessagePartsById: (messageID) => reader.findPartsById(sessionID, messageID),
         hasMessageById: (messageID) => reader.hasById(sessionID, messageID),
         readMessageOrdinalById: (messageID) => reader.ordinalOf(sessionID, messageID),
+        ...(reader.orderOf
+            ? {
+                  readMessageOrderById: (messageID: string) =>
+                      reader.orderOf?.(sessionID, messageID) ?? null,
+              }
+            : {}),
         readMessageIdOrdinalsForRange: (fromOrdinal, toOrdinal) =>
             reader.ordinalMapForRange(sessionID, fromOrdinal, toOrdinal),
         readMessageOrdinalPage: (after, limit) => reader.readOrdinalPage(sessionID, after, limit),

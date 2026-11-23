@@ -30,6 +30,14 @@ export class DreamerProviderOutputFailureError extends Error {
     }
 }
 
+/** The auth adapter emits this entire notice as assistant text, not a host error.
+ * Recognize the failed completion, but never infer a reset deadline from prose. */
+export function isAccountPoolQuotaNotice(responseText: string): boolean {
+    return /^All [1-9]\d* account\(s\) rate-limited for [\w.-]+\. Quota resets in (?:\d+[hms] ?)+\. Add more accounts with `opencode auth login` or wait and retry\.$/.test(
+        responseText.trim(),
+    );
+}
+
 function finiteTokenCount(value: unknown): number | null {
     return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
@@ -82,7 +90,6 @@ export function providerOutputFailureFromInvalidManifest(
     if (
         completion.error != null ||
         completion.outputTokens === null ||
-        completion.outputTokens > MAX_NEAR_ZERO_OUTPUT_TOKENS ||
         completion.reasoningTokens !== 0
     ) {
         return null;
@@ -90,6 +97,11 @@ export function providerOutputFailureFromInvalidManifest(
 
     const normalized = responseText.trim().replace(/\s+/g, " ").toLowerCase();
     if (!normalized) return null;
+    if (
+        !isAccountPoolQuotaNotice(responseText) &&
+        completion.outputTokens > MAX_NEAR_ZERO_OUTPUT_TOKENS
+    )
+        return null;
     const fingerprint = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
     return new DreamerProviderOutputFailureError(
         fingerprint,

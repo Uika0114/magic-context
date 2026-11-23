@@ -18,6 +18,7 @@ export const DOCTOR_SUBCOMMANDS_WITH_OWN_HELP: ReadonlySet<string> = new Set([
     "migrate",
     "migrate-session",
     "repair-db",
+    "git-fts-map",
 ]);
 
 const HARNESS_LINES = [
@@ -30,13 +31,16 @@ const HARNESS_LINES = [
 
 export const SETUP_HELP = [
     "",
-    "  Usage: magic-context setup [--harness opencode|pi|omp] [--dry-run]",
+    "  Usage: magic-context setup [--harness opencode|pi|omp] [--dry-run] [--dashboard|--no-dashboard]",
     "",
     "  Interactive setup wizard: registers the Magic Context plugin with the",
-    "  selected harness and writes its Magic Context config.",
+    "  selected harness and writes its Magic Context config. Afterwards it offers",
+    "  to install the Magic Context Dashboard desktop app (interactive runs only).",
     "",
     "  Options:",
     "    --dry-run             Preview the wizard without writing any files",
+    "    --dashboard           Install or update the dashboard without asking",
+    "    --no-dashboard        Skip the dashboard offer",
     ...HARNESS_LINES,
     "",
 ].join("\n");
@@ -49,9 +53,11 @@ export const DOCTOR_HELP = [
     "  Check the installed harnesses and fix configuration issues.",
     "",
     "  Options:",
-    "    --fix                               Repair safe, Magic Context-owned store rows and clear an outdated OpenCode 2 plugin cache",
-    "    --force                             Force-clear the plugin cache",
+    "    --fix                               Repair safe issues and clear outdated OpenCode 2 or Pi plugin caches",
+    "    --force                             Clear plugin caches even if current; repair Oh My Pi config",
     "    --clear                             Interactive cache cleanup picker",
+    "    --verbose                           Print long listings in full instead of a capped summary",
+    "    --prune-discovery [--yes]           List RPC discovery records that block offline maintenance, then remove them after confirmation",
     "    --issue                             Collect diagnostics and open a GitHub issue",
     "    --report <path>                     Write the issue diagnostics to <path> without prompting",
     "    --check-v22-backfill                Show v22 memory backfill status",
@@ -60,26 +66,34 @@ export const DOCTOR_HELP = [
     ...HARNESS_LINES,
     "",
     "  Subcommands (each accepts --help):",
-    "    drain-authority <project>   Drain module memory/note authority back to TypeScript",
+    "    store init                  Provision context.db without a host",
+    "    single-store migrate        Move Rust domain rows into context.db offline",
     "    migrate                     Migrate an OpenCode session to Pi or OMP JSONL",
     "    migrate-session             Re-home an OpenCode session to another directory",
     "    merge-identities            Preview or explicitly merge split identities",
     "    repair-db                   Back up and salvage a corrupted shared database",
+    "    git-fts-map                 Diagnose git FTS inventory; --repair backs up both stores offline",
     "    list-hidden-sessions        List Magic Context OpenCode 2 roots",
     "",
 ].join("\n");
 
-export const DRAIN_AUTHORITY_HELP = [
+export const SINGLE_STORE_HELP = [
     "",
-    "  Usage: magic-context doctor drain-authority <project>",
+    "  Usage: magic-context doctor single-store migrate [options]",
     "",
-    "  Drain the module's memory and note authority for <project> back to TypeScript.",
+    "  Quit OpenCode, Pi and ck-mc (`ck stop magic-context`) before migrating every project.",
+    "  --ck-mc <path>          Override the installed engine executable",
+    "  --backup-root <dir>     Backup parent directory (default: <data>/backups)",
+    "  --dry-run              Verify, then roll back the engine transaction",
+    "  --skip-foreign         Leave foreign-context store rows only in the backup",
+    "  --prefer <project>=store|context  Resolve an ambiguous project (repeatable)",
+    "  --accept-id-change     Accept changed memory IDs in Claude Code sessions",
     "",
 ].join("\n");
 
 export const MERGE_IDENTITY_HELP = [
     "",
-    "  Usage: magic-context doctor merge-identities [--from <identity> --to <identity>] [--apply] [--force] [--db <path>]",
+    "  Usage: magic-context doctor merge-identities [--from <identity> --to <identity>] [--apply] [--force] [--verbose] [--db <path>] [--backup-root <dir>]",
     "",
     "  Merge every project-scoped row from one project identity into another.",
     "",
@@ -89,8 +103,10 @@ export const MERGE_IDENTITY_HELP = [
     "    (no flags)          List splits; --from/--to previews without writing",
     "    --apply             Confirm the reviewed preview; hosts must be closed",
     "    --force             Permit a target not resolving on this machine",
+    "    --verbose           List every missing source-only folder and orphaned sidecar",
     "    --db <path>         Use this context.db instead of the shared one",
     "    --host-db <path>    Read session directories from this host database",
+    "    --backup-root <dir> Store the backup under this directory",
     "    Legacy alias: doctor merge-identity; --dry-run previews, --yes applies",
     "",
 ].join("\n");
@@ -114,7 +130,9 @@ export function subcommandHelp(argv: readonly string[]): string | null {
     if (command === "setup") return SETUP_HELP;
     if (command !== "doctor") return null;
     const subcommand = rest[0];
-    if (subcommand === "drain-authority") return DRAIN_AUTHORITY_HELP;
+    if (subcommand === "store")
+        return "Usage: magic-context doctor store init\n\nCreate context.db at the current schema fence. Existing stores are reported without changes.\nHonours XDG_DATA_HOME and MAGIC_CONTEXT_STORAGE_DIR; no harness is required.";
+    if (subcommand === "single-store") return SINGLE_STORE_HELP;
     if (subcommand === "merge-identity" || subcommand === "merge-identities")
         return MERGE_IDENTITY_HELP;
     if (subcommand === "list-hidden-sessions") return LIST_HIDDEN_SESSIONS_HELP;

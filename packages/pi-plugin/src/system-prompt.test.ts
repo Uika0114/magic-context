@@ -4,6 +4,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import {
+	getOrCreateSessionMeta,
+	updateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
 import { insertUserMemory } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
 import { readA1GoldenDocument } from "@magic-context/core/shared/prompt-surface-a1-golden";
 import {
@@ -29,6 +33,51 @@ import { createTestDb } from "./test-utils.test";
 function tempDir(prefix: TestTempDirPrefix): string {
 	return createTestTempDir(prefix).dir;
 }
+
+describe("Pi system date through an idle expiry", () => {
+	for (const expired of [false, true]) {
+		it(`freezes the midnight date on an ${expired ? "expired" : "warm"} provider cache until a real rebuild moves it`, () => {
+			const db = createTestDb();
+			const sessionId = `ses-pi-idle-date-${expired}`;
+			try {
+				getOrCreateSessionMeta(db, sessionId);
+				const first = processSystemPromptForCache({
+					db,
+					sessionId,
+					systemPrompt: "Base\nToday's date: Fri Oct 02 2026",
+					isCacheBusting: false,
+				});
+				updateSessionMeta(db, sessionId, {
+					cacheTtl: "1h",
+					lastResponseTime: Date.now() - (expired ? 16.5 * 3_600_000 : 1_000),
+				});
+				const next = processSystemPromptForCache({
+					db,
+					sessionId,
+					systemPrompt: "Base\nToday's date: Sat Oct 03 2026",
+					isCacheBusting: false,
+				});
+				// An expired cache only means the provider forgot it, so the date
+				// stays frozen exactly as on a warm cache.
+				expect(next.systemPrompt).toContain("Fri Oct 02 2026");
+				expect(next.hashChanged).toBe(false);
+				expect(next.currentHash).toBe(first.currentHash);
+				// A pass that really rebuilds the prefix moves it.
+				const rebuilt = processSystemPromptForCache({
+					db,
+					sessionId,
+					systemPrompt: "Base\nToday's date: Sat Oct 03 2026",
+					isCacheBusting: true,
+				});
+				expect(rebuilt.systemPrompt).toContain("Sat Oct 03 2026");
+				expect(rebuilt.hashChanged).toBe(true);
+			} finally {
+				clearPiSystemPromptSession(sessionId);
+				closeQuietly(db);
+			}
+		});
+	}
+});
 
 describe("Pi single system-prompt serialization parity", () => {
 	it("keeps host identity and Magic Context guidance in one OpenAI-compatible wire message", () => {

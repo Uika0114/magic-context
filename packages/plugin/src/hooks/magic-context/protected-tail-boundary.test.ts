@@ -1,11 +1,8 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it } from "bun:test";
-import {
-    deriveMinForceEligibleTokens,
-    deriveProtectedTailTokenTarget,
-    MIN_FORCE_ELIGIBLE_TOKENS_CAP,
-} from "./protected-tail-boundary";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { deriveProtectedTailTokenTarget } from "./protected-tail-boundary";
 import { buildTrueRawTokenIndexFromTokenCountsForTest } from "./read-session-true-raw-tokens";
 
 describe("protected-tail size walk", () => {
@@ -40,14 +37,24 @@ describe("protected-tail N clamp", () => {
         expect(twelveK.effectiveFloor).toBeLessThanOrEqual(twelveK.ceilingN);
     });
 
-    it("derives the force-head minimum from the scaled tail size", () => {
-        expect(MIN_FORCE_ELIGIBLE_TOKENS_CAP).toBe(1_000);
-        expect(deriveMinForceEligibleTokens(8)).toBe(1);
-        expect(deriveMinForceEligibleTokens(16_000)).toBe(1_000);
+    it("derives the force-head minimum from the usable window, not the scaled tail size", () => {
+        const snapshot = {
+            ...pressureGateSnapshot("force-minimum", 65),
+            eligibleEndOrdinal: 2,
+            summaryRemovedEligibleTokens: 1_999,
+        };
+        expect(hasRunnableCompartmentWindow(snapshot)).toBe(false);
+        expect(hasRunnableCompartmentWindow({ ...snapshot, N: 1 })).toBe(false);
+        expect(
+            hasRunnableCompartmentWindow({ ...snapshot, summaryRemovedEligibleTokens: 2_000 }),
+        ).toBe(true);
+        expect(
+            hasRunnableCompartmentWindow({ ...snapshot, summaryRemovedEligibleTokens: 2_001 }),
+        ).toBe(true);
     });
 });
 
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
@@ -74,7 +81,7 @@ afterEach(() => {
 });
 
 function useBoundaryTempDataHome(prefix: string): void {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = createTestTempDirFromPath(join(tmpdir(), prefix));
     boundaryTempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
 }
@@ -594,6 +601,42 @@ it("re-fences a head cap when a recent open arc lands inside an admitted complet
     ).toEqual({ eligibleEndOrdinal: 9, oversizeAtomicUnit: false });
 });
 
+it("does not clamp a completed component back into the protected tail at ordinal 300", () => {
+    const tokens = Array(473).fill(400);
+    tokens[298] = 258;
+    const index = buildTrueRawTokenIndexFromTokenCountsForTest("edge-299", tokens);
+    const head = applyHeadCap({
+        index,
+        offset: 299,
+        protectedTailStart: 300,
+        arcs: [
+            { callId: "outer", invOrdinal: 298, resOrdinal: 301 },
+            { callId: "inner", invOrdinal: 299, resOrdinal: 302 },
+        ],
+        lastCompartmentEndOrdinal: 298,
+        capTokens: 100_000,
+        recentOpenArcCutoff: 450,
+    });
+
+    // Neither side of the component fits between the publication floor and live tail.
+    expect(head.eligibleEndOrdinal).toBe(299);
+    expect(index.rangeTokens(299, head.eligibleEndOrdinal)).toBe(0);
+});
+
+it("re-fences an open invocation inside a completed tool component", () => {
+    expect(
+        fenceBoundaryForToolArcs(
+            10,
+            [
+                { callId: "completed", invOrdinal: 7, resOrdinal: 12 },
+                { callId: "open", invOrdinal: 9, resOrdinal: null },
+            ],
+            0,
+            9,
+        ),
+    ).toBe(7);
+});
+
 it("moves a candidate boundary forward to the first later open tool invocation", () => {
     expect(
         fenceBoundaryForToolArcs(10, [{ callId: "open", invOrdinal: 20, resOrdinal: null }], 9, 10),
@@ -704,19 +747,19 @@ function pressureGateSnapshot(
         createdAt: 1,
         rawRangeFingerprint: "stable",
         trueRawEligibleTokens: 500,
+        summaryRemovedEligibleTokens: 500,
         oversizeAtomicUnit: false,
         boundaryReason: "size-walk",
     };
 }
 
-it("keeps runnable-window and no-head gates below a raised force band", () => {
+it("rejects an empty capped window at both force thresholds while keeping the raised no-head gate", () => {
     const raised = pressureGateSnapshot("ses-raised-pressure-gates", 90);
     const defaultThreshold = pressureGateSnapshot("ses-default-pressure-gates", 65);
 
-    // If the implementation incorrectly uses a literal 80% gate, the
-    // raised-threshold assertion becomes true.
+    // Token mass before capping cannot make an empty publication window runnable.
     expect(hasRunnableCompartmentWindow(raised)).toBe(false);
-    expect(hasRunnableCompartmentWindow(defaultThreshold)).toBe(true);
+    expect(hasRunnableCompartmentWindow(defaultThreshold)).toBe(false);
 
     const db = createContextDb();
     try {
@@ -727,28 +770,58 @@ it("keeps runnable-window and no-head gates below a raised force band", () => {
     }
 });
 
-it("treats an emergency-scaled complete small head as runnable even below the force token floor", () => {
-    expect(
-        hasRunnableCompartmentWindow({
-            sessionId: "ses-small-head",
-            mode: "trigger",
-            offset: 1,
-            rawMessageCount: 2,
-            protectedTailStart: 2,
-            eligibleEndOrdinal: 2,
-            N: 2_000,
-            usableTokens: 7_800,
-            usagePercentage: 82,
-            usageInputTokens: 9_840,
-            usageSource: "live",
-            contextLimit: 12_000,
-            executeThresholdPercentage: 65,
-            trueRawEligibleTokens: 1,
-            trueRawTailTokens: 2_000,
-            boundaryReason: "size-walk",
-            rawRangeFingerprint: "stable",
-        }),
-    ).toBe(true);
+it("requires the force minimum for an emergency-scaled complete small head below 95%", () => {
+    const snapshot: ProtectedTailBoundarySnapshot = {
+        ...pressureGateSnapshot("ses-small-head", 65),
+        eligibleEndOrdinal: 2,
+        usagePercentage: 82,
+        emergencyTailScale: 0.5,
+        summaryRemovedEligibleTokens: 1,
+    };
+    expect(hasRunnableCompartmentWindow(snapshot)).toBe(false);
+    expect(hasRunnableCompartmentWindow({ ...snapshot, usagePercentage: 95 })).toBe(true);
+});
+
+describe("force summary admission", () => {
+    const smallHead = (): ProtectedTailBoundarySnapshot => ({
+        ...pressureGateSnapshot("force-admission", 65),
+        eligibleEndOrdinal: 2,
+        trueRawEligibleTokens: 80_000,
+        summaryRemovedEligibleTokens: 1,
+    });
+
+    it("does not count tool results toward the removable-history minimum", () => {
+        expect(hasRunnableCompartmentWindow(smallHead())).toBe(false);
+    });
+
+    it("leaves admission below the derived force band unchanged", () => {
+        expect(hasRunnableCompartmentWindow({ ...smallHead(), usagePercentage: 84.99 })).toBe(true);
+        expect(
+            hasRunnableCompartmentWindow({ ...smallHead(), executeThresholdPercentage: 90 }),
+        ).toBe(true);
+        expect(
+            hasRunnableCompartmentWindow({
+                ...smallHead(),
+                executeThresholdPercentage: 90,
+                usagePercentage: 92,
+            }),
+        ).toBe(false);
+    });
+
+    for (const [name, overrides] of [
+        ["95% emergency", { usagePercentage: 95 }],
+        ["overflow latch", { recovery: true }],
+        ["manual wrapup", { mode: "manual-wrapup" }],
+        ["manual recomp", { mode: "manual-full-recomp" }],
+    ] as const) {
+        it(`admits a small head for ${name}, but never an empty window`, () => {
+            const snapshot = { ...smallHead(), ...overrides };
+            expect(hasRunnableCompartmentWindow(snapshot)).toBe(true);
+            expect(hasRunnableCompartmentWindow({ ...snapshot, eligibleEndOrdinal: 1 })).toBe(
+                false,
+            );
+        });
+    }
 });
 
 describe("wrapup protected-tail boundary", () => {

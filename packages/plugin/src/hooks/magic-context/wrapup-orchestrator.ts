@@ -32,11 +32,13 @@ import {
     resolveWrapupProtectedTailBoundary,
     type WrapupBoundaryPlan,
 } from "./protected-tail-boundary";
+import { prepareRawSessionOrdinals } from "./read-session-chunk";
 import type { ManagedRecompContext } from "./recomp-orchestrator";
 import { setRecompStarting, setRecompTerminal } from "./recomp-orchestrator";
 import { sendStatusNotification } from "./send-session-notification";
 
 export interface ManagedWrapupContext extends ManagedRecompContext {
+    memoryInjectionBudgetTokens?: number;
     contextLimit: number;
     executeThresholdPercentage: number;
     hasPendingNaturalBust?: (sessionId: string) => boolean;
@@ -78,13 +80,23 @@ async function waitForActiveRunWithin(
     timeoutMs: number,
 ): Promise<"settled" | "timeout"> {
     if (timeoutMs <= 0) return "timeout";
-    return Promise.race([
-        promise.then(
-            () => "settled" as const,
-            () => "settled" as const,
-        ),
-        sleep(timeoutMs).then(() => "timeout" as const),
-    ]);
+    // The timer can be armed for the whole lease wait (up to ten minutes). Clear it
+    // as soon as the race is decided so a settled wait leaves nothing behind.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    });
+    try {
+        return await Promise.race([
+            promise.then(
+                () => "settled" as const,
+                () => "settled" as const,
+            ),
+            timedOut,
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 function formatAlreadyRunningMessage(state: ReturnType<typeof getWrapupInProgressState>): string {
@@ -203,27 +215,31 @@ async function runOneWrapupIteration(args: {
     const acquired = await acquireCompartmentLeaseForWrapup(ctx, sessionId, args.renewWrapupMarker);
     if (!acquired.ok) return { ran: false, reason: acquired.reason };
     const leaseHolderId = acquired.holderId;
-    const renewal = setInterval(() => {
-        try {
-            if (!renewCompartmentLease(ctx.db, sessionId, leaseHolderId)) {
-                sessionLog(sessionId, "wrapup: compartment lease renewal failed");
+    const renewal = inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                if (!renewCompartmentLease(ctx.db, sessionId, leaseHolderId)) {
+                    sessionLog(sessionId, "wrapup: compartment lease renewal failed");
+                }
+            } catch (err) {
+                // A missed renewal is safe because the compartment lease has a five-minute TTL.
+                sessionLog(
+                    sessionId,
+                    `wrapup: compartment lease renewal threw; continuing (${err instanceof Error ? err.message : String(err)})`,
+                );
             }
-        } catch (err) {
-            // A missed renewal is safe because the compartment lease has a five-minute TTL.
-            sessionLog(
-                sessionId,
-                `wrapup: compartment lease renewal threw; continuing (${err instanceof Error ? err.message : String(err)})`,
-            );
-        }
-    }, COMPARTMENT_LEASE_RENEWAL_MS);
+        }, COMPARTMENT_LEASE_RENEWAL_MS),
+    );
     const runCompartmentAgentForWrapup = ctx.runCompartmentAgentForWrapup ?? runCompartmentAgent;
     const runnerPromise = runCompartmentAgentForWrapup({
         client: ctx.client,
         hiddenCompletionExecutor: ctx.hiddenCompletionExecutor,
+        compactionMarkerStrategy: ctx.compactionMarkerStrategy,
         db: ctx.db,
         sessionId,
         historianChunkTokens: ctx.historianChunkTokens,
         historianTimeoutMs: ctx.historianTimeoutMs,
+        historianMaxOutputTokens: ctx.historianMaxOutputTokens,
         boundarySnapshot: plan.snapshot,
         currentContextLimit: ctx.contextLimit,
         directory: ctx.directory,
@@ -232,13 +248,16 @@ async function runOneWrapupIteration(args: {
         fallbackModelId: ctx.fallbackModelId,
         language: ctx.language,
         historianTwoPass: ctx.historianTwoPass,
+        historianExpandTools: ctx.historianExpandTools,
         memoryEnabled: ctx.memoryEnabled,
+        memoryInjectionBudgetTokens: ctx.memoryInjectionBudgetTokens,
         autoPromote: ctx.autoPromote,
         // User-memory collection is forwarded on the same gate as every other
         // historian surface: wrapup chunks persist user observations exactly when
         // the scheduled review-user-memories task enables collection. Dropping the
         // flag here silently suppressed observations that the module lane persists.
         experimentalUserMemories: ctx.userMemoriesEnabled,
+        userObservationsRequested: ctx.userObservationsRequested,
         ensureProjectRegistered: ctx.ensureProjectRegistered,
         getNotificationParams: () => ctx.getNotificationParams(sessionId),
         preserveInjectionCacheUntilConsumed: true,
@@ -260,7 +279,10 @@ async function runOneWrapupIteration(args: {
             ctx.liveSessionState.deferredHistoryRefreshSessions.add(sid);
         },
     });
-    registerActiveCompartmentRun(sessionId, runnerPromise, "wrapup");
+    // The registry keeps its own derived copy of the run for other waiters. A runner
+    // failure reaches this function through the await below, so the copy must not
+    // also surface as an unhandled rejection.
+    registerActiveCompartmentRun(sessionId, runnerPromise, "wrapup").promise.catch(() => {});
     try {
         await runnerPromise;
         return { ran: true };
@@ -277,7 +299,38 @@ export async function runManagedWrapup(
 ): Promise<string> {
     const messagesToKeep = Math.max(1, Math.floor(options.messagesToKeep));
     setRecompStarting(ctx.liveSessionState, sessionId, "Estimating wrapup…", "wrapup");
+    try {
+        if (!(await prepareRawSessionOrdinals(sessionId))) {
+            setRecompTerminal(
+                ctx.liveSessionState,
+                sessionId,
+                "failed",
+                "Session ordinals are warming; retry wrapup shortly.",
+            );
+            return "Wrapup deferred while session ordinals warm in the background. Retry shortly.";
+        }
+        return await runStartedWrapup(ctx, sessionId, messagesToKeep);
+    } catch (error) {
+        // Every normal exit sets a terminal progress state. A throw (planning, the
+        // durable marker, or a historian iteration) would otherwise leave the sidebar
+        // and /ctx-status showing a wrapup that is still running.
+        const reason = error instanceof Error ? error.message : String(error);
+        setRecompTerminal(
+            ctx.liveSessionState,
+            sessionId,
+            "failed",
+            `Wrapup stopped: ${reason}. Run /ctx-wrapup again to continue.`,
+        );
+        throw error;
+    }
+}
 
+/** The wrapup after its progress entry is set; every return sets a terminal state. */
+async function runStartedWrapup(
+    ctx: ManagedWrapupContext,
+    sessionId: string,
+    messagesToKeep: number,
+): Promise<string> {
     const existingWrapup = getWrapupInProgressState(ctx.db, sessionId);
     if (existingWrapup) {
         const message = formatAlreadyRunningMessage(existingWrapup);
@@ -338,20 +391,22 @@ export async function runManagedWrapup(
         }
         return true;
     };
-    const markerRenewal = setInterval(() => {
-        try {
-            renewWrapupMarker({
-                lastCompartmentEnd: getLastCompartmentEndMessage(ctx.db, sessionId),
-                chunkIndex,
-            });
-        } catch (err) {
-            // A missed renewal is safe because the wrapup marker has a five-minute TTL.
-            sessionLog(
-                sessionId,
-                `wrapup: marker renewal threw; continuing (${err instanceof Error ? err.message : String(err)})`,
-            );
-        }
-    }, 60_000);
+    const markerRenewal = inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                renewWrapupMarker({
+                    lastCompartmentEnd: getLastCompartmentEndMessage(ctx.db, sessionId),
+                    chunkIndex,
+                });
+            } catch (err) {
+                // A missed renewal is safe because the wrapup marker has a five-minute TTL.
+                sessionLog(
+                    sessionId,
+                    `wrapup: marker renewal threw; continuing (${err instanceof Error ? err.message : String(err)})`,
+                );
+            }
+        }, 60_000),
+    );
     (markerRenewal as { unref?: () => void }).unref?.();
 
     try {
@@ -533,3 +588,5 @@ export async function runManagedWrapup(
     setRecompTerminal(ctx.liveSessionState, sessionId, "done", message);
     return message;
 }
+
+import { inRootAsyncContext } from "../../shared/sqlite";

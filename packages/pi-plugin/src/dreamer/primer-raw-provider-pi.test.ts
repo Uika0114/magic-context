@@ -1,8 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildPrimerSeed } from "@magic-context/core/features/magic-context/dreamer/primer-seed";
+import {
+	buildPrimerSeed,
+	buildPrimerSeedAsync,
+} from "@magic-context/core/features/magic-context/dreamer/primer-seed";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import {
@@ -11,10 +14,13 @@ import {
 	insertPrimerCandidates,
 } from "@magic-context/core/features/magic-context/storage-primers";
 import {
+	readSessionChunk,
 	visitRawSessionMessages,
 	withRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
+import { extractToolCallSummaries } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import { convertEntriesToRawMessages } from "../read-session-pi";
 import { createPiPrimerRawProviderFactory } from "./primer-raw-provider-pi";
 
@@ -24,7 +30,7 @@ afterEach(() => {
 		rmSync(dir, { recursive: true, force: true });
 });
 function store(entries: unknown[]) {
-	const dir = mkdtempSync(join(tmpdir(), "mc-primer-pi-pages-"));
+	const dir = createTestTempDirFromPath(join(tmpdir(), "mc-primer-pi-pages-"));
 	dirs.push(dir);
 	writeFileSync(
 		join(dir, "session.jsonl"),
@@ -147,6 +153,20 @@ test("Pi paged primer seed is byte-identical to full conversion below the token 
 			buildPrimerSeed(db, primer),
 		);
 		expect(newSeed).toEqual(oldSeed);
+		const asyncSeed = await withRawMessageProvider(
+			"origin",
+			{
+				...provider,
+				iterateMessageRange() {
+					throw new Error("Background seed must not use the sync reader");
+				},
+				readMessagePage() {
+					throw new Error("Background seed must not use sync pages");
+				},
+			},
+			() => buildPrimerSeedAsync(db, primer),
+		);
+		expect(asyncSeed).toEqual(oldSeed);
 		expect(newSeed.orientation).not.toContain("truncated");
 		const ordinals: number[] = [];
 		withRawMessageProvider("origin", provider, () =>
@@ -182,7 +202,10 @@ test("Pi discovery reads headers only and early stop never parses a huge tail", 
 	expect(provider.readMessagePage(0, 1, 1)[0].parts).toEqual([
 		{ type: "text", text: "hello" },
 	]);
-	expect(() => provider.readMessagePage(1, 1, 2)).toThrow("capacity");
+	// Reading past the first message reaches the 2 MB line. It is not JSON, so
+	// like Pi's own tolerant loader the bounded reader skips it (without
+	// buffering it whole) and there is no second message.
+	expect(provider.readMessagePage(1, 1, 2)).toEqual([]);
 	expect(
 		await createPiPrimerRawProviderFactory({ sessionDir: dir })("missing"),
 	).toBeNull();
@@ -215,4 +238,109 @@ test("Pi primer default discovery uses the host agent directory and project subd
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
 	}
+});
+
+test("Pi streaming ranges equal paged rows through folded tool results and close on early exit", async () => {
+	const entries: unknown[] = [];
+	for (let i = 0; i < 100; i++) {
+		entries.push(entry(`u${i}`, { role: "user", content: `question ${i}` }));
+		entries.push(
+			entry(`a${i}`, {
+				role: "assistant",
+				content: [{ type: "text", text: `answer ${i}` }],
+			}),
+		);
+		entries.push(
+			entry(`t${i}`, {
+				role: "toolResult",
+				toolCallId: `c${i}`,
+				toolName: "read",
+				content: [{ type: "text", text: "output" }],
+			}),
+		);
+		entries.push(
+			entry(`b${i}`, {
+				role: "assistant",
+				content: [{ type: "text", text: "done" }],
+			}),
+		);
+	}
+	const dir = store(entries);
+	const provider = await createPiPrimerRawProviderFactory({ sessionDir: dir })(
+		"origin",
+	);
+	if (!provider?.iterateMessageRange || !provider.readMessagePage)
+		throw new Error("Missing streaming provider");
+	for (const [from, to] of [
+		[1, 400],
+		[297, 400],
+		[49, 261],
+	]) {
+		const expected = [];
+		for (let after = from - 1; after < to; ) {
+			const page = provider.readMessagePage(after, 7, to);
+			expected.push(...page);
+			after = page[page.length - 1].ordinal;
+		}
+		expect([...provider.iterateMessageRange(from, to)]).toEqual(expected);
+	}
+	const iterate = provider.iterateMessageRange;
+	let closed = false;
+	const source = {
+		...provider,
+		*iterateMessageRange(from: number, to: number) {
+			try {
+				yield* iterate(from, to);
+			} finally {
+				closed = true;
+			}
+		},
+	};
+	withRawMessageProvider("origin", source, () =>
+		visitRawSessionMessages("origin", 1, 400, () => false),
+	);
+	expect(closed).toBe(true);
+});
+
+// Pi's bash tool takes no description, so its command is the only thing a
+// summary line can say about the call. Both the historian chunk (full entries)
+// and the bounded primer pages must keep it.
+test("Pi bash calls keep their command in historian chunks and primer pages", async () => {
+	const entries: unknown[] = [
+		entry("u", { role: "user", content: "check the case" }),
+		entry("a", {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "c1",
+					name: "bash",
+					arguments: { command: "cat PLAYBOOK.md" },
+				},
+			],
+		}),
+		entry("t", {
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "bash",
+			content: [{ type: "text", text: "rule 1" }],
+		}),
+	];
+	const full = convertEntriesToRawMessages(entries);
+	const chunk = withRawMessageProvider(
+		"pi-bash-command",
+		{ readMessages: () => full },
+		() => readSessionChunk("pi-bash-command", 10_000, 1),
+	);
+	expect(chunk.text).toContain("TC: bash(cat PLAYBOOK.md)");
+
+	const provider = await createPiPrimerRawProviderFactory({
+		sessionDir: store(entries),
+	})("origin");
+	if (!provider?.readMessagePage) throw new Error("Missing bounded provider");
+	const summaries = (messages: Array<{ parts: unknown[] }>) =>
+		messages.flatMap((message) => extractToolCallSummaries(message.parts));
+	const paged = summaries(provider.readMessagePage(0, 50, 100));
+	expect(paged).toContain("TC: bash(cat PLAYBOOK.md)");
+	expect(paged).toEqual(summaries(full));
 });

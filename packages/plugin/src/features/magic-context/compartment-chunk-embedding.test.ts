@@ -1,18 +1,21 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as formatting from "../../hooks/magic-context/read-session-formatting";
 import { estimateTokens, formatBlock } from "../../hooks/magic-context/read-session-formatting";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
+    _resetCompartmentChunkCoverageMemoForTests,
     _resetCompartmentChunkSearchCacheForTests,
     buildCanonicalChunkTextFromFts,
     CHUNK_WINDOW_SAFETY_RATIO,
     canonicalizeInMemoryChunkTextForEmbedding,
     chunkCanonicalText,
     chunkEmbeddingWindowsAreCurrent,
+    chunkWindowSourceKey,
     countSessionCompartmentEmbedCoverage,
     countSessionCompartmentEmbedCoveragePolite,
     countUnembeddedSessionCompartments,
@@ -21,6 +24,7 @@ import {
     loadUnembeddedCompartmentChunkCandidates,
     loadUnembeddedSessionChunkCandidates,
     loadUnembeddedSessionChunkCandidatesPolite,
+    MESSAGE_FTS_CHUNK_LOAD_SQL,
     recordChunkEmbedBackoff,
     replaceCompartmentChunkEmbeddings,
 } from "./compartment-chunk-embedding";
@@ -66,7 +70,7 @@ class CapturingEmbeddingProvider implements EmbeddingProvider {
         texts: string[],
         _signal?: AbortSignal,
         _purpose?: EmbeddingPurpose,
-    ): Promise<Float32Array[]> {
+    ): Promise<(Float32Array | null)[]> {
         this.texts.push(...texts);
         return texts.map(() => new Float32Array([1, 0]));
     }
@@ -245,7 +249,7 @@ describe("compartment chunk embedding core", () => {
         expect(windows.map((w) => w.windowIndex)).toEqual(windows.map((_, i) => i));
     });
 
-    test("storage replaces chunks idempotently and clearSession removes rows", () => {
+    test("storage replaces chunks idempotently and clearSession removes rows", async () => {
         const db = createDb();
         try {
             appendCompartments(db, "ses-store", [
@@ -279,7 +283,7 @@ describe("compartment chunk embedding core", () => {
                 true,
             );
             expect(
-                loadCompartmentChunkEmbeddingsForSearch(
+                await loadCompartmentChunkEmbeddingsForSearch(
                     db,
                     "ses-store",
                     "/repo/store",
@@ -289,7 +293,7 @@ describe("compartment chunk embedding core", () => {
 
             clearSession(db, "ses-store");
             expect(
-                loadCompartmentChunkEmbeddingsForSearch(
+                await loadCompartmentChunkEmbeddingsForSearch(
                     db,
                     "ses-store",
                     "/repo/store",
@@ -301,8 +305,58 @@ describe("compartment chunk embedding core", () => {
         }
     });
 
+    test("search pool reflects compartment ranges rewritten after the pool was cached", async () => {
+        const db = createDb();
+        try {
+            appendCompartments(db, "ses-rebased", [
+                {
+                    sequence: 0,
+                    startMessage: 1,
+                    endMessage: 2,
+                    startMessageId: "u1",
+                    endMessageId: "a2",
+                    title: "Rebased range",
+                    content: "P1 content",
+                    p1: "P1 content",
+                },
+            ]);
+            const compartment = getCompartments(db, "ses-rebased")[0];
+            replaceCompartmentChunkEmbeddings(
+                db,
+                chunkCanonicalText("[1] U: hello\n[2] A: world", 1, 2, 10_000).map((window) => ({
+                    compartmentId: compartment.id,
+                    sessionId: "ses-rebased",
+                    projectPath: "/repo/rebased",
+                    window,
+                    modelId: "mock:model",
+                    vector: new Float32Array([1, 0]),
+                })),
+            );
+            const ranges = async () =>
+                (
+                    await loadCompartmentChunkEmbeddingsForSearch(
+                        db,
+                        "ses-rebased",
+                        "/repo/rebased",
+                        "mock:model",
+                    )
+                ).map((row) => [row.startOrdinal, row.endOrdinal]);
+            expect(await ranges()).toEqual([[1, 2]]);
+
+            // A coordinate rebase rewrites compartment ranges in place and leaves
+            // the embedding rows untouched.
+            db.prepare(
+                "UPDATE compartments SET start_message = 5, end_message = 6 WHERE id = ?",
+            ).run(compartment.id);
+
+            expect(await ranges()).toEqual([[5, 6]]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     test("coverage stays read-only before the drain renumbers matching one-based rows", async () => {
-        const tempDirectory = mkdtempSync(join(tmpdir(), "chunk-window-renumber-"));
+        const tempDirectory = createTestTempDirFromPath(join(tmpdir(), "chunk-window-renumber-"));
         const databasePath = join(tempDirectory, "store.db");
         const db = createDb(databasePath);
         const embeddedTexts: string[] = [];
@@ -377,7 +431,7 @@ describe("compartment chunk embedding core", () => {
                 total: 0,
             });
             expect(embeddedTexts).toEqual([]);
-            const stored = loadCompartmentChunkEmbeddingsForSearch(
+            const stored = await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 sessionId,
                 projectPath,
@@ -400,7 +454,7 @@ describe("compartment chunk embedding core", () => {
         }
     });
 
-    test("classification keeps a hash-mismatched one-based window set stale", () => {
+    test("classification keeps a hash-mismatched one-based window set stale", async () => {
         const db = createDb();
         const sessionId = "ses-shifted-stale";
         const projectPath = "/repo/shifted-stale";
@@ -462,16 +516,21 @@ describe("compartment chunk embedding core", () => {
                 ).map((candidate) => candidate.id),
             ).toEqual([compartment.id]);
             expect(
-                loadCompartmentChunkEmbeddingsForSearch(db, sessionId, projectPath, modelId).map(
-                    (row) => row.windowIndex,
-                ),
+                (
+                    await loadCompartmentChunkEmbeddingsForSearch(
+                        db,
+                        sessionId,
+                        projectPath,
+                        modelId,
+                    )
+                ).map((row) => row.windowIndex),
             ).toEqual(expectedWindows.map((window) => window.windowIndex + 1));
         } finally {
             closeQuietly(db);
         }
     });
 
-    test("reuses decoded search vectors until the pool probe changes", () => {
+    test("reuses decoded search vectors until the pool probe changes", async () => {
         const db = createDb();
         try {
             appendCompartments(db, "ses-cache", [
@@ -501,13 +560,13 @@ describe("compartment chunk embedding core", () => {
                 ]);
 
             writeVector(new Float32Array([1, 0]));
-            const first = loadCompartmentChunkEmbeddingsForSearch(
+            const first = await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-cache",
                 "/repo/cache",
                 "mock:model",
             );
-            const cached = loadCompartmentChunkEmbeddingsForSearch(
+            const cached = await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-cache",
                 "/repo/cache",
@@ -518,7 +577,7 @@ describe("compartment chunk embedding core", () => {
             // Replacement preserves the row count but advances the maximum id,
             // so the cheap probe must invalidate the decoded pool.
             writeVector(new Float32Array([0, 1]));
-            const replaced = loadCompartmentChunkEmbeddingsForSearch(
+            const replaced = await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-cache",
                 "/repo/cache",
@@ -569,13 +628,114 @@ describe("compartment chunk embedding core", () => {
 
             expect(embeddedTexts).toEqual(["[1] U: Keep this line"]);
             expect(
-                loadCompartmentChunkEmbeddingsForSearch(
+                await loadCompartmentChunkEmbeddingsForSearch(
                     db,
                     "ses-publish",
                     "/repo/publish",
                     currentChunkModelId("/repo/publish"),
                 ),
             ).toHaveLength(1);
+        } finally {
+            _resetProjectEmbeddingRegistryForTests();
+            closeQuietly(db);
+        }
+    });
+
+    test.each([
+        "success",
+        "all-null second slice",
+        "partial second slice",
+    ])("publish helper bounds five windows and persists atomically: %s", async (outcome) => {
+        const db = createDb();
+        const embeddedTexts: string[] = [];
+        const calls: string[][] = [];
+        const sessionId = "ses-publish-bounded";
+        const projectPath = "/repo/publish-bounded";
+        const lines = Array.from({ length: 5 }, (_, index) => `[${index + 1}] U: alpha beta gamma`);
+        try {
+            const provider = new CapturingEmbeddingProvider(embeddedTexts);
+            const embedBatch = provider.embedBatch.bind(provider);
+            spyOn(provider, "embedBatch").mockImplementation(async (texts) => {
+                calls.push([...texts]);
+                expect(
+                    db.prepare("SELECT COUNT(*) AS count FROM compartment_chunk_embeddings").get(),
+                ).toEqual({ count: 0 });
+                if (calls.length === 2 && outcome !== "success") {
+                    return texts.map((_, index) =>
+                        outcome === "partial second slice" && index === 0
+                            ? new Float32Array([1, 0])
+                            : null,
+                    );
+                }
+                return embedBatch(texts);
+            });
+            _setTestProviderFactoryForProject(() => provider);
+            recordSessionProjectIdentity(db, sessionId, projectPath);
+            registerProjectEmbedding(
+                db,
+                projectPath,
+                {
+                    provider: "local",
+                    model: "mock-local",
+                    max_input_tokens: Math.ceil(
+                        (estimateTokens(lines[0]) + 1) / CHUNK_WINDOW_SAFETY_RATIO,
+                    ),
+                },
+                { memoryEnabled: true, gitCommitEnabled: false },
+                projectPath,
+            );
+            appendCompartments(db, sessionId, [
+                {
+                    sequence: 0,
+                    startMessage: 1,
+                    endMessage: 5,
+                    startMessageId: "u1",
+                    endMessageId: "u5",
+                    title: "Five publish windows",
+                    content: "P1 content",
+                    p1: "P1 content",
+                },
+            ]);
+            const compartment = getCompartments(db, sessionId)[0];
+            for (let index = 0; index < lines.length; index++) {
+                insertFtsRow(db, sessionId, index + 1, "user", "alpha beta gamma");
+            }
+
+            await embedAndStoreCompartmentChunks(db, sessionId, projectPath, [
+                {
+                    id: compartment.id,
+                    startMessage: 1,
+                    endMessage: 5,
+                    sourceChunkText: lines.join("\n"),
+                },
+            ]);
+
+            expect(calls).toEqual(
+                outcome === "success"
+                    ? [lines.slice(0, 2), lines.slice(2, 4), lines.slice(4)]
+                    : [lines.slice(0, 2), lines.slice(2, 4)],
+            );
+            const rows = await loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                sessionId,
+                projectPath,
+                currentChunkModelId(projectPath),
+            );
+            if (outcome === "success") {
+                expect(rows.map((row) => row.windowIndex)).toEqual([0, 1, 2, 3, 4]);
+                expect(rows.every((row) => row.compartmentId === compartment.id)).toBe(true);
+            } else {
+                expect(rows).toHaveLength(0);
+                expect(
+                    loadUnembeddedSessionChunkCandidates(
+                        db,
+                        projectPath,
+                        sessionId,
+                        currentChunkModelId(projectPath),
+                        1,
+                    ).map((candidate) => candidate.id),
+                ).toEqual([compartment.id]);
+            }
         } finally {
             _resetProjectEmbeddingRegistryForTests();
             closeQuietly(db);
@@ -657,7 +817,7 @@ describe("compartment chunk embedding core", () => {
                 })),
             );
 
-            const stored = loadCompartmentChunkEmbeddingsForSearch(
+            const stored = await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 sessionId,
                 projectPath,
@@ -731,7 +891,7 @@ describe("compartment chunk embedding core", () => {
                 "Executed background oracle audit for oxc engine\nRan the background oracle audit to verify the oxc cutover.",
             ]);
             expect(
-                loadCompartmentChunkEmbeddingsForSearch(
+                await loadCompartmentChunkEmbeddingsForSearch(
                     db,
                     "ses-fallback",
                     "/repo/fallback",
@@ -925,6 +1085,82 @@ describe("compartment chunk embedding core", () => {
 });
 
 describe("issue 564 coverage catch-up", () => {
+    test("coverage reuses canonical FTS text only while its range and database revision are unchanged", async () => {
+        const db = createDb();
+        const session = "ses-source-memo";
+        const project = "git:source-memo";
+        const model = "mock:source-memo";
+        const prepare = spyOn(db, "prepare");
+        try {
+            recordSessionProjectIdentity(db, session, project);
+            appendCompartments(db, session, [
+                {
+                    sequence: 0,
+                    startMessage: 1,
+                    endMessage: 1,
+                    startMessageId: "u1",
+                    endMessageId: "u1",
+                    title: "Memo",
+                    content: "Memo",
+                    p1: "Memo",
+                },
+            ]);
+            insertFtsRow(db, session, 1, "user", "Original transcript");
+            const compartmentId = getCompartments(db, session)[0].id;
+            const text = buildCanonicalChunkTextFromFts(db, session, 1, 1)!;
+            replaceCompartmentChunkEmbeddings(
+                db,
+                chunkCanonicalText(text, 1, 1, 512).map((window) => ({
+                    compartmentId,
+                    sessionId: session,
+                    projectPath: project,
+                    modelId: model,
+                    window,
+                    vector: new Float32Array([1, 0]),
+                })),
+                chunkWindowSourceKey(text, 1, 1, 512),
+            );
+            const count = () =>
+                countSessionCompartmentEmbedCoveragePolite(db, project, session, model);
+            expect(await count()).toEqual({ embedded: 1, total: 1 });
+            const index = prepare.mock.calls.findIndex(
+                ([sql]) => sql === MESSAGE_FTS_CHUNK_LOAD_SQL,
+            );
+            expect(index).toBeGreaterThanOrEqual(0);
+            const loads = spyOn(prepare.mock.results[index].value, "all");
+            try {
+                expect(await count()).toEqual({ embedded: 1, total: 1 });
+                expect(loads).toHaveBeenCalledTimes(0);
+                db.prepare(
+                    "UPDATE message_history_fts SET content = 'Reindexed transcript' WHERE session_id = ?",
+                ).run(session);
+                expect(await count()).toEqual({ embedded: 0, total: 1 });
+                expect(loads).toHaveBeenCalledTimes(1);
+                db.prepare("UPDATE compartments SET end_message = 2 WHERE id = ?").run(
+                    compartmentId,
+                );
+                insertFtsRow(db, session, 2, "assistant", "Extended transcript");
+                expect(await count()).toEqual({ embedded: 0, total: 1 });
+                expect(loads).toHaveBeenCalledTimes(2);
+                db.exec("BEGIN");
+                db.prepare(
+                    "UPDATE message_history_fts SET content = 'Rolled back' WHERE session_id = ?",
+                ).run(session);
+                await count();
+                db.exec("ROLLBACK");
+                await count();
+                expect(loads).toHaveBeenCalledTimes(4);
+                await count();
+                expect(loads).toHaveBeenCalledTimes(4);
+            } finally {
+                loads.mockRestore();
+            }
+        } finally {
+            prepare.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
     test("steady-state coverage and count do not re-tokenize unchanged compartments", async () => {
         const db = createDb();
         const sessionId = "ses-coverage-memo";
@@ -994,6 +1230,565 @@ describe("issue 564 coverage catch-up", () => {
                 (await countSessionCompartmentEmbedCoveragePolite(db, project, sessionId, model))
                     .embedded,
             ).toBe(0);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+});
+
+describe("recorded window sources skip re-chunking after a restart", () => {
+    const MAX_TOKENS = 64;
+    type Seeded = ReturnType<typeof getCompartments>[number];
+
+    // One compartment per ordinal, each long enough to need several windows.
+    function seed(db: Database, sessionId: string, projectPath: string, count: number): Seeded[] {
+        recordSessionProjectIdentity(db, sessionId, projectPath);
+        appendCompartments(
+            db,
+            sessionId,
+            Array.from({ length: count }, (_, index) => ({
+                sequence: index,
+                startMessage: index + 1,
+                endMessage: index + 1,
+                startMessageId: `u${index + 1}`,
+                endMessageId: `u${index + 1}`,
+                title: `Compartment ${index + 1}`,
+                content: "summary",
+                p1: "summary",
+            })),
+        );
+        for (let index = 0; index < count; index++) {
+            insertFtsRow(
+                db,
+                sessionId,
+                index + 1,
+                "user",
+                Array.from({ length: 320 }, (_, word) => `c${index}-token-${word}`).join(" "),
+            );
+        }
+        return getCompartments(db, sessionId);
+    }
+
+    function currentInput(db: Database, sessionId: string, compartment: Seeded) {
+        const text =
+            buildCanonicalChunkTextFromFts(
+                db,
+                sessionId,
+                compartment.startMessage,
+                compartment.endMessage,
+            ) ?? "";
+        const windows = chunkCanonicalText(
+            text,
+            compartment.startMessage,
+            compartment.endMessage,
+            MAX_TOKENS,
+        );
+        expect(windows.length).toBeGreaterThan(1);
+        const sourceKey = chunkWindowSourceKey(
+            text,
+            compartment.startMessage,
+            compartment.endMessage,
+            MAX_TOKENS,
+        );
+        return { windows, sourceKey };
+    }
+
+    function writeRows(
+        db: Database,
+        sessionId: string,
+        projectPath: string,
+        modelId: string,
+        compartment: Seeded,
+        windows: ReturnType<typeof chunkCanonicalText>,
+        sourceKey?: string,
+    ): void {
+        replaceCompartmentChunkEmbeddings(
+            db,
+            windows.map((window) => ({
+                compartmentId: compartment.id,
+                sessionId,
+                projectPath,
+                window,
+                modelId,
+                vector: new Float32Array([1, 0]),
+            })),
+            sourceKey,
+        );
+    }
+
+    function windowSourceKeys(db: Database): string[] {
+        return (
+            db
+                .prepare(
+                    "SELECT key FROM schema_migrations_meta WHERE key LIKE 'chunk_embed_windows:%' ORDER BY key",
+                )
+                .all() as Array<{ key: string }>
+        ).map((row) => row.key);
+    }
+
+    async function countWithTokenSpy(
+        run: () => Promise<unknown> | unknown,
+    ): Promise<{ result: unknown; tokenCalls: number }> {
+        const tokens = spyOn(formatting, "estimateTokens");
+        try {
+            const result = await run();
+            return { result, tokenCalls: tokens.mock.calls.length };
+        } finally {
+            tokens.mockRestore();
+        }
+    }
+
+    test("a cold coverage count confirms recorded rows without chunking", async () => {
+        const db = createDb();
+        const sessionId = "ses-window-source-cold";
+        const projectPath = "/repo/window-source-cold";
+        const modelId = "mock:window-source";
+        try {
+            const compartments = seed(db, sessionId, projectPath, 2);
+            for (const compartment of compartments) {
+                const { windows, sourceKey } = currentInput(db, sessionId, compartment);
+                writeRows(db, sessionId, projectPath, modelId, compartment, windows, sourceKey);
+            }
+            _resetCompartmentChunkCoverageMemoForTests();
+
+            const polite = await countWithTokenSpy(() =>
+                countSessionCompartmentEmbedCoveragePolite(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    MAX_TOKENS,
+                ),
+            );
+            expect(polite.result).toEqual({ embedded: 2, total: 2 });
+            expect(polite.tokenCalls).toBe(0);
+            const sync = await countWithTokenSpy(() =>
+                countSessionCompartmentEmbedCoverage(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    MAX_TOKENS,
+                ),
+            );
+            expect(sync.result).toEqual({ embedded: 2, total: 2 });
+            expect(sync.tokenCalls).toBe(0);
+
+            clearSession(db, sessionId);
+            expect(windowSourceKeys(db)).toEqual([]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("changed transcript text is detected despite a recorded source", async () => {
+        const db = createDb();
+        const sessionId = "ses-window-source-text";
+        const projectPath = "/repo/window-source-text";
+        const modelId = "mock:window-source";
+        try {
+            const [compartment] = seed(db, sessionId, projectPath, 1);
+            const { windows, sourceKey } = currentInput(db, sessionId, compartment);
+            writeRows(db, sessionId, projectPath, modelId, compartment, windows, sourceKey);
+            // Re-indexing the message replaces the text the windows were cut from.
+            insertFtsRow(
+                db,
+                sessionId,
+                1,
+                "user",
+                Array.from({ length: 320 }, (_, word) => `edited-token-${word}`).join(" "),
+            );
+            _resetCompartmentChunkCoverageMemoForTests();
+
+            expect(
+                await countSessionCompartmentEmbedCoveragePolite(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    MAX_TOKENS,
+                ),
+            ).toEqual({ embedded: 0, total: 1 });
+            expect(
+                loadUnembeddedSessionChunkCandidates(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    5,
+                    undefined,
+                    MAX_TOKENS,
+                ).map((candidate) => candidate.id),
+            ).toEqual([compartment.id]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("a different model id is detected despite a recorded source", async () => {
+        const db = createDb();
+        const sessionId = "ses-window-source-model";
+        const projectPath = "/repo/window-source-model";
+        try {
+            const [compartment] = seed(db, sessionId, projectPath, 1);
+            const { windows, sourceKey } = currentInput(db, sessionId, compartment);
+            writeRows(db, sessionId, projectPath, "mock:model-a", compartment, windows, sourceKey);
+            _resetCompartmentChunkCoverageMemoForTests();
+
+            expect(
+                countSessionCompartmentEmbedCoverage(
+                    db,
+                    projectPath,
+                    sessionId,
+                    "mock:model-a",
+                    MAX_TOKENS,
+                ),
+            ).toEqual({ embedded: 1, total: 1 });
+            expect(
+                await countSessionCompartmentEmbedCoveragePolite(
+                    db,
+                    projectPath,
+                    sessionId,
+                    "mock:model-b",
+                    MAX_TOKENS,
+                ),
+            ).toEqual({ embedded: 0, total: 1 });
+            expect(
+                countUnembeddedSessionCompartments(
+                    db,
+                    projectPath,
+                    sessionId,
+                    "mock:model-b",
+                    MAX_TOKENS,
+                ),
+            ).toBe(1);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("a different token budget re-chunks instead of trusting the recorded source", async () => {
+        const db = createDb();
+        const sessionId = "ses-window-source-budget";
+        const projectPath = "/repo/window-source-budget";
+        const modelId = "mock:window-source";
+        try {
+            const [compartment] = seed(db, sessionId, projectPath, 1);
+            const { windows, sourceKey } = currentInput(db, sessionId, compartment);
+            writeRows(db, sessionId, projectPath, modelId, compartment, windows, sourceKey);
+            _resetCompartmentChunkCoverageMemoForTests();
+
+            const wider = await countWithTokenSpy(() =>
+                countSessionCompartmentEmbedCoveragePolite(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    MAX_TOKENS * 4,
+                ),
+            );
+            expect(wider.result).toEqual({ embedded: 0, total: 1 });
+            expect(wider.tokenCalls).toBeGreaterThan(0);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("rows without a recorded source are classified by chunking, and counts write nothing", async () => {
+        const tempDirectory = createTestTempDirFromPath(join(tmpdir(), "chunk-window-source-"));
+        const databasePath = join(tempDirectory, "store.db");
+        const db = createDb(databasePath);
+        const sessionId = "ses-window-source-legacy";
+        const projectPath = "/repo/window-source-legacy";
+        const modelId = "mock:window-source";
+        let observer: Database | null = null;
+        try {
+            const [current, stale] = seed(db, sessionId, projectPath, 2);
+            const currentRows = currentInput(db, sessionId, current);
+            writeRows(db, sessionId, projectPath, modelId, current, currentRows.windows);
+            const staleRows = currentInput(db, sessionId, stale);
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                modelId,
+                stale,
+                staleRows.windows.map((window, index) =>
+                    index === 0 ? { ...window, chunkHash: `stale-${window.chunkHash}` } : window,
+                ),
+            );
+            expect(windowSourceKeys(db)).toEqual([]);
+            _resetCompartmentChunkCoverageMemoForTests();
+
+            observer = new Database(databasePath);
+            const dataVersion = () =>
+                (observer?.prepare("PRAGMA data_version").get() as { data_version: number })
+                    .data_version;
+            const before = dataVersion();
+            const counted = await countWithTokenSpy(() =>
+                countSessionCompartmentEmbedCoveragePolite(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    MAX_TOKENS,
+                ),
+            );
+            expect(counted.result).toEqual({ embedded: 1, total: 2 });
+            expect(counted.tokenCalls).toBeGreaterThan(0);
+            expect(
+                countSessionCompartmentEmbedCoverage(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    MAX_TOKENS,
+                ),
+            ).toEqual({ embedded: 1, total: 2 });
+            expect(
+                loadUnembeddedSessionChunkCandidates(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    5,
+                    undefined,
+                    MAX_TOKENS,
+                ).map((candidate) => candidate.id),
+            ).toEqual([stale.id]);
+            expect(dataVersion()).toBe(before);
+            expect(windowSourceKeys(db)).toEqual([]);
+        } finally {
+            if (observer) closeQuietly(observer);
+            closeQuietly(db);
+            rmSync(tempDirectory, { recursive: true, force: true });
+        }
+    });
+
+    test("a lease-held scan records sources for current and renumbered legacy rows", async () => {
+        const db = createDb();
+        const sessionId = "ses-window-source-backfill";
+        const projectPath = "/repo/window-source-backfill";
+        const modelId = "mock:window-source";
+        try {
+            const [current, oneBased] = seed(db, sessionId, projectPath, 2);
+            const currentRows = currentInput(db, sessionId, current);
+            writeRows(db, sessionId, projectPath, modelId, current, currentRows.windows);
+            const oneBasedRows = currentInput(db, sessionId, oneBased);
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                modelId,
+                oneBased,
+                oneBasedRows.windows.map((window) => ({
+                    ...window,
+                    windowIndex: window.windowIndex + 1,
+                })),
+            );
+            _resetCompartmentChunkCoverageMemoForTests();
+
+            expect(
+                await loadUnembeddedSessionChunkCandidatesPolite(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    5,
+                    [],
+                    MAX_TOKENS,
+                    true,
+                ),
+            ).toEqual([]);
+            expect(windowSourceKeys(db)).toEqual(
+                [current.id, oneBased.id].map((id) => `chunk_embed_windows:${id}`).sort(),
+            );
+            expect(
+                (await loadCompartmentChunkEmbeddingsForSearch(db, sessionId, projectPath, modelId))
+                    .filter((row) => row.compartmentId === oneBased.id)
+                    .map((row) => row.windowIndex),
+            ).toEqual(oneBasedRows.windows.map((window) => window.windowIndex));
+
+            _resetCompartmentChunkCoverageMemoForTests();
+            const restarted = await countWithTokenSpy(() =>
+                countSessionCompartmentEmbedCoveragePolite(
+                    db,
+                    projectPath,
+                    sessionId,
+                    modelId,
+                    MAX_TOKENS,
+                ),
+            );
+            expect(restarted.result).toEqual({ embedded: 2, total: 2 });
+            expect(restarted.tokenCalls).toBe(0);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("classification with recorded sources equals classification by re-chunking", async () => {
+        const db = createDb();
+        const sessionId = "ses-window-source-mixed";
+        const projectPath = "/repo/window-source-mixed";
+        const modelId = "mock:window-source";
+        try {
+            const compartments = seed(db, sessionId, projectPath, 9);
+            const [
+                recordedCurrent,
+                recordedTextChanged,
+                recordedRowsStale,
+                recordedRowMissing,
+                recordedOtherModel,
+                legacyCurrent,
+                legacyOneBased,
+                legacyStale,
+                unembedded,
+            ] = compartments;
+            const inputs = new Map(
+                compartments.map((compartment) => [
+                    compartment.id,
+                    currentInput(db, sessionId, compartment),
+                ]),
+            );
+            const input = (compartment: Seeded) => {
+                const value = inputs.get(compartment.id);
+                if (!value) throw new Error("missing fixture input");
+                return value;
+            };
+            for (const compartment of [
+                recordedCurrent,
+                recordedTextChanged,
+                recordedRowsStale,
+                recordedRowMissing,
+            ]) {
+                const { windows, sourceKey } = input(compartment);
+                writeRows(db, sessionId, projectPath, modelId, compartment, windows, sourceKey);
+            }
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                "mock:other-model",
+                recordedOtherModel,
+                input(recordedOtherModel).windows,
+                input(recordedOtherModel).sourceKey,
+            );
+            // Later writes without a source leave the old record in place.
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                modelId,
+                recordedRowsStale,
+                input(recordedRowsStale).windows.map((window, index) =>
+                    index === 1 ? { ...window, chunkHash: `stale-${window.chunkHash}` } : window,
+                ),
+            );
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                modelId,
+                recordedRowMissing,
+                input(recordedRowMissing).windows.slice(0, -1),
+            );
+            insertFtsRow(
+                db,
+                sessionId,
+                recordedTextChanged.startMessage,
+                "user",
+                // Same shape as the seeded text, so only the window hashes change.
+                Array.from({ length: 320 }, (_, word) => `x1-token-${word}`).join(" "),
+            );
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                modelId,
+                legacyCurrent,
+                input(legacyCurrent).windows,
+            );
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                modelId,
+                legacyOneBased,
+                input(legacyOneBased).windows.map((window) => ({
+                    ...window,
+                    windowIndex: window.windowIndex + 1,
+                })),
+            );
+            writeRows(
+                db,
+                sessionId,
+                projectPath,
+                modelId,
+                legacyStale,
+                input(legacyStale).windows.map((window, index) =>
+                    index === 0 ? { ...window, chunkHash: `stale-${window.chunkHash}` } : window,
+                ),
+            );
+            expect(unembedded.id).toBeGreaterThan(0);
+
+            const classify = async () => {
+                _resetCompartmentChunkCoverageMemoForTests();
+                return {
+                    coverage: countSessionCompartmentEmbedCoverage(
+                        db,
+                        projectPath,
+                        sessionId,
+                        modelId,
+                        MAX_TOKENS,
+                    ),
+                    politeCoverage: await countSessionCompartmentEmbedCoveragePolite(
+                        db,
+                        projectPath,
+                        sessionId,
+                        modelId,
+                        MAX_TOKENS,
+                    ),
+                    unembedded: countUnembeddedSessionCompartments(
+                        db,
+                        projectPath,
+                        sessionId,
+                        modelId,
+                        MAX_TOKENS,
+                    ),
+                    candidates: loadUnembeddedSessionChunkCandidates(
+                        db,
+                        projectPath,
+                        sessionId,
+                        modelId,
+                        20,
+                        undefined,
+                        MAX_TOKENS,
+                    ).map((candidate) => candidate.id),
+                };
+            };
+
+            const withRecords = await classify();
+            expect(windowSourceKeys(db).length).toBe(5);
+            db.prepare(
+                "DELETE FROM schema_migrations_meta WHERE key LIKE 'chunk_embed_windows:%'",
+            ).run();
+            const byChunking = await classify();
+
+            expect(withRecords).toEqual(byChunking);
+            // Missing windows sort ahead of stale ones; each group keeps ordinal order.
+            expect(byChunking).toEqual({
+                coverage: { embedded: 3, total: 9 },
+                politeCoverage: { embedded: 3, total: 9 },
+                unembedded: 6,
+                candidates: [
+                    recordedRowMissing.id,
+                    recordedOtherModel.id,
+                    unembedded.id,
+                    recordedTextChanged.id,
+                    recordedRowsStale.id,
+                    legacyStale.id,
+                ],
+            });
         } finally {
             closeQuietly(db);
         }

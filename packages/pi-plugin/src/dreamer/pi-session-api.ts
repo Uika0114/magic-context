@@ -9,6 +9,7 @@ import {
 	sep,
 } from "node:path";
 import { pathToFileURL } from "node:url";
+import { sameProjectDirectory } from "@magic-context/core/shared/project-directory-key";
 
 /**
  * Shared resolver for pi-coding-agent's session APIs, used by every Pi dreamer
@@ -295,12 +296,33 @@ export const defaultLoaders: ModuleLoader[] = [
 		},
 	},
 	{
+		// A static import cannot work here: this package is a peer of whichever
+		// host loaded the extension, and it is absent in the others, so the three
+		// loaders must probe in order and only the winner is ever evaluated.
+		//
+		// The specifier MUST stay a string literal, not the PI_CODING_AGENT_MODULE
+		// constant. OMP resolves host packages for legacy extensions by rewriting
+		// the extension SOURCE TEXT, and it only records a reference when the
+		// specifier parses as a StringLiteral (@oh-my-pi/pi-coding-agent
+		// src/extensibility/plugins/legacy-pi-compat.ts
+		// `collectExtensionSpecifierReferences` -> `record("import", node.source)`).
+		// A variable specifier is invisible to that pass, and inside the shipped
+		// `omp` binary (a `bun build --compile` executable whose own resolver does
+		// not reach an on-disk node_modules) the import then fails outright with
+		// "Cannot find package '@earendil-works/pi-coding-agent' imported from
+		// ~/.omp/plugins/node_modules/@cortexkit/pi-magic-context/dist/index.js",
+		// which took down the [session-projects] backfill and the dreamer
+		// retrospective. Bun keeps both literals runtime-resolved: they are
+		// `--external` in packages/pi-plugin/package.json `build`.
 		name: "Bare import",
-		load: async () => await import(/* @vite-ignore */ PI_CODING_AGENT_MODULE),
+		load: async () =>
+			await import(/* @vite-ignore */ "@earendil-works/pi-coding-agent"),
 	},
 	{
+		// Same contract in OMP's canonical scope.
 		name: "Bare import (OMP)",
-		load: async () => await import(/* @vite-ignore */ OMP_CODING_AGENT_MODULE),
+		load: async () =>
+			await import(/* @vite-ignore */ "@oh-my-pi/pi-coding-agent"),
 	},
 ];
 
@@ -344,6 +366,35 @@ export async function resolvePiCodingAgentModule(
 	});
 
 	return promise;
+}
+
+/** Pi's session manager is the authority for the CLI and embedded SDK alike.
+ * An effective per-cwd default keeps normal cross-checkout discovery; any
+ * host-selected override is a flat root. Never infer SDK layout from CLI env. */
+export async function resolvePiDreamerSessionScope(
+	hostSessionDir: string | undefined,
+	projectCwd: string | undefined,
+): Promise<{ directory: string; nested: boolean } | null> {
+	if (hostSessionDir && !projectCwd)
+		return { directory: hostSessionDir, nested: false };
+	const mod = (await resolvePiCodingAgentModule()) as {
+		getAgentDir?: () => string;
+	};
+	if (!mod.getAgentDir) {
+		return hostSessionDir ? { directory: hostSessionDir, nested: false } : null;
+	}
+	const root = join(mod.getAgentDir(), "sessions");
+	if (hostSessionDir && projectCwd) {
+		// Pinned Pi 1.0.0 pathname convention; the read-only manager exposes
+		// the selected directory but does not expose usesDefaultSessionDir().
+		const encodedCwd = resolve(projectCwd)
+			.replace(/^[/\\]/, "")
+			.replace(/[/\\:]/g, "-");
+		const defaultDir = join(root, `--${encodedCwd}--`);
+		if (!sameProjectDirectory(hostSessionDir, defaultDir))
+			return { directory: hostSessionDir, nested: false };
+	}
+	return { directory: root, nested: true };
 }
 
 export async function loadDefaultPiSessionApi(

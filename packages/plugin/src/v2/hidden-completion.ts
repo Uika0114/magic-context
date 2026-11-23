@@ -1,11 +1,11 @@
 import {
-    historianOrphanStaleMs,
-    retrospectiveOrphanStaleMs,
-} from "../features/magic-context/dreamer/retrospective-orphan-sweep";
-import {
     createDreamTokenBudget,
     DreamTokenBudgetExceeded,
 } from "../features/magic-context/dreamer/token-budget";
+import {
+    annotateSubagentInvocationError,
+    recordChildInvocation,
+} from "../features/magic-context/subagent-token-capture";
 import type {
     HiddenCompletion,
     HiddenCompletionExecutor,
@@ -15,121 +15,44 @@ import type {
 import { HiddenCompletionRefusal } from "../hooks/magic-context/compartment-runner-types";
 import { estimateTokens } from "../hooks/magic-context/read-session-formatting";
 import { recordHiddenVariantWarning } from "../shared/hidden-variant-warnings";
-import { declareHostLimitation } from "../shared/host-limitations";
+import { needsBlockedRead } from "../shared/hidden-zen-read";
 import { log } from "../shared/logger";
 import type { PromptArgs } from "../shared/model-suggestion-retry";
+import {
+    ModelProducedNoOutputError,
+    noteModelActivityMonitored,
+    noteModelOutputReceived,
+} from "../shared/model-suggestion-retry";
 import { parseProviderModel, toModelEntry } from "../shared/resolve-fallbacks";
 import { runTokenLog } from "../shared/run-token-log";
 import type { Database } from "../shared/sqlite";
+import { subagentTemperature } from "../shared/subagent-temperature";
+import { createNativeHiddenChildren } from "./hidden-child-native";
+import {
+    assistantOutcome,
+    errorText,
+    type HiddenChildHost,
+    type HiddenChildLifecycle,
+    type HiddenChildModel,
+    type HiddenChildRole,
+    type HiddenChildRows,
+    type PersistedHiddenChild,
+    withReader,
+} from "./hidden-child-record";
 import {
     HIDDEN_CURATE_AGENT,
-    HIDDEN_DREAMER_AGENT,
-    HIDDEN_HISTORIAN_AGENT,
+    HIDDEN_RUN_DISPOSED_REASON,
     HiddenAgentStepLimit,
     type HiddenChildAttempt,
     type HiddenChildHook,
-    hiddenAgentFor,
     hiddenToolLoop,
+    noteChildOfDisposedInstance,
 } from "./hooks/hidden-child";
-import { type HostServiceOwner, HostServiceUnavailable, hostServiceOwner } from "./host-service";
 import type { StoreRow } from "./store-reader";
 
-interface Model {
-    providerID: string;
-    modelID: string;
-    variant?: string;
-}
+export type { HiddenChildHost, HiddenChildRows } from "./hidden-child-record";
 
-type AssistantOutcome = "succeeded" | "failed" | "interrupted";
-
-type HiddenChildRole = "historian" | "dreamer" | "dreamer-curate";
-
-interface PersistedHiddenChild {
-    id: string;
-    role: HiddenChildRole;
-    generation: string;
-    title: string;
-    model: Model;
-    created_at: number;
-    title_reasserted: boolean;
-    /**
-     * The host service registration that owned this child when it was created, or absent when the
-     * creating host had registered none (and for rows written before this was recorded). Deletion
-     * goes through this and nothing else, so an absent binding means the child's session can only
-     * be left behind and reported.
-     */
-    owner?: HostServiceOwner;
-    /** Directory passed to the host when creating this session, independent of later caller cwd. */
-    directory?: string;
-    /**
-     * True once any run in this child has completed with a settled reply. A child is reused across
-     * many runs, so this stays true whatever a later run does, and it is carried onto the retired
-     * entry. Absent on rows written before this was recorded, which count as never settled.
-     */
-    ever_settled?: boolean;
-    /** Number of boot attempts at resolving a legacy entry without its creation directory. */
-    cleanup_attempts?: number;
-}
-
-interface RetiredHiddenChild extends PersistedHiddenChild {
-    retired_at: number;
-    reason: string;
-}
-
-/** The parts of a retired child that deleting its session needs. */
-type RetirableChild = Pick<PersistedHiddenChild, "id" | "owner" | "directory">;
-
-/** The parts of a retired child that the `keep_subagents` retention rule looks at. */
-type RetentionFacts = Pick<PersistedHiddenChild, "role" | "ever_settled">;
-
-interface HiddenChildrenMeta {
-    version: 1;
-    active: Partial<Record<HiddenChildRole, PersistedHiddenChild>>;
-    retired_children: RetiredHiddenChild[];
-}
-
-export interface HiddenChildHost {
-    create(input: {
-        title: string;
-        agent: string;
-        model: { providerID: string; id: string; variant?: string };
-        location: { directory: string };
-        metadata: { magic_context: "hidden-run"; role: HiddenChildRole };
-    }): Promise<{ id: string }>;
-    get(input: { sessionID: string }): Promise<{
-        model?: { providerID: string; id: string; variant?: string };
-        /** Returned only when the host exposes an error for the terminal session. */
-        error?: unknown;
-    }>;
-    /** Optional event-backed error lookup for hosts that do not retain the reason on session.get. */
-    terminalError?(input: { sessionID: string }): Promise<unknown>;
-    switchModel(input: {
-        sessionID: string;
-        model: { providerID: string; id: string; variant?: string };
-    }): Promise<void>;
-    prompt(input: { sessionID: string; text: string }): Promise<unknown>;
-    wait(input: { sessionID: string }): Promise<void>;
-    interrupt(input: { sessionID: string }): Promise<{ interrupted: boolean }>;
-    update(input: { sessionID: string; title: string }): Promise<void>;
-    /**
-     * Deletes a session and everything hanging off it, through the host that created it. Optional
-     * because the host surface this adapter is handed does not always carry it; when it is missing,
-     * a retired child keeps its entry in the retired list and the next boot sweep tries again.
-     */
-    status?(input: { directory: string }): Promise<Record<string, { type: string }> | undefined>;
-    remove?(input: {
-        sessionID: string;
-        owner?: HostServiceOwner;
-        directory?: string;
-    }): Promise<void>;
-}
-
-export interface HiddenChildRows {
-    latestSequence(sessionID: string): number;
-    latestAssistant(sessionID: string): StoreRow<"assistant"> | undefined;
-    assistantSince?(sessionID: string, afterSeq: number): StoreRow<"assistant">[];
-    latestIdle(sessionID: string): StoreRow<"idle"> | undefined;
-}
+type Model = HiddenChildModel;
 
 export interface V2HiddenCompletionOptions {
     db: Database;
@@ -139,17 +62,8 @@ export interface V2HiddenCompletionOptions {
     openReader: () => HiddenChildRows & { close?: () => void };
     ensureAgent?(): Promise<void>;
     generation?: string;
-    /**
-     * Gap left between two session removals. Deleting a session walks its children one at a time
-     * inside the host and publishes an event per deletion, so a backlog is drained slowly on
-     * purpose rather than fired off in parallel.
-     */
-    removalSpacingMs?: number;
-    /**
-     * Which host service registration, if any, owns the children this process creates. Called once
-     * per created child so a host that starts serving later still binds correctly.
-     */
-    resolveOwner?: () => HostServiceOwner | undefined;
+    /** Maximum time shutdown waits for the host to remove a child. */
+    removalTimeoutMs?: number;
     /**
      * The user's `keep_subagents` setting. When true, retired children that the OpenCode 1 lane
      * would keep are left in the host instead of deleted (see `keptUnderRetention`).
@@ -158,6 +72,59 @@ export interface V2HiddenCompletionOptions {
     log?: (message: string) => void;
     /** Return the host catalog when available; catalog failures leave the request unchanged. */
     modelCatalog?: () => Promise<unknown>;
+    /**
+     * The user's `historian.temperature`, applied to historian, editor and recomp passes.
+     * OpenCode 1 carries it on the historian agent config; OpenCode 2 has no agent-level
+     * sampling, so it is authored onto each historian request here. Dreamer tasks never
+     * receive it.
+     */
+    historianTemperature?: () => number | undefined;
+    /**
+     * Keep the store reader pool open for one hidden run; returns its release. The run
+     * reads the store from its first attempt until it is closed, so a pool closed in the
+     * meantime must wait for it rather than refuse its next read.
+     */
+    holdStore?: () => () => void;
+    /** Maximum time `dispose` waits for cancelled runs to settle. */
+    disposeDrainMs?: number;
+}
+
+/** The OpenCode 2 executor, plus the cancellation its plugin instance runs on dispose. */
+export interface V2HiddenCompletionExecutor extends HiddenCompletionExecutor {
+    /**
+     * Cancel every hidden run in flight and refuse new ones, with
+     * `HIDDEN_RUN_DISPOSED_REASON`. Each in-flight child is interrupted at the host, so
+     * the host stops stepping it before this instance's hooks are removed and the
+     * instance that replaces it never receives its turns. Waits at most
+     * `disposeDrainMs` for the cancelled attempts to settle.
+     */
+    dispose(): Promise<void>;
+}
+
+interface InFlightAttempt {
+    cancel(refusal: HiddenCompletionRefusal): Promise<void>;
+    reject(refusal: HiddenCompletionRefusal): void;
+    settled: Promise<void>;
+}
+
+const DEFAULT_DISPOSE_DRAIN_MS = 2_000;
+
+/** Resolves when `work` settles or `ms` elapses, whichever is first. */
+async function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        await Promise.race([
+            work.then(
+                () => undefined,
+                () => undefined,
+            ),
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, Math.max(0, ms));
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
 }
 
 interface RunState {
@@ -166,266 +133,18 @@ interface RunState {
     role: HiddenChildRole;
     child: PersistedHiddenChild;
     releaseRole: () => void;
+    /** Releases this run's hold on the store reader pool. */
+    releaseStore: () => void;
     completion?: HiddenCompletion;
+    partialCompletion?: HiddenCompletion;
+    attempt?: { child: HiddenChildAttempt; baseline: number };
     failed: boolean;
     /** A failure other than a settled provider error row (dispatch error, refusal, timeout, abort). */
     unsettledFailure: boolean;
     retired: boolean;
 }
 
-const META_PREFIX = "opencode2_hidden_children:";
 const POLL_INTERVAL_MS = 200;
-const REMOVAL_SPACING_MS = 250;
-/**
- * Ceiling on remembered retired children. Entries leave this list as their sessions are deleted, so
- * it only grows while deletion is failing or unavailable; the cap keeps a long outage from growing
- * the project's metadata row without limit. The oldest entries are dropped first because the sweep
- * drains oldest first, so anything still at the front after a full pass is what deletion keeps
- * refusing; those sessions are then left behind in the host rather than retried forever. Children
- * kept under `keep_subagents` also stay listed (so every boot still recognises them as hidden
- * children) and count toward the same cap; evicting one only forgets it, its session stays.
- */
-const RETIRED_CHILDREN_LIMIT = 200;
-const LEGACY_CLEANUP_BOOT_LIMIT = 5;
-
-export function hiddenChildrenMetaKey(projectIdentity: string, directory?: string): string {
-    return directory === undefined
-        ? `${META_PREFIX}${projectIdentity}`
-        : `${META_PREFIX}${JSON.stringify([projectIdentity, directory])}`;
-}
-
-function emptyMeta(): HiddenChildrenMeta {
-    return { version: 1, active: {}, retired_children: [] };
-}
-
-function isModel(value: unknown): value is Model {
-    if (!value || typeof value !== "object") return false;
-    const model = value as Partial<Model>;
-    return typeof model.providerID === "string" && typeof model.modelID === "string";
-}
-
-function isRole(value: unknown): value is HiddenChildRole {
-    return value === "historian" || value === "dreamer" || value === "dreamer-curate";
-}
-
-function isOwner(value: unknown): value is HostServiceOwner {
-    if (!value || typeof value !== "object") return false;
-    const owner = value as Partial<HostServiceOwner>;
-    return (
-        typeof owner.registration === "string" &&
-        owner.registration.length > 0 &&
-        typeof owner.pid === "number" &&
-        (owner.serviceID === undefined || typeof owner.serviceID === "string")
-    );
-}
-
-function isPersistedChild(value: unknown): value is PersistedHiddenChild {
-    if (!value || typeof value !== "object") return false;
-    const child = value as Partial<PersistedHiddenChild>;
-    return (
-        typeof child.id === "string" &&
-        isRole(child.role) &&
-        typeof child.generation === "string" &&
-        typeof child.title === "string" &&
-        isModel(child.model) &&
-        typeof child.created_at === "number" &&
-        typeof child.title_reasserted === "boolean" &&
-        (child.ever_settled === undefined || typeof child.ever_settled === "boolean") &&
-        (child.owner === undefined || isOwner(child.owner)) &&
-        (child.directory === undefined || typeof child.directory === "string") &&
-        (child.cleanup_attempts === undefined ||
-            (Number.isInteger(child.cleanup_attempts) && child.cleanup_attempts >= 0))
-    );
-}
-
-function parseMeta(value: string | null): HiddenChildrenMeta {
-    if (value === null) return emptyMeta();
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(value);
-    } catch (error) {
-        throw new Error("Invalid OpenCode 2 hidden-child metadata JSON", { cause: error });
-    }
-    if (!parsed || typeof parsed !== "object") {
-        throw new Error("Invalid OpenCode 2 hidden-child metadata");
-    }
-    const candidate = parsed as Partial<HiddenChildrenMeta>;
-    if (candidate.version !== 1 || !candidate.active || !candidate.retired_children) {
-        throw new Error("Unsupported OpenCode 2 hidden-child metadata version");
-    }
-    const active: HiddenChildrenMeta["active"] = {};
-    for (const role of ["historian", "dreamer"] as const) {
-        const child = candidate.active[role];
-        if (child !== undefined) {
-            if (!isPersistedChild(child) || child.role !== role) {
-                throw new Error(`Invalid OpenCode 2 ${role} child metadata`);
-            }
-            active[role] = child;
-        }
-    }
-    const retired = candidate.retired_children;
-    if (
-        !Array.isArray(retired) ||
-        retired.some(
-            (child) =>
-                !isPersistedChild(child) ||
-                typeof (child as Partial<RetiredHiddenChild>).retired_at !== "number" ||
-                typeof (child as Partial<RetiredHiddenChild>).reason !== "string",
-        )
-    ) {
-        throw new Error("Invalid OpenCode 2 retired-child metadata");
-    }
-    return { version: 1, active, retired_children: retired as RetiredHiddenChild[] };
-}
-
-class HiddenChildStateStore {
-    private readonly key: string;
-
-    constructor(
-        private readonly db: Database,
-        projectIdentity: string,
-        directory: string,
-    ) {
-        this.key = hiddenChildrenMetaKey(projectIdentity, directory);
-        this.legacyKey = hiddenChildrenMetaKey(projectIdentity);
-    }
-
-    private readonly legacyKey: string;
-
-    migrateStale(isStale: (child: PersistedHiddenChild) => boolean): void {
-        this.db
-            .transaction(() => {
-                const legacyRow = this.db
-                    .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
-                    .get(this.legacyKey) as { value: string } | undefined;
-                if (!legacyRow) return;
-                const legacy = parseMeta(legacyRow.value);
-                const scoped = this.read();
-                for (const role of ["historian", "dreamer"] as const) {
-                    const child = legacy.active[role];
-                    if (!child || !isStale(child)) continue;
-                    scoped.retired_children.push({
-                        ...child,
-                        retired_at: Date.now(),
-                        reason: "legacy-directory-scope",
-                    });
-                    delete legacy.active[role];
-                }
-                const remaining: RetiredHiddenChild[] = [];
-                for (const child of legacy.retired_children) {
-                    if (isStale(child)) scoped.retired_children.push(child);
-                    else remaining.push(child);
-                }
-                legacy.retired_children = remaining;
-                const excess = scoped.retired_children.length - RETIRED_CHILDREN_LIMIT;
-                if (excess > 0) scoped.retired_children.splice(0, excess);
-                this.db
-                    .prepare(`INSERT INTO schema_migrations_meta (key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
-                    .run(this.key, JSON.stringify(scoped));
-                if (
-                    Object.keys(legacy.active).length === 0 &&
-                    legacy.retired_children.length === 0
-                ) {
-                    this.db
-                        .prepare("DELETE FROM schema_migrations_meta WHERE key = ?")
-                        .run(this.legacyKey);
-                } else {
-                    this.db
-                        .prepare("UPDATE schema_migrations_meta SET value = ? WHERE key = ?")
-                        .run(JSON.stringify(legacy), this.legacyKey);
-                }
-            })
-            .immediate();
-    }
-
-    read(): HiddenChildrenMeta {
-        const row = this.db
-            .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
-            .get(this.key) as { value: string } | undefined;
-        return parseMeta(row?.value ?? null);
-    }
-
-    mutate<T>(change: (state: HiddenChildrenMeta) => T): T {
-        return this.db
-            .transaction(() => {
-                const state = this.read();
-                const result = change(state);
-                this.db
-                    .prepare(
-                        `INSERT INTO schema_migrations_meta (key, value) VALUES (?, ?)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-                    )
-                    .run(this.key, JSON.stringify(state));
-                return result;
-            })
-            .immediate();
-    }
-
-    put(child: PersistedHiddenChild): void {
-        this.mutate((state) => {
-            state.active[child.role] = child;
-        });
-    }
-
-    updateModel(child: PersistedHiddenChild, model: Model): PersistedHiddenChild {
-        return this.mutate((state) => {
-            const active = state.active[child.role];
-            if (!active || active.id !== child.id) return { ...child, model };
-            active.model = model;
-            return { ...active };
-        });
-    }
-
-    markTitleReasserted(child: PersistedHiddenChild): PersistedHiddenChild {
-        return this.mutate((state) => {
-            const active = state.active[child.role];
-            if (!active || active.id !== child.id) return { ...child, title_reasserted: true };
-            active.title_reasserted = true;
-            return { ...active };
-        });
-    }
-
-    markEverSettled(child: PersistedHiddenChild): PersistedHiddenChild {
-        return this.mutate((state) => {
-            const active = state.active[child.role];
-            if (!active || active.id !== child.id) return { ...child, ever_settled: true };
-            active.ever_settled = true;
-            return { ...active };
-        });
-    }
-
-    retire(child: PersistedHiddenChild, reason: string): void {
-        this.mutate((state) => {
-            const active = state.active[child.role];
-            if (!active || active.id !== child.id) return;
-            state.retired_children.push({
-                ...active,
-                retired_at: Date.now(),
-                reason,
-            });
-            const excess = state.retired_children.length - RETIRED_CHILDREN_LIMIT;
-            if (excess > 0) state.retired_children.splice(0, excess);
-            delete state.active[child.role];
-        });
-    }
-
-    recordLegacyFailure(id: string): number {
-        return this.mutate((state) => {
-            const child = state.retired_children.find((entry) => entry.id === id);
-            if (!child) return 0;
-            child.cleanup_attempts = (child.cleanup_attempts ?? 0) + 1;
-            return child.cleanup_attempts;
-        });
-    }
-
-    /** Forgets one retired child, called once its session is gone from the host. */
-    prune(id: string): void {
-        this.mutate((state) => {
-            state.retired_children = state.retired_children.filter((child) => child.id !== id);
-        });
-    }
-}
 
 function modelKey(model: Model): string {
     return `${model.providerID}/${model.modelID}`;
@@ -448,15 +167,6 @@ function configuredHead(identity: HiddenRunIdentity): Model | undefined {
 function roleFor(identity: HiddenRunIdentity): HiddenChildRole {
     if (identity.kind !== "dreamer-task") return "historian";
     return identity.agent === HIDDEN_CURATE_AGENT ? "dreamer-curate" : "dreamer";
-}
-
-function roleTitle(role: HiddenChildRole): string {
-    return role === "historian" ? "Magic Context historian" : "Magic Context dreamer";
-}
-
-function roleAgent(role: HiddenChildRole): string {
-    if (role === "historian") return HIDDEN_HISTORIAN_AGENT;
-    return role === "dreamer-curate" ? HIDDEN_CURATE_AGENT : HIDDEN_DREAMER_AGENT;
 }
 
 function promptText(request: PromptArgs): string {
@@ -484,36 +194,113 @@ function meter(system: string, prompt: string, text: string) {
     };
 }
 
-function assistantOutcome(row: StoreRow<"assistant"> | undefined): AssistantOutcome | undefined {
-    const outcome = row?.data.outcome;
-    return outcome === "succeeded" || outcome === "failed" || outcome === "interrupted"
-        ? outcome
-        : undefined;
+/**
+ * The text a successful wire tool result carries: `{ type: "text", value }` for a single
+ * text part, `{ type: "content", value: [{ text }] }` for several. Error results
+ * (`{ error, content }`) yield nothing, so a failed call never reads as an applied one.
+ */
+function toolResultText(result: unknown): string | undefined {
+    if (typeof result !== "object" || result === null) return undefined;
+    const value = (result as { value?: unknown }).value;
+    if (typeof value === "string") return value;
+    if (!Array.isArray(value)) return undefined;
+    const text = value
+        .map((part) =>
+            typeof part === "object" &&
+            part !== null &&
+            typeof (part as { text?: unknown }).text === "string"
+                ? (part as { text: string }).text
+                : "",
+        )
+        .filter((part) => part.length > 0)
+        .join("\n");
+    return text.length > 0 ? text : undefined;
 }
 
-function successfulReusableAssistant(row: StoreRow<"assistant"> | undefined): boolean {
-    return (
-        row !== undefined &&
-        (typeof row.data.finish === "string" || assistantOutcome(row) === "succeeded") &&
-        row.data.error === undefined &&
-        row.data.tokens !== undefined
+function sumRowUsage(rows: readonly StoreRow<"assistant">[]): HiddenCompletion["usage"] {
+    const count = (value: unknown): number =>
+        typeof value === "number" && Number.isFinite(value) ? value : 0;
+    return rows.reduce<HiddenCompletion["usage"]>(
+        (total, row) => ({
+            input: total.input + count(row.data.tokens?.input),
+            output: total.output + count(row.data.tokens?.output),
+            cacheRead: total.cacheRead + count(row.data.tokens?.cache?.read),
+            cacheWrite: total.cacheWrite + count(row.data.tokens?.cache?.write),
+            ...(total.reasoning !== undefined || row.data.tokens?.reasoning !== undefined
+                ? { reasoning: (total.reasoning ?? 0) + count(row.data.tokens?.reasoning) }
+                : {}),
+        }),
+        { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     );
 }
 
-function toolLoopMessages(attempt: HiddenChildAttempt): unknown[] {
+/**
+ * Rebuild the child's assistant text and tool calls in the host message shape the dreamer validators read
+ * (`state.status`, `state.input`, `state.output`), matching what the OpenCode 1 transport
+ * returns. Curate counts an operation as applied only from its result text, so the text
+ * has to survive this conversion.
+ */
+export function toolLoopMessages(
+    attempt: HiddenChildAttempt,
+    rows?: readonly StoreRow<"assistant">[],
+): unknown[] {
     const messages = attempt.observedMessages ?? [];
-    const results = new Map<string, { status: string }>();
+    const results = new Map<string, { status: string; output?: string }>();
     for (const message of messages) {
         if (message.role !== "tool") continue;
         for (const part of message.content) {
             if (part.type !== "tool-result" || typeof part.id !== "string") continue;
-            const result = part.result as { type?: unknown } | undefined;
-            results.set(part.id, { status: result?.type === "error" ? "error" : "completed" });
+            const result = part.result as { type?: unknown; error?: unknown } | undefined;
+            // The wire marks a failed call with `resultType: "error"` on the part and an
+            // `{ error, content }` result, not with `type: "error"` inside the result.
+            const failed =
+                result?.type === "error" ||
+                (part as { resultType?: unknown }).resultType === "error" ||
+                (typeof result === "object" && result !== null && "error" in result);
+            const output = failed ? undefined : toolResultText(result);
+            results.set(part.id, {
+                status: failed ? "error" : "completed",
+                ...(output === undefined ? {} : { output }),
+            });
         }
     }
-    return messages.flatMap((message) => {
+    // Persisted rows include the final reply, which never passes through the next
+    // context hook. Keep earlier text too: a manifest can span investigation steps.
+    const transcript = rows
+        ? rows.map((row) => ({ role: "assistant", content: row.data.content ?? [] }))
+        : messages;
+    return transcript.flatMap((message) => {
         if (message.role !== "assistant") return [];
-        const parts = message.content.flatMap((part) => {
+        const parts = message.content.flatMap<Record<string, unknown>>((part) => {
+            if (part.type === "text" && typeof part.text === "string")
+                return [{ type: "text", text: part.text }];
+            if (
+                part.type === "tool" &&
+                typeof part.name === "string" &&
+                typeof part.state === "object" &&
+                part.state !== null
+            ) {
+                const state = part.state as {
+                    status?: unknown;
+                    input?: unknown;
+                    content?: unknown;
+                };
+                const output =
+                    state.status === "completed"
+                        ? toolResultText({ value: state.content })
+                        : undefined;
+                return [
+                    {
+                        type: "tool",
+                        tool: part.name,
+                        state: {
+                            status: state.status,
+                            input: state.input,
+                            ...(output === undefined ? {} : { output }),
+                        },
+                    },
+                ];
+            }
             if (
                 part.type !== "tool-call" ||
                 typeof part.id !== "string" ||
@@ -525,7 +312,11 @@ function toolLoopMessages(attempt: HiddenChildAttempt): unknown[] {
                 {
                     type: "tool",
                     tool: part.name,
-                    state: { status: result?.status ?? "pending", input: part.input },
+                    state: {
+                        status: result?.status ?? "pending",
+                        input: part.input,
+                        ...(result?.output === undefined ? {} : { output: result.output }),
+                    },
                 },
             ];
         });
@@ -559,21 +350,13 @@ function assistantText(row: StoreRow<"assistant">): string | null {
  */
 export class HiddenProviderError extends Error {
     readonly settled: boolean;
+    readonly hostError?: unknown;
 
-    constructor(detail: string, options: { settled?: boolean } = {}) {
+    constructor(detail: string, options: { settled?: boolean; hostError?: unknown } = {}) {
         super(`Hidden completion provider error: ${detail}`);
         this.name = "HiddenProviderError";
         this.settled = options.settled ?? true;
-    }
-}
-
-function errorText(value: unknown): string {
-    if (value instanceof Error) return value.message;
-    if (typeof value === "string") return value;
-    try {
-        return JSON.stringify(value);
-    } catch {
-        return String(value);
+        this.hostError = options.hostError;
     }
 }
 
@@ -591,18 +374,6 @@ function requestModel(request: PromptArgs, current: Model): Model {
         };
     }
     return current;
-}
-
-function withReader<T>(
-    openReader: () => HiddenChildRows & { close?: () => void },
-    read: (reader: HiddenChildRows) => T,
-): T {
-    const reader = openReader();
-    try {
-        return read(reader);
-    } finally {
-        reader.close?.();
-    }
 }
 
 async function sleepUntilPoll(signal: AbortSignal | undefined, deadline: number): Promise<void> {
@@ -636,52 +407,60 @@ function isProviderFailure(error: unknown): boolean {
 async function awaitAssistantRow(
     openReader: () => HiddenChildRows & { close?: () => void },
     readSessionError: () => Promise<unknown>,
-    stepLimit: () => HiddenAgentStepLimit | undefined,
+    localFailure: () => Error | undefined,
     childID: string,
     afterSeq: number,
     deadline: number,
     signal?: AbortSignal,
 ): Promise<StoreRow<"assistant">> {
     for (;;) {
+        // Checked before reading: a cancelled run must not open another reader.
+        const refusedBefore = localFailure();
+        if (refusedBefore) throw refusedBefore;
         const { assistant, idle } = withReader(openReader, (reader) => ({
             assistant: reader.latestAssistant(childID),
             idle: reader.latestIdle(childID),
         }));
         const newAssistant = assistant && assistant.seq > afterSeq ? assistant : undefined;
         const newIdle = idle && idle.seq > afterSeq ? idle : undefined;
-        const capped = stepLimit();
-        if (capped) throw capped;
+        const refused = localFailure();
+        if (refused) throw refused;
         if (newIdle && (!newAssistant || newIdle.seq > newAssistant.seq)) {
             const outcome = newIdle.data.outcome;
             if (outcome === "failed" || outcome === "interrupted") {
-                const sessionError = await readSessionError();
+                const sessionError = (await readSessionError()) ?? newAssistant?.data.error;
                 const details = [
                     `outcome=${outcome}`,
                     `terminal_row=${errorText(newIdle)}`,
                     `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
                 ];
                 throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`)
-                    : new HiddenProviderError(details.join("; "));
+                    ? new Error(`Hidden completion failed: ${details.join("; ")}`, {
+                          cause: sessionError,
+                      })
+                    : new HiddenProviderError(details.join("; "), { hostError: sessionError });
             }
             if (outcome === "succeeded" && newAssistant) return newAssistant;
         }
         if (newAssistant) {
             const outcome = assistantOutcome(newAssistant);
             if (outcome === "failed" || outcome === "interrupted") {
-                const sessionError = await readSessionError();
+                const sessionError = (await readSessionError()) ?? newAssistant.data.error;
                 const details = [
                     `outcome=${outcome}`,
                     `terminal_row=${errorText(newAssistant)}`,
                     `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
                 ];
                 throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`)
-                    : new HiddenProviderError(details.join("; "));
+                    ? new Error(`Hidden completion failed: ${details.join("; ")}`, {
+                          cause: sessionError,
+                      })
+                    : new HiddenProviderError(details.join("; "), { hostError: sessionError });
             }
             if (newAssistant.data.error !== undefined) {
                 throw new HiddenProviderError(errorText(newAssistant.data.error), {
                     settled: typeof newAssistant.data.finish === "string",
+                    hostError: newAssistant.data.error,
                 });
             }
             if (typeof newAssistant.data.finish === "string" || outcome === "succeeded") {
@@ -724,6 +503,10 @@ export function createLateHiddenExecutor(
         open: (run) => wired().open(run),
         attempt: (handle, request) => wired().attempt(handle, request),
         collect: (handle, limit) => wired().collect(handle, limit),
+        collectPartial: (handle, limit) => {
+            const executor = wired();
+            return executor.collectPartial?.(handle, limit) ?? executor.collect(handle, limit);
+        },
         close: (handle, settlement) => wired().close(handle, settlement),
     };
 }
@@ -731,206 +514,30 @@ export function createLateHiddenExecutor(
 export async function createV2HiddenCompletionExecutor(
     host: HiddenChildHost,
     options: V2HiddenCompletionOptions,
-): Promise<HiddenCompletionExecutor> {
+): Promise<V2HiddenCompletionExecutor> {
     const runs = new WeakMap<HiddenRunHandle, RunState>();
-    const store = new HiddenChildStateStore(options.db, options.projectIdentity, options.directory);
     const generation = options.generation ?? "opencode2";
     const roleTails = new Map<HiddenChildRole, Promise<void>>();
-
-    const legacy = options.db
-        .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
-        .get(hiddenChildrenMetaKey(options.projectIdentity)) as { value: string } | undefined;
-    if (legacy) {
-        const children = parseMeta(legacy.value);
-        const statuses = new Map<string, Record<string, { type: string }> | undefined>();
-        for (const child of [...Object.values(children.active), ...children.retired_children]) {
-            if (!child || !host.status) continue;
-            const directory = child.directory ?? options.directory;
-            if (!statuses.has(directory)) {
-                try {
-                    statuses.set(directory, await host.status({ directory }));
-                } catch {
-                    statuses.set(directory, undefined);
-                }
-            }
-        }
-        store.migrateStale((child) => {
-            const directory = child.directory ?? options.directory;
-            const state = statuses.get(directory);
-            if (
-                host.status &&
-                (!state || state[child.id]?.type === "busy" || state[child.id]?.type === "retry")
-            )
-                return false;
-            const last = Math.max(
-                child.created_at,
-                withReader(options.openReader, (reader) =>
-                    Math.max(
-                        reader.latestAssistant(child.id)?.data.time?.created ?? 0,
-                        reader.latestIdle(child.id)?.data.time?.created ?? 0,
-                    ),
-                ),
-            );
-            const staleMs =
-                child.role === "historian"
-                    ? historianOrphanStaleMs(20 * 60_000, 3)
-                    : retrospectiveOrphanStaleMs(undefined);
-            return Date.now() - last > staleMs;
-        });
-    }
-    const persisted = store.read();
-    for (const child of [...Object.values(persisted.active), ...persisted.retired_children]) {
-        if (child) options.hook.registerChild(child.id);
-    }
-
-    const spacing = options.removalSpacingMs ?? REMOVAL_SPACING_MS;
-    const resolveOwner = options.resolveOwner ?? hostServiceOwner;
     const note = options.log ?? log;
-    const queued = new Set<string>();
-    // One chain, so removals never overlap however many retirements land at once.
-    let removals: Promise<void> = Promise.resolve();
+    /** Set once by `dispose`; every later open or attempt is refused with it. */
+    let disposed: HiddenCompletionRefusal | undefined;
+    const openRuns = new Set<RunState>();
+    const inFlight = new Set<InFlightAttempt>();
 
-    const pause = (ms: number) =>
-        new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, ms);
-            // Draining leftovers must never be the reason a host process stays alive.
-            (timer as unknown as { unref?: () => void }).unref?.();
-        });
-
-    const noteUnbound = () => {
-        if (declareHostLimitation("hidden_cleanup_unbound")) {
-            note(
-                `[magic-context] ${store.read().retired_children.length} retired hidden children cannot be deleted: no owner-bound host removal route; run \`doctor --fix\` with OpenCode closed`,
-            );
-        }
-    };
-
-    const removeChildSession = async (child: RetirableChild, fromBoot: boolean): Promise<void> => {
-        const remove = host.remove;
-        if (!remove) {
-            noteUnbound();
-            return;
-        }
-        try {
-            await remove({
-                sessionID: child.id,
-                ...(child.owner === undefined ? {} : { owner: child.owner }),
-                ...(child.directory === undefined ? {} : { directory: child.directory }),
-            });
-        } catch (error) {
-            // The host was unreachable, refused, or is not the one that created this child. Keep
-            // the entry so a later sweep retries it; cleanup is never allowed to fail the hidden
-            // run that triggered it.
-            if (error instanceof HostServiceUnavailable) {
-                // A server without host service registration cannot delete any retired child.
-                // Report the backlog and offline remedy once instead of logging each child.
-                noteUnbound();
-                return;
-            }
-            if (fromBoot && child.directory === undefined) {
-                const attempts = store.recordLegacyFailure(child.id);
-                if (attempts >= LEGACY_CLEANUP_BOOT_LIMIT) {
-                    store.prune(child.id);
-                    note(
-                        `[magic-context] legacy hidden child ${child.id} dropped after ${attempts} failed boot cleanup attempts: ${errorText(error)}`,
-                    );
-                    return;
-                }
-            }
-            note(
-                `[magic-context] hidden child ${child.id} could not be deleted, left for a later sweep: ${errorText(error)}`,
-            );
-            return;
-        }
-        try {
-            store.prune(child.id);
-        } catch (error) {
-            note(
-                `[magic-context] hidden child ${child.id} was deleted but not forgotten: ${errorText(error)}`,
-            );
-        }
-    };
-
-    /**
-     * Queues a retired child's session for deletion. Returns immediately: a caller in the middle of
-     * a hidden run must not wait on host cleanup.
-     */
-    const scheduleRemoval = (child: RetirableChild, fromBoot = false): void => {
-        if (queued.has(child.id)) return;
-        queued.add(child.id);
-        removals = removals
-            .then(() => pause(spacing))
-            .then(() => removeChildSession(child, fromBoot))
-            .catch((error) => {
-                note(
-                    `[magic-context] hidden child ${child.id} removal queue failed: ${errorText(error)}`,
-                );
-            })
-            .finally(() => {
-                queued.delete(child.id);
-            });
-    };
-
-    /**
-     * The `keep_subagents` rule of the OpenCode 1 lane, applied to a retired child. There, a child
-     * whose prompt settled is kept, and an unsettled one is left to the age-gated orphan sweep,
-     * which under `keep_subagents` still retains historian children but deletes the
-     * privacy-sensitive dreamer ones. Here one child holds many runs, so it counts as settled once
-     * any of its runs settled: deleting it for a later unsettled run would throw away every
-     * settled run it kept, which OpenCode 1 never does. Without the setting every retired child
-     * is deleted.
-     */
-    const keptUnderRetention = (child: RetentionFacts): boolean =>
-        options.keepSubagents === true &&
-        (child.ever_settled === true || child.role === "historian");
-
-    const retireChild = (child: PersistedHiddenChild, reason: string): void => {
-        store.retire(child, reason);
-        if (!keptUnderRetention(child)) scheduleRemoval(child);
-    };
-
-    const createChild = async (
-        identity: HiddenRunIdentity,
-        role: HiddenChildRole,
-        model: Model,
-    ): Promise<PersistedHiddenChild> => {
-        const title = roleTitle(role);
-        const created = await host.create({
-            title,
-            agent: hiddenToolLoop(identity) ? hiddenAgentFor(identity) : roleAgent(role),
-            model: {
-                providerID: model.providerID,
-                id: model.modelID,
-                ...(model.variant ? { variant: model.variant } : {}),
-            },
-            location: { directory: identity.directory },
-            metadata: { magic_context: "hidden-run", role },
-        });
-        if (!created.id) throw new Error("OpenCode 2 did not return a child session id");
-        const owner = resolveOwner();
-        const child: PersistedHiddenChild = {
-            id: created.id,
-            role,
+    const removeSession = host.removeSession;
+    if (!removeSession) throw new Error("Magic Context requires OpenCode 2.0.22 session.remove");
+    const lifecycle: HiddenChildLifecycle = createNativeHiddenChildren(
+        host,
+        (input) => removeSession.call(host, input),
+        {
+            db: options.db,
+            hook: options.hook,
             generation,
-            title,
-            model,
-            created_at: Date.now(),
-            title_reasserted: false,
-            directory: identity.directory,
-            ...(owner === undefined ? {} : { owner }),
-        };
-        store.put(child);
-        options.hook.registerChild(child.id);
-        return child;
-    };
-
-    // Boot sweep. Anything left over from an earlier process — including the backlog built up
-    // before retirement deleted anything — is drained here, spaced like every other removal.
-    // Children the current setting keeps are skipped; turning `keep_subagents` off later lets the
-    // next boot delete them, as the OpenCode 1 sweep does.
-    for (const child of persisted.retired_children) {
-        if (!keptUnderRetention(child)) scheduleRemoval(child, true);
-    }
+            keepSubagents: options.keepSubagents === true,
+            log: note,
+            removalTimeoutMs: options.removalTimeoutMs,
+        },
+    );
 
     const acquireRole = async (role: HiddenChildRole): Promise<() => void> => {
         const previous = roleTails.get(role) ?? Promise.resolve();
@@ -968,9 +575,11 @@ export async function createV2HiddenCompletionExecutor(
             ) as { variants?: unknown } | undefined;
             if (!entry) return model;
             if (
-                entry.variants &&
-                typeof entry.variants === "object" &&
-                Object.hasOwn(entry.variants, model.variant)
+                Array.isArray(entry.variants)
+                    ? entry.variants.some((variant) => variant?.id === model.variant)
+                    : entry.variants &&
+                      typeof entry.variants === "object" &&
+                      Object.hasOwn(entry.variants, model.variant)
             )
                 return model;
             const key = `${model.providerID}/${model.modelID}:${model.variant}`;
@@ -1021,12 +630,43 @@ export async function createV2HiddenCompletionExecutor(
                 ...(requested.variant ? { variant: requested.variant } : {}),
             },
         });
-        run.child = store.updateModel(run.child, requested);
+        run.child = lifecycle.updateModel(run.child, requested);
+    };
+
+    const partialCompletion = (run: RunState): HiddenCompletion => {
+        const attempt = run.attempt;
+        const rows = attempt
+            ? withReader(options.openReader, (reader) => {
+                  const latest = reader.latestAssistant(run.child.id);
+                  return (
+                      reader.assistantSince?.(run.child.id, attempt.baseline) ??
+                      (latest ? [latest] : [])
+                  ).filter((row) => row.seq > attempt.baseline);
+              })
+            : [];
+        const usage = sumRowUsage(rows);
+        return {
+            text: rows.map(assistantText).filter(Boolean).join("\n") || null,
+            messages: attempt ? toolLoopMessages(attempt.child, rows) : [],
+            usage,
+            tokenLog: runTokenLog(usage),
+            lengthCapped: false,
+        };
     };
 
     const retire = (run: RunState, reason: string): void => {
         if (run.retired) return;
-        retireChild(run.child, reason);
+        // Native retirement can delete the child's rows immediately. Preserve the
+        // interrupted transcript before cleanup so complete per-memory mapping
+        // decisions can still be committed from an unfinished manifest.
+        if (hiddenToolLoop(run.identity) && !run.completion) {
+            try {
+                run.partialCompletion = partialCompletion(run);
+            } catch (error) {
+                note(`[magic-context] could not read interrupted child output: ${String(error)}`);
+            }
+        }
+        lifecycle.retire(run.child, reason);
         run.retired = true;
     };
 
@@ -1041,47 +681,28 @@ export async function createV2HiddenCompletionExecutor(
     return {
         capabilities: V2_HIDDEN_EXECUTOR_CAPABILITIES,
         async open(identity) {
+            if (disposed) throw disposed;
             const role = roleFor(identity);
-            const releaseRole = await acquireRole(role);
+            const releaseStore = options.holdStore?.() ?? (() => {});
+            let releaseRole: (() => void) | undefined;
             let openedChild: PersistedHiddenChild | undefined;
+            let opened: RunState | undefined;
             try {
+                releaseRole = await acquireRole(role);
+                if (disposed) throw disposed;
                 await options.ensureAgent?.();
                 const head = await resolveHead(identity);
-                let active = store.read().active[role];
-                if (active && hiddenToolLoop(identity)) {
-                    retireChild(active, "fresh-tool-loop-run");
-                    active = undefined;
-                }
-                if (active && active.generation !== generation) {
-                    retireChild(active, "host-generation-changed");
-                    active = undefined;
-                }
-                if (active) {
-                    const activeID = active.id;
-                    const latest = withReader(options.openReader, (reader) => ({
-                        assistant: reader.latestAssistant(activeID),
-                        idle: reader.latestIdle(activeID),
-                    }));
-                    const idleIsNewest =
-                        latest.idle !== undefined &&
-                        (latest.assistant === undefined || latest.idle.seq > latest.assistant.seq);
-                    const idleOutcome = idleIsNewest ? latest.idle?.data.outcome : undefined;
-                    const reusable =
-                        (idleOutcome === undefined || idleOutcome === "succeeded") &&
-                        successfulReusableAssistant(latest.assistant);
-                    if (!reusable) {
-                        retireChild(active, "newest-assistant-not-reusable");
-                        active = undefined;
-                    }
-                }
-                if (!active) {
-                    // Bind the child to the host that is creating it, now, while that host is
-                    // demonstrably this process. Deleting it later goes through this binding and
-                    // nothing else.
-                    active = await createChild(identity, role, head);
-                }
+                const active = await lifecycle.open(identity, role, head);
                 openedChild = active;
-                const handle = { id: active.id, childSessionId: active.id };
+                const configuredModel = toModelEntry(identity.model);
+                const handle: HiddenRunHandle = {
+                    id: active.id,
+                    childSessionId: active.id,
+                    attemptedModel: modelKey(head),
+                    ...(configuredModel?.sourceConfigKey
+                        ? { modelConfigKey: configuredModel.sourceConfigKey }
+                        : {}),
+                };
                 const tokenBudget = identity.metadata?.tokenBudget;
                 const run: RunState = {
                     identity,
@@ -1091,33 +712,93 @@ export async function createV2HiddenCompletionExecutor(
                     role,
                     child: active,
                     releaseRole,
+                    releaseStore,
                     failed: false,
                     unsettledFailure: false,
                     retired: false,
                 };
                 runs.set(handle, run);
+                opened = run;
+                openRuns.add(run);
+                if (disposed) noteChildOfDisposedInstance(active.id);
                 await switchChildModel(run, head);
                 return handle;
             } catch (error) {
-                if (openedChild) retireChild(openedChild, "hidden-run-open-failed");
-                releaseRole();
+                if (openedChild) lifecycle.retire(openedChild, "hidden-run-open-failed");
+                if (opened) openRuns.delete(opened);
+                releaseRole?.();
+                releaseStore();
                 throw error;
             }
         },
         async attempt(handle, request) {
+            const startedAt = Date.now();
             const run = runs.get(handle);
             if (!run) throw new Error("Unknown hidden completion run");
+            const refuseDisposed = (): void => {
+                if (!disposed) return;
+                run.failed = true;
+                run.unsettledFailure = true;
+                retire(run, "plugin-instance-disposed");
+                throw disposed;
+            };
+            refuseDisposed();
             if (request.signal?.aborted) {
                 await interruptAndRetire(run, "aborted-before-prompt");
                 throw new Error("Hidden completion prompt aborted");
             }
 
             const requested = await validateVariant(requestModel(request, run.child.model));
+            const requestedRef = modelKey(requested);
+            const configuredModel = [run.identity.model, ...(run.identity.configuredModels ?? [])]
+                .map(toModelEntry)
+                .find((entry) => entry?.model === requestedRef);
+            handle.attemptedModel = requestedRef;
+            handle.modelConfigKey = configuredModel?.sourceConfigKey ?? handle.modelConfigKey;
+            if (run.identity.kind !== "dreamer-task" && request.body.temperature === undefined) {
+                const configured = options.historianTemperature?.();
+                if (typeof configured === "number" && Number.isFinite(configured))
+                    request = { ...request, body: { ...request.body, temperature: configured } };
+            }
+            if (typeof request.body.temperature === "number") {
+                let metadata: unknown;
+                try {
+                    const listed = await options.modelCatalog?.();
+                    const rows = Array.isArray(listed)
+                        ? listed
+                        : (listed as { data?: unknown[] } | undefined)?.data;
+                    metadata = rows?.find(
+                        (row) =>
+                            row?.providerID === requested.providerID &&
+                            (row?.id === requested.modelID || row?.modelID === requested.modelID),
+                    );
+                } catch {
+                    // A failed catalog lookup is not evidence of sampling support.
+                }
+                const temperature = subagentTemperature(
+                    modelKey(requested),
+                    metadata,
+                    request.body.temperature,
+                    (message) => note(message),
+                );
+                const body = { ...request.body };
+                if (temperature === undefined) delete body.temperature;
+                else body.temperature = temperature;
+                request = { ...request, body };
+            }
+            // Session permissions determine which genuine definitions the host can
+            // offer. Cross-provider retries must not retain the previous surface.
+            if (
+                needsBlockedRead(run.identity.agent, run.child.model.providerID) !==
+                needsBlockedRead(run.identity.agent, requested.providerID)
+            ) {
+                retire(run, "hidden-run-tool-surface-changed");
+            }
             if (run.retired) {
                 // Fallback retries share the original handle. A terminal provider failure has
                 // already retired its child, so give the retry a fresh carrier instead of
                 // prompting a session that is queued for deletion.
-                run.child = await createChild(run.identity, run.role, requested);
+                run.child = await lifecycle.create(run.identity, run.role, requested);
                 run.failed = false;
                 run.unsettledFailure = false;
                 run.retired = false;
@@ -1125,6 +806,8 @@ export async function createV2HiddenCompletionExecutor(
                 handle.childSessionId = run.child.id;
             }
             await switchChildModel(run, requested);
+            // Every await above can span a dispose; nothing is prompted after one.
+            refuseDisposed();
             const baseline = withReader(options.openReader, (reader) =>
                 reader.latestSequence(run.child.id),
             );
@@ -1135,9 +818,13 @@ export async function createV2HiddenCompletionExecutor(
                 identity: run.identity,
                 request,
                 shaped: false,
+                budget: run.budget,
             };
+            run.partialCompletion = undefined;
+            run.attempt = { child: attempt, baseline };
             options.hook.registerAttempt(marker, attempt);
             const deadline = Date.now() + run.identity.timeoutMs;
+            lifecycle.extendDeadline(run.child, deadline);
             const budget = run.budget;
             if (budget?.snapshot().finalizeFired) {
                 throw new DreamTokenBudgetExceeded(run.child.id, budget.snapshot().spent);
@@ -1148,61 +835,92 @@ export async function createV2HiddenCompletionExecutor(
             const budgetStopped = new Promise<never>((_resolve, reject) => {
                 budgetReject = reject;
             });
-            if (budget) {
-                budgetPoll = setInterval(() => {
-                    try {
-                        const fresh = withReader(
-                            options.openReader,
-                            (reader) =>
-                                reader.assistantSince?.(run.child.id, usageSeq) ??
-                                (() => {
-                                    const latest = reader.latestAssistant(run.child.id);
-                                    return latest ? [latest] : [];
-                                })(),
+            const chargeBudgetRows = (rows: StoreRow<"assistant">[]) => {
+                if (!budget) return;
+                for (const row of rows) {
+                    if (row.seq <= usageSeq) continue;
+                    // The host fills usage into the existing row at step end. Keep
+                    // rereading an unfinished row instead of consuming its sequence.
+                    if (!row.data.finish) break;
+                    usageSeq = row.seq;
+                    const tokens = row.data.tokens;
+                    const decision = budget.charge(
+                        Math.max(0, tokens?.input ?? 0),
+                        Math.max(0, tokens?.cache?.read ?? 0),
+                        Math.max(0, tokens?.cache?.write ?? 0),
+                        row.data.finish === "stop" &&
+                            !(row.data.content ?? []).some((part) => part.type === "tool-call"),
+                        false,
+                    );
+                    const onBudgetUpdate = run.identity.metadata?.onBudgetUpdate;
+                    if (typeof onBudgetUpdate === "function")
+                        onBudgetUpdate({ ...budget.snapshot(), sessionId: run.child.id });
+                    if (decision !== "continue") {
+                        attempt.budgetExceeded = new DreamTokenBudgetExceeded(
+                            run.child.id,
+                            budget.snapshot().spent,
                         );
-                        for (const row of fresh) {
-                            if (row.seq <= usageSeq) continue;
-                            usageSeq = row.seq;
-                            const tokens = row.data.tokens;
-                            const decision = budget.charge(
-                                Math.max(0, tokens?.input ?? 0),
-                                Math.max(0, tokens?.cache?.read ?? 0),
-                                Math.max(0, tokens?.cache?.write ?? 0),
-                                row.data.finish === "stop" &&
-                                    !(row.data.content ?? []).some(
-                                        (part) => part.type === "tool-call",
-                                    ),
-                                false,
+                        return attempt.budgetExceeded;
+                    }
+                }
+            };
+            if (budget) {
+                budgetPoll = inRootAsyncContext(() =>
+                    setInterval(() => {
+                        try {
+                            const fresh = withReader(
+                                options.openReader,
+                                (reader) =>
+                                    reader.assistantSince?.(run.child.id, usageSeq) ??
+                                    (() => {
+                                        const latest = reader.latestAssistant(run.child.id);
+                                        return latest ? [latest] : [];
+                                    })(),
                             );
-                            const onBudgetUpdate = run.identity.metadata?.onBudgetUpdate;
-                            if (typeof onBudgetUpdate === "function")
-                                onBudgetUpdate({ ...budget.snapshot(), sessionId: run.child.id });
-                            if (decision !== "continue") {
+                            const exceeded = chargeBudgetRows(fresh);
+                            if (exceeded) {
                                 if (budgetPoll) clearInterval(budgetPoll);
                                 // This host exposes context shaping but no pre-tool execution
                                 // hook for hidden children. Stop at the soft threshold instead
                                 // of allowing another investigation call to execute.
-                                attempt.budgetExceeded = new DreamTokenBudgetExceeded(
-                                    run.child.id,
-                                    budget.snapshot().spent,
-                                );
                                 void interruptAndRetire(run, "token-budget").finally(() =>
-                                    budgetReject(attempt.budgetExceeded as Error),
+                                    budgetReject(exceeded),
                                 );
                                 return;
                             }
+                        } catch (error) {
+                            if (budgetPoll) clearInterval(budgetPoll);
+                            budgetReject(error instanceof Error ? error : new Error(String(error)));
                         }
-                    } catch (error) {
-                        if (budgetPoll) clearInterval(budgetPoll);
-                        budgetReject(error instanceof Error ? error : new Error(String(error)));
-                    }
-                }, POLL_INTERVAL_MS);
+                    }, POLL_INTERVAL_MS),
+                );
             }
             let abortReject!: (error: Error) => void;
             const aborted = new Promise<never>((_resolve, reject) => {
                 abortReject = reject;
             });
             const onAbort = () => {
+                const reason = request.signal?.reason;
+                if (
+                    reason instanceof ModelProducedNoOutputError &&
+                    run.identity.kind === "dreamer-task"
+                ) {
+                    // The outer task records its result after fallback, not the first model's
+                    // no-output timeout. Keep that failed attempt separately so it is not lost.
+                    recordChildInvocation({
+                        db: options.db,
+                        parentSessionId: run.identity.parentSessionId ?? options.projectIdentity,
+                        parentInvocationId: run.identity.parentInvocationId,
+                        harness: "opencode2",
+                        subagent: "dreamer",
+                        task: run.identity.title.replace(/^magic-context-dream-/, ""),
+                        startedAt,
+                        status: "timed_out",
+                        error: reason,
+                        providerId: requested.providerID,
+                        modelId: requested.modelID,
+                    });
+                }
                 void interruptAndRetire(run, "prompt-aborted").finally(() =>
                     abortReject(new Error("Hidden completion prompt aborted")),
                 );
@@ -1216,6 +934,36 @@ export async function createV2HiddenCompletionExecutor(
                 Math.max(0, deadline - Date.now()),
             );
             request.signal?.addEventListener("abort", onAbort, { once: true });
+            let settle!: () => void;
+            const entry: InFlightAttempt = {
+                cancel: async (refusal) => {
+                    attempt.refusal ??= refusal;
+                    noteChildOfDisposedInstance(run.child.id);
+                    try {
+                        // Stop the host stepping this child while this instance's hooks
+                        // still serve it; any later step would reach the next instance.
+                        await interruptAndRetire(run, "plugin-instance-disposed");
+                    } catch (error) {
+                        note(
+                            `[magic-context] hidden child ${run.child.id} could not be interrupted on dispose: ${errorText(error)}`,
+                        );
+                    } finally {
+                        abortReject(refusal);
+                    }
+                },
+                reject: (refusal) => {
+                    attempt.refusal ??= refusal;
+                    abortReject(refusal);
+                },
+                settled: new Promise<void>((resolve) => {
+                    settle = resolve;
+                }),
+            };
+            inFlight.add(entry);
+            const stopWatching = host.watchModelActivity?.(run.child.id, () =>
+                noteModelOutputReceived(request.signal),
+            );
+            if (stopWatching) noteModelActivityMonitored(request.signal);
             try {
                 await Promise.race([
                     host.prompt({ sessionID: run.child.id, text: marker }),
@@ -1241,7 +989,7 @@ export async function createV2HiddenCompletionExecutor(
                                 return undefined;
                             }
                         },
-                        () => attempt.stepLimit,
+                        () => attempt.refusal ?? attempt.stepLimit,
                         run.child.id,
                         baseline,
                         deadline,
@@ -1251,15 +999,12 @@ export async function createV2HiddenCompletionExecutor(
                     ...(budget ? [budgetStopped] : []),
                 ]);
                 if (!attempt.shaped) {
+                    const task = run.identity.title.replace(/^magic-context-dream-/, "");
                     throw new HiddenCompletionRefusal(
                         "hidden_prompt_unrecognized",
-                        "Host did not dispatch the hidden child context hook",
+                        `Host did not dispatch the hidden child context hook (task=${task}, agent=${run.identity.agent}, child=${run.child.id}, directory=${run.identity.directory}, stage=context/HiddenChildHook.apply). Check that the child's location loads the owning Magic Context instance; changing models cannot repair missing context shaping.`,
                         true,
                     );
-                }
-                if (!run.child.title_reasserted) {
-                    await host.update({ sessionID: run.child.id, title: run.child.title });
-                    run.child = store.markTitleReasserted(run.child);
                 }
                 const text = assistantText(row);
                 const system =
@@ -1269,8 +1014,25 @@ export async function createV2HiddenCompletionExecutor(
                 const tokens = row.data.tokens;
                 const tokenNumber = (value: unknown): number | undefined =>
                     typeof value === "number" && Number.isFinite(value) ? value : undefined;
-                const reportedInput = tokenNumber(tokens?.input);
-                const reportedOutput = tokenNumber(tokens?.output);
+                // A refused tool still consumes a model step. Count every assistant
+                // row in this attempt, excluding earlier runs on a reused carrier.
+                const steps = withReader(
+                    options.openReader,
+                    (reader) => reader.assistantSince?.(run.child.id, baseline) ?? [row],
+                ).filter((step) => step.seq > baseline && step.seq <= row.seq);
+                // Short runs can settle before the first poll; also collect the final
+                // step of longer runs without charging previously polled steps twice.
+                const exceeded = chargeBudgetRows(steps);
+                if (exceeded) {
+                    await interruptAndRetire(run, "token-budget");
+                    throw exceeded;
+                }
+                const reportedUsage = steps.some(
+                    (step) =>
+                        tokenNumber(step.data.tokens?.input) !== undefined ||
+                        tokenNumber(step.data.tokens?.output) !== undefined,
+                );
+                const usage = sumRowUsage(steps);
                 // A host promise may resolve at the same instant as cancellation.
                 // Never publish a completion after the child has been retired.
                 if (request.signal?.aborted || run.retired || Date.now() >= deadline) {
@@ -1283,31 +1045,42 @@ export async function createV2HiddenCompletionExecutor(
                 }
                 run.completion = {
                     text,
-                    tokenLog: runTokenLog(tokens, run.identity.maxOutputTokens, row.data.finish),
+                    tokenLog: runTokenLog(
+                        reportedUsage ? usage : tokens,
+                        run.identity.maxOutputTokens,
+                        row.data.finish,
+                    ),
                     ...(hiddenToolLoop(run.identity)
-                        ? { messages: toolLoopMessages(attempt) }
+                        ? { messages: toolLoopMessages(attempt, steps) }
                         : {}),
                     reasoning: text ? null : assistantReasoning(row),
                     // If either side is numeric, retain the provider's partial usage
                     // and floor omitted components to zero. With no numeric usage,
                     // use the local meter so budget accounting remains finite.
-                    usage:
-                        reportedInput !== undefined || reportedOutput !== undefined
-                            ? {
-                                  input: reportedInput ?? 0,
-                                  output: reportedOutput ?? 0,
-                                  cacheRead: tokenNumber(tokens?.cache?.read) ?? 0,
-                                  cacheWrite: tokenNumber(tokens?.cache?.write) ?? 0,
-                              }
-                            : meter(system, promptText(request), text ?? ""),
+                    usage: reportedUsage ? usage : meter(system, promptText(request), text ?? ""),
                     lengthCapped: ["length", "max_tokens"].includes(row.data.finish ?? ""),
                     providerId: row.data.model?.providerID ?? requested.providerID,
                     modelId: row.data.model?.id ?? requested.modelID,
+                    attemptedModel: requestedRef,
+                    modelConfigKey: handle.modelConfigKey,
                 };
                 // Recorded for `keep_subagents` retention: this child now holds a settled run.
-                if (!run.child.ever_settled) run.child = store.markEverSettled(run.child);
+                if (!run.child.ever_settled) run.child = lifecycle.markEverSettled(run.child);
             } catch (caught) {
-                const error = attempt.budgetExceeded ?? attempt.stepLimit ?? caught;
+                const error =
+                    attempt.budgetExceeded ?? attempt.stepLimit ?? attempt.refusal ?? caught;
+                const hostError =
+                    error instanceof HiddenProviderError
+                        ? error.hostError
+                        : error instanceof Error &&
+                            error.message.startsWith("Hidden completion failed:")
+                          ? error.cause
+                          : undefined;
+                annotateSubagentInvocationError(error, {
+                    attemptedModel: handle.attemptedModel,
+                    modelConfigKey: handle.modelConfigKey,
+                    ...(hostError === undefined ? {} : { hostError }),
+                });
                 run.failed = true;
                 if (!(error instanceof HiddenProviderError)) {
                     run.unsettledFailure = true;
@@ -1338,16 +1111,24 @@ export async function createV2HiddenCompletionExecutor(
                 }
                 throw error;
             } finally {
+                stopWatching?.();
                 clearTimeout(deadlineTimer);
                 if (budgetPoll) clearInterval(budgetPoll);
                 request.signal?.removeEventListener("abort", onAbort);
                 options.hook.releaseAttempt(marker);
+                inFlight.delete(entry);
+                settle();
             }
         },
         async collect(handle) {
             const completion = runs.get(handle)?.completion;
             if (!completion) throw new Error("Hidden completion has no settled output");
             return completion;
+        },
+        async collectPartial(handle) {
+            const run = runs.get(handle);
+            if (!run) throw new Error("Hidden completion handle is closed");
+            return run.completion ?? run.partialCompletion ?? partialCompletion(run);
         },
         async close(handle, settlement) {
             if (!handle) return;
@@ -1372,8 +1153,40 @@ export async function createV2HiddenCompletionExecutor(
                 }
             } finally {
                 runs.delete(handle);
+                openRuns.delete(run);
                 run.releaseRole();
+                // Session removal below needs no store reads.
+                run.releaseStore();
             }
+            await lifecycle.finish(run.child, run.retired);
+        },
+        async dispose() {
+            disposed ??= new HiddenCompletionRefusal(
+                "hidden_instance_disposed",
+                HIDDEN_RUN_DISPOSED_REASON,
+                true,
+            );
+            const refusal = disposed;
+            for (const run of openRuns) noteChildOfDisposedInstance(run.child.id);
+            const entries = [...inFlight];
+            if (entries.length === 0) return;
+            note(
+                `[magic-context] plugin instance disposed with ${entries.length} hidden run(s) in flight; cancelling them`,
+            );
+            const bound = options.disposeDrainMs ?? DEFAULT_DISPOSE_DRAIN_MS;
+            const deadline = Date.now() + bound;
+            await settleWithin(
+                Promise.allSettled(entries.map((entry) => entry.cancel(refusal))),
+                bound,
+            );
+            // A host interrupt that has not answered in time must not keep the run waiting.
+            for (const entry of entries) entry.reject(refusal);
+            await settleWithin(
+                Promise.allSettled(entries.map((entry) => entry.settled)),
+                deadline - Date.now(),
+            );
         },
     };
 }
+
+import { inRootAsyncContext } from "../shared/sqlite";

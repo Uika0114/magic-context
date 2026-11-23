@@ -8,6 +8,7 @@ import {
 	addNativeReasoningIds,
 	getNativeReasoningIds,
 } from "@magic-context/core/features/magic-context/storage-native-replay";
+import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,

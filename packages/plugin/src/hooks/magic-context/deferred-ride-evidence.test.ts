@@ -1,0 +1,420 @@
+import { expect, test } from "bun:test";
+import { appendCompartments } from "../../features/magic-context/compartment-storage";
+import {
+    getActiveTagsBySession,
+    getOrCreateSessionMeta,
+    getPendingOps,
+    getTagsBySession,
+    queuePendingOp,
+    updateSessionMeta,
+} from "../../features/magic-context/storage";
+import { createTagger } from "../../features/magic-context/tagger";
+import { adaptPayload } from "../../v2/hooks/payload";
+import type { SessionContext } from "../../v2/hooks/types";
+import { createAutoSearchReplayFixture } from "./auto-search-replay.fixture";
+import { type CompartmentTriggerResult, checkCompartmentTrigger } from "./compartment-trigger";
+import { opencode1ToModelMessages } from "./opencode1-to-model-messages.fixture";
+import { requestPendingMaterialization } from "./pending-materialization";
+import { resolveOpenCodeProtectedTailBoundary } from "./protected-tail-boundary";
+import { setRawMessageProvider } from "./read-session-chunk";
+import { buildInMemoryTailRawMessages } from "./read-session-raw";
+import { type MessageLike, tagMessages } from "./tag-messages";
+import { applyFlushedStatuses } from "./transform-operations";
+import { runPostTransformPhase } from "./transform-postprocess-phase";
+
+export function openCodeRideHarness(
+    host: "opencode" | "opencode2",
+    legacy = false,
+    scenario?: "floor" | "small",
+) {
+    const fixture = createAutoSearchReplayFixture(host, "deferred-ride");
+    let db = fixture.db;
+    const id = fixture.sessionId;
+    const pending = new Set<string>();
+    const history = new Set<string>();
+    const deferred = new Set<string>();
+    let previous: MessageLike[] | null = null;
+    let legacyBlock = "Baseline legacy history";
+    const source: MessageLike[] = Array.from({ length: 18 }, (_, i) => ({
+        info: {
+            id: `msg_${String(i).padStart(4, "0")}`,
+            role: i % 2 ? "assistant" : "user",
+            sessionID: id,
+        },
+        parts: [
+            {
+                id: `part_${i}`,
+                type: "text",
+                text: `Message ${i}: independent historical content.`,
+            },
+        ],
+    }));
+    if (scenario === "floor") {
+        for (let i = 2; i < source.length; i++) {
+            source[i]!.parts[0]!.text =
+                i === 2
+                    ? "Implement the long autonomous task"
+                    : i % 2 === 0
+                      ? "<system-reminder>Continue working</system-reminder>"
+                      : `Work phase ${i}: inspected code and verified the next change. `.repeat(
+                            700,
+                        );
+        }
+    }
+    let lastTrigger: CompartmentTriggerResult | undefined;
+    let rebuilds = 0;
+    let protectQueued = false;
+    let publicationSequence = 1;
+    let systemRevision = 0;
+    let boundaryLimit = 96_000;
+    appendCompartments(db, id, [
+        {
+            sequence: 0,
+            startMessage: 1,
+            endMessage: 2,
+            startMessageId: "msg_0000",
+            endMessageId: "msg_0001",
+            title: "Baseline",
+            content: "Existing history facts.\n".repeat(500),
+            p1: "Existing history facts.\n".repeat(500),
+        },
+    ]);
+    return {
+        get db() {
+            return db;
+        },
+        id,
+        source,
+        reopen() {
+            fixture.reopen();
+            db = fixture.db;
+        },
+        get lastTrigger() {
+            return lastTrigger;
+        },
+        get rebuilds() {
+            return rebuilds;
+        },
+        setBoundaryLimit(limit: number) {
+            boundaryLimit = limit;
+        },
+        inspectUnflooredBoundary() {
+            const raw = buildInMemoryTailRawMessages({
+                messages: source.map((m) => ({
+                    id: m.info.id!,
+                    role: m.info.role!,
+                    parts: m.parts,
+                })),
+                lastCompartmentEnd: 0,
+                anchorMessageId: null,
+            })!;
+            const unregister = setRawMessageProvider(id, { readMessages: () => raw.messages });
+            try {
+                return resolveOpenCodeProtectedTailBoundary({
+                    db,
+                    sessionId: id,
+                    mode: "trigger",
+                    contextLimit: boundaryLimit,
+                    executeThresholdPercentage: 75,
+                    usage: { percentage: 76, inputTokens: 72_960 },
+                    liftLivePromptFloor: true,
+                });
+            } finally {
+                unregister();
+            }
+        },
+        protectQueue(value: boolean) {
+            protectQueued = value;
+        },
+        fold() {
+            systemRevision++;
+        },
+        appendTurn(meaningful: boolean) {
+            const i = source.length;
+            source.push(
+                {
+                    info: { id: `msg_${String(i).padStart(4, "0")}`, role: "user", sessionID: id },
+                    parts: [
+                        {
+                            type: "text",
+                            text: meaningful
+                                ? `New human instruction ${i}`
+                                : "<system-reminder>Continue working</system-reminder>",
+                        },
+                    ],
+                },
+                {
+                    info: {
+                        id: `msg_${String(i + 1).padStart(4, "0")}`,
+                        role: "assistant",
+                        sessionID: id,
+                    },
+                    parts: [{ type: "text", text: `Work continuation ${i}` }],
+                },
+            );
+        },
+        signal() {
+            history.add(id);
+            deferred.add(id);
+        },
+        flush() {
+            requestPendingMaterialization(pending, id, "user_flush");
+        },
+        publish() {
+            updateSessionMeta(db, id, { compartmentInProgress: false });
+            legacyBlock = "Fresh legacy history";
+            appendCompartments(db, id, [
+                {
+                    sequence: publicationSequence++,
+                    startMessage:
+                        scenario === "floor" ? (lastTrigger?.boundarySnapshot?.offset ?? 3) : 3,
+                    endMessage:
+                        scenario === "floor"
+                            ? (lastTrigger?.boundarySnapshot?.eligibleEndOrdinal ?? 5) - 1
+                            : 4,
+                    startMessageId:
+                        scenario === "floor"
+                            ? source[(lastTrigger?.boundarySnapshot?.offset ?? 3) - 1]!.info.id
+                            : "msg_0002",
+                    endMessageId:
+                        scenario === "floor"
+                            ? source[(lastTrigger?.boundarySnapshot?.eligibleEndOrdinal ?? 5) - 2]!
+                                  .info.id
+                            : "msg_0003",
+                    title: "Fresh publication",
+                    content: "New history facts.\n".repeat(20),
+                    p1: "New history facts.\n".repeat(20),
+                },
+            ]);
+            history.add(id);
+            deferred.add(id);
+        },
+        queue() {
+            const tag = getTagsBySession(db, id).find((tag) =>
+                tag.messageId.startsWith("msg_0007"),
+            );
+            if (!tag) throw new Error("missing queued target");
+            queuePendingOp(db, id, tag.tagNumber, "drop");
+        },
+        async pass(percentage = 66) {
+            const draft: SessionContext = {
+                sessionID: id,
+                model: { providerID: "openai", id: "gpt-test" },
+                agent: "build",
+                system: ["Fixed system prompt."],
+                tools: {},
+                options: {},
+                messages: source.map((message) => ({
+                    id: message.info.id,
+                    role: message.info.role,
+                    content: [{ type: "text", text: message.parts[0]!.text as string }],
+                })) as SessionContext["messages"],
+            };
+            const mapped = host === "opencode2" ? adaptPayload(draft) : null;
+            const messages = mapped ? (mapped.messages as MessageLike[]) : structuredClone(source);
+            const tagger = createTagger();
+            tagger.initFromDb(id, db);
+            const tagged = tagMessages(id, messages, tagger, db);
+            const tags = getActiveTagsBySession(db, id);
+            applyFlushedStatuses(id, db, tagged.targets, getTagsBySession(db, id));
+            if (scenario) {
+                const raw = buildInMemoryTailRawMessages({
+                    messages: source.map((m) => ({
+                        id: m.info.id!,
+                        role: m.info.role!,
+                        parts: m.parts,
+                    })),
+                    lastCompartmentEnd: 0,
+                    anchorMessageId: null,
+                })!;
+                const unregister = setRawMessageProvider(id, { readMessages: () => raw.messages });
+                const previousEnv = process.env.NODE_ENV;
+                try {
+                    process.env.NODE_ENV = "production";
+                    lastTrigger = checkCompartmentTrigger(
+                        db,
+                        id,
+                        getOrCreateSessionMeta(db, id),
+                        { percentage, inputTokens: percentage * 960 },
+                        0,
+                        75,
+                        10_000,
+                        undefined,
+                        undefined,
+                        undefined,
+                        boundaryLimit,
+                        raw,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        percentage >= 75,
+                    );
+                    if (lastTrigger.shouldFire)
+                        updateSessionMeta(db, id, { compartmentInProgress: true });
+                } finally {
+                    if (previousEnv === undefined) delete process.env.NODE_ENV;
+                    else process.env.NODE_ENV = previousEnv;
+                    unregister();
+                }
+            }
+            const result = await runPostTransformPhase({
+                sessionId: id,
+                db,
+                messages,
+                tags,
+                ...tagged,
+                tagger,
+                ctxReduceAvailability: { callable: true, frozen: true },
+                todowriteAvailability: { callable: false, frozen: true },
+                batch: null,
+                contextUsage: { percentage, inputTokens: percentage * 1000 },
+                usableWindow: 96_000,
+                schedulerDecision: percentage >= (scenario ? 75 : 65) ? "execute" : "defer",
+                fullFeatureMode: true,
+                canRunCompartments: false,
+                awaitedCompartmentRun: false,
+                phaseJustAwaitedPublication: false,
+                compartmentInProgress: false,
+                historyRefreshExplicitBeforePrepare: false,
+                deferredHistoryWasPendingAtPassStart: history.has(id),
+                compartmentInjectionRebuiltFromDb: false,
+                rebuiltHistoryFromInitialPrepare: false,
+                historyRebuiltThisPass: history.has(id),
+                canConsumeDeferredLate: percentage >= 65,
+                sessionMeta: getOrCreateSessionMeta(db, id),
+                currentTurnId: null,
+                pendingMaterializationSessions: pending,
+                deferredHistoryRefreshSessions: history,
+                deferredMaterializationSessions: deferred,
+                lastHeuristicsTurnId: new Map(),
+                protectedTagIds: new Set(
+                    protectQueued ? getPendingOps(db, id).map((op) => op.tagId) : [],
+                ),
+                protectedTagNumbers: new Set(
+                    protectQueued ? getPendingOps(db, id).map((op) => op.tagId) : [],
+                ),
+                protectedCutoff: null,
+                protectedCount: 0,
+                pendingCompartmentInjection: legacy
+                    ? {
+                          block: legacyBlock,
+                          compartmentEndMessage: 0,
+                          compartmentEndMessageId: null,
+                          compartmentCount: 1,
+                          skippedVisibleMessages: 0,
+                          factCount: 0,
+                          memoryCount: 0,
+                          rebuiltFromDb: history.has(id),
+                      }
+                    : null,
+                didMutateFromFlushedStatuses: false,
+                watermark: 0,
+                forceMaterializationPercentage: 85,
+                hasRecentReduceCall: false,
+                readLastServedMessages: () => previous,
+                m0M1: legacy
+                    ? undefined
+                    : {
+                          ...fixture.renderOptions("openai/gpt-test"),
+                          hardSignals: {
+                              ...fixture.renderOptions("openai/gpt-test").hardSignals,
+                              systemHash: systemRevision ? `system-${systemRevision}` : "system",
+                          },
+                          memoryEnabled: !!scenario,
+                          temporalAwareness: false,
+                      },
+            });
+            if (result.bustedThisPass) rebuilds++;
+            previous = structuredClone(messages);
+            if (mapped) {
+                mapped.commit();
+                return structuredClone(draft.messages);
+            }
+            return opencode1ToModelMessages(messages, {
+                providerID: "openai",
+                id: "gpt-test",
+                api: { npm: "@ai-sdk/openai", id: "gpt-test" },
+            });
+        },
+        close() {
+            fixture.close();
+        },
+    };
+}
+
+function firstDifference(previous: unknown[], next: unknown[]) {
+    const index = previous.findIndex(
+        (message, i) => JSON.stringify(message) !== JSON.stringify(next[i]),
+    );
+    return index < 0 && previous.length === next.length
+        ? null
+        : index < 0
+          ? previous.length
+          : index;
+}
+
+for (const host of ["opencode", "opencode2"] as const) {
+    test(`${host} legacy history admits drops only when the served history block changes`, async () => {
+        const h = openCodeRideHarness(host, true);
+        try {
+            const previous = await h.pass(40);
+            h.queue();
+            h.signal();
+            expect(await h.pass()).toEqual(previous);
+            expect(getPendingOps(h.db, h.id)).toHaveLength(1);
+            h.publish();
+            const next = await h.pass();
+            expect(next).not.toEqual(previous);
+            expect(getPendingOps(h.db, h.id)).toHaveLength(0);
+            expect(await h.pass()).toEqual(next);
+        } finally {
+            h.close();
+        }
+    });
+    for (const kind of ["publication", "noop", "flush"] as const) {
+        test(`${host} ${kind} uses served bytes or a real user flush for drop admission`, async () => {
+            const run = async (queue: boolean) => {
+                const h = openCodeRideHarness(host);
+                try {
+                    const previous = await h.pass(40);
+                    if (kind === "publication") h.publish();
+                    else if (kind === "flush") h.flush();
+                    else h.signal();
+                    if (queue) h.queue();
+                    const next = await h.pass();
+                    const pending = getPendingOps(h.db, h.id).length;
+                    const warm = await h.pass();
+                    if (kind === "noop") {
+                        h.publish();
+                        await h.pass();
+                        expect(getPendingOps(h.db, h.id)).toHaveLength(0);
+                    }
+                    return { previous, next, warm, pending };
+                } finally {
+                    h.close();
+                }
+            };
+            const withheld = await run(false);
+            const applied = await run(true);
+            expect(applied.previous).toEqual(withheld.previous);
+            expect(applied.warm).toEqual(applied.next);
+            expect(withheld.warm).toEqual(withheld.next);
+            if (kind === "noop") {
+                expect(applied.next).toEqual(applied.previous);
+                expect(applied.pending).toBe(1);
+            } else {
+                expect(applied.pending).toBe(0);
+                expect(applied.next).not.toEqual(withheld.next);
+                if (kind === "publication") {
+                    // Both host projections merge the adjacent synthetic user slots.
+                    expect(firstDifference(withheld.previous, withheld.next)).toBe(0);
+                    expect(firstDifference(applied.previous, applied.next)).toBe(0);
+                } else {
+                    expect(withheld.next).toEqual(withheld.previous);
+                    expect(applied.next.slice(0, 2)).toEqual(applied.previous.slice(0, 2));
+                }
+            }
+        });
+    }
+}

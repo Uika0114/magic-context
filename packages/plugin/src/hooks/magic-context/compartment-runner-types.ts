@@ -64,6 +64,7 @@ export class HiddenCompletionRefusal extends Error {
             | "hidden_model_unsupported"
             | "hidden_tools_unsupported"
             | "hidden_prompt_unrecognized"
+            | "hidden_instance_disposed"
             | "unsupported_transport",
         message: string,
         readonly terminal = false,
@@ -99,18 +100,23 @@ export interface HiddenRunIdentity {
 export interface HiddenRunHandle {
     id: string;
     childSessionId?: string;
+    attemptedModel?: string;
+    modelConfigKey?: string;
 }
 
 export interface HiddenCompletion {
     text: string | null;
     reasoning?: string | null;
-    usage: TokenTotals;
+    usage: TokenTotals & { reasoning?: number };
     lengthCapped: boolean;
     tokenLog?: import("../../shared/run-token-log").RunTokenLog;
     /** Original host messages are retained only by transports that expose them. */
     messages?: unknown[];
     providerId?: string;
     modelId?: string;
+    attemptedModel?: string;
+    modelConfigKey?: string;
+    hostError?: unknown;
 }
 
 export interface HiddenCompletionExecutor {
@@ -119,6 +125,8 @@ export interface HiddenCompletionExecutor {
     attempt(handle: HiddenRunHandle, request: PromptArgs): Promise<void>;
     /** Kept separate from prompt settlement so read failures never resend a historian prompt. */
     collect(handle: HiddenRunHandle, limit: number): Promise<HiddenCompletion>;
+    /** Read an interrupted child's output without treating it as a settled completion. */
+    collectPartial?(handle: HiddenRunHandle, limit: number): Promise<HiddenCompletion>;
     close(
         handle: HiddenRunHandle | null,
         settlement: {
@@ -175,17 +183,30 @@ export interface CompartmentRunnerDeps<
     getNotificationParams?: () => NotificationParams;
     /** When true, extract user behavior observations from historian output */
     experimentalUserMemories?: boolean;
+    /** False when the dreamer is not runnable, so the historian prompt asks it
+     *  to skip user observations nothing could review. Undefined counts as true. */
+    userObservationsRequested?: boolean;
     /** When true, inject wall-clock dates on compartments in <session-history>. */
     experimentalTemporalAwareness?: boolean;
     /** When true, run an editor pass after successful historian output to clean
      *  low-signal U: lines and cross-compartment duplicates. */
     historianTwoPass?: boolean;
+    historianExpandTools?: Record<string, string | false>;
     /**
      * Cross-session memory feature gate (`memory.enabled` config). When false,
      * historian/recomp must NOT promote session facts into project memories
      * and must NOT generate or store embeddings. Issue #44.
      */
     memoryEnabled?: boolean;
+    memoryInjectionBudgetTokens?: number;
+    /** Main session's memory identity; null means it has none. */
+    memoryProjectPath?: string | null;
+    /** Admission reason for recovery paths that bypass the regular trigger. */
+    recoveryTriggerReason?:
+        | "overflow_recovery"
+        | "emergency_95"
+        | "startup_recovery"
+        | "recovery_chain";
     /**
      * Automatic-promotion gate (`memory.auto_promote` config). When false (and
      * memory is otherwise enabled), tools and search still work, but historian
@@ -198,6 +219,12 @@ export interface CompartmentRunnerDeps<
      * run as published before invoking this callback.
      */
     onCompartmentStatePublished?: (sessionId: string) => void;
+    /**
+     * Called once an incremental run has read its chunk, with the chunk's raw
+     * message ordinals. A pass that waits for the run names the chunk if the
+     * wait runs out.
+     */
+    onChunkSelected?: (chunk: { start: number; end: number }) => void;
     /** Live recomp-phase progress callback (sidebar / status). The runner emits
      *  "recomp"-phase updates (start + each pass); the caller owns the migration
      *  and terminal (done/failed) phases. Best-effort, never throws into the loop. */
@@ -220,11 +247,9 @@ export interface CompartmentRunnerDeps<
     /**
      * Called synchronously the moment the runner commits to a REAL historian
      * pass — after every no-op early-return (stale/empty snapshot, nothing to
-     * compact, drain-quota) and immediately before the first `await`. Lets
-     * `startCompartmentAgent` distinguish a fire-and-forget run that actually
-     * started from one that no-op'd synchronously, so a no-op does not leave
-     * the rest of the transform pass believing a historian is in progress
-     * (which would defer queued drop ops — the production livelock).
+     * compact, drain-quota) and immediately before the first `await`. Background
+     * starts reach this callback only after yielding to the transform; the
+     * active-run registration includes the scheduled startup until it settles.
      */
     onHistorianRunStarted?: () => void;
     /** Manual wrapup bypasses the pressure-window quota but keeps the no-progress breaker. */
@@ -243,6 +268,8 @@ export interface CandidateCompartment {
     endMessage: number;
     startMessageId: string;
     endMessageId: string;
+    startBlockIndex?: number | null;
+    endBlockIndex?: number | null;
     title: string;
     /** v2: P1 tier text (mirror). v1/compressor: flat content. */
     content: string;
@@ -264,6 +291,8 @@ export interface HistorianRunResult {
     ok: boolean;
     result?: string;
     error?: string;
+    /** Select a failure reason suitable for durable storage where the source is known. */
+    failureReason?: string;
     dumpPath?: string;
     invocationId?: number;
 }
@@ -293,7 +322,12 @@ export type ValidatedHistorianPassResult =
            */
           invocationId?: number | null;
       }
-    | { ok: false; error: string; invocationId?: number | null };
+    | {
+          ok: false;
+          error: string;
+          failureReason?: string;
+          invocationId?: number | null;
+      };
 
 export interface StoredCompartmentRange {
     startMessage: number;

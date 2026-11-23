@@ -70,13 +70,16 @@ export function contextHost() {
 				messages,
 			);
 		},
-		assertRefused(served: unknown[], pristine: unknown[]) {
+		assertRefused(
+			served: unknown[],
+			pristine: unknown[],
+			expectedMessage = "Magic Context could not safely prepare this turn; send your message again.",
+		) {
 			expect(controller.signal.aborted).toBe(true);
 			expect(entries).toHaveLength(1);
-			expect(entries[0]?.data).toEqual({
-				message:
-					"Magic Context could not safely prepare this turn; send your message again.",
-			});
+			const data = entries[0]?.data as { message?: string } | undefined;
+			expect(data?.message).toStartWith(expectedMessage);
+			expect(data?.message).toMatch(/stage=.+ elapsed=\d+ms recovery=.+/);
 			expect(renderers.has(entries[0]?.customType ?? "")).toBe(true);
 			// MC must retain its callback input; the host owns any later cloning
 			// or restoration of system messages in the final served transcript.

@@ -1,12 +1,14 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-
+import { appendCompartments } from "../../features/magic-context/compartment-storage";
+import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     closeDatabase,
+    getHistorianFailureState,
     getPendingOps,
     getTagsBySession,
     insertTag,
@@ -14,17 +16,178 @@ import {
     openDatabase,
     queuePendingOp,
 } from "../../features/magic-context/storage";
+import { recordOverflowDetected } from "../../features/magic-context/storage-meta-persisted";
 import type { SessionMeta } from "../../features/magic-context/types";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { applyPendingOperations } from "./apply-operations";
 import {
     checkCompartmentTrigger,
     formatProjectedPostDropPercentage,
     type InMemoryTailSource,
 } from "./compartment-trigger";
+import { projectLkgEntry } from "./lkg-replay";
+import {
+    capturePendingDropEligibility,
+    createPendingDropEligibilityCache,
+    pendingDropEligibilityKey,
+} from "./pending-drop-eligibility";
+import { resolveOpenCodeProtectedTailBoundary } from "./protected-tail-boundary";
+import { withRawMessageProvider } from "./read-session-chunk";
 import type { RawMessage } from "./read-session-raw";
+import type { TagTarget } from "./tag-messages";
+import { prewarmTagOwners } from "./tag-owner-warmup";
+
+it("does not fire at 88.3% for a tiny capped head even when later eligible history is large", () => {
+    useTempDataHome("compartment-trigger-capped-head-");
+    const db = openDatabase();
+    const sessionId = "ses-capped-299";
+    seedTriggerPolicy(db, sessionId);
+    appendCompartments(db, sessionId, [
+        {
+            sequence: 0,
+            startMessage: 1,
+            endMessage: 298,
+            startMessageId: "m1",
+            endMessageId: "m298",
+            title: "Earlier history",
+            content: "Earlier history",
+        },
+    ]);
+    const messages = Array.from({ length: 473 }, (_, index) =>
+        rawTextMessage(
+            index + 1,
+            `m${index + 1}`,
+            index === 0 || index === 472 ? "user" : "assistant",
+            index === 298
+                ? "small ".repeat(250)
+                : index === 299
+                  ? "large ".repeat(100_000)
+                  : "history ".repeat(400),
+        ),
+    );
+    for (const message of messages) {
+        insertCoveredMessageTag(
+            db,
+            sessionId,
+            message.id,
+            message.ordinal,
+            message.ordinal === 299 ? 258 : message.ordinal === 300 ? 100_000 : 400,
+        );
+    }
+    const oldNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+        withRawMessageProvider(sessionId, { readMessages: () => messages }, () => {
+            const usage = { percentage: 88.3, inputTokens: 180_138 };
+            const boundary = resolveOpenCodeProtectedTailBoundary({
+                db,
+                sessionId,
+                mode: "trigger",
+                contextLimit: 204_000,
+                executeThresholdPercentage: 90,
+                usage,
+                usageSource: "live",
+            });
+            expect(boundary.eligibleEndOrdinal).toBe(300);
+            for (let turn = 0; turn < 2; turn++) {
+                const result = checkCompartmentTrigger(
+                    db,
+                    sessionId,
+                    makeSessionMeta(sessionId, 88.3),
+                    usage,
+                    88.3,
+                    90,
+                    20_000,
+                    undefined,
+                    { enabled: false, min_clusters: 3 },
+                    [],
+                    204_000,
+                );
+                expect(result.shouldFire).toBe(false);
+            }
+            expect(getHistorianFailureState(db, sessionId).failureCount).toBe(0);
+        });
+    } finally {
+        if (oldNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = oldNodeEnv;
+    }
+});
+
+it.each([
+    { name: "routine small head", words: 300, percentage: 87, recovery: false, fires: false },
+    {
+        name: "enough removable history",
+        words: 3_000,
+        percentage: 87,
+        recovery: false,
+        fires: true,
+    },
+    { name: "95% emergency", words: 300, percentage: 95, recovery: false, fires: true },
+    { name: "overflow latch", words: 300, percentage: 87, recovery: true, fires: true },
+])("force trigger uses removable history for $name", ({
+    name,
+    words,
+    percentage,
+    recovery,
+    fires,
+}) => {
+    useTempDataHome("compartment-trigger-force-minimum-");
+    const db = openDatabase();
+    const sessionId = `ses-force-minimum-${name}`;
+    seedTriggerPolicy(db, sessionId);
+    if (recovery) recordOverflowDetected(db, sessionId, undefined);
+    const messages: RawMessage[] = [
+        rawTextMessage(1, "older", "user", "earlier ".repeat(words)),
+        {
+            ordinal: 2,
+            id: "result",
+            role: "assistant",
+            parts: [
+                {
+                    type: "tool",
+                    tool: "read",
+                    callID: "read-file",
+                    state: {
+                        status: "completed",
+                        input: { path: "file.txt" },
+                        output: "tool output ".repeat(20_000),
+                    },
+                },
+            ],
+        },
+        rawTextMessage(3, "current", "user", "protected ".repeat(8_000)),
+    ];
+    const oldNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+        withRawMessageProvider(sessionId, { readMessages: () => messages }, () => {
+            const result = checkCompartmentTrigger(
+                db,
+                sessionId,
+                makeSessionMeta(sessionId, percentage),
+                { percentage, inputTokens: percentage * 1_000 },
+                percentage,
+                65,
+                20_000,
+                undefined,
+                { enabled: false, min_clusters: 3 },
+                [],
+                100_000,
+            );
+            expect(result.shouldFire).toBe(fires);
+            if (fires) {
+                expect(result.reason).toBe("force_band");
+                if (recovery) expect(result.boundarySnapshot?.recovery).toBe(true);
+            }
+        });
+    } finally {
+        if (oldNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = oldNodeEnv;
+    }
+});
 
 it("formats an unavailable post-drop projection without a percent suffix", () => {
     expect(formatProjectedPostDropPercentage(null)).toBe("none");
@@ -61,7 +224,7 @@ afterEach(() => {
 });
 
 function useTempDataHome(prefix: string): void {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = createTestTempDirFromPath(join(tmpdir(), prefix));
     tempDirs.push(dir);
     process.env.XDG_DATA_HOME = dir;
 }
@@ -268,6 +431,40 @@ describe("checkCompartmentTrigger", () => {
         );
 
         expect(result).toEqual(fullResult);
+        expect(first.partReads()).toBe(0);
+        expect(second.partReads()).toBe(0);
+    });
+
+    it("treats a message as tag-covered when its text tags carry content-derived ids", () => {
+        // Pi re-keys a drifted message's text tags by content instead of by part
+        // position; the cheap gate must still see that message as covered.
+        useTempDataHome("compartment-trigger-memory-text-tag-ids-");
+        const db = openDatabase();
+        const sessionId = "ses-memory-text-tag-ids";
+        seedTriggerPolicy(db, sessionId);
+        const first = observedRawTextMessage(1, "m-text-1", "user", "small tail");
+        const second = observedRawTextMessage(2, "m-text-2", "assistant", "small response");
+        const digests = `${"a".repeat(64)}:${"b".repeat(64)}`;
+        insertCoveredMessageTag(db, sessionId, `m-text-1:mc-text-v1:${digests}:o0`, 1, 100);
+        insertCoveredMessageTag(db, sessionId, `m-text-2:mc-text-v1:${digests}:o0`, 2, 50);
+
+        const result = checkCompartmentTrigger(
+            db,
+            sessionId,
+            makeSessionMeta(sessionId, 25),
+            { percentage: 25, inputTokens: 50_000 },
+            25,
+            65,
+            1_000,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            inMemoryTail([first.message, second.message], 50_000),
+        );
+
+        expect(result).toEqual({ shouldFire: false });
+        // A covered message is never re-estimated from its parts.
         expect(first.partReads()).toBe(0);
         expect(second.partReads()).toBe(0);
     });
@@ -489,6 +686,19 @@ describe("checkCompartmentTrigger", () => {
         insertTag(db, "ses-projected", "m-1", "message", 800, 1);
         insertTag(db, "ses-projected", "m-2", "message", 200, 2);
         queuePendingOp(db, "ses-projected", 1, "drop", 1);
+        let content = "a".repeat(800);
+        const targets = new Map<number, TagTarget>([
+            [
+                1,
+                {
+                    getContent: () => content,
+                    setContent: (replacement) => {
+                        content = replacement;
+                        return true;
+                    },
+                },
+            ],
+        ]);
 
         const evaluate = (ride: "none" | "publishedHistory" | "explicitFlush") =>
             checkCompartmentTrigger(
@@ -512,6 +722,7 @@ describe("checkCompartmentTrigger", () => {
                     explicitFlush: ride === "explicitFlush",
                     publishedHistory: ride === "publishedHistory",
                 },
+                capturePendingDropEligibility(targets, new Set()),
             );
         const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
         try {
@@ -524,7 +735,8 @@ describe("checkCompartmentTrigger", () => {
             // Published history permits the pending drop to apply on the publication pass.
             expect(evaluate("explicitFlush")).toEqual({ shouldFire: false });
             expect(evaluate("publishedHistory")).toEqual({ shouldFire: false });
-            applyPendingOperations("ses-projected", db, new Map(), new Set());
+            applyPendingOperations("ses-projected", db, targets, new Set());
+            expect(content).toBe("[dropped §1§]");
             expect(getPendingOps(db, "ses-projected")).toHaveLength(0);
             expect(
                 getTagsBySession(db, "ses-projected").find((tag) => tag.tagNumber === 1)?.status,
@@ -541,7 +753,83 @@ describe("checkCompartmentTrigger", () => {
         }
     });
 
-    it("projects aged reasoning only when the provider can clear it from the wire", () => {
+    it("the redundancy skip never credits a ride a held pass cannot take", () => {
+        useTempDataHome("compartment-trigger-held-ride-");
+        createOpenCodeDb("ses-held-ride", [
+            { id: "m-1", role: "user", text: "a ".repeat(3500) },
+            { id: "m-2", role: "assistant", text: "done" },
+            { id: "m-3", role: "user", text: "b ".repeat(3500) },
+            { id: "m-4", role: "assistant", text: "done" },
+            { id: "m-5", role: "user", text: "c ".repeat(3500) },
+            { id: "m-6", role: "assistant", text: "done" },
+            ...Array.from({ length: 5 }, (_, i) => ({
+                id: `m-${i + 7}`,
+                role: "user",
+                text: `protected ${i}`,
+            })),
+        ]);
+        const db = openDatabase();
+        insertTag(db, "ses-held-ride", "m-1", "message", 800, 1);
+        insertTag(db, "ses-held-ride", "m-2", "message", 200, 2);
+        queuePendingOp(db, "ses-held-ride", 1, "drop", 1);
+        const targets = new Map<number, TagTarget>([
+            [1, { getContent: () => "a".repeat(800), setContent: () => true }],
+        ]);
+        const evaluate = (gate?: { signedThinkingHold: boolean; emergency?: boolean }) =>
+            checkCompartmentTrigger(
+                db,
+                "ses-held-ride",
+                makeSessionMeta("ses-held-ride", 60),
+                { percentage: 61, inputTokens: 122_000 },
+                60,
+                63,
+                6500,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                {
+                    hardFold: false,
+                    force: false,
+                    explicitFlush: true,
+                    publishedHistory: true,
+                    ...(gate
+                        ? {
+                              permission: {
+                                  signedThinkingHold: gate.signedThinkingHold,
+                                  firstRender: false,
+                                  emergency: gate.emergency === true,
+                              },
+                          }
+                        : {}),
+                },
+                capturePendingDropEligibility(targets, new Set()),
+            );
+        const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        try {
+            // An unheld pass takes the flush ride, so the queued drop makes the
+            // summarizer redundant on this pass.
+            expect(evaluate({ signedThinkingHold: false })).toEqual({ shouldFire: false });
+            // A held pass cancels its flush and history rides: the drop stays queued,
+            // so the skip must not count it and the historian fires.
+            expect(evaluate({ signedThinkingHold: true })).toMatchObject({
+                shouldFire: true,
+                reason: "projected_headroom",
+            });
+            // Emergency pressure admits work even on a held pass.
+            expect(evaluate({ signedThinkingHold: true, emergency: true })).toEqual({
+                shouldFire: false,
+            });
+            expect(getPendingOps(db, "ses-held-ride")).toHaveLength(1);
+        } finally {
+            log.mockRestore();
+        }
+    });
+
+    it("projects over-budget reasoning only when the provider can clear it from the wire", async () => {
         // Match issue #274's shape: at 36.8% usage, 70% of tagged bytes are
         // aged reasoning. Counting it as reclaimable projects 11.0%, below the
         // 16.2% post-drop target; a provider that cannot clear it must instead
@@ -566,6 +854,13 @@ describe("checkCompartmentTrigger", () => {
         // enough for clearing because tag 51 establishes the age cutoff.
         insertTag(db, sessionId, "m-1", "message", 299, 1, 700);
         insertTag(db, sessionId, "m-11", "message", 1, 51);
+        expect(
+            await prewarmTagOwners(
+                db,
+                sessionId,
+                sessionDecisionCalibration(db, sessionId).proseRatio,
+            ),
+        ).toBe(true);
         const runTrigger = (reasoningProjection: {
             providerID?: string;
             canClearReasoning?: boolean;
@@ -633,6 +928,18 @@ describe("checkCompartmentTrigger", () => {
             undefined,
             undefined,
             { hardFold: false, force: true, explicitFlush: false, publishedHistory: false },
+            capturePendingDropEligibility(
+                new Map([
+                    [
+                        1,
+                        {
+                            getContent: () => "a".repeat(800),
+                            setContent: () => true,
+                        },
+                    ],
+                ]),
+                new Set(),
+            ),
         );
 
         expect(result).toEqual({ shouldFire: false });
@@ -644,6 +951,120 @@ describe("checkCompartmentTrigger", () => {
             ),
         ).toBe(true);
         log.mockRestore();
+    });
+
+    it("does not skip the historian at 95% when queued drops are active_thinking or protected", () => {
+        useTempDataHome("compartment-trigger-blocked-drops-");
+        const sessionId = "ses-blocked-drops";
+        createOpenCodeDb(sessionId, [
+            { id: "m-1", role: "user", text: "a ".repeat(3500) },
+            { id: "m-2", role: "assistant", text: "b ".repeat(3500) },
+            { id: "m-3", role: "user", text: "live prompt" },
+            { id: "m-4", role: "assistant", text: "live response" },
+        ]);
+        const db = openDatabase();
+        insertTag(db, sessionId, "m-1", "message", 800, 1);
+        insertTag(db, sessionId, "m-2", "message", 200, 2);
+        queuePendingOp(db, sessionId, 1, "drop", 1);
+        queuePendingOp(db, sessionId, 2, "drop", 1);
+        const targets = new Map<number, TagTarget>([
+            [
+                1,
+                {
+                    thinkingDropProtected: true,
+                    getContent: () => "a".repeat(800),
+                    setContent: () => false,
+                },
+            ],
+            [2, { getContent: () => "b".repeat(200), setContent: () => false }],
+        ]);
+        let eligible: ReadonlySet<number> | undefined;
+        const diagnostics: Record<string, number>[] = [];
+        expect(
+            applyPendingOperations(
+                sessionId,
+                db,
+                targets,
+                new Set([2]),
+                undefined,
+                undefined,
+                [],
+                new Set(),
+                undefined,
+                (batch) => diagnostics.push(batch.reasons),
+                (snapshot) => {
+                    eligible = snapshot;
+                },
+            ),
+        ).toBe(false);
+        expect(diagnostics).toEqual([{ active_thinking: 1, protected: 1 }]);
+        expect(eligible?.size).toBe(0);
+        const evaluate = (snapshot?: ReadonlySet<number>) =>
+            checkCompartmentTrigger(
+                db,
+                sessionId,
+                makeSessionMeta(sessionId, 95),
+                { percentage: 95, inputTokens: 19_000 },
+                95,
+                75,
+                6500,
+                undefined,
+                undefined,
+                undefined,
+                20_000,
+                undefined,
+                undefined,
+                { canClearReasoning: false },
+                { hardFold: false, force: true, explicitFlush: true, publishedHistory: false },
+                snapshot,
+            );
+        expect(evaluate(eligible)).toMatchObject({ shouldFire: true, reason: "force_band" });
+        // Before any apply view exists, an optimistic queue alone cannot suppress history.
+        expect(evaluate()).toMatchObject({ shouldFire: true, reason: "force_band" });
+    });
+
+    it("invalidates queued-drop credit on a new turn or changed protection inputs", () => {
+        useTempDataHome("compartment-trigger-drop-epoch-");
+        const db = openDatabase();
+        const sessionId = "ses-drop-epoch";
+        insertTag(db, sessionId, "m1", "message", 800, 1);
+        const input = projectLkgEntry([
+            { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "request" }] },
+        ]);
+        const nextTurn = projectLkgEntry([
+            { info: { id: "u2", role: "user" }, parts: [{ type: "text", text: "next request" }] },
+        ]);
+        const key = () => pendingDropEligibilityKey(db, sessionId, input, { protectedTools: 3 });
+        const cache = createPendingDropEligibilityCache();
+        const targets = new Map<number, TagTarget>([
+            [1, { getContent: () => "a".repeat(800), setContent: () => true }],
+        ]);
+        const liveView = capturePendingDropEligibility(targets, new Set());
+        expect(liveView.has(1)).toBe(true);
+        cache.record(sessionId, key(), liveView);
+        expect(cache.read(sessionId, key())?.has(1)).toBe(true);
+        expect(
+            cache.read(
+                sessionId,
+                pendingDropEligibilityKey(db, sessionId, nextTurn, { protectedTools: 3 }),
+            ),
+        ).toBeUndefined();
+        // A formerly blocked drop gets credit only after the current apply view admits it.
+        cache.record(sessionId, key(), capturePendingDropEligibility(targets, new Set([1])));
+        expect(cache.read(sessionId, key())?.has(1)).toBe(false);
+        const nextKey = pendingDropEligibilityKey(db, sessionId, nextTurn, { protectedTools: 3 });
+        expect(cache.read(sessionId, nextKey)).toBeUndefined();
+        cache.record(sessionId, nextKey, capturePendingDropEligibility(targets, new Set()));
+        expect(cache.read(sessionId, nextKey)?.has(1)).toBe(true);
+        expect(
+            cache.read(
+                sessionId,
+                pendingDropEligibilityKey(db, sessionId, nextTurn, { protectedTools: 4 }),
+            ),
+        ).toBeUndefined();
+        cache.record(sessionId, key(), liveView);
+        insertTag(db, sessionId, "tool-owner", "tool", 50, 2);
+        expect(cache.read(sessionId, key())).toBeUndefined();
     });
 
     it("keeps raised-threshold usage below the force band on the proactive ladder", () => {

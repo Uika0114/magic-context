@@ -1,23 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	MEMORY_MURAL_BLOCK,
 	MEMORY_MURAL_GUIDANCE,
 } from "@magic-context/core/agents/magic-context-prompt";
+import { insertMemory } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import { resolveMuralWire } from "@magic-context/core/features/magic-context/mural/render-trigger";
+import {
+	computeCueContentHash,
+	setMuralCue,
+} from "@magic-context/core/features/magic-context/mural/storage-mural-cues";
 import { getOrCreateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import {
 	clearModelsDevCache,
 	refreshModelLimitsFromApi,
 } from "@magic-context/core/shared/models-dev-cache";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
+import { clearContextHandlerSession } from "./context-handler";
 import {
 	__test,
 	injectM0M1Pi,
 	type PiM0M1State,
 } from "./inject-compartments-pi";
+import {
+	__test as hygieneTest,
+	measurePiTailHygiene,
+} from "./tail-hygiene-walk-pi";
 import { createTestDb, textOf, userMessage } from "./test-utils.test";
 
 const SESSION_ID = "ses_pi_mural_inject";
@@ -86,6 +97,39 @@ function findM0Image(messages: Array<{ content?: unknown }>): {
 }
 
 describe("Pi m[0] mural image fold (on-demand render → wire)", () => {
+	it("session teardown frees mural and hygiene bodies without changing persisted replay bytes", () => {
+		const db = createTestDb();
+		try {
+			getOrCreateSessionMeta(db, SESSION_ID);
+			const first = [userMessage("hello")];
+			injectM0M1Pi(
+				baseState({ mural: muralOption() }),
+				db,
+				first as never,
+				undefined,
+				true,
+			);
+			measurePiTailHygiene({
+				messages: first,
+				tags: [],
+				protectedTagNumbers: new Set(),
+			});
+			expect(__test.hasMuralProcessCache(SESSION_ID)).toBe(true);
+			expect(hygieneTest.contentMemoStats().bytes).toBeGreaterThan(0);
+			clearContextHandlerSession(SESSION_ID);
+			expect(__test.hasMuralProcessCache(SESSION_ID)).toBe(false);
+			expect(hygieneTest.contentMemoStats()).toMatchObject({
+				entries: 0,
+				bytes: 0,
+			});
+			const replay = [userMessage("hello")];
+			injectM0M1Pi(baseState(), db, replay as never, undefined, false);
+			expect(JSON.stringify(replay)).toBe(JSON.stringify(first));
+		} finally {
+			__test.clearPiMuralProcessCache(SESSION_ID);
+			closeQuietly(db);
+		}
+	});
 	it("replays a pre-legend baseline unchanged until the next HARD fold", () => {
 		const db = createTestDb();
 		try {
@@ -100,8 +144,8 @@ describe("Pi m[0] mural image fold (on-demand render → wire)", () => {
 			);
 			const meta = getOrCreateSessionMeta(db, SESSION_ID);
 			const legacy = Buffer.from(
-				meta
-					.cachedM0Bytes!.toString("utf8")
+				meta.cachedM0Bytes
+					?.toString("utf8")
 					.replace(`${MEMORY_MURAL_GUIDANCE}\n`, ""),
 			);
 			db.prepare(
@@ -239,7 +283,7 @@ describe("Pi m[0] mural image fold (on-demand render → wire)", () => {
 				undefined,
 				false,
 			);
-			expect(disabled.m0Reason).toBe("render_config");
+			expect(disabled.m0Reason).toBe("render_config:mural(true→false)");
 			expect(disabled.m0Materialized).toBe(true);
 			expect(findM0Image(disabledMessages)).toBeNull();
 			expect(textOf(disabledMessages[0])).not.toContain("<memory-mural>");
@@ -292,7 +336,9 @@ describe("Pi m[0] mural image fold (on-demand render → wire)", () => {
 				undefined,
 				false,
 			);
-			expect(changed.m0Reason).toBe("render_config");
+			expect(changed.m0Reason).toBe(
+				"render_config:budget(m1000-h2000→m1001-h2000)",
+			);
 			expect(changed.m0Materialized).toBe(true);
 
 			const unchanged = injectM0M1Pi(
@@ -395,7 +441,9 @@ describe("Pi m[0] mural image fold (on-demand render → wire)", () => {
 	});
 
 	it("stays text-only when the model has no vision metadata (fail closed)", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "mc-pi-mural-novision-"));
+		const tempDir = createTestTempDirFromPath(
+			join(tmpdir(), "mc-pi-mural-novision-"),
+		);
 		const originalXdgData = process.env.XDG_DATA_HOME;
 		process.env.XDG_DATA_HOME = tempDir;
 		clearModelsDevCache();
@@ -461,7 +509,7 @@ describe("resolveMuralWire Pi provider-prefix translation", () => {
 	beforeEach(() => {
 		// Isolate the persisted models-dev cache so vision seeds never touch the
 		// real ~/.local/share tree or leak across cases via cold-start reload.
-		tempDir = mkdtempSync(join(tmpdir(), "mc-pi-mural-models-"));
+		tempDir = createTestTempDirFromPath(join(tmpdir(), "mc-pi-mural-models-"));
 		originalXdgData = process.env.XDG_DATA_HOME;
 		process.env.XDG_DATA_HOME = tempDir;
 		clearModelsDevCache();
@@ -529,6 +577,125 @@ describe("resolveMuralWire Pi provider-prefix translation", () => {
 			expect(wire.supportsVision).toBe(false);
 			expect(wire.dataUrl).toBeUndefined();
 		} finally {
+			closeQuietly(db);
+		}
+	});
+});
+
+describe("Pi mural with cues the font cannot draw", () => {
+	let tempDir: string;
+	let originalXdgData: string | undefined;
+
+	beforeEach(async () => {
+		// Isolate the persisted models-dev cache, then record a vision-capable
+		// model so the mural is resolved on the first render.
+		tempDir = createTestTempDirFromPath(join(tmpdir(), "mc-pi-mural-glyphs-"));
+		originalXdgData = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = tempDir;
+		clearModelsDevCache();
+		await refreshModelLimitsFromApi({
+			config: {
+				providers: async () => ({
+					data: {
+						providers: [
+							{
+								id: "anthropic",
+								models: {
+									"claude-sonnet-4": {
+										limit: { context: 200_000, input: 200_000 },
+										modalities: { input: ["text", "image"] },
+									},
+								},
+							},
+						],
+					},
+				}),
+			},
+		} as never);
+	});
+	afterEach(() => {
+		if (originalXdgData === undefined) delete process.env.XDG_DATA_HOME;
+		else process.env.XDG_DATA_HOME = originalXdgData;
+		try {
+			rmSync(tempDir, { recursive: true, force: true });
+		} catch {
+			/* ignore */
+		}
+		clearModelsDevCache();
+	});
+
+	function seedCuedPool(
+		db: ReturnType<typeof createTestDb>,
+		project: string,
+		cue: (index: number) => string,
+	): void {
+		for (let index = 0; index < 20; index++) {
+			const content = `pool memory ${index}: ${"rule text ".repeat(20)}`;
+			const memory = insertMemory(db, {
+				projectPath: project,
+				category: "PROJECT_RULES",
+				content,
+				importance: 50,
+			});
+			setMuralCue(
+				db,
+				project,
+				memory.id,
+				cue(index),
+				computeCueContentHash(content),
+			);
+		}
+	}
+
+	function firstRender(
+		db: ReturnType<typeof createTestDb>,
+		sessionId: string,
+		projectIdentity: string,
+	) {
+		getOrCreateSessionMeta(db, sessionId);
+		const messages = [userMessage("hello")];
+		const result = injectM0M1Pi(
+			baseState({
+				sessionId,
+				projectIdentity,
+				muralEnabled: true,
+				// Small enough that every memory overflows into the mural.
+				injectionBudgetTokens: 100,
+			}),
+			db,
+			messages as never,
+			undefined,
+			true,
+		);
+		expect(result.m0Materialized).toBe(true);
+		return messages;
+	}
+
+	it("sends neither an image nor the mural block for a Chinese-only pool", () => {
+		const db = createTestDb();
+		try {
+			seedCuedPool(
+				db,
+				"git:pi-mural-zh",
+				(index) => `缓存写入 ${index} → 破坏`,
+			);
+			seedCuedPool(
+				db,
+				"git:pi-mural-en",
+				(index) => `cache write ${index} → ABI break`,
+			);
+
+			const chinese = firstRender(db, `${SESSION_ID}_zh`, "git:pi-mural-zh");
+			expect(textOf(chinese[0])).not.toContain("<memory-mural>");
+			expect(findM0Image(chinese)).toBeNull();
+
+			// The same setup with drawable cues sends the image, so the absence
+			// above comes from the cues rather than from the fixture.
+			const english = firstRender(db, `${SESSION_ID}_en`, "git:pi-mural-en");
+			expect(textOf(english[0])).toContain(MEMORY_MURAL_BLOCK);
+			expect(findM0Image(english)?.mimeType).toBe("image/png");
+		} finally {
+			__test.clearPiMuralProcessCache();
 			closeQuietly(db);
 		}
 	});

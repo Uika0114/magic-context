@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { PluginInput } from "@opencode-ai/plugin";
 
 import {
@@ -10,6 +10,7 @@ import {
 } from "../../shared/auto-update-provenance";
 import { getOpenCodeStorageDir } from "../../shared/data-path";
 import { log } from "../../shared/logger";
+import { writeStorageFileAtomicSync } from "../../shared/storage-permissions";
 import { resolveInstallContext } from "./cache";
 import {
     extractChannel,
@@ -43,6 +44,18 @@ const PENDING_UPDATE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 function warn(message: string): void {
     log(`WARN: ${message}`);
+}
+
+/**
+ * Maps the plugin's `auto_update` setting to checker options. `false` turns
+ * the checker off entirely so no npm request is made, matching the host
+ * updater's disable behavior.
+ */
+export function autoUpdateCheckerOptionsFromConfig(
+    autoUpdateSetting: boolean | undefined,
+): Pick<AutoUpdateCheckerOptions, "enabled" | "autoUpdate"> {
+    const enabled = autoUpdateSetting !== false;
+    return { enabled, autoUpdate: enabled };
 }
 
 /**
@@ -171,10 +184,7 @@ function checkStatePath(storageDir: string | null): string {
 }
 
 function writeCheckState(path: string, state: AutoUpdateCheckState): void {
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.tmp.${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, "utf-8");
-    renameSync(tmp, path);
+    writeStorageFileAtomicSync(path, `${JSON.stringify(state, null, 2)}\n`);
 }
 
 function claimCheckSlot(storageDir: string | null, intervalMs: number): boolean {
@@ -224,16 +234,11 @@ function writePendingUpdateMarker(
 ): void {
     recordUpdaterPinnedSpec(storageDir, update.spec);
     try {
-        const dir = storageDir ?? dirname(pendingMarkerPath(storageDir));
-        mkdirSync(dir, { recursive: true });
         const path = pendingMarkerPath(storageDir);
-        const temp = `${path}.tmp.${process.pid}`;
-        writeFileSync(
-            temp,
+        writeStorageFileAtomicSync(
+            path,
             `${JSON.stringify({ spec: update.spec, version, configPaths: update.configPaths, writtenAt: Date.now() }, null, 2)}\n`,
-            "utf-8",
         );
-        renameSync(temp, path);
     } catch (err) {
         warn(`[auto-update-checker] Could not write pending update marker: ${String(err)}`);
     }

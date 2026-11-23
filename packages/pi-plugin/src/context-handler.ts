@@ -24,8 +24,7 @@
  *
  * Error handling: ordinary thrown errors are caught and logged, then the
  * original messages pass through unmodified — the same fail-open
- * philosophy as the OpenCode `messages-transform` wrapper (see
- * AUDIT-KNOWN-ISSUES.md for the documented tradeoff). FailClosedBlockingError
+ * philosophy as the OpenCode `messages-transform` wrapper. FailClosedBlockingError
  * is rethrown so deterministic inoperability cannot silently degrade to
  * native compaction.
  */
@@ -50,19 +49,21 @@ import {
 } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	clearSessionTracking,
+	scheduleClearAndReindex,
 	scheduleIncrementalIndex,
 	scheduleReconciliation,
 } from "@magic-context/core/features/magic-context/message-index-async";
+import { isPrefixBoundThinkingModel } from "@magic-context/core/features/magic-context/overflow-detection";
 import {
+	decodePiContentDecision,
 	encodePiContentDecision,
-	freezePiContentDecision,
-	getPiContentDecisions,
 } from "@magic-context/core/features/magic-context/pi-content-decisions";
+import { getProtectionWindowForSession } from "@magic-context/core/features/magic-context/protection-window";
 import {
-	computeProtectionWindow,
-	getProtectionWindowForSession,
-} from "@magic-context/core/features/magic-context/protection-window";
-import { newestCtxReduceTagNumbers } from "@magic-context/core/features/magic-context/reclaim-protection";
+	protectedToolTagNumbers,
+	protectedToolTokenCount,
+} from "@magic-context/core/features/magic-context/reclaim-protection";
+import type { RequestToolsChange } from "@magic-context/core/features/magic-context/request-tool-definitions";
 import {
 	createScheduler,
 	parseCacheTtl,
@@ -94,11 +95,10 @@ import {
 	getPendingOpsCount,
 	getPendingPiCompactionMarkerState,
 	getPersistedToolTagAccounting,
+	getProcessedImageStrippedIds,
 	getTagsByNumbers,
 	getTagsBySession,
 	getTagsForPendingOperations,
-	hasPiFallbackMessageTags,
-	hasPiFallbackToolOwnerTags,
 	isWrapupInProgress,
 	setSessionWorkMetrics,
 	updateSessionMeta,
@@ -113,42 +113,68 @@ import {
 	clearHistorianFailureState,
 	clearPersistedReasoningWatermark,
 	clearThinkingBindingRecoveryIf,
+	EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
+	flushAutoSearchHintDecisionRetirement,
 	getAutoSearchHintDecisions,
 	getEmergencyInputSample,
 	getHistorianFailureState,
 	getNoteNudgeAnchors,
+	getOverflowState,
+	getPersistedTodoSyntheticAnchor,
 	isProviderOverflowFailClosedProven,
 	type NoteNudgeAnchor,
 	type PendingPiCompactionMarker,
-	pruneAutoSearchHintDecisions,
 	pruneNoteNudgeAnchors,
 	resolveEpochFloorForPass,
 	setEmergencyDropSample,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { getNativeReplayState } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { getSourceContents } from "@magic-context/core/features/magic-context/storage-source";
+import { tagIdentityRevisionKey } from "@magic-context/core/features/magic-context/storage-tag-identity-revision";
+import {
+	findPiTagIdentityConflict,
+	getPiMessageTagCandidates,
+	getToolTagNumberByOwner,
+	hasPiFallbackMessageTags as hasPersistedPiFallbackMessageTags,
+	hasPiFallbackToolOwnerTags as hasPersistedPiFallbackToolOwnerTags,
+	PiTagIdentityConflictError,
+} from "@magic-context/core/features/magic-context/storage-tags";
 import {
 	createTagger,
 	type Tagger,
 } from "@magic-context/core/features/magic-context/tagger";
 import {
+	freezeTemporalDecisions,
+	observeTemporalDecisions,
+} from "@magic-context/core/features/magic-context/temporal-decisions";
+import {
 	findNewestPiAssistantEntryId,
+	hasPendingPiSystemPromptHashChange,
 	normalizeMaterializeReason,
+	notePiSystemPromptHashChange,
 	recordPendingPiTransformDecision,
 	schedulePiTransformDecisionResolve,
 } from "@magic-context/core/features/magic-context/transform-decision-log";
 import { computePiWorkMetrics } from "@magic-context/core/features/magic-context/work-metrics";
+import { activeAnthropicTurnStart } from "@magic-context/core/hooks/magic-context/active-anthropic-turn";
 import {
 	applyFlushedStatuses,
 	applyPendingOperations,
 	convertLegacyToolSkeletons,
 	foldBustsServedPrefix,
+	prepareAgedToolSkeletonConversions,
+	prepareFlushedToolRemovals,
 	RECENT_TOOL_SKELETON_WINDOW,
 } from "@magic-context/core/hooks/magic-context/apply-operations";
 import {
-	hasReclaimRide,
+	prefixMutationPermitted,
 	reclaimRideLabel,
+	reclaimRidePermitted,
 } from "@magic-context/core/hooks/magic-context/cache-busting-signals";
+import {
+	type CavemanWordRules,
+	cavemanWordRulesForLanguage,
+} from "@magic-context/core/hooks/magic-context/caveman";
 import { replayCavemanCompression } from "@magic-context/core/hooks/magic-context/caveman-cleanup";
 import {
 	rearmChannel2AfterCoverageAdvancingHardFold,
@@ -156,20 +182,57 @@ import {
 } from "@magic-context/core/hooks/magic-context/channel2-cycle";
 import { checkCompartmentTrigger } from "@magic-context/core/hooks/magic-context/compartment-trigger";
 import { evaluateChannel2 } from "@magic-context/core/hooks/magic-context/ctx-reduce-nudge";
+import { calibrationForModelKey } from "@magic-context/core/hooks/magic-context/decision-calibration";
+import { DegradedPassRefusalError } from "@magic-context/core/hooks/magic-context/degraded-pass-refusal";
 import { deriveTriggerBudget } from "@magic-context/core/hooks/magic-context/derive-budgets";
 import {
 	type DroppedTokenReduction,
 	estimateDroppedTokensFromTagReductions,
 } from "@magic-context/core/hooks/magic-context/dropped-token-estimate";
-import { EmergencyFailClosedError } from "@magic-context/core/hooks/magic-context/emergency-fail-closed";
+import { tagsSinceReading } from "@magic-context/core/hooks/magic-context/emergency-drop";
+import {
+	contextRefusalError,
+	EmergencyFailClosedError,
+	outgoingContextRefusal,
+} from "@magic-context/core/hooks/magic-context/emergency-fail-closed";
 import {
 	DEFAULT_CONTEXT_LIMIT,
+	historyBudgetPolicyIdentity,
 	resolveExecuteThreshold,
 } from "@magic-context/core/hooks/magic-context/event-resolvers";
+import {
+	clearExecuteReclaimState,
+	estimateExecuteReclaimTokens,
+	maintainExecuteFloorMark,
+	originateExecuteReclaim,
+	readExecuteReclaimState,
+} from "@magic-context/core/hooks/magic-context/execute-reclaim";
 import { foldExecutesThisPass } from "@magic-context/core/hooks/magic-context/fold-execution-gate";
+import { isHistorianDrainBudgetSpent } from "@magic-context/core/hooks/magic-context/historian-drain-gate";
+import {
+	describeHistorianJoinRefusal,
+	type HistorianRunProgress,
+	readHistorianFailureStreak,
+} from "@magic-context/core/hooks/magic-context/historian-failure-report";
 import { getVisibleMemoryIds } from "@magic-context/core/hooks/magic-context/inject-compartments";
 import {
+	hasActiveAnthropicThinkingTurn,
+	latestAssistantTurnStart,
+	protectNewTagMutations,
+} from "@magic-context/core/hooks/magic-context/latest-assistant-turn";
+import {
+	captureOriginalTurn,
+	LATEST_TURN_THINKING_REMOVED_REASON,
+	prepareLatestThinkingRecovery,
+} from "@magic-context/core/hooks/magic-context/latest-thinking-recovery";
+import { loadPersistedLkgSlot } from "@magic-context/core/hooks/magic-context/lkg-persist";
+import {
+	invalidateCleanLkgRecoveryFence,
+	LkgRecoveryFenceError,
+} from "@magic-context/core/hooks/magic-context/lkg-recovery-fence";
+import {
 	markNoteNudgeDelivered,
+	observeNoteNudgeServe,
 	onNoteTrigger,
 	peekNoteNudgeText,
 } from "@magic-context/core/hooks/magic-context/note-nudger";
@@ -184,11 +247,32 @@ import {
 	readRawSessionMessages,
 	setRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
+import {
+	estimateTokens,
+	hasMeaningfulUserText,
+} from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { invalidateTrueRawTokenCache } from "@magic-context/core/hooks/magic-context/read-session-true-raw-tokens";
+import {
+	DEFAULT_KEEP_REASONING_TOKENS,
+	resolveKeepReasoningTokens,
+} from "@magic-context/core/hooks/magic-context/reasoning-budget";
+import { captureOpencodeReasoningBudgetStatus } from "@magic-context/core/hooks/magic-context/reasoning-budget-status";
+import {
+	recoveryAdmissionLimitTokens,
+	recoveryRefusalNotice,
+} from "@magic-context/core/hooks/magic-context/recovery-fit";
+import { evaluateRequestToolsRelease } from "@magic-context/core/hooks/magic-context/request-tools-release";
 import {
 	modelAcceptsEmptyContent,
 	variantChangeBustsProviderCache,
 } from "@magic-context/core/hooks/magic-context/sentinel";
+import {
+	dropServedRecord,
+	noteServedPassPermission,
+	noteServedReplay,
+} from "@magic-context/core/hooks/magic-context/served-check";
+import { decideSignedThinkingHold } from "@magic-context/core/hooks/magic-context/signed-thinking-hold";
+import { servedPrefixMatches } from "@magic-context/core/hooks/magic-context/strict-thinking-prefix";
 import {
 	buildEditSupersessionReclaim,
 	buildSupersessionReclaimOps,
@@ -197,31 +281,58 @@ import {
 import { stripSystemInjection } from "@magic-context/core/hooks/magic-context/system-injection-stripper";
 import { stripTagPrefix } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
 import { formatTailHygienePrefixMismatch } from "@magic-context/core/hooks/magic-context/tail-hygiene-walk";
+import { readServedTemporalDecisions } from "@magic-context/core/hooks/magic-context/temporal-served-projection";
 import {
-	advanceToolReclaimWatermarkToCurrentMax,
+	advanceToolReclaimWatermarkByDistance,
 	buildSyntheticToolReclaimOps,
+	toolReclaimDistanceEntries,
 } from "@magic-context/core/hooks/magic-context/tool-reclaim";
+import {
+	recordUsageRefusal,
+	shouldResetRefusedUsage,
+} from "@magic-context/core/hooks/magic-context/transform-context-state";
+import {
+	logTransformElapsed as logStageElapsed,
+	withTransformTimingSummary,
+} from "@magic-context/core/hooks/magic-context/transform-stage-logger";
+import { getUnpublishedAutoSearchNoHint } from "@magic-context/core/shared/auto-search-lifecycle";
 import { escalationBands } from "@magic-context/core/shared/escalation-bands";
+import { getHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { log, sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
 import { isSaneLimit } from "@magic-context/core/shared/models-dev-cache";
+import { isRecord } from "@magic-context/core/shared/record-type-guard";
+import { recoveryReasoningPrefixes } from "@magic-context/core/shared/recovery-reasoning-prefix";
+import {
+	guardSqliteTransformPass,
+	type Statement as PreparedStatement,
+	withAsyncPrivilegedWriter,
+	withoutSqliteTransformPass,
+	withSqliteBackgroundWriter,
+} from "@magic-context/core/shared/sqlite";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import {
+	buildPersistedDropTargets,
+	isUntaggedAssistantText,
 	TEXT_TAG_IDENTITY_MARKER,
 	tagTranscript,
 } from "@magic-context/core/shared/tag-transcript";
-import { hasTrustedAbsoluteWall } from "@magic-context/core/shared/window-geometry";
 import { logSlowWriteTransaction } from "@magic-context/core/shared/write-transaction-timing";
 import {
 	clearAutoSearchForPiSession,
+	recordPiAutoSearchUserMessage,
 	runAutoSearchHintForPi,
+	takePiAutoSearchUserMessage,
 } from "./auto-search-pi";
 import { clearPiEmbedSessionState } from "./commands/ctx-embed";
 import { sendCtxStatusMessage } from "./commands/pi-command-utils";
 import {
 	type ApplyDeferredPiCompactionMarkerDeps,
 	applyDeferredPiCompactionMarker,
+	clearPiCompactionMarkerDrainLogState,
+	getPiCompactionMarkerDrainErrorFields,
+	logPiCompactionMarkerDrainGateOnce,
 } from "./compaction-marker-manager-pi";
 import {
 	commitPiCompactionModeRecord,
@@ -232,104 +343,265 @@ import {
 	recordPiTransformTiming,
 } from "./context-perf-hooks";
 import {
+	clearPiCtxReduceCallableSession,
+	piCtxReduceCallable,
+	readServedPiCtxReduceCallable,
+	recordServedPiCtxReduceCallable,
+} from "./ctx-reduce-callable-pi";
+import {
 	clearPiChannel1State,
 	getPiChannel1Baseline,
 	setPiChannel1Baseline,
 } from "./ctx-reduce-nudge-pi";
+import { runPiDebugAssertion } from "./debug-assertions-pi";
 import { detectRecentCommit } from "./detect-recent-commit";
+import {
+	cancelPiAbandonedPendingDrops,
+	piDropBranchIds,
+	reconcilePiDropBranches,
+	trackPiDropLeaf,
+} from "./drop-branches-pi";
 import { ensureProjectRegisteredFromPiDirectory } from "./embedding-bootstrap";
+import { hasPiFallbackMessageTags } from "./fallback-tag-probes-pi";
 import {
 	applyPiHeuristicCleanup,
 	type PiHeuristicCleanupResult,
+	snapshotPiEmergencyServedMass,
 } from "./heuristic-cleanup-pi";
+import { readPiHistorianTail } from "./historian-tail-pi";
+import {
+	clearPiHistoryBoundaryRepairSession,
+	repairPiHistoryBoundary,
+} from "./history-boundary-repair-pi";
+import { readHostSystemPrompt } from "./host-system-prompt";
 import {
 	clearM0M1PiCache,
 	clearPiInjectionTokenCountCache,
+	clearPiMuralProcessCache,
 	createPiM0M1PassSnapshot,
 	injectM0M1Pi,
 	mustMaterializePi,
+	type PiFoldHead,
 	type PiM0M1InjectionResult as PiInjectionResult,
 	type PiM0M1PassSnapshot,
 	type PiM0M1State,
 	prepareCachedM0M1PiReplay,
+	resetPiUnplacedCutLog,
 	trimPiMessagesToCachedBoundary,
 } from "./inject-compartments-pi";
-import { canClearNativeReasoning } from "./native-replay-pi";
+import {
+	canClearNativeReasoning,
+	NATIVE_TOOL_REMOVAL_MARKER,
+} from "./native-replay-pi";
 import {
 	applyNativeReasoningReplayPi,
 	applyNativeToolInputReplayPi,
 	authorizePiToolRemoval,
+	PiToolRemovalBatchError,
+	preparePiToolRemovalChecks,
+	preparePiToolRemovalMeasurements,
+	withPiToolRemovalBatch,
 } from "./native-replay-state-pi";
+import { applyNativeResponseTagReplayPi } from "./native-replay-tags-pi";
 import { hasVisibleNoteReadCallPi } from "./note-visibility-pi";
+import {
+	projectPiReplayDrops,
+	protectedPiPassTagNumbers,
+} from "./pass-tag-projection-pi";
+import { adaptPiAppendCompaction } from "./pi-append-compaction";
+import {
+	PI_CONTEXT_BUDGET,
+	PiContextDeadlineError,
+	PiHistorianJoinDeadlineError,
+} from "./pi-context-budget";
 import {
 	resolvePiUsableContextLimit,
 	resolvePiWindowGeometry,
 } from "./pi-context-limit";
-import { registerPiGuardedContext } from "./pi-context-refusal";
 import {
-	getPiHistorianRetryDelayMs,
-	type PiHistorianDeps,
-	runPiHistorian,
-} from "./pi-historian-runner";
+	clearPiContextReceipt,
+	PiContextSupersededError,
+	registerPiGuardedContext,
+} from "./pi-context-refusal";
+import { createPiFallbackIndex } from "./pi-fallback-index";
+import {
+	clearPiFitReclaimInput,
+	clearPiUpperReclaimSession,
+	piFitOverflowPossible,
+	piUpperReclaimCursor,
+	recordPiUpperEstimateReclaim,
+	releasePiUpperEstimateReclaim,
+	requestPiFitReclaimInput,
+	reservePiUpperEstimateReclaim,
+	shouldReclaimPiUpperEstimate,
+} from "./pi-fit-reclaim";
+import { getPiHistorianRetryDelayMs, type PiHistorianDeps, runPiHistorian } from "./pi-historian-runner";
+import {
+	inPiHistorianRootContext,
+	waitForPiHistorianInTurn,
+} from "./pi-historian-turn-wait";
+import { isPiContextEmitEligible } from "./pi-history-cut";
+import { readPiHistoryRetirement } from "./pi-history-retirement";
 import {
 	clearPiLkgSessionState,
 	createPiLkgCoordinator,
 	isTransientPiStorageError,
 	type PiLkgPassSnapshot,
+	type PiLkgSerializedOutput,
+	PiLkgUncapturable,
 	piStorageErrorReason,
 	reconcilePiLkgEntryIds,
 	resolvePiLkgOutputEntryIds,
+	restorePiLkgInputForFit,
 } from "./pi-lkg";
+import { readPiLkgFitEnvelope } from "./pi-lkg-fit-envelope";
 import {
+	piMessageEntryFingerprint as fingerprintPiMessage,
+	piCachedMessageSurvivor,
+} from "./pi-message-identity";
+import {
+	clearPiOrdinalAlignmentSession,
+	inheritPiOrdinalAlignment,
+	isPiOrdinalAlignmentUnanchored,
+	type PiOrdinalAlignment,
+	piRawOrdinalOffsetSource,
+	resolvePiOrdinalAlignment,
+	resolvePiOrdinalAlignmentForContext,
+} from "./pi-ordinal-alignment";
+import {
+	estimatePiOverflowRecoveryInputTokens,
+	piRecoveryFitCalibration,
+	piRecoveryToolImageTokens,
+	piToolImageCostTokens,
+	resolvePiOverflowRecoveryUsage,
+} from "./pi-overflow-recovery";
+import {
+	clearPiLiveUsageClassification,
 	formatPiPressureForLog,
 	isPiLiveUsageRawBranchEstimate,
+	noteRejectedPiUsage,
+	piPressureEvidenceLimit,
+	piProviderUsageWasRejected,
+	recordPiLiveUsageClassification,
 	resolvePiPressureSnapshotWithEstimateGuard,
 } from "./pi-pressure";
-import { assertPiRawFallbackFits, PiStorageBusyError } from "./pi-raw-fallback";
+import { resolvePiProvenInputFloor } from "./pi-proven-floor";
+import {
+	assertPiRawFallbackFits,
+	classifyPiOutgoingFit,
+	estimatePiOutgoingInputTokens,
+	PiDegradedPassError,
+	PiStorageBusyError,
+	piFallbackRefusal,
+} from "./pi-raw-fallback";
+import { readPiRequestToolsFingerprint } from "./pi-request-tools";
+import {
+	notePiPublicationIssue,
+	PiServedEnvelopeUnavailable,
+	publishPiServedNumbers,
+	readPiCommittedServedNumbers,
+} from "./pi-served-identities";
+import {
+	acknowledgePiIdentityRebuilds,
+	claimPiIdentityRebuildFailure,
+	claimPiIdentityRepair,
+	isPiPassEndingError,
+	PI_TAG_IDENTITY_REPAIR_REASON,
+	type PiIdentityRebuild,
+	PiIdentityRepairBatch,
+	queuePiIdentityRebuild,
+	readPiIdentityDecisions,
+	readPiIdentityRebuilds,
+} from "./pi-tag-identity-repair";
 import { injectSyntheticTodowriteForPi } from "./pi-todo-inject";
+import {
+	createPiServedCachedView,
+	type PiServedCachedView,
+	piAssistantToolIdentity,
+	piCachedToolSurvivor,
+} from "./pi-tool-identity";
+import { loadPiToolWireSchema } from "./pi-tool-wire-schema";
 import {
 	applyPiProactiveThinkingStrip,
 	applyPiThinkingBindingRecovery,
+	frozenBindingEntryIds,
+	hasUnfrozenPiThinking,
+	persistPiLatestTurnThinkingRemoval,
+	piBindingStripsAtStart,
+	recordPiBindingStripEndOrder,
 	resolvePiBindingStripOrder,
+	shouldRunPiProactiveThinkingStrip,
+	stripPiThinkingOfIds,
 } from "./provider-error-recovery-pi";
 import {
 	convertEntriesToRawMessagePage,
 	convertEntriesToRawMessages,
-	findLastModelKeyFromBranch,
+	countPiRawMessages,
+	findRestartModelSeedFromBranch,
+	isPiContentFallbackId,
+	isPiIndexFallbackId,
+	piContentFallbackIds,
 	readPiSessionMessagePage,
 	readPiSessionMessages,
+	resolvePiRealStableId,
 	resolvePiStableId,
 } from "./read-session-pi";
 import {
 	buildMessageIdToMaxTag,
 	clearOldReasoningPi,
+	piReasoningClearCutoff,
+	piReasoningStatusMessages,
 	replayClearedReasoningPi,
 	replayStrippedInlineThinkingPi,
 	stripInlineThinkingPi,
 } from "./reasoning-replay-pi";
-import { capturePiServedArray } from "./served-array-ledger";
+import { replayPiReminderStrips } from "./reminder-strip-pi";
+import {
+	capturePiServedArray,
+	clearPiServedArraySession,
+	getPiLastServedArray,
+	getPiServedTagNumbers,
+	PiServedIdentityError,
+} from "./served-array-ledger";
 import { stripPiDroppedPlaceholderMessages } from "./strip-placeholders-pi";
-import { stripPiProcessedImages } from "./strip-processed-images-pi";
+import {
+	piMessagesWithWireImages,
+	piModelAcceptsImages,
+	piToolImageWireTokens,
+	stripPiProcessedImages,
+} from "./strip-processed-images-pi";
 import {
 	adoptPiCompactionSystemSnapshot,
 	isPiSystemEntry,
 	isPiSystemMessageEntry,
 	type PiEffectiveSystemState,
+	placePiInitialSystemAtHead,
 	resolvePiEffectiveSystemState,
 } from "./system-entry-pi";
 import { clearPiSystemPromptSession } from "./system-prompt";
 import {
+	assertPiTagSnapshotReady,
+	cancelPiTagSnapshotSession,
+	ensurePiTagSnapshotReady,
+	getPiActiveTagSnapshotView,
+	getPiPassTagSnapshotView,
+	type PiTagMetadata,
+	prewarmPiTagSnapshot,
+	readPiFallbackTagRows,
+} from "./tag-snapshot-pi";
+import { PiTagHydrationError } from "./tag-snapshot-worker-client-pi";
+import {
 	assertPiTailHygieneContentUnchanged,
-	countRealPiUserMessages,
+	clearPiTailHygieneContentMemo,
 	effectivePiTailHygiene,
 	refreshPiTailHygieneBaseline,
 } from "./tail-hygiene-walk-pi";
 import {
+	collectPiTemporalCandidates,
 	injectPiTemporalMarkers,
 	stripPiLeadingTemporalMarker,
 	withoutPiLeadingTemporalMarker,
 } from "./temporal-awareness-pi";
-import { withTimeout } from "./timeout";
 import {
 	type PiMessageTokenCacheEntry,
 	tokenizePiMessages,
@@ -338,6 +610,32 @@ import { createPiTranscript } from "./transcript-pi";
 
 /** Emergency-block threshold — mirrors OpenCode's >=95% emergency path. */
 const EMERGENCY_BLOCK_PERCENTAGE = 95;
+
+/**
+ * Returns every row whose `tagNumber` equals `number`, from a list sorted by
+ * tag number, using binary search. Legacy stores can hold more than one row
+ * with the same number.
+ */
+function tagsWithNumber<T extends { tagNumber: number }>(
+	sorted: readonly T[],
+	number: number,
+): T[] {
+	let low = 0;
+	let high = sorted.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if ((sorted[middle]?.tagNumber ?? Number.POSITIVE_INFINITY) < number)
+			low = middle + 1;
+		else high = middle;
+	}
+	const rows: T[] = [];
+	for (let index = low; index < sorted.length; index += 1) {
+		const row = sorted[index];
+		if (row?.tagNumber !== number) break;
+		rows.push(row);
+	}
+	return rows;
+}
 
 function newestActiveTagNumbersByCount(
 	tags: readonly { status: string; tagNumber: number }[],
@@ -365,6 +663,7 @@ function isPiHardCacheExpired(
 }
 
 let injectM0M1PiForRun = injectM0M1Pi;
+let resolvePiEffectiveSystemStateForRun = resolvePiEffectiveSystemState;
 let persistReasoningWatermarkForRun = updateSessionMeta;
 let persistStableIdSchemeForRun = updateSessionMeta;
 let afterFallbackAdoptionForTests:
@@ -382,8 +681,45 @@ let mutationGateObserverForTests:
 	  }) => void)
 	| undefined;
 let lkgRecoveryLogObserverForTests: ((message: string) => void) | undefined;
+let pipelineResultObserverForTests:
+	| ((
+			sessionId: string,
+			result: Readonly<
+				Pick<
+					RunPipelineResult,
+					| "prefixBustPermitted"
+					| "bustedThisPass"
+					| "identityRebuilt"
+					| "signedPrefixRewritten"
+				>
+			>,
+	  ) => void)
+	| undefined;
+
+function observePipelineResultForTests(
+	sessionId: string,
+	result: RunPipelineResult,
+): void {
+	pipelineResultObserverForTests?.(sessionId, {
+		prefixBustPermitted: result.prefixBustPermitted,
+		bustedThisPass: result.bustedThisPass,
+		identityRebuilt: result.identityRebuilt,
+		signedPrefixRewritten: result.signedPrefixRewritten,
+	});
+}
 
 let variantChangeLogObserverForTests: ((message: string) => void) | undefined;
+let beforePipelineForTests: (() => Promise<void>) | undefined;
+/** Tests only: each pass's fit-input copies, seen after its first pipeline run. */
+let thinkingFitInputObserverForTests:
+	| ((observation: {
+			sessionId: string;
+			held: boolean;
+			strictThinkingKept: boolean;
+			thinkingCopy: readonly unknown[] | null;
+			fitReclaimCopy: readonly unknown[] | undefined;
+	  }) => void)
+	| undefined;
 
 function logPiLkgRecovery(sessionId: string, message: string): void {
 	lkgRecoveryLogObserverForTests?.(message);
@@ -399,10 +735,33 @@ export const __test = {
 			hard: pendingMaterializationSessions.has(sessionId),
 		};
 	},
+	convertLocatedPiUserEntry,
+	stripMcOwnedPiCompactionSummary,
+	readPiFallbackFingerprintHeaders,
+	/** Override the time duplicate folding leaves for the rest of the pass; returns a restore function. */
+	setPiAdoptionReserveMsForTests(ms: number) {
+		const previous = piAdoptionReserveMs;
+		piAdoptionReserveMs = ms;
+		return () => {
+			piAdoptionReserveMs = previous;
+		};
+	},
+	setBeforePipelineForTests(fn: (() => Promise<void>) | undefined) {
+		const previous = beforePipelineForTests;
+		beforePipelineForTests = fn;
+		return () => {
+			beforePipelineForTests = previous;
+		};
+	},
 	updateSessionProjectTracking,
 	isPiHardCacheExpired,
 	adoptPiFallbackTags,
+	guardPiToolAllocations,
+	guardPiMessageAllocations,
 	buildEntryFingerprintMap,
+	readPiEntryFingerprintCount: () => piEntryFingerprintCount,
+	resolvePiEventEntryIds,
+	readPiEntryAlignmentLaneCounts: () => ({ ...piEntryAlignmentLaneCounts }),
 	buildPiToolOwnerMap,
 	readPiBranchEntriesForContext,
 	getTaggedStableMessageIdsForTests(sessionId: string): ReadonlySet<string> {
@@ -413,11 +772,16 @@ export const __test = {
 	setInFlightHistorianForTests(
 		sessionId: string,
 		promise: Promise<unknown>,
+		progress?: HistorianRunProgress,
 	): () => void {
 		inFlightHistorian.set(sessionId, promise);
+		if (progress) inFlightHistorianProgress.set(sessionId, progress);
 		return () => {
 			if (inFlightHistorian.get(sessionId) === promise) {
 				inFlightHistorian.delete(sessionId);
+			}
+			if (progress && inFlightHistorianProgress.get(sessionId) === progress) {
+				inFlightHistorianProgress.delete(sessionId);
 			}
 		};
 	},
@@ -425,6 +789,14 @@ export const __test = {
 		injectM0M1PiForRun = fn;
 		return () => {
 			injectM0M1PiForRun = injectM0M1Pi;
+		};
+	},
+	setPiEffectiveSystemStateResolverForTests(
+		fn: typeof resolvePiEffectiveSystemState,
+	): () => void {
+		resolvePiEffectiveSystemStateForRun = fn;
+		return () => {
+			resolvePiEffectiveSystemStateForRun = resolvePiEffectiveSystemState;
 		};
 	},
 	setReasoningWatermarkPersistenceForTests(
@@ -490,14 +862,25 @@ export const __test = {
 			lkgRecoveryLogObserverForTests = undefined;
 		};
 	},
+	setPipelineResultObserverForTests(
+		fn: typeof pipelineResultObserverForTests,
+	): () => void {
+		const previous = pipelineResultObserverForTests;
+		pipelineResultObserverForTests = fn;
+		return () => {
+			pipelineResultObserverForTests = previous;
+		};
+	},
+	setThinkingFitInputObserverForTests(
+		fn: typeof thinkingFitInputObserverForTests,
+	): () => void {
+		const previous = thinkingFitInputObserverForTests;
+		thinkingFitInputObserverForTests = fn;
+		return () => {
+			thinkingFitInputObserverForTests = previous;
+		};
+	},
 };
-
-/**
- * Default `clear_reasoning_age` when neither the Pi caller nor the user
- * config specifies one. Matches OpenCode's schema default
- * (`packages/plugin/src/config/schema/magic-context.ts:303` → `.default(50)`).
- */
-const DEFAULT_CLEAR_REASONING_AGE = 50;
 
 /**
  * Current Pi message stable-id scheme version. Bump when the durable message
@@ -517,6 +900,11 @@ const PI_STABLE_ID_SCHEME = 1;
  */
 const lastEmergencyNotificationAtMs = new Map<string, number>();
 const EMERGENCY_NOTIFICATION_COOLDOWN_MS = 60_000;
+/**
+ * Sessions already told that a recovery request went out uncounted because the
+ * fit envelope was untrusted, so the log says it once per session.
+ */
+const untrustedRecoveryCountLoggedSessions = new Set<string>();
 
 /**
  * Per-session "saw a commit on the previous pass" tracker for the
@@ -571,9 +959,51 @@ const deferredMaterializationSessions = new Set<string>();
 // A check belongs to the same volatile lifetime as the deferred signals, not
 // the factory: resource-only loads must not restore or reset any session.
 const ordinaryRecoveryPreparedBySession = new Set<string>();
+// Fingerprint the effective host prompt, not injection metadata: later extensions
+// can replace the prompt after before_agent_start. Only successful returns advance it.
+const lastServedSystemHashBySession = new Map<string, string>();
+
+export function signalPiSystemHashChange(
+	sessionId: string,
+	hash: string,
+): void {
+	recordSystemRefreshOwnership(
+		sessionId,
+		hash,
+		!historyRefreshSessions.has(sessionId),
+		historyRefreshSessions,
+		pendingMaterializationSessions,
+	);
+	signalPiHistoryRefresh(sessionId);
+	signalPiSystemPromptRefresh(sessionId);
+	if (!pendingMaterializationSessions.has(sessionId))
+		signalPiPendingMaterialization(sessionId, "system_hash");
+	// The next main context pass serves the first request that carries the new
+	// system prompt. Record that the transform decision for that request must
+	// name system_hash, even when the pass keeps m[0]/m[1] unchanged.
+	notePiSystemPromptHashChange(sessionId);
+}
+
+function deferPiDeliveredSystemRefresh(
+	sessionId: string,
+	ownsHistory: boolean,
+): void {
+	deferDeliveredSystemRefresh(
+		{
+			historyRefreshSessions,
+			pendingMaterializationSessions,
+			deferredHistoryRefreshSessions,
+			deferredMaterializationSessions,
+		},
+		sessionId,
+		ownsHistory,
+	);
+}
 const sessionsByProject = new Map<string, Set<string>>();
 const lastSeenProjectIdentityBySession = new Map<string, string>();
 const persistedProjectIdentityBySession = new Map<string, string>();
+const sessionProjectBindingFailureLogAtBySession = new Map<string, number>();
+const SESSION_PROJECT_BINDING_FAILURE_LOG_INTERVAL_MS = 10 * 60 * 1000;
 const rawMessageProviderUnregistersBySession = new Map<string, () => void>();
 const activeContextHandlerSessions = new Set<string>();
 const lastHeuristicsTurnIdBySession = new Map<string, string>();
@@ -581,20 +1011,69 @@ const routinePressureAppliedBySession = new Map<string, boolean>();
 const firstContextPassSeenBySession = new Set<string>();
 // False means the first historian-enabled admission was handled in this runtime.
 const historianRecoveryPendingBySession = new Map<string, boolean>();
+const contextPassGeneration = new Map<string, symbol>();
+
+// The budget may remain reachable after preparation. Capture only generation
+// and cancellation state here, never the handler's event or message history.
+function createPiContextGenerationGuard(
+	assertOperation: () => void,
+	passSessionId: string | undefined,
+	generation: symbol,
+	sideTurn: boolean,
+	signal: AbortSignal | undefined,
+): () => void {
+	return () => {
+		assertOperation();
+		// Supersession takes precedence over cancellation: the old context's
+		// abort API belongs to the session and could cancel its replacement.
+		if (
+			!sideTurn &&
+			passSessionId &&
+			contextPassGeneration.get(passSessionId) !== generation
+		)
+			throw new PiContextSupersededError(
+				"Pi context pass superseded by a newer context generation",
+				"context generation",
+			);
+		signal?.throwIfAborted();
+	};
+}
+
+class PiLkgAdmissionReplay extends Error {
+	constructor(
+		readonly messages: unknown[],
+		readonly recovery = "fitting LKG before writer retries",
+		readonly trigger: "writer_busy" | "held_identity_repair" = "writer_busy",
+	) {
+		super("Saved request served before writer wait");
+	}
+}
 const liveModelBySession = new Map<string, string>();
 const latestAssistantModelTimestampBySession = new Map<string, number>();
 const taggedStableMessageIdsBySession = new Map<string, Set<string>>();
+const taggedEntryHeadersBySession = new Map<string, Map<string, string>>();
 const taggersBySession = new Map<string, Tagger>();
 
 function recordSuccessfulTaggedMessageIds(
 	sessionId: string,
 	entryIds: readonly (string | undefined)[],
+	branchEntries: readonly unknown[] | null,
 ): void {
 	const liveRealIds = new Set<string>();
 	for (const entryId of entryIds) {
 		if (entryId && !entryId.startsWith("pi-msg-")) liveRealIds.add(entryId);
 	}
 	taggedStableMessageIdsBySession.set(sessionId, liveRealIds);
+	const prior = taggedEntryHeadersBySession.get(sessionId);
+	const current = branchEntries
+		? getPiBranchEntryLookup(branchEntries).alignmentChecks
+		: undefined;
+	const headers = new Map<string, string>();
+	for (const id of liveRealIds) {
+		const header = current?.get(id)?.headerKey ?? prior?.get(id);
+		if (header !== undefined) headers.set(id, header);
+	}
+	taggedEntryHeadersBySession.set(sessionId, headers);
 }
 
 const piMessageTokenCacheBySession = new Map<
@@ -614,11 +1093,26 @@ const piTextIdentitySourceCacheBySession = new Map<
 	Map<number, string>
 >();
 
+const piFallbackIndexesBySession = new Map<
+	string,
+	{
+		db: ContextDatabase;
+		index: ReturnType<typeof createPiFallbackIndex>;
+	}
+>();
+
+/**
+ * Pi tags with tag-only assistant literals kept inert, and the text identity
+ * check must skip the same untagged parts, so both read this one setting.
+ */
+const PI_PRESERVE_TAG_ONLY_ASSISTANT_TEXT = true;
+
 interface PiTextIdentityPlan {
 	driftedMessageIds: Set<string>;
 	legacyReminderTagNumbers: Set<number>;
 	reusableMessageIds: Set<string>;
 	sourceCache: Map<number, string>;
+	reusableTextMessageIds: Set<string>;
 }
 
 function buildPiTextIdentityPlan(
@@ -629,20 +1123,34 @@ function buildPiTextIdentityPlan(
 	reuseCandidates: ReadonlySet<string> = new Set(),
 ): PiTextIdentityPlan {
 	const currentSourcesByMessageId = new Map<string, string[]>();
+	// Text ordinals that tagTranscript leaves untagged, so no stored `:pN` row
+	// is expected there. Gemini, for one, streams an empty text block after a
+	// function call; without this, a reply with visible text and that trailing
+	// blank counted as drifted on every later pass and had its tag renumbered.
+	const untaggedOrdinalsByMessageId = new Map<string, Set<number>>();
 	for (const message of transcript.messages) {
 		const messageId = message.info.id;
 		if (messageId === undefined) continue;
-		currentSourcesByMessageId.set(
-			messageId,
+		const sources: string[] = [];
+		const untagged = new Set<number>();
+		for (const part of message.parts) {
+			if (part.kind !== "text") continue;
+			const text = part.getText() ?? "";
+			if (
+				isUntaggedAssistantText(
+					message.info.role,
+					text,
+					PI_PRESERVE_TAG_ONLY_ASSISTANT_TEXT,
+				)
+			)
+				untagged.add(sources.length);
 			// Temporal gap markers are derived from the current projection. They are
 			// not part of the stored message identity and can disappear when a newly
 			// applied compaction boundary promotes a user message to the wire head.
-			message.parts
-				.filter((part) => part.kind === "text")
-				.map((part) =>
-					withoutPiLeadingTemporalMarker(stripTagPrefix(part.getText() ?? "")),
-				),
-		);
+			sources.push(withoutPiLeadingTemporalMarker(stripTagPrefix(text)));
+		}
+		currentSourcesByMessageId.set(messageId, sources);
+		if (untagged.size > 0) untaggedOrdinalsByMessageId.set(messageId, untagged);
 	}
 
 	const legacyRowsByMessageId = new Map<
@@ -689,6 +1197,7 @@ function buildPiTextIdentityPlan(
 	}
 
 	const driftedMessageIds = new Set<string>();
+	const reusableTextMessageIds = new Set<string>();
 	const legacyReminderTagNumbers = new Set<number>();
 	for (const [messageId, currentSources] of currentSourcesByMessageId) {
 		const legacyRows = legacyRowsByMessageId.get(messageId) ?? [];
@@ -698,14 +1207,26 @@ function buildPiTextIdentityPlan(
 		}
 		if (legacyRows.length === 0) continue;
 		legacyRows.sort((left, right) => left.ordinal - right.ordinal);
+		// The stored rows must line up with the current text parts: one row per
+		// ordinal, none past the last part, and a row for every part except one
+		// tagTranscript leaves untagged. A part that is untagged now but has a
+		// row is still compared below, like any other.
+		const untagged = untaggedOrdinalsByMessageId.get(messageId);
+		const rowOrdinals = new Set(legacyRows.map((row) => row.ordinal));
+		const vectorAligned =
+			rowOrdinals.size === legacyRows.length &&
+			legacyRows.every((row) => row.ordinal < currentSources.length) &&
+			currentSources.every(
+				(_, ordinal) =>
+					rowOrdinals.has(ordinal) || untagged?.has(ordinal) === true,
+			);
 		const vectorMatches =
-			legacyRows.length === currentSources.length &&
-			legacyRows.every((row, index) => {
-				if (row.ordinal !== index) return false;
+			vectorAligned &&
+			legacyRows.every((row) => {
 				const stored = withoutPiLeadingTemporalMarker(
 					sourceCache.get(row.tagId) ?? "",
 				);
-				const current = currentSources[index] ?? "";
+				const current = currentSources[row.ordinal] ?? "";
 				if (stored === current) return true;
 				// Older Pi cleanup persisted the stripped reminder body as source.
 				// Treat that exact projection as the same text identity so deployment
@@ -722,6 +1243,18 @@ function buildPiTextIdentityPlan(
 				return legacyReminderMatches;
 			});
 		if (!vectorMatches) driftedMessageIds.add(messageId);
+		// Reuse text tags only when every stored source matches the current text
+		// after removing tag prefixes and leading temporal markers. Matches that
+		// strip legacy reminders still need source insertion and reminder repair.
+		else if (
+			!messageId.startsWith("pi-msg-") &&
+			legacyRows.every(
+				(row) =>
+					sourceCache.has(row.tagId) &&
+					!legacyReminderTagNumbers.has(row.tagId),
+			)
+		)
+			reusableTextMessageIds.add(messageId);
 	}
 
 	const reusableMessageIds = new Set<string>();
@@ -733,13 +1266,44 @@ function buildPiTextIdentityPlan(
 		legacyReminderTagNumbers,
 		reusableMessageIds,
 		sourceCache,
+		reusableTextMessageIds,
 	};
 }
 
 interface PiBranchEntryLookup {
 	entryIdByMessageRef: Map<object, string>;
 	entryIdsByFingerprint: Map<string, string[]>;
+	entryIdsByToolIdentity: Map<string, string[]>;
 	alignedEntryIds: (string | undefined)[];
+	/**
+	 * The same projection without system-role slots. Pi 0.87+ withholds system
+	 * messages from `context` handlers (runner.js emitContext filters them out),
+	 * so its event arrays align with this list rather than `alignedEntryIds`.
+	 */
+	alignedVisibleEntryIds: (string | undefined)[];
+	/** What the context message built from each emitted entry must look like. */
+	alignmentChecks: Map<string, PiAlignmentCheck>;
+	/** How many emitted entries share each header key. */
+	alignmentHeaderCounts: Map<string, number>;
+	/** The entry with each header key; meaningful only where the count is 1. */
+	alignmentEntryIdByHeader: Map<string, string>;
+}
+
+/**
+ * The non-content fields of the context message Pi builds from one branch
+ * entry (session-manager.js sessionEntryToContextMessages), used to check a
+ * positional entry-id assignment without hashing message content.
+ */
+interface PiAlignmentCheck {
+	responseId: string | null;
+	timestamp: number | string | null;
+	role: string;
+	toolCallId: string | null;
+	/** The four fields above, serialized, to count entries that share them. */
+	headerKey: string;
+	entry: { type: string; message?: unknown; [key: string]: unknown };
+	/** Content fingerprint of the expected message, computed on first need. */
+	fingerprint?: string | null;
 }
 
 interface PiBranchProjectionCache {
@@ -761,12 +1325,8 @@ function logTransformElapsed(
 	elapsedMs: number,
 	extra?: string,
 ): void {
-	const suffix = extra ? ` ${extra}` : "";
 	recordPiTransformTiming({ sessionId, stage, elapsedMs, extra });
-	sessionLog(
-		sessionId,
-		`transform stage: stage=${stage} elapsed=${elapsedMs.toFixed(1)}ms${suffix}`,
-	);
+	logStageElapsed(sessionId, stage, elapsedMs, extra);
 }
 
 function logTransformTiming(
@@ -798,18 +1358,21 @@ function resolvePiContextModelKey(ctx: ExtensionContext): string | undefined {
 function readPiSessionMessageById(
 	ctx: ExtensionContext,
 	messageId: string,
+	ordinalOffset = 0,
 ): ReturnType<typeof readPiSessionMessages>[number] | null {
 	return (
-		readPiSessionMessages(ctx).find((message) => message.id === messageId) ??
-		null
+		readPiSessionMessages(ctx, ordinalOffset).find(
+			(message) => message.id === messageId,
+		) ?? null
 	);
 }
 
 function convertLocatedPiUserEntry(
 	branchEntries: readonly unknown[],
 	messageId: string,
+	ordinalOffset = 0,
 ): ReturnType<typeof readPiSessionMessages>[number] | null {
-	let rawOrdinal = 0;
+	let rawOrdinal = ordinalOffset > 0 ? ordinalOffset : 0;
 	let pendingToolStart = -1;
 	for (let index = 0; index < branchEntries.length; index += 1) {
 		const entry = branchEntries[index];
@@ -836,7 +1399,9 @@ function convertLocatedPiUserEntry(
 			).find((message) => message.id === messageId);
 			return converted ? { ...converted, ordinal: rawOrdinal } : null;
 		}
-		pendingToolStart = -1;
+		// System and other non-chat rows take an ordinal above, but only a user
+		// or assistant row consumes the buffered tool results in the raw converter.
+		if (role === "user" || role === "assistant") pendingToolStart = -1;
 	}
 	return null;
 }
@@ -864,8 +1429,15 @@ export function signalPiSystemPromptRefresh(sessionId: string): void {
  * Mark a Pi session as needing pending-op materialization on the next
  * execute pass. Used by /ctx-flush.
  */
-export function signalPiPendingMaterialization(sessionId: string): void {
-	pendingMaterializationSessions.add(sessionId);
+export function signalPiPendingMaterialization(
+	sessionId: string,
+	origin: PendingMaterializationOrigin = "user_flush",
+): void {
+	requestPendingMaterialization(
+		pendingMaterializationSessions,
+		sessionId,
+		origin,
+	);
 }
 
 export function clearPiM0Cache(
@@ -906,7 +1478,7 @@ function recoverOrdinaryPiWork(
 	} catch (error) {
 		sessionLog(
 			sessionId,
-			`${source} status=retry pendingDepth=${depth} marker=unknown error=${summarizeTransformError(error)}`,
+			`${source} status=retry pendingDepth=${depth} marker=unknown error=${error instanceof Error ? error.name : "unknown"}`,
 		);
 		return;
 	}
@@ -980,6 +1552,7 @@ function updateSessionProjectTracking(
 	sessionId: string,
 	projectIdentity: string | undefined,
 	db?: ContextDatabase,
+	observedCwd?: string,
 ): void {
 	if (!projectIdentity) return;
 	const prev = lastSeenProjectIdentityBySession.get(sessionId);
@@ -997,11 +1570,44 @@ function updateSessionProjectTracking(
 		persistedProjectIdentityBySession.get(sessionId) !== projectIdentity
 	) {
 		try {
-			recordSessionProjectIdentity(db, sessionId, projectIdentity);
+			const change = recordSessionProjectIdentity(
+				db,
+				sessionId,
+				projectIdentity,
+			);
 			persistedProjectIdentityBySession.set(sessionId, projectIdentity);
-		} catch {
+			if (change) {
+				sessionLog(
+					sessionId,
+					`project binding changed harness=${getHarness()} cwd=${observedCwd ?? "unknown"} old=${change.previousProjectPath ?? "none"} new=${change.projectPath}`,
+				);
+			}
+		} catch (error) {
+			const now = Date.now();
+			const lastLoggedAt =
+				sessionProjectBindingFailureLogAtBySession.get(sessionId);
+			if (
+				lastLoggedAt === undefined ||
+				now - lastLoggedAt >= SESSION_PROJECT_BINDING_FAILURE_LOG_INTERVAL_MS
+			) {
+				sessionProjectBindingFailureLogAtBySession.set(sessionId, now);
+				sessionLog(
+					sessionId,
+					`project binding write failed harness=${getHarness()} cwd=${observedCwd ?? "unknown"} attempted=${projectIdentity}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
 			// Retry on the next observation; tracking a session is not proof of persistence.
 		}
+	}
+	if (
+		db &&
+		persistedProjectIdentityBySession.get(sessionId) === projectIdentity &&
+		sessionProjectBindingFailureLogAtBySession.delete(sessionId)
+	) {
+		sessionLog(
+			sessionId,
+			`project binding write recovered harness=${getHarness()} cwd=${observedCwd ?? "unknown"} identity=${projectIdentity}`,
+		);
 	}
 	trackSessionForProject(projectIdentity, sessionId);
 	lastSeenProjectIdentityBySession.set(sessionId, projectIdentity);
@@ -1036,14 +1642,6 @@ export function recordPiLiveModel(
 	}
 	liveModelBySession.set(sessionId, modelKey);
 	return true;
-}
-
-function summarizeTransformError(error: unknown): string {
-	const raw = error instanceof Error ? error.message : String(error);
-	const normalized = raw.replace(/\s+/g, " ").trim();
-	return normalized.length > 180
-		? `${normalized.slice(0, 177).trimEnd()}...`
-		: normalized || "Unknown transform error";
 }
 
 function persistLastTransformErrorIfChanged(
@@ -1118,7 +1716,7 @@ export function hasPendingMaterialization(sessionId: string): boolean {
  *  this pass is `defer`). */
 export function consumePendingMaterialization(sessionId: string): boolean {
 	const wasSet = pendingMaterializationSessions.has(sessionId);
-	pendingMaterializationSessions.delete(sessionId);
+	clearPendingMaterialization(pendingMaterializationSessions, sessionId);
 	return wasSet;
 }
 
@@ -1147,6 +1745,8 @@ export interface PiHistorianOptions {
 	runner: SubagentRunner;
 	/** Historian provider/model id (e.g. `anthropic/claude-haiku-4-5`). */
 	model: string;
+	/** Config key that selected the historian model for host refusal diagnostics. */
+	modelConfigKey?: string;
 	/** Optional ordered fallback chain, retaining each entry's Pi thinking level. */
 	fallbackModels?: readonly ModelInput[];
 	/** Historian chunk budget derived from its context window. */
@@ -1163,12 +1763,14 @@ export interface PiHistorianOptions {
 	 *  clean low-signal U: lines and cross-compartment duplicates. Mirrors
 	 *  OpenCode's `historian.two_pass` config. */
 	twoPass?: boolean;
+	expandTools?: Record<string, string | false>;
 	/** Pi only: explicit thinking level for historian/compressor subagent
 	 *  invocations (passed as --thinking <level>). When unset, Pi's own
 	 *  default resolution applies. See `historian.thinking_level` in config. */
 	thinkingLevel?: string;
 	/** Cross-session memory feature gate (`memory.enabled`). */
 	memoryEnabled?: boolean;
+	memoryInjectionBudgetTokens?: number;
 	/** Allow a session started exactly in the canonical home directory only when user-level configuration enables it. */
 	allowHomeProject?: boolean;
 	/** Automatic-promotion gate (`memory.auto_promote`). */
@@ -1176,6 +1778,8 @@ export interface PiHistorianOptions {
 	/** User-memory feature gate (`dreamer.user_memories.enabled`). Gates whether
 	 *  historian user observations are persisted as candidates. */
 	userMemoriesEnabled?: boolean;
+	/** False when the dreamer is not runnable; the historian then skips user observations. */
+	userObservationsRequested?: boolean;
 	language?: string;
 	/** Notify UI/status surfaces after historian state changes. */
 	onStatusChange?: (ctx: ExtensionContext, sessionId: string) => void;
@@ -1196,6 +1800,7 @@ export interface PiHistorianOptions {
 	commitClusterTrigger?: { enabled: boolean; min_clusters: number };
 	protectedTags?: number;
 	clearReasoningAge?: number;
+	keepReasoningTokens?: number | Record<string, number>;
 	/** Fraction of executable context reserved for rendered <session-history>. */
 	historyBudgetPercentage?: number;
 }
@@ -1214,7 +1819,11 @@ export interface PiAutoSearchHandlerOptions {
 
 /** Heuristic-cleanup config — tiered emergency drop, dedup, strips system injections. */
 export interface PiHeuristicsOptions {
-	caveman?: { enabled: boolean; minChars: number };
+	caveman?: {
+		enabled: boolean;
+		minChars: number;
+		wordRules?: CavemanWordRules;
+	};
 	/**
 	 * Number of tags before the most recent tag whose typed reasoning is
 	 * cleared on cache-busting passes. Mirrors OpenCode's
@@ -1223,6 +1832,7 @@ export interface PiHeuristicsOptions {
 	 * cleared reasoning more aggressively than the user configured.
 	 */
 	clearReasoningAge?: number;
+	keepReasoningTokens?: number | Record<string, number>;
 }
 
 /** <session-history> injection config — writes compartments+facts+memories into message[0]. */
@@ -1238,7 +1848,7 @@ export interface PiInjectionOptions {
 	muralEnabled?: boolean;
 }
 
-/** Scheduler config — gates cache-busting stages on TTL + threshold. */
+/** Scheduler config — gates cache-busting stages on the execute threshold. */
 export interface PiSchedulerOptions {
 	executeThresholdPercentage:
 		| number
@@ -1251,11 +1861,11 @@ export interface PiSchedulerOptions {
 
 export interface PiContextHandlerOptions {
 	cacheTtlConfig?: import("@magic-context/core/shared/model-cache-ttl").CacheTtlConfig;
+	cacheTtlConfigured?: boolean;
 	db: ContextDatabase;
-	/** Smart-drops (experimental, default off): also reclaim tool output that a
-	 *  later call supersedes, on top of the age-based auto-drop. Off → messages
-	 *  sent to the model are byte-identical to the age-based-only behavior. */
+	/** Deprecated caller input, ignored. Supersession always rides an existing rebuild. */
 	smartDrops?: boolean;
+	protectedTools?: Readonly<Record<string, number>>;
 	/**
 	 * Heuristic-cleanup config (tiered emergency drop + caveman). When
 	 * omitted, heuristic cleanup is disabled — tagging and queued-drop
@@ -1270,8 +1880,9 @@ export interface PiContextHandlerOptions {
 	 */
 	injection?: PiInjectionOptions;
 	/**
-	 * Scheduler config — gates heuristic cleanup on TTL/threshold.
-	 * When omitted, defaults to 65% threshold + 5m TTL behavior.
+	 * Scheduler config — gates heuristic cleanup on the execute threshold.
+	 * When omitted, defaults to a 65% threshold and a 5m TTL (the TTL is read
+	 * for diagnostics only).
 	 */
 	scheduler?: PiSchedulerOptions;
 	/**
@@ -1467,26 +2078,10 @@ function collectMessageEntryIds(
 
 	const ids: (string | undefined)[] = [];
 
-	// Helper: is this entry type one that produces an AgentMessage in
-	// buildSessionContext? Same three types: message, custom_message,
-	// branch_summary (the latter only when summary is set). Note that
-	// branch_summary entries with `summary === undefined` are skipped
-	// by buildSessionContext but we accept all branch_summary entries
-	// here for robustness — the worst case is we emit an extra id that
-	// never matches a compartment boundary, which is harmless.
-	const isEmitEligible = (entry: unknown): entry is { id: string } => {
-		if (!entry || typeof entry !== "object") return false;
-		const t = (entry as { type?: unknown }).type;
-		const id = (entry as { id?: unknown }).id;
-		if (typeof id !== "string") return false;
-		if (t === "message") return true;
-		if (t === "custom_message") return true;
-		if (t === "branch_summary") {
-			const summary = (entry as { summary?: unknown }).summary;
-			return typeof summary === "string" && summary.length > 0;
-		}
-		return false;
-	};
+	// Entries that produce an AgentMessage in buildSessionContext: message,
+	// custom_message, and branch_summary with a summary (the history cut's
+	// isPiContextEmitEligible, shared with the compaction marker).
+	const isEmitEligible = isPiContextEmitEligible;
 
 	if (compactionIndex >= 0) {
 		const hasSystemSnapshot = isPiSystemEntry(
@@ -1636,7 +2231,7 @@ export function collectMessageEntryIdsByRef(
 	// SessionManager clones context messages before this handler runs, so the
 	// fingerprint index is the production alignment path. The reference index is
 	// retained for test doubles and older Pi runtimes that do not clone.
-	const { entryIdByMessageRef, entryIdsByFingerprint } =
+	const { entryIdByMessageRef, entryIdsByFingerprint, entryIdsByToolIdentity } =
 		getPiBranchEntryLookup(entries);
 
 	const result: (string | undefined)[] = new Array(messages.length);
@@ -1656,9 +2251,10 @@ export function collectMessageEntryIdsByRef(
 			continue;
 		}
 		const fingerprint = piMessageEntryFingerprint(msg);
-		const fingerprintBucket = fingerprint
-			? entryIdsByFingerprint.get(fingerprint)
-			: undefined;
+		const toolIdentity = piAssistantToolIdentity(msg);
+		const fingerprintBucket =
+			(fingerprint ? entryIdsByFingerprint.get(fingerprint) : undefined) ??
+			(toolIdentity ? entryIdsByToolIdentity.get(toolIdentity) : undefined);
 		// A fingerprint is only a safe fallback when it uniquely identifies a
 		// branch entry. Repeated/cloned messages can share timestamp/role/text;
 		// consuming the "next" bucket item would silently anchor to the wrong
@@ -1696,11 +2292,446 @@ export function collectMessageEntryIdsByRef(
 	return result;
 }
 
+function piContextHeaderFields(message: unknown): {
+	responseId: string | null;
+	timestamp: number | string | null;
+	role: string;
+	toolCallId: string | null;
+} | null {
+	if (!message || typeof message !== "object") return null;
+	const record = message as {
+		responseId?: unknown;
+		timestamp?: unknown;
+		role?: unknown;
+		toolCallId?: unknown;
+	};
+	if (typeof record.role !== "string") return null;
+	return {
+		responseId:
+			typeof record.responseId === "string" ? record.responseId : null,
+		timestamp:
+			typeof record.timestamp === "number" ||
+			typeof record.timestamp === "string"
+				? record.timestamp
+				: null,
+		role: record.role,
+		toolCallId:
+			typeof record.toolCallId === "string" ? record.toolCallId : null,
+	};
+}
+
+/**
+ * Header of the context message Pi derives from an emitted entry. Custom
+ * messages and branch summaries are built by createCustomMessage and
+ * createBranchSummaryMessage, which stamp `new Date(entry.timestamp).getTime()`.
+ */
+function piAlignmentCheckForEntry(entry: unknown): PiAlignmentCheck | null {
+	if (!isPiContextEmitEligible(entry)) return null;
+	const row = entry as unknown as PiAlignmentCheck["entry"] & {
+		timestamp?: unknown;
+	};
+	const header =
+		row.type === "message"
+			? piContextHeaderFields(row.message)
+			: {
+					responseId: null,
+					timestamp: new Date(row.timestamp as string).getTime(),
+					role: row.type === "custom_message" ? "custom" : "branchSummary",
+					toolCallId: null,
+				};
+	if (!header) return null;
+	return {
+		...header,
+		headerKey: JSON.stringify([
+			header.responseId,
+			header.timestamp,
+			header.role,
+			header.toolCallId,
+		]),
+		entry: row,
+	};
+}
+
+/**
+ * Whether a context message carries the content of the entry it was aligned
+ * to. Used only where the header cannot tell entries apart, because it reads
+ * (and, for messages, hashes) the content.
+ */
+function piAlignedContentMatches(
+	check: PiAlignmentCheck,
+	message: unknown,
+): boolean {
+	const entry = check.entry;
+	if (entry.type === "branch_summary") {
+		const summary = message as { summary?: unknown; fromId?: unknown };
+		return summary.summary === entry.summary && summary.fromId === entry.fromId;
+	}
+	if (entry.type === "custom_message") {
+		const custom = message as { customType?: unknown };
+		if (custom.customType !== entry.customType) return false;
+	}
+	if (check.fingerprint === undefined) {
+		check.fingerprint =
+			entry.type === "message"
+				? piMessageEntryFingerprint(entry.message)
+				: piMessageEntryFingerprint({
+						role: check.role,
+						timestamp: check.timestamp,
+						content: entry.content ?? [],
+					});
+	}
+	return (
+		check.fingerprint !== null &&
+		piMessageEntryFingerprint(message) === check.fingerprint
+	);
+}
+
+/**
+ * Index of the first event message that does not match the entry its
+ * position assigns, or -1 when every position matches. An extension earlier
+ * in Pi's context chain can replace or reorder messages without changing the
+ * count; trusting positions then would give a message another entry's id.
+ * Each position compares the header fields; only entries whose header another
+ * emitted entry shares (two messages stamped in the same millisecond, for
+ * example) also compare content, since a swap of those keeps every header.
+ */
+function findPiAlignmentMismatch(
+	lookup: PiBranchEntryLookup,
+	entryIds: readonly (string | undefined)[],
+	messages: readonly unknown[],
+): number {
+	for (let index = 0; index < entryIds.length; index += 1) {
+		const id = entryIds[index];
+		// Slots Pi fills without an entry (the compaction summary and its system
+		// snapshot) stay unresolved either way.
+		if (id === undefined) continue;
+		if (!piAlignedPositionMatches(lookup, id, messages[index])) return index;
+	}
+	return -1;
+}
+
+/** One position of findPiAlignmentMismatch: header, plus content where shared. */
+function piAlignedPositionMatches(
+	lookup: PiBranchEntryLookup,
+	id: string,
+	message: unknown,
+): boolean {
+	const check = lookup.alignmentChecks.get(id);
+	const header = piContextHeaderFields(message);
+	if (
+		!check ||
+		!header ||
+		header.role !== check.role ||
+		!Object.is(header.timestamp, check.timestamp) ||
+		header.responseId !== check.responseId ||
+		header.toolCallId !== check.toolCallId
+	)
+		return false;
+	return (
+		(lookup.alignmentHeaderCounts.get(check.headerKey) ?? 0) <= 1 ||
+		piAlignedContentMatches(check, message)
+	);
+}
+
+/**
+ * Entry ids for an event that cannot be aligned position by position, for
+ * example because another extension added a message or Pi left one out.
+ *
+ * Messages whose header belongs to exactly one emitted entry are anchors.
+ * Anchors must appear in projection order and each entry at most once;
+ * otherwise this returns null and the caller matches every message by content
+ * fingerprint instead. Between consecutive anchors (and before the first and
+ * after the last), a run of messages as long as the projected run it faces
+ * is aligned position by position, each position passing the same check as
+ * the positional lane. That keeps the real ids of messages only their
+ * position can identify, such as identical text sent twice in one
+ * millisecond, so a pass on this lane tags them exactly as an aligned pass
+ * does. Messages still unresolved are then matched one by one by content
+ * fingerprint, as in collectMessageEntryIdsByRef.
+ */
+function anchorPiEventEntryIds(
+	lookup: PiBranchEntryLookup,
+	aligned: readonly (string | undefined)[],
+	messages: readonly unknown[],
+): (string | undefined)[] | null {
+	const projectionIndex = new Map<string, number>();
+	for (let index = 0; index < aligned.length; index += 1) {
+		const id = aligned[index];
+		if (id !== undefined) projectionIndex.set(id, index);
+	}
+	const result: (string | undefined)[] = new Array(messages.length).fill(
+		undefined,
+	);
+	const used = new Set<string>();
+	const anchors: { message: number; projection: number }[] = [];
+	for (let index = 0; index < messages.length; index += 1) {
+		const header = piContextHeaderFields(messages[index]);
+		if (!header) continue;
+		const key = JSON.stringify([
+			header.responseId,
+			header.timestamp,
+			header.role,
+			header.toolCallId,
+		]);
+		if (lookup.alignmentHeaderCounts.get(key) !== 1) continue;
+		const id = lookup.alignmentEntryIdByHeader.get(key);
+		const position = id === undefined ? undefined : projectionIndex.get(id);
+		if (id === undefined || position === undefined) continue;
+		const previous = anchors.at(-1);
+		if (used.has(id) || (previous && position <= previous.projection))
+			return null;
+		anchors.push({ message: index, projection: position });
+		used.add(id);
+		result[index] = id;
+	}
+	const fillRun = (
+		messageStart: number,
+		messageEnd: number,
+		projectionStart: number,
+		projectionEnd: number,
+	) => {
+		if (messageEnd - messageStart !== projectionEnd - projectionStart) return;
+		for (let offset = 0; offset < messageEnd - messageStart; offset += 1) {
+			const id = aligned[projectionStart + offset];
+			const message = messages[messageStart + offset];
+			if (
+				id !== undefined &&
+				!used.has(id) &&
+				piAlignedPositionMatches(lookup, id, message)
+			) {
+				result[messageStart + offset] = id;
+				used.add(id);
+			}
+		}
+	};
+	let previousMessage = -1;
+	let previousProjection = -1;
+	for (const anchor of anchors) {
+		fillRun(
+			previousMessage + 1,
+			anchor.message,
+			previousProjection + 1,
+			anchor.projection,
+		);
+		previousMessage = anchor.message;
+		previousProjection = anchor.projection;
+	}
+	fillRun(
+		previousMessage + 1,
+		messages.length,
+		previousProjection + 1,
+		aligned.length,
+	);
+	for (let index = 0; index < messages.length; index += 1) {
+		if (result[index] !== undefined) continue;
+		const message = messages[index];
+		if (!message || typeof message !== "object") continue;
+		const byRef = lookup.entryIdByMessageRef.get(message);
+		if (byRef !== undefined && !used.has(byRef)) {
+			result[index] = byRef;
+			used.add(byRef);
+			continue;
+		}
+		const fingerprint = piMessageEntryFingerprint(message);
+		const bucket = fingerprint
+			? lookup.entryIdsByFingerprint.get(fingerprint)
+			: undefined;
+		// Same rule as collectMessageEntryIdsByRef: only a fingerprint that names
+		// exactly one entry, and only once.
+		const id = bucket?.length === 1 ? bucket[0] : undefined;
+		if (id !== undefined && !used.has(id)) {
+			result[index] = id;
+			used.add(id);
+		}
+	}
+	return result;
+}
+
+const piAlignmentMismatchLoggedSessions = new Set<string>();
+
+// Passes that could not use the positional lane, by the lane that resolved
+// them. Read only by tests that check which lane a pass took.
+const piEntryAlignmentLaneCounts = { anchored: 0, fingerprint: 0 };
+
+/**
+ * Entry id for each event message. Pi builds the context from the branch
+ * projection, so an event with the projection's length normally lines up
+ * position by position; that lane is used only after every position passes
+ * findPiAlignmentMismatch. Otherwise anchorPiEventEntryIds aligns the runs
+ * between messages it can identify by header, and only if those anchors are
+ * out of order is every message matched by content fingerprint in
+ * collectMessageEntryIdsByRef, leaving ambiguous ones unresolved.
+ */
+function resolvePiEventEntryIds(
+	ctx: ExtensionContext,
+	messages: readonly PiAgentMessage[],
+	sessionId: string,
+	branchEntries: readonly unknown[] | null,
+): readonly (string | undefined)[] | null {
+	if (branchEntries === null) return null;
+	const lookup = getPiBranchEntryLookup(branchEntries);
+	// Pi 0.87+ never shows system messages to `context` handlers, so an event
+	// without any must be aligned against the projection without them.
+	// Otherwise every pass of a session that persisted a system entry misses
+	// this lane and hashes every message in the fallback below.
+	const aligned = (messages as readonly unknown[]).some(isPiSystemEntry)
+		? lookup.alignedEntryIds
+		: lookup.alignedVisibleEntryIds;
+	if (aligned.length === messages.length) {
+		const mismatch = findPiAlignmentMismatch(lookup, aligned, messages);
+		if (mismatch < 0) return aligned;
+		if (!piAlignmentMismatchLoggedSessions.has(sessionId)) {
+			piAlignmentMismatchLoggedSessions.add(sessionId);
+			sessionLog(
+				sessionId,
+				`pi entry alignment: message ${mismatch} of ${messages.length} does not match its projected entry; resolving ids by content fingerprint (logged once per session)`,
+			);
+		}
+	}
+	const anchored = anchorPiEventEntryIds(lookup, aligned, messages);
+	if (anchored) {
+		piEntryAlignmentLaneCounts.anchored += 1;
+		return restorePiRetainedEntryIds(
+			sessionId,
+			branchEntries,
+			anchored,
+			messages,
+		);
+	}
+	piEntryAlignmentLaneCounts.fingerprint += 1;
+	return restorePiRetainedEntryIds(
+		sessionId,
+		branchEntries,
+		fillPiEntryIdsByUniqueHeader(
+			lookup,
+			collectMessageEntryIdsByRef(ctx, messages, sessionId, branchEntries),
+			messages,
+		),
+		messages,
+	);
+}
+
+/**
+ * Oh My Pi can retain older raw messages in its context event after native
+ * compaction removes their entries from the branch APIs. Remember ids tagged
+ * on the previous successful pass, matching only when the response id,
+ * timestamp, role and tool call id name exactly one entry AND exactly one
+ * message in this event, and the entry has not been used by another message.
+ * Uniqueness on the entry side alone is not enough: a header unique last pass
+ * can now describe two event messages, and giving the old id to either one
+ * would replay the old message's drop onto the wrong message. Otherwise saved
+ * text drops lose their emergency targets.
+ */
+function restorePiRetainedEntryIds(
+	sessionId: string,
+	branchEntries: readonly unknown[],
+	resolved: readonly (string | undefined)[] | null,
+	messages: readonly unknown[],
+): readonly (string | undefined)[] | null {
+	if (!resolved?.includes(undefined)) return resolved;
+	const previous = taggedEntryHeadersBySession.get(sessionId);
+	if (!previous?.size) return resolved;
+	const headers = new Map(previous);
+	for (const [id, check] of getPiBranchEntryLookup(branchEntries)
+		.alignmentChecks) {
+		headers.set(id, check.headerKey);
+	}
+	const owners = new Map<string, string[]>();
+	for (const [id, header] of headers) {
+		const bucket = owners.get(header) ?? [];
+		bucket.push(id);
+		owners.set(header, bucket);
+	}
+	// Count every message in the event, resolved or not, so a header shared
+	// with any other message in this pass is treated as ambiguous.
+	const eventKeys = messages.map((message) => {
+		const header = piContextHeaderFields(message);
+		return header
+			? JSON.stringify([
+					header.responseId,
+					header.timestamp,
+					header.role,
+					header.toolCallId,
+				])
+			: undefined;
+	});
+	const eventCounts = new Map<string, number>();
+	for (const key of eventKeys) {
+		if (key !== undefined)
+			eventCounts.set(key, (eventCounts.get(key) ?? 0) + 1);
+	}
+	const result = [...resolved];
+	const used = new Set(result.filter((id) => id !== undefined));
+	for (let index = 0; index < messages.length; index++) {
+		if (result[index] !== undefined) continue;
+		const key = eventKeys[index];
+		if (key === undefined || eventCounts.get(key) !== 1) continue;
+		const bucket = owners.get(key);
+		const id = bucket?.length === 1 ? bucket[0] : undefined;
+		if (id === undefined || used.has(id)) continue;
+		result[index] = id;
+		used.add(id);
+	}
+	return result;
+}
+
+/**
+ * Give a message the fingerprint lane left unresolved the entry its header
+ * names, when exactly one emitted entry carries that header and no other
+ * message of this pass already took it.
+ *
+ * The positional and anchored lanes identify such a message by this same
+ * header, so a pass on one of those lanes tags it under that entry even when
+ * its event content differs from the persisted entry (an extension or host
+ * rewrite). The fingerprint lane runs only because the anchors were out of
+ * order, which says nothing about a header that names a single entry. Without
+ * this, the same message switched to a temporary id whenever a pass fell to
+ * the fingerprint lane and lost the number it was served with.
+ */
+function fillPiEntryIdsByUniqueHeader(
+	lookup: PiBranchEntryLookup,
+	resolved: readonly (string | undefined)[] | null,
+	messages: readonly unknown[],
+): readonly (string | undefined)[] | null {
+	if (!resolved?.includes(undefined)) return resolved;
+	const result = [...resolved];
+	const used = new Set(result.filter((id) => id !== undefined));
+	for (let index = 0; index < messages.length; index += 1) {
+		if (result[index] !== undefined) continue;
+		const header = piContextHeaderFields(messages[index]);
+		if (!header) continue;
+		const key = JSON.stringify([
+			header.responseId,
+			header.timestamp,
+			header.role,
+			header.toolCallId,
+		]);
+		if (lookup.alignmentHeaderCounts.get(key) !== 1) continue;
+		const id = lookup.alignmentEntryIdByHeader.get(key);
+		if (id === undefined || used.has(id)) continue;
+		result[index] = id;
+		used.add(id);
+	}
+	return result;
+}
+
 function addPiBranchEntryToLookup(
 	lookup: PiBranchEntryLookup,
 	entry: unknown,
 ): void {
 	if (!entry || typeof entry !== "object") return;
+	const check = piAlignmentCheckForEntry(entry);
+	if (check) {
+		lookup.alignmentChecks.set((entry as { id: string }).id, check);
+		lookup.alignmentEntryIdByHeader.set(
+			check.headerKey,
+			(entry as { id: string }).id,
+		);
+		lookup.alignmentHeaderCounts.set(
+			check.headerKey,
+			(lookup.alignmentHeaderCounts.get(check.headerKey) ?? 0) + 1,
+		);
+	}
 	const row = entry as { type?: unknown; id?: unknown; message?: unknown };
 	if (
 		row.type !== "message" ||
@@ -1711,27 +2742,105 @@ function addPiBranchEntryToLookup(
 		return;
 	}
 	lookup.entryIdByMessageRef.set(row.message as object, row.id);
+	const toolIdentity = piAssistantToolIdentity(row.message);
+	if (toolIdentity) {
+		const owners = lookup.entryIdsByToolIdentity.get(toolIdentity);
+		if (owners) owners.push(row.id);
+		else lookup.entryIdsByToolIdentity.set(toolIdentity, [row.id]);
+	}
 	const fingerprint = piMessageEntryFingerprint(row.message);
+	if (check) check.fingerprint = fingerprint;
 	if (!fingerprint) return;
 	const bucket = lookup.entryIdsByFingerprint.get(fingerprint);
 	if (bucket) bucket.push(row.id);
 	else lookup.entryIdsByFingerprint.set(fingerprint, [row.id]);
 }
 
-function isPiContextEmitEligible(entry: unknown): entry is { id: string } {
-	if (!entry || typeof entry !== "object") return false;
-	const row = entry as { type?: unknown; id?: unknown; summary?: unknown };
-	if (typeof row.id !== "string") return false;
-	return (
-		row.type === "message" ||
-		row.type === "custom_message" ||
-		(row.type === "branch_summary" &&
-			typeof row.summary === "string" &&
-			row.summary.length > 0)
-	);
+function buildPiAlignedEntryIds(entries: readonly unknown[]): {
+	all: (string | undefined)[];
+	visible: (string | undefined)[];
+} {
+	const all = buildPiAlignedEntryIdsIncludingSystem(entries);
+	return { all, visible: buildPiAlignedVisibleEntryIds(entries) };
 }
 
-function buildPiAlignedEntryIds(
+/**
+ * Entry ids for the messages a Pi 0.87+ `context` handler receives: the
+ * compaction-aware projection with every system-role message removed. The
+ * compaction summary keeps its unresolved slot; its system snapshot does not.
+ *
+ * Pi 0.87.1 also applies `context_edit` entries found in that projection
+ * (session-manager.js buildSessionProjection): the last edit for a target
+ * wins, and a null replacement drops the target's messages. Pi appends such an
+ * omission before every automatic retry and overflow recovery, so ignoring it
+ * leaves this list one longer than the event until the next compaction.
+ */
+function buildPiAlignedVisibleEntryIds(
+	entries: readonly unknown[],
+): (string | undefined)[] {
+	let compactionIndex = -1;
+	for (let index = entries.length - 1; index >= 0; index -= 1) {
+		if (
+			(entries[index] as { type?: unknown } | undefined)?.type === "compaction"
+		) {
+			compactionIndex = index;
+			break;
+		}
+	}
+	// The entries Pi projects, in order (buildContextEntries).
+	const context: unknown[] = [];
+	if (compactionIndex >= 0) {
+		const compaction = entries[compactionIndex];
+		context.push(compaction);
+		const firstKeptEntryId = (compaction as { firstKeptEntryId?: unknown })
+			.firstKeptEntryId;
+		let foundFirstKept = false;
+		for (let index = 0; index < compactionIndex; index += 1) {
+			const entry = entries[index];
+			if (
+				typeof firstKeptEntryId === "string" &&
+				(entry as { id?: unknown } | undefined)?.id === firstKeptEntryId
+			) {
+				foundFirstKept = true;
+			}
+			if (foundFirstKept) context.push(entry);
+		}
+	}
+	for (let index = compactionIndex + 1; index < entries.length; index += 1) {
+		context.push(entries[index]);
+	}
+	const omitted = new Map<string, boolean>();
+	for (const entry of context) {
+		const edit = entry as
+			| { type?: unknown; targetId?: unknown; replacement?: unknown }
+			| undefined;
+		if (edit?.type !== "context_edit" || typeof edit.targetId !== "string")
+			continue;
+		omitted.set(edit.targetId, edit.replacement === null);
+	}
+	const ids: (string | undefined)[] = [];
+	if (compactionIndex >= 0) {
+		const compactionId = (entries[compactionIndex] as { id?: unknown }).id;
+		if (typeof compactionId !== "string" || omitted.get(compactionId) !== true)
+			ids.push(undefined);
+	}
+	for (
+		let index = compactionIndex >= 0 ? 1 : 0;
+		index < context.length;
+		index += 1
+	) {
+		const entry = context[index];
+		if (
+			isPiContextEmitEligible(entry) &&
+			!isPiSystemMessageEntry(entry) &&
+			omitted.get(entry.id) !== true
+		)
+			ids.push(entry.id);
+	}
+	return ids;
+}
+
+function buildPiAlignedEntryIdsIncludingSystem(
 	entries: readonly unknown[],
 ): (string | undefined)[] {
 	let compactionIndex = -1;
@@ -1800,6 +2909,7 @@ function stripMcOwnedPiCompactionSummary(
 				summary?: unknown;
 				tokensBefore?: unknown;
 				fromHook?: unknown;
+				fromExtension?: unknown;
 				details?: unknown;
 		  }
 		| undefined;
@@ -1810,7 +2920,8 @@ function stripMcOwnedPiCompactionSummary(
 			break;
 		}
 	}
-	if (compaction?.fromHook !== true) return false;
+	if (compaction?.fromHook !== true && compaction?.fromExtension !== true)
+		return false;
 	const details = compaction.details as { source?: unknown } | undefined;
 	if (details?.source !== "magic-context") return false;
 	if (
@@ -1831,12 +2942,25 @@ function getPiBranchEntryLookup(
 ): PiBranchEntryLookup {
 	const cached = piBranchLookupByProjection.get(entries);
 	if (cached) return cached;
+	const aligned = buildPiAlignedEntryIds(entries);
 	const lookup: PiBranchEntryLookup = {
 		entryIdByMessageRef: new Map(),
 		entryIdsByFingerprint: new Map(),
-		alignedEntryIds: buildPiAlignedEntryIds(entries),
+		alignedEntryIds: aligned.all,
+		alignedVisibleEntryIds: aligned.visible,
+		alignmentChecks: new Map(),
+		alignmentHeaderCounts: new Map(),
+		alignmentEntryIdByHeader: new Map(),
+		entryIdsByToolIdentity: new Map(),
 	};
-	for (const entry of entries) addPiBranchEntryToLookup(lookup, entry);
+	// SessionManager.getBranch() still includes messages cut by compaction.
+	// alignedEntryIds names only entries that Pi emits in the retained context;
+	// indexing older copies would make an identical retained message ambiguous.
+	const visibleIds = new Set(lookup.alignedEntryIds);
+	for (const entry of entries) {
+		if (visibleIds.has((entry as { id?: string } | null)?.id))
+			addPiBranchEntryToLookup(lookup, entry);
+	}
 	piBranchLookupByProjection.set(entries, lookup);
 	return lookup;
 }
@@ -1947,11 +3071,13 @@ function readPiBranchEntriesForContext(
 
 		if (cached && cachedAncestorIndex === cached.entries.length - 1) {
 			const entries = [...cached.entries, ...suffix];
+			// A compaction re-bases the projection and a `context_edit` can remove
+			// an earlier entry from it; neither can be applied by appending.
 			if (
-				suffix.some(
-					(entry) =>
-						(entry as { type?: unknown } | undefined)?.type === "compaction",
-				)
+				suffix.some((entry) => {
+					const type = (entry as { type?: unknown } | undefined)?.type;
+					return type === "compaction" || type === "context_edit";
+				})
 			) {
 				return installProjection(leafId, entries);
 			}
@@ -1962,6 +3088,9 @@ function readPiBranchEntriesForContext(
 				addPiBranchEntryToLookup(cached.lookup, entry);
 				if (isPiContextEmitEligible(entry)) {
 					cached.lookup.alignedEntryIds.push(entry.id);
+					if (!isPiSystemMessageEntry(entry)) {
+						cached.lookup.alignedVisibleEntryIds.push(entry.id);
+					}
 				}
 			}
 			const projection = {
@@ -1972,6 +3101,7 @@ function readPiBranchEntriesForContext(
 			};
 			piBranchProjectionBySession.set(sessionId, projection);
 			piBranchLookupByProjection.set(entries, cached.lookup);
+			inheritPiOrdinalAlignment(sessionId, cached.entries, entries);
 			return entries;
 		}
 
@@ -1997,22 +3127,21 @@ function readPiBranchEntriesForContext(
 	}
 }
 
-function piMessageEntryFingerprint(message: unknown): string | null {
+/**
+ * The fingerprint fields that do not depend on content, serialized exactly as
+ * the first four elements of {@link piMessageEntryFingerprint}. Two messages can
+ * share a fingerprint only if they share this header, so a header lookup can
+ * rule a message out without hashing its content.
+ */
+function piMessageEntryFingerprintHeader(message: unknown): string | null {
 	if (!message || typeof message !== "object") return null;
 	const record = message as {
 		responseId?: unknown;
 		timestamp?: unknown;
 		role?: unknown;
 		toolCallId?: unknown;
-		content?: unknown;
 	};
 	if (typeof record.role !== "string") return null;
-	const firstText = firstPiTextContent(record.content);
-	const firstTextHash = crypto
-		.createHash("sha256")
-		.update(firstText ?? "")
-		.digest("hex")
-		.slice(0, 16);
 	return JSON.stringify([
 		typeof record.responseId === "string" ? record.responseId : null,
 		typeof record.timestamp === "number" || typeof record.timestamp === "string"
@@ -2020,21 +3149,49 @@ function piMessageEntryFingerprint(message: unknown): string | null {
 			: null,
 		record.role,
 		typeof record.toolCallId === "string" ? record.toolCallId : null,
-		firstTextHash,
 	]);
 }
 
-function firstPiTextContent(content: unknown): string | null {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return null;
-	for (const part of content) {
-		if (!part || typeof part !== "object") continue;
-		const record = part as { type?: unknown; text?: unknown };
-		if (record.type === "text" && typeof record.text === "string") {
-			return record.text;
+/**
+ * Headers of every persisted `pi-msg-*` message tag fingerprint, or null when a
+ * stored fingerprint has an unexpected shape and the caller must hash every
+ * message. Rows without a fingerprint can never be adopted and are skipped.
+ */
+function readPiFallbackFingerprintHeaders(
+	db: ContextDatabase,
+	sessionId: string,
+): Set<string> | null {
+	const rows = db
+		.prepare(
+			`SELECT DISTINCT entry_fingerprint FROM json_each(?) prefix CROSS JOIN tags INDEXED BY idx_tags_session_message_id WHERE session_id = ? AND tags.type = 'message'
+             AND message_id >= prefix.value AND message_id < substr(prefix.value, 1, 6) || '.'
+             AND entry_fingerprint IS NOT NULL AND message_id LIKE 'pi-msg-%'`,
+		)
+		.all(PI_FALLBACK_PREFIXES_JSON, sessionId) as {
+		entry_fingerprint: string;
+	}[];
+	const headers = new Set<string>();
+	for (const row of rows) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(row.entry_fingerprint);
+		} catch {
+			return null;
 		}
+		if (!Array.isArray(parsed) || parsed.length !== 5) return null;
+		headers.add(JSON.stringify(parsed.slice(0, 4)));
 	}
-	return null;
+	return headers;
+}
+
+// Number of piMessageEntryFingerprint calls (each hashes one message's content).
+// Tests read it to check that an append pass hashes the same number of messages
+// regardless of session length.
+let piEntryFingerprintCount = 0;
+
+function piMessageEntryFingerprint(message: unknown): string | null {
+	piEntryFingerprintCount += 1;
+	return fingerprintPiMessage(message);
 }
 
 /**
@@ -2051,13 +3208,23 @@ function buildEntryFingerprintMap(
 	resolveStableId: (msg: unknown, index: number) => string | undefined,
 	reusableMessageIds?: ReadonlySet<string>,
 	includeReusable = true,
+	reusableHeaders?: ReadonlySet<string> | null,
 ): Map<string, string> {
 	const map = new Map<string, string>();
 	for (let i = 0; i < messages.length; i++) {
 		const msg = messages[i];
 		const id = resolveStableId(msg, i);
 		if (!id) continue;
-		if (!includeReusable && reusableMessageIds?.has(id)) continue;
+		if (reusableMessageIds?.has(id)) {
+			if (!includeReusable) continue;
+			// Already-tagged messages only need a fingerprint to be matched
+			// against a persisted fallback row. Hashing every one of them made
+			// this stage scale with session size whenever any fallback row lingered.
+			if (reusableHeaders) {
+				const header = piMessageEntryFingerprintHeader(msg);
+				if (header === null || !reusableHeaders.has(header)) continue;
+			}
+		}
 		const fp = piMessageEntryFingerprint(msg);
 		if (fp) map.set(id, fp);
 	}
@@ -2086,8 +3253,8 @@ function buildPiToolOwnerMap(
 			continue;
 		}
 		if (!Array.isArray(msg.content)) continue;
-		const ownerRealId = resolveStableId(message, i);
-		if (!ownerRealId || ownerRealId.startsWith("pi-msg-")) continue;
+		const ownerId = resolveStableId(message, i);
+		if (!ownerId) continue;
 		for (const part of msg.content) {
 			if (!part || typeof part !== "object") continue;
 			const p = part as { type?: unknown; id?: unknown };
@@ -2099,7 +3266,7 @@ function buildPiToolOwnerMap(
 				owners = new Set<string>();
 				map.set(key, owners);
 			}
-			owners.add(ownerRealId);
+			owners.add(ownerId);
 		}
 	}
 	return map;
@@ -2108,11 +3275,190 @@ function buildPiToolOwnerMap(
 function parsePiFallbackToolOwnerId(
 	ownerMsgId: string,
 ): { timestamp: number; role: string } | null {
-	const match = /^pi-msg-\d+-(\d+)-(.+)$/.exec(ownerMsgId);
+	// Both the index-bearing `pi-msg-<index>-<ts>-<role>` form and the
+	// position-independent `pi-msg-c<digest>o<n>-<ts>-<role>` form.
+	const match = /^pi-msg-(?:\d+|c[0-9a-f]{16}o\d+)-(\d+)-(.+)$/.exec(
+		ownerMsgId,
+	);
 	if (!match) return null;
 	const timestamp = Number(match[1]);
 	if (!Number.isFinite(timestamp)) return null;
 	return { timestamp, role: match[2] ?? "" };
+}
+
+const piToolGuardStatements = new WeakMap<ContextDatabase, PreparedStatement>();
+const piToolGuardVersionStatements = new WeakMap<
+	ContextDatabase,
+	PreparedStatement
+>();
+const piToolGuardFallbackStatements = new WeakMap<
+	ContextDatabase,
+	PreparedStatement
+>();
+const piToolGuardCallIds = new WeakMap<
+	ContextDatabase,
+	Map<
+		string,
+		{ version: number; identityRevision: string | null; ids: Set<string> }
+	>
+>();
+function fallbackPiToolCallIds(
+	db: ContextDatabase,
+	sessionId: string,
+): Set<string> {
+	let statement = piToolGuardVersionStatements.get(db);
+	if (!statement) {
+		statement = db.prepare(
+			`SELECT COALESCE((SELECT tags_version FROM session_meta WHERE session_id = ?), 0) AS version,
+			(SELECT value FROM schema_migrations_meta WHERE key = ?) AS identity_revision`,
+		);
+		piToolGuardVersionStatements.set(db, statement);
+	}
+	const stamp = statement.get(sessionId, tagIdentityRevisionKey(sessionId)) as
+		| { version: number; identity_revision?: string | null }
+		| undefined;
+	const version = stamp?.version ?? 0;
+	const identityRevision = stamp?.identity_revision ?? null;
+	let sessions = piToolGuardCallIds.get(db);
+	if (!sessions) {
+		sessions = new Map();
+		piToolGuardCallIds.set(db, sessions);
+	}
+	const cached = sessions.get(sessionId);
+	if (
+		cached?.version === version &&
+		cached.identityRevision === identityRevision
+	)
+		return cached.ids;
+	let fallbackStatement = piToolGuardFallbackStatements.get(db);
+	if (!fallbackStatement) {
+		fallbackStatement = db.prepare(
+			"SELECT DISTINCT message_id AS callId FROM tags WHERE session_id = ? AND type = 'tool' AND tool_owner_message_id LIKE 'pi-msg-%'",
+		);
+		piToolGuardFallbackStatements.set(db, fallbackStatement);
+	}
+	const ids = new Set(
+		(fallbackStatement.all(sessionId) as { callId: string }[]).map(
+			(row) => row.callId,
+		),
+	);
+	if (!sessions.has(sessionId) && sessions.size >= MAX_TRACKED_SESSIONS)
+		sessions.delete(sessions.keys().next().value as string);
+	sessions.set(sessionId, { version, identityRevision, ids });
+	return ids;
+}
+
+/**
+ * An allocation the identity guards could not tie to its existing tag: the
+ * call or message already has a row under another id, and nothing proves
+ * which one it is. Tagging then allocates a new number, as it did before the
+ * guards existed. That is one cache change for this identity, which the pass
+ * logs; it never refuses the turn, because a refusal here would repeat on
+ * every turn for as long as the shape persists.
+ */
+interface PiUnresolvedIdentity {
+	kind: "tool" | "message";
+	id: string;
+}
+
+const piUnresolvedIdentityLogged = new Set<string>();
+
+function logPiUnresolvedIdentities(
+	sessionId: string,
+	unresolved: readonly PiUnresolvedIdentity[],
+): void {
+	const fresh = unresolved.filter(
+		(item) =>
+			!piUnresolvedIdentityLogged.has(`${sessionId}\0${item.kind}\0${item.id}`),
+	);
+	if (!fresh.length) return;
+	if (piUnresolvedIdentityLogged.size > 10_000)
+		piUnresolvedIdentityLogged.clear();
+	for (const item of fresh)
+		piUnresolvedIdentityLogged.add(`${sessionId}\0${item.kind}\0${item.id}`);
+	sessionLog(
+		sessionId,
+		`tag identity unresolved: serving with a newly allocated tag number (one cache change per identity) session=${sessionId} ${fresh.map((item) => `${item.kind}=${item.id}`).join(" ")}`,
+	);
+}
+
+function guardPiToolAllocations(
+	db: ContextDatabase,
+	sessionId: string,
+	messages: readonly PiAgentMessage[],
+	resolveId: (msg: unknown, index: number) => string | undefined,
+	tagger?: Tagger,
+	messageIndexes?: readonly number[],
+): PiUnresolvedIdentity[] {
+	const unresolved: PiUnresolvedIdentity[] = [];
+	const fallbackCalls = fallbackPiToolCallIds(db, sessionId);
+	for (const index of messageIndexes ?? messages.keys()) {
+		const message = messages[index];
+		if (message?.role !== "assistant" || !Array.isArray(message.content))
+			continue;
+		const owner = resolveId(message, index);
+		if (!owner) continue;
+		for (const part of message.content) {
+			if (part.type !== "toolCall") continue;
+			if (tagger?.getToolTag(sessionId, part.id, owner) !== undefined) continue;
+			// A temporary owner with no timestamp cannot be matched to an assistant
+			// entry. Only a tool with that same call id needs its ambiguity check.
+			if (!owner.startsWith("pi-msg-") && !fallbackCalls.has(part.id)) continue;
+			let statement = piToolGuardStatements.get(db);
+			if (!statement) {
+				statement = db.prepare(
+					"SELECT tool_owner_message_id AS owner FROM tags WHERE session_id = ? AND type = 'tool' AND message_id = ? AND tool_owner_message_id IS NOT NULL",
+				);
+				piToolGuardStatements.set(db, statement);
+			}
+			const rows = statement.all(sessionId, part.id) as { owner: string }[];
+			if (rows.some((row) => row.owner === owner)) continue;
+			// A temporary assistant id can mean the same persisted call was moved
+			// or edited by another extension. Until its timestamp proves a distinct
+			// invocation, a new assignment could give that call two model-visible tags.
+			if (
+				rows.some((row) => {
+					if (!row.owner.startsWith("pi-msg-"))
+						return owner.startsWith("pi-msg-");
+					const parsed = parsePiFallbackToolOwnerId(row.owner);
+					return (
+						!parsed ||
+						typeof message.timestamp !== "number" ||
+						parsed.timestamp === message.timestamp
+					);
+				})
+			) {
+				unresolved.push({ kind: "tool", id: `${owner}/${part.id}` });
+			}
+		}
+	}
+	return unresolved;
+}
+
+function guardPiMessageAllocations(
+	db: ContextDatabase,
+	sessionId: string,
+	fingerprints: ReadonlyMap<string, string>,
+): PiUnresolvedIdentity[] {
+	const unresolved: PiUnresolvedIdentity[] = [];
+	const hasFallback = hasPersistedPiFallbackMessageTags(db, sessionId);
+	for (const [id, fingerprint] of fingerprints) {
+		if (!id.startsWith("pi-msg-") && !hasFallback) continue;
+		const rows = db
+			.prepare(
+				"SELECT message_id AS id FROM tags WHERE session_id = ? AND type = 'message' AND entry_fingerprint = ?",
+			)
+			.all(sessionId, fingerprint) as { id: string }[];
+		if (rows.some((row) => row.id.replace(/:p\d+$/, "") === id)) continue;
+		if (
+			rows.some(
+				(row) => id.startsWith("pi-msg-") || row.id.startsWith("pi-msg-"),
+			)
+		) {
+			unresolved.push({ kind: "message", id });
+		}
+	}
+	return unresolved;
 }
 
 function databaseIsInTransaction(db: ContextDatabase): boolean {
@@ -2127,12 +3473,12 @@ function runImmediateTransaction<T>(db: ContextDatabase, fn: () => T): T {
 	if (databaseIsInTransaction(db)) {
 		return db.transaction(fn).immediate();
 	}
-	const transactionStartedAt = performance.now();
 	db.exec("BEGIN IMMEDIATE");
+	const transactionStartedAt = performance.now();
 	try {
 		const result = fn();
 		db.exec("COMMIT");
-		logSlowWriteTransaction("pi_compaction_queue", transactionStartedAt);
+		logSlowWriteTransaction("pi_fallback_adoption", transactionStartedAt);
 		return result;
 	} catch (error) {
 		db.exec("ROLLBACK");
@@ -2140,34 +3486,329 @@ function runImmediateTransaction<T>(db: ContextDatabase, fn: () => T): T {
 	}
 }
 
+const PI_CONTENT_FALLBACK_PARTS = /^pi-msg-c([0-9a-f]{16})o(\d+)(-.*)?$/;
+
+/**
+ * Keep exact-duplicate unmapped messages from inheriting each other's tags.
+ *
+ * piContentFallbackIds numbers byte-identical copies `o0`, `o1`, … in the
+ * order they appear in this pass. When a copy disappears (a host rebuilds or
+ * rewinds the context) the remaining ones shift down, and a survivor would
+ * take the vanished copy's id, number and status, a dropped status included.
+ * Identical copies cannot say which one survived, so that correspondence is
+ * treated as unknown and never followed: when stored rows exist for an
+ * occurrence this pass no longer has, the survivors take the stored
+ * occurrences with the newest tag numbers (the one-time repair rule), in
+ * order. If that changes any copy's id, the change is declared once per
+ * message as a `tag_identity_repair` rebuild under the once guard
+ * `["message-occurrence", <digest>]`; later passes keep the same choice
+ * without declaring again. Failures to read or record leave the ids as
+ * computed and never refuse the turn.
+ */
+function settlePiFallbackOccurrences(
+	db: ContextDatabase,
+	sessionId: string,
+	ids: (string | undefined)[],
+): (string | undefined)[] {
+	const groups = new Map<string, { suffix: string; indices: number[] }>();
+	ids.forEach((id, index) => {
+		const match = id ? PI_CONTENT_FALLBACK_PARTS.exec(id) : null;
+		if (!match?.[1]) return;
+		const group = groups.get(match[1]) ?? {
+			suffix: match[3] ?? "",
+			indices: [],
+		};
+		group.indices.push(index);
+		groups.set(match[1], group);
+	});
+	if (!groups.size) return ids;
+	let result = ids;
+	for (const [digest, { suffix, indices }] of groups) {
+		let rows: { id: string; n: number }[];
+		try {
+			rows = db
+				.prepare(
+					"SELECT message_id AS id, tag_number AS n FROM tags WHERE session_id = ? AND type = 'message' AND message_id >= ? AND message_id < ?",
+				)
+				.all(sessionId, `pi-msg-c${digest}o`, `pi-msg-c${digest}p`) as {
+				id: string;
+				n: number;
+			}[];
+		} catch {
+			continue;
+		}
+		const newestByOccurrence = new Map<number, number>();
+		for (const row of rows) {
+			const occurrence = Number(
+				PI_CONTENT_FALLBACK_PARTS.exec(row.id.replace(/:p\d+$/, ""))?.[2],
+			);
+			if (!Number.isSafeInteger(occurrence)) continue;
+			newestByOccurrence.set(
+				occurrence,
+				Math.max(newestByOccurrence.get(occurrence) ?? 0, row.n),
+			);
+		}
+		const present = indices.length;
+		if (
+			![...newestByOccurrence.keys()].some(
+				(occurrence) => occurrence >= present,
+			)
+		)
+			continue;
+		const chosen = [...newestByOccurrence]
+			.sort((left, right) => right[1] - left[1])
+			.slice(0, present)
+			.sort((left, right) => left[0] - right[0]);
+		let fresh = Math.max(...newestByOccurrence.keys()) + 1;
+		const occurrences = indices.map((_, i) => chosen[i]?.[0] ?? fresh++);
+		if (result === ids) result = [...ids];
+		indices.forEach((index, i) => {
+			result[index] = `pi-msg-c${digest}o${occurrences[i]}${suffix}`;
+		});
+		if (occurrences.every((occurrence, i) => occurrence === i)) continue;
+		const guardKey = JSON.stringify(["message-occurrence", digest]);
+		if (claimPiIdentityRepair(db, sessionId, guardKey) !== "claimed") continue;
+		const kept = Math.max(...chosen.map(([, number]) => number));
+		if (
+			queuePiIdentityRebuild(db, sessionId, {
+				key: guardKey,
+				kept,
+				removed: [],
+				kind: "message",
+			})
+		)
+			sessionLog(
+				sessionId,
+				`tag identity repair without last-served evidence: session=${sessionId} identical unmapped messages lost a copy; survivors keep the newest numbers kept=${chosen.map(([, number]) => number).join(",")}`,
+			);
+	}
+	return result;
+}
+
+/**
+ * Thrown inside the savepoint that merges duplicate tag rows, to undo a repair
+ * whose pending-rebuild record could not be written.
+ */
+class PiIdentityRebuildUnrecorded extends Error {}
+
 interface AdoptPiFallbackTagsOptions {
+	allowUnprovenRebuild?: boolean;
+	deferUnprovenRebuild?: boolean;
 	messages?: readonly PiAgentMessage[];
 	resolveStableId?: (msg: unknown, index: number) => string | undefined;
 	hasFallbackMessageTags?: boolean;
 	hasFallbackToolOwnerTags?: boolean;
-}
-
-function hasAdoptablePiFallbackMessageTags(
-	db: ContextDatabase,
-	sessionId: string,
-	fingerprintById: ReadonlyMap<string, string>,
-): boolean {
-	for (const [realMessageId, fingerprint] of fingerprintById) {
-		if (realMessageId.startsWith("pi-msg-")) continue;
-		if (findAdoptableFallbackTags(db, sessionId, fingerprint).length > 0) {
-			return true;
-		}
-	}
-	return false;
+	preflightRevision?: ReturnType<typeof readPiAdoptionRevision>;
+	rebuildFingerprints?: () => ReadonlyMap<string, string>;
+	toolOwners?: Map<string, Set<string>>;
+	realIdPositions?: ReadonlyMap<string, number>;
+	/**
+	 * Time left in the pass, in milliseconds. Duplicate folds stop once it drops
+	 * to PI_ADOPTION_RESERVE_MS and continue on the next pass; without it every
+	 * duplicate is folded in this call.
+	 */
+	remainingMs?: () => number;
 }
 
 /**
- * Pi fallback-tag adoption pre-pass. Runs BEFORE tagging. Message text tags are
- * matched by raw-message fingerprint; tool tags are owner-driven from stored
- * `pi-msg-*` owners to the current real assistant entry id by `(timestamp,
- * callId)`. Collision folds keep the synthetic row's tag number/drop metadata,
- * merge size/token accounting by MAX, retarget pending ops, and update the
- * tagger's in-memory aliases before `tagTranscript` looks anything up.
+ * Pass time duplicate folding leaves for the rest of the pass (tagging,
+ * reclaim and publication). A pass that reaches it commits the folds done so
+ * far and leaves the remaining duplicates unmerged until the next pass.
+ */
+const PI_ADOPTION_RESERVE_MS = 10_000;
+let piAdoptionReserveMs = PI_ADOPTION_RESERVE_MS;
+/**
+ * Tag rows one adoption writer transaction may write (a message part or tool
+ * row moved to its real id counts one; a duplicate fold counts two, the
+ * survivor and the removed row), and the longest one transaction may run.
+ * Each commit makes the work done so far durable and releases the writer for
+ * other connections.
+ */
+const PI_ADOPTION_CHUNK_ROWS = 256;
+const PI_ADOPTION_CHUNK_MS = 250;
+
+/** Thrown inside an adoption chunk whose fold guards could not be written, to roll the chunk back. */
+class PiIdentityGuardsUnwritten extends Error {}
+
+function readPiAdoptionRevision(db: ContextDatabase) {
+	return {
+		external: db.prepare("PRAGMA data_version").get() as {
+			data_version: number;
+		},
+		local: db.prepare("SELECT total_changes() AS changes").get() as {
+			changes: number;
+		},
+	};
+}
+
+function preparePiAdoptionFingerprints(
+	fingerprintById: ReadonlyMap<string, string>,
+) {
+	const realIdsByFingerprint = new Map<string, string[]>();
+	// Position-independent fallback ids are adoption targets for rows stored
+	// under the older index-bearing form; other fallback ids never are.
+	const fallbackIdsByFingerprint = new Map<string, string[]>();
+	for (const [id, fingerprint] of fingerprintById) {
+		const byFingerprint = !id.startsWith("pi-msg-")
+			? realIdsByFingerprint
+			: isPiContentFallbackId(id)
+				? fallbackIdsByFingerprint
+				: undefined;
+		if (!byFingerprint) continue;
+		const ids = byFingerprint.get(fingerprint) ?? [];
+		ids.push(id);
+		byFingerprint.set(fingerprint, ids);
+	}
+	const fingerprints = [
+		...new Set([
+			...realIdsByFingerprint.keys(),
+			...fallbackIdsByFingerprint.keys(),
+		]),
+	];
+	const batches: { values: string[]; placeholders: string }[] = [];
+	for (let i = 0; i < fingerprints.length; i += 900) {
+		const values = fingerprints.slice(i, i + 900);
+		batches.push({ values, placeholders: values.map(() => "?").join(",") });
+	}
+	return { realIdsByFingerprint, fallbackIdsByFingerprint, batches };
+}
+
+function readAdoptablePiFallbackFingerprints(
+	db: ContextDatabase,
+	sessionId: string,
+	batches: readonly { values: string[]; placeholders: string }[],
+): Set<string> {
+	const found = new Set<string>();
+	for (const { values, placeholders } of batches) {
+		const rows = db
+			.prepare(
+				`SELECT DISTINCT entry_fingerprint FROM tags WHERE session_id = ? AND type = 'message'
+			 AND entry_fingerprint IN (${placeholders}) AND message_id LIKE 'pi-msg-%'`,
+			)
+			.all(sessionId, ...values) as { entry_fingerprint: string }[];
+		for (const row of rows) found.add(row.entry_fingerprint);
+	}
+	return found;
+}
+
+function piFallbackBaseId(messageId: string): string {
+	return /^(.*):p\d+$/.exec(messageId)?.[1] ?? messageId;
+}
+
+/**
+ * Pair several fallback messages that share one fingerprint with the real ids
+ * now carrying it, so that their tags (and any dropped status) move to the
+ * right messages instead of being re-created.
+ *
+ * Identical messages stamped in the same millisecond share a fingerprint. When
+ * every pass resolved them by fingerprint, they were tagged under index-based
+ * `pi-msg-<index>-…` ids, and a compaction that shifted the indexes tagged them
+ * again under new ones. The pair that was served last holds the highest tag
+ * numbers, and within one pass the index order is the message order. So the
+ * N newest bases, ordered by index, map to the N real ids ordered by position.
+ * Returns null for every real id when that cannot be established: fewer than
+ * two real ids, a real id with no position, fewer bases than real ids, or a
+ * base without a distinct index.
+ */
+function pairPiFallbackBases(
+	realIds: readonly string[],
+	candidates: readonly { tagNumber: number; messageId: string }[],
+	realIdPositions: () => ReadonlyMap<string, number> | undefined,
+): Map<string, string | null> {
+	const pairs = new Map<string, string | null>(
+		realIds.map((id) => [id, null] as const),
+	);
+	if (realIds.length < 2) return pairs;
+	const positions = realIdPositions();
+	if (!positions || realIds.some((id) => !positions.has(id))) return pairs;
+	const newestTag = new Map<string, number>();
+	for (const c of candidates) {
+		const base = piFallbackBaseId(c.messageId);
+		newestTag.set(base, Math.max(newestTag.get(base) ?? 0, c.tagNumber));
+	}
+	if (newestTag.size < realIds.length) return pairs;
+	// Within one pass, an index-bearing base's index and a position-independent
+	// base's occurrence counter both follow message order; the two schemes are
+	// not comparable with each other, so a mix pairs nothing.
+	const chosen = [...newestTag.entries()]
+		.sort((left, right) => right[1] - left[1])
+		.slice(0, realIds.length)
+		.map(([base]) => {
+			const indexed = /^pi-msg-(\d+)-/.exec(base)?.[1];
+			const counted = /^pi-msg-c[0-9a-f]{16}o(\d+)-/.exec(base)?.[1];
+			return {
+				base,
+				index: indexed ?? counted,
+				scheme: indexed !== undefined ? "index" : "occurrence",
+			};
+		});
+	if (chosen.some((entry) => entry.index === undefined)) return pairs;
+	if (new Set(chosen.map((entry) => entry.scheme)).size > 1) return pairs;
+	chosen.sort((left, right) => Number(left.index) - Number(right.index));
+	if (new Set(chosen.map((entry) => entry.index)).size !== chosen.length)
+		return pairs;
+	const ordered = [...realIds].sort(
+		(left, right) => (positions.get(left) ?? 0) - (positions.get(right) ?? 0),
+	);
+	for (let index = 0; index < ordered.length; index += 1) {
+		pairs.set(ordered[index] as string, chosen[index]?.base ?? null);
+	}
+	return pairs;
+}
+
+/**
+ * Check an order-based pairing against the served-number ledger before it is
+ * applied, so that each real id keeps the number the model last saw.
+ *
+ * pairPiFallbackBases picks the newest fallback bases on the assumption that
+ * they were served last. The ledger records every number ever served, not just
+ * the latest pass, so it cannot confirm that assumption, but it can refute it:
+ * when some fallback base of this fingerprint was served and a chosen base was
+ * never served, the newest pair may come from a pass that never reached the
+ * model, and moving it onto the real id would change that message's number.
+ * Such a pair is still safe when the real id already holds a served row for
+ * every part, because the collision rules in adoptPiFallbackMessageTag then keep
+ * that served number and fold the unserved fallback into it. With no served
+ * fallback number at all there is no evidence either way and the newest-pair
+ * rule stands. Returns false when the pairing must not be applied.
+ */
+function piPairingKeepsServedNumbers(
+	pairs: ReadonlyMap<string, string | null>,
+	candidates: readonly { tagNumber: number; messageId: string }[],
+	served: ReadonlySet<number>,
+	rowsForRealContentId: (
+		realContentId: string,
+	) => readonly { tagNumber: number }[],
+): boolean {
+	const servedBases = new Set(
+		candidates
+			.filter((c) => served.has(c.tagNumber))
+			.map((c) => piFallbackBaseId(c.messageId)),
+	);
+	if (servedBases.size === 0) return true;
+	for (const [realId, base] of pairs) {
+		if (base === null || servedBases.has(base)) continue;
+		for (const c of candidates) {
+			if (piFallbackBaseId(c.messageId) !== base) continue;
+			const ordinal = /:p(\d+)$/.exec(c.messageId)?.[1];
+			if (ordinal === undefined) return false;
+			const rows = rowsForRealContentId(`${realId}:p${ordinal}`);
+			if (!rows.some((row) => served.has(row.tagNumber))) return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Replace temporary `pi-msg-*` identities when Pi supplies real entry ids,
+ * or when an unresolved assistant moves to a different visible array index,
+ * or when a message row an older build keyed by array index now has a
+ * position-independent fallback id.
+ * Match message tags by raw content fingerprint and tool tags by their owning
+ * assistant's `(timestamp, callId)`. If both identities have rows, merge them
+ * without changing the actually served number or losing dropped status, queued
+ * reductions, or maximum size/token accounting. Update the tagger's lookup keys
+ * before `tagTranscript` can allocate a second number for the same message.
  */
 function adoptPiFallbackTags(
 	db: ContextDatabase,
@@ -2175,31 +3816,568 @@ function adoptPiFallbackTags(
 	tagger: Tagger,
 	fingerprintById: ReadonlyMap<string, string>,
 	options: AdoptPiFallbackTagsOptions = {},
-): void {
-	// A positive preflight remains a valid fast path, but a negative preflight is
-	// only advisory: a sibling connection can commit a fallback row after the
-	// fingerprint map is built. Re-probe negatives here so the decision to skip
-	// observes commits that happened before adoption starts.
-	const hasFallbackMessageTags =
-		options.hasFallbackMessageTags === true ||
-		hasPiFallbackMessageTags(db, sessionId);
-	const hasFallbackToolOwnerTags =
-		options.hasFallbackToolOwnerTags === true ||
-		hasPiFallbackToolOwnerTags(db, sessionId);
-	const shouldRunMessageMigration =
-		hasFallbackMessageTags &&
-		hasAdoptablePiFallbackMessageTags(db, sessionId, fingerprintById);
-	const shouldRunToolOwnerMigration = Boolean(
-		options.messages && options.resolveStableId && hasFallbackToolOwnerTags,
+): { protectedTagNumbers: Set<number>; rebuilds: PiIdentityRebuild[] } {
+	const pendingRebuilds = readPiIdentityRebuilds(db, sessionId);
+	const outcome = {
+		protectedTagNumbers: new Set<number>(
+			pendingRebuilds.map((repair) => repair.kept),
+		),
+		rebuilds: pendingRebuilds,
+	};
+	const claimed = new Set<string>();
+	const repairing = new Set<string>();
+	// Identities whose guard could not be stored this pass; they stay unmerged.
+	const unguardedKeys = new Set<string>();
+	// Reuse one union of legacy JSONL and SQLite-committed served numbers for adoption.
+	let servedNumbers: ReadonlySet<number> | undefined;
+	const readServedNumbers = () =>
+		(servedNumbers ??= getPiServedTagNumbers(sessionId, undefined, db));
+	// Parse the last returned array once for the whole pass, not per duplicate.
+	let servedView: PiServedCachedView | null | undefined;
+	const readServedView = () => {
+		if (servedView === undefined)
+			servedView = createPiServedCachedView(sessionId);
+		return servedView;
+	};
+	// Identity decisions are read once per writer transaction and the new
+	// guards written once at its end (see runChunk below).
+	const batch = new PiIdentityRepairBatch(db, sessionId);
+	// Tagger and outcome updates wait for their transaction to commit, so a
+	// rolled-back chunk leaves the tagger agreeing with the stored rows.
+	let afterCommit: (() => void)[] = [];
+	const newRebuilds: PiIdentityRebuild[] = [];
+	const recurrences: { key: string; numbers: number[]; fresh: boolean }[] = [];
+	/**
+	 * Decide how to merge one duplicate identity. Returns `{ rebuilding }` to
+	 * fold (with `rebuilding` set when the newest number is kept without proof),
+	 * or null to leave the rows unmerged and serve the identity as tagging does.
+	 *
+	 * - Proven (a cached survivor, or exactly one served number): fold with no
+	 *   byte change. The once-guard is recorded but its spent state is not
+	 *   consulted. Exception: when identity decisions cannot be read or the
+	 *   guard cannot be written, or the identity is already recorded as served
+	 *   unmerged, it stays unmerged.
+	 * - Unproven, first time for this identity: one declared repair that keeps
+	 *   the newest number, whether or not a last served array is in memory. A
+	 *   cached array that proves nothing (a quoted old number, rewritten
+	 *   text, numbers that were never served) is no better evidence than none.
+	 * - Unproven again after that repair: no second repair and no refusal;
+	 *   recorded as a recurring identity.
+	 * - The guard cannot be stored (the guard row is full, or the decisions
+	 *   cannot be read or written): left unmerged and counted; the pass logs
+	 *   the count once instead of a line per identity.
+	 * Every decision read and write here is contained (see
+	 * pi-tag-identity-repair.ts): a failure leaves the rows unmerged. Only an
+	 * error that ends the pass (its deadline, a newer pass, a cancelled run)
+	 * propagates.
+	 * Low-level callers without `allowUnprovenRebuild` keep failing closed in
+	 * selectPiTagSurvivor.
+	 */
+	const plan = (
+		rows: readonly { tagNumber: number }[],
+		key: string,
+		legacyKeys: readonly string[],
+		served: ReadonlySet<number>,
+		cached: number | undefined,
+	): { rebuilding: number | undefined } | null => {
+		const proven =
+			cached !== undefined ||
+			rows.filter((row) => served.has(row.tagNumber)).length === 1;
+		// Ambiguous identities need a prefix rewrite; leave them unmerged while
+		// signed thinking holds that rewrite for the next real user turn.
+		if (!proven && options.deferUnprovenRebuild) return null;
+		if (proven && options.allowUnprovenRebuild) {
+			// Even a byte-safe fold needs readable, writable identity decisions:
+			// an identity this session already serves unmerged (its repair was
+			// spent or could not be recorded) stays unmerged rather than changing
+			// which rows exist from one turn to the next.
+			const decisions = batch.decisions();
+			if (
+				decisions?.has(encodePiContentDecision("tag-identity-recurring", key))
+			)
+				return null;
+			if (decisions === null || unguardedKeys.has(key)) {
+				unguardedKeys.add(key);
+				return null;
+			}
+			if (!claimed.has(key)) {
+				const claim = batch.claim(key, legacyKeys);
+				claimed.add(key);
+				if (claim === "unpersisted") {
+					unguardedKeys.add(key);
+					return null;
+				}
+			}
+			return { rebuilding: undefined };
+		}
+		if (proven || !options.allowUnprovenRebuild) {
+			if (!claimed.has(key)) {
+				batch.claim(key, legacyKeys);
+				claimed.add(key);
+			}
+			return { rebuilding: undefined };
+		}
+		const newest = Math.max(...rows.map((row) => row.tagNumber));
+		if (repairing.has(key)) return { rebuilding: newest };
+		if (unguardedKeys.has(key)) return null;
+		const claim = claimed.has(key) ? "recurring" : batch.claim(key, legacyKeys);
+		claimed.add(key);
+		if (claim === "claimed") {
+			repairing.add(key);
+			return { rebuilding: newest };
+		}
+		if (claim === "unpersisted") {
+			unguardedKeys.add(key);
+			return null;
+		}
+		recurrences.push({
+			key,
+			numbers: rows.map((row) => row.tagNumber).sort((x, y) => x - y),
+			fresh: batch.recordRecurrence(key),
+		});
+		return null;
+	};
+	/**
+	 * Run one fold. A repair's pending-rebuild record is written inside the same
+	 * savepoint, so a fold whose rebuild cannot be recorded (a full decision
+	 * ledger, a rejected write) is undone and the identity is served unmerged
+	 * instead of changing bytes without a declared rebuild. With production
+	 * options any other failure inside the savepoint is contained the same
+	 * way: the turn is served with the rows as they were. `recordKey` names the
+	 * rebuild record (one per target part); `guardKey` is the identity's
+	 * once-guard key, under which an unrecorded repair is noted.
+	 */
+	const fold = (
+		run: () => ReturnType<typeof adoptPiFallbackMessageTag>,
+		recordKey: string,
+		guardKey: string,
+		kind: "tool" | "message",
+		rebuilding: number | undefined,
+	): ReturnType<typeof adoptPiFallbackMessageTag> => {
+		const key = recordKey;
+		let repair: PiIdentityRebuild | undefined;
+		let adoption: ReturnType<typeof adoptPiFallbackMessageTag>;
+		try {
+			adoption = db
+				.transaction(() => {
+					const result = run();
+					if (result.action !== "folded" || rebuilding === undefined)
+						return result;
+					repair = {
+						key,
+						kept: result.tagNumber,
+						removed: result.deletedTagNumbers,
+						kind,
+					};
+					if (!queuePiIdentityRebuild(db, sessionId, repair))
+						throw new PiIdentityRebuildUnrecorded();
+					return result;
+				})
+				.immediate();
+		} catch (error) {
+			if (isPiPassEndingError(error)) throw error;
+			if (
+				!(error instanceof PiIdentityRebuildUnrecorded) &&
+				!options.allowUnprovenRebuild
+			)
+				throw error;
+			if (!(error instanceof PiIdentityRebuildUnrecorded))
+				sessionLog(
+					sessionId,
+					`tag identity fold failed; serving the duplicate unmerged: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			recurrences.push({
+				key: guardKey,
+				numbers: [],
+				fresh: batch.recordRecurrence(guardKey),
+			});
+			return { action: "skipped" };
+		}
+		if (adoption.action === "folded") {
+			const folded = adoption;
+			const declared = repair;
+			afterCommit.push(() => {
+				outcome.protectedTagNumbers.add(folded.tagNumber);
+				if (declared) newRebuilds.push(declared);
+			});
+		}
+		return adoption;
+	};
+	// Prepare message identities and SQL bind lists before taking the writer.
+	// Another connection can add a synthetic tag while this work runs, so validate
+	// the discovery revision after BEGIN; never trust an earlier negative read.
+	let { realIdsByFingerprint, fallbackIdsByFingerprint, batches } =
+		preparePiAdoptionFingerprints(fingerprintById);
+	const ownerMap =
+		options.toolOwners ??
+		(options.messages && options.resolveStableId
+			? buildPiToolOwnerMap(options.messages, options.resolveStableId)
+			: null);
+	if (!batches.length && !ownerMap?.size && !options.rebuildFingerprints)
+		return outcome;
+	const revision = () => readPiAdoptionRevision(db);
+	const beforeDiscovery = revision();
+	// Discover candidates without blocking writers and prepare their target ids.
+	// The data_version/total_changes comparison inside the immediate transaction
+	// below is authoritative: discovery may miss a fallback row another
+	// connection just committed, or include one it already moved to a real id.
+	// Both existence probes query the tags table, so they see every writer. If
+	// no commit happened between beforeDiscovery and that transaction, their
+	// results still describe the table and are not re-run under the lock.
+	const discoveredMessageFallback = hasPersistedPiFallbackMessageTags(
+		db,
+		sessionId,
 	);
-	if (!shouldRunMessageMigration && !shouldRunToolOwnerMigration) return;
+	const discoveredToolOwnerFallback = ownerMap?.size
+		? hasPersistedPiFallbackToolOwnerTags(db, sessionId)
+		: false;
+	const discovered = discoveredMessageFallback
+		? readAdoptablePiFallbackFingerprints(db, sessionId, batches)
+		: new Set<string>();
+	const targetsFor = (fingerprints: Iterable<string>) =>
+		[...fingerprints].flatMap((fingerprint) =>
+			(realIdsByFingerprint.get(fingerprint) ?? []).map(
+				(id) => [id, fingerprint] as const,
+			),
+		);
+	const fallbackTargetsFor = (fingerprints: Iterable<string>) =>
+		[...fingerprints].flatMap((fingerprint) =>
+			(fallbackIdsByFingerprint.get(fingerprint) ?? []).map(
+				(id) => [id, fingerprint] as const,
+			),
+		);
+	const discoveredTargets = targetsFor(discovered);
 
-	runImmediateTransaction(db, () => {
-		if (shouldRunMessageMigration) {
-			for (const [realMessageId, fingerprint] of fingerprintById) {
-				// Only real ids can be adoption targets; a pi-msg-* id has no fallback
-				// predecessor to migrate from.
+	/** One fallback message part row to move to `targetId`. */
+	interface MessageAdoption {
+		targetId: string;
+		fingerprint: string;
+		candidate: { tagNumber: number; messageId: string };
+	}
+	let messageItems: MessageAdoption[] = [];
+	let toolRows: ReturnType<typeof findPiFallbackToolOwnerTags> = [];
+	// The work list is built in the first writer transaction; `next` walks
+	// message parts first, then tool rows, across as many chunks as needed.
+	let prepared = false;
+	let next = 0;
+	let pausedDuplicates = 0;
+	// Tag rows the current chunk may write: one per entry, two for a duplicate.
+	let chunkRows = 0;
+	const passBudgetSpent = () =>
+		options.remainingMs !== undefined &&
+		options.remainingMs() <= piAdoptionReserveMs;
+	/**
+	 * Whether a duplicate skipped because the pass budget is spent will be
+	 * folded by a later pass. Mirrors plan() without claiming anything: false
+	 * for a duplicate plan() would leave unmerged anyway (its repair is spent,
+	 * no guard can be stored, or the rebuild it needs is held), so the pause
+	 * line counts only duplicates that are still waiting.
+	 */
+	const awaitsFold = (
+		rows: readonly { tagNumber: number }[],
+		key: string,
+		legacyKeys: readonly string[],
+		served: ReadonlySet<number>,
+		cached: number | undefined,
+	): boolean => {
+		const proven =
+			cached !== undefined ||
+			rows.filter((row) => served.has(row.tagNumber)).length === 1;
+		if (!proven && options.deferUnprovenRebuild) return false;
+		if (unguardedKeys.has(key)) return false;
+		const decisions = batch.decisions();
+		if (proven && options.allowUnprovenRebuild) {
+			if (
+				decisions === null ||
+				decisions.has(encodePiContentDecision("tag-identity-recurring", key))
+			)
+				return false;
+			return claimed.has(key) || batch.peek(key, legacyKeys) !== "unpersisted";
+		}
+		if (proven || !options.allowUnprovenRebuild) return true;
+		if (repairing.has(key)) return true;
+		return !claimed.has(key) && batch.peek(key, legacyKeys) === "claimed";
+	};
+
+	/**
+	 * Move one fallback message part row to its target, folding it into any
+	 * rows that part already has. A plain re-key always runs; a fold waits for
+	 * a later pass once the pass budget is spent.
+	 */
+	const adoptMessageCandidate = ({
+		targetId,
+		fingerprint,
+		candidate: c,
+	}: MessageAdoption): void => {
+		const ordinalMatch = /:p(\d+)$/.exec(c.messageId);
+		if (!ordinalMatch) return;
+		const realContentId = `${targetId}:p${ordinalMatch[1]}`;
+		const served = readServedNumbers();
+		const canonical = getPiMessageTagCandidates(db, sessionId, realContentId);
+		// A duplicate's fold writes two rows: the survivor and the removed one.
+		if (canonical.length) chunkRows++;
+		const collisionRows = [
+			...getTagsByNumbers(db, sessionId, [c.tagNumber]),
+			...canonical,
+		];
+		const cachedSurvivor = canonical.length
+			? piCachedMessageSurvivor(
+					sessionId,
+					fingerprint,
+					Number(ordinalMatch[1]),
+					collisionRows,
+					readServedView(),
+				)
+			: undefined;
+		// The rebuild record names the target part; the once guard names the
+		// message itself (its header-and-content fingerprint and part
+		// ordinal), so the guard still holds when the same message later
+		// moves from a fallback id to a real entry id. The target-id key
+		// earlier builds wrote is still honoured.
+		const repairKey = JSON.stringify(["message", realContentId]);
+		const guardKey = JSON.stringify([
+			"message",
+			fingerprint,
+			Number(ordinalMatch[1]),
+		]);
+		if (canonical.length && passBudgetSpent()) {
+			if (
+				awaitsFold(collisionRows, guardKey, [repairKey], served, cachedSurvivor)
+			)
+				pausedDuplicates++;
+			return;
+		}
+		const decision = canonical.length
+			? plan(collisionRows, guardKey, [repairKey], served, cachedSurvivor)
+			: { rebuilding: undefined };
+		// The duplicate came back after its one repair: leave the fallback row
+		// and the target's row as they are; tagging serves the target's row.
+		if (decision === null) return;
+		const rebuilding = decision.rebuilding;
+		if (
+			canonical.length &&
+			!collisionRows.some((row) => served.has(row.tagNumber)) &&
+			cachedSurvivor === undefined &&
+			rebuilding === undefined
+		) {
+			throw new PiTagIdentityConflictError(
+				"duplicate message identities have no proven served-byte survivor",
+				"message",
+			);
+		}
+		const adoption = fold(
+			() =>
+				adoptPiFallbackMessageTag(
+					db,
+					sessionId,
+					c.tagNumber,
+					c.messageId,
+					realContentId,
+					served,
+					cachedSurvivor,
+					rebuilding,
+				),
+			repairKey,
+			guardKey,
+			"message",
+			rebuilding,
+		);
+		if (adoption.action === "skipped") return;
+		// Drop stale fallback and collision aliases, then bind the survivor
+		// under the target key so the same-pass exact lookup hits it.
+		const { action, tagNumber } = adoption;
+		afterCommit.push(() => {
+			tagger.unbindTag(sessionId, c.messageId);
+			if (action === "folded") tagger.unbindTag(sessionId, realContentId);
+			tagger.bindTag(sessionId, realContentId, tagNumber);
+		});
+	};
+
+	/**
+	 * Adopt one fallback-owner tool row. A row with no real-owner duplicate
+	 * only moves to the real owner, which is cheap and is always done: left
+	 * undone, tagging would allocate the call a second number. A duplicate is
+	 * folded unless the pass budget is spent; then it stays unmerged for this
+	 * pass, and tagging serves the real owner's row for it.
+	 */
+	const adoptToolRow = (
+		row: ReturnType<typeof findPiFallbackToolOwnerTags>[number],
+	): void => {
+		if (!ownerMap) return;
+		const parsed = parsePiFallbackToolOwnerId(row.toolOwnerMessageId);
+		if (parsed?.role !== "assistant") return;
+		const owners = ownerMap.get(
+			piToolOwnerMapKey(parsed.timestamp, row.callId),
+		);
+		if (owners?.size !== 1) return;
+		const [realOwnerId] = owners;
+		if (!realOwnerId || realOwnerId === row.toolOwnerMessageId) return;
+		const existingNumber = getToolTagNumberByOwner(
+			db,
+			sessionId,
+			row.callId,
+			realOwnerId,
+		);
+		if (existingNumber !== null) chunkRows++;
+		const served = readServedNumbers();
+		const cachedSurvivor =
+			existingNumber === null
+				? undefined
+				: piCachedToolSurvivor(
+						sessionId,
+						row.callId,
+						parsed.timestamp,
+						getTagsByNumbers(db, sessionId, [row.tagNumber, existingNumber]),
+						readServedView(),
+					);
+		// Keyed by the owning assistant's timestamp and the call id, which is
+		// how this loop matched the rows: an unresolved owner's id can change
+		// (its content changed, or an older build's id carried its index), and
+		// a key built from it would let the same call be repaired twice. The
+		// owner-id key earlier builds wrote is still honoured.
+		const repairKey = JSON.stringify(["tool", parsed.timestamp, row.callId]);
+		const legacyKeys = [JSON.stringify(["tool", realOwnerId, row.callId])];
+		const rows = [
+			{ tagNumber: row.tagNumber },
+			{ tagNumber: existingNumber ?? row.tagNumber },
+		];
+		if (existingNumber !== null && passBudgetSpent()) {
+			if (awaitsFold(rows, repairKey, legacyKeys, served, cachedSurvivor))
+				pausedDuplicates++;
+			return;
+		}
+		const decision =
+			existingNumber === null
+				? { rebuilding: undefined }
+				: plan(rows, repairKey, legacyKeys, served, cachedSurvivor);
+		// The duplicate came back after its one repair: leave the fallback-owner
+		// row and the current owner's row; tagging serves the current owner's.
+		if (decision === null) return;
+		const rebuilding = decision.rebuilding;
+		if (
+			existingNumber !== null &&
+			!served.has(existingNumber) &&
+			!served.has(row.tagNumber) &&
+			cachedSurvivor === undefined &&
+			rebuilding === undefined
+		) {
+			throw new PiTagIdentityConflictError(
+				"duplicate tool identities have no proven served-byte survivor",
+			);
+		}
+		const adoption = fold(
+			() =>
+				adoptPiFallbackToolOwnerTag(
+					db,
+					sessionId,
+					row.tagNumber,
+					row.callId,
+					row.toolOwnerMessageId,
+					realOwnerId,
+					served.size === 0 && cachedSurvivor !== undefined
+						? new Set([cachedSurvivor])
+						: served,
+					cachedSurvivor,
+					rebuilding,
+				),
+			repairKey,
+			repairKey,
+			"tool",
+			rebuilding,
+		);
+		if (adoption.action === "skipped") return;
+		const { action, tagNumber } = adoption;
+		const accounting = getPersistedToolTagAccounting(db, sessionId, tagNumber);
+		afterCommit.push(() => {
+			tagger.unbindToolTag(sessionId, row.toolOwnerMessageId, row.callId);
+			if (action === "folded")
+				tagger.unbindToolTag(sessionId, realOwnerId, row.callId);
+			tagger.bindToolTag(sessionId, row.callId, realOwnerId, tagNumber);
+			// Collision folds can raise stored maxima; refresh the mirror before
+			// identity reuse uses it as the baseline for growth estimated
+			// without re-tokenizing.
+			if (accounting)
+				tagger.setToolTagAccounting(sessionId, tagNumber, accounting);
+		});
+	};
+
+	/**
+	 * Build the work list under the first writer transaction: the message
+	 * parts to adopt (in the order the adoption rules require) and the
+	 * fallback-owner tool rows.
+	 */
+	const prepare = (): void => {
+		messageItems = [];
+		toolRows = [];
+		const admitted = revision();
+		// No commit from this or another connection since discovery.
+		const unchangedSinceDiscovery =
+			beforeDiscovery.external.data_version ===
+				admitted.external.data_version &&
+			beforeDiscovery.local.changes === admitted.local.changes;
+		const preflight = options.preflightRevision;
+		const rebuild = options.rebuildFingerprints;
+		const expanded = Boolean(
+			preflight &&
+				rebuild &&
+				(preflight.external.data_version !== admitted.external.data_version ||
+					preflight.local.changes !== admitted.local.changes),
+		);
+		if (expanded && rebuild) {
+			// A new commit may target history omitted by the negative gate. Recover
+			// those pristine fingerprints, not just more rows for the old tail set.
+			({ realIdsByFingerprint, fallbackIdsByFingerprint, batches } =
+				preparePiAdoptionFingerprints(rebuild()));
+		}
+		if (
+			batches.length &&
+			(unchangedSinceDiscovery
+				? discoveredMessageFallback
+				: hasPersistedPiFallbackMessageTags(db, sessionId))
+		) {
+			// After writer admission the candidate set cannot gain rows from a
+			// sibling connection. Missing fingerprints need no per-message read;
+			// present ones still use the sequential, authoritative migration path.
+			// data_version detects other connections' commits; total_changes catches
+			// this connection's own writes. With BEGIN held, an unchanged revision
+			// makes discovery authoritative without repeating the large IN queries.
+			const unchanged = !expanded && unchangedSinceDiscovery;
+			const adoptable = unchanged
+				? discovered
+				: readAdoptablePiFallbackFingerprints(db, sessionId, batches);
+			const targets = expanded
+				? targetsFor(adoptable)
+				: discoveredTargets.filter(([, fp]) => adoptable.has(fp));
+			if (!expanded)
+				targets.push(
+					...targetsFor([...adoptable].filter((fp) => !discovered.has(fp))),
+				);
+			const pairedBaseByRealId = new Map<string, string | null>();
+			let positions: ReadonlyMap<string, number> | undefined =
+				options.realIdPositions;
+			const realIdPositions = (): ReadonlyMap<string, number> | undefined => {
+				if (positions) return positions;
+				const { messages, resolveStableId } = options;
+				if (!messages || !resolveStableId) return undefined;
+				const computed = new Map<string, number>();
+				for (let index = 0; index < messages.length; index += 1) {
+					const id = resolveStableId(messages[index], index);
+					if (id !== undefined && !computed.has(id)) computed.set(id, index);
+				}
+				positions = computed;
+				return positions;
+			};
+			for (const [realMessageId, fingerprint] of targets) {
+				// This loop adopts onto real ids only; position-independent fallback
+				// targets are handled by the loop after it.
 				if (realMessageId.startsWith("pi-msg-")) continue;
+				// Several real ids sharing one fingerprint (identical messages stamped
+				// in the same millisecond) can only adopt through an order-proven
+				// pairing below, never through the single-fallback shortcut: one
+				// fallback row cannot say which of the identical entries it tagged.
+				const sharedFingerprint =
+					(realIdsByFingerprint.get(fingerprint)?.length ?? 0) > 1;
+				if (!adoptable.has(fingerprint)) continue;
 				const candidates = findAdoptableFallbackTags(
 					db,
 					sessionId,
@@ -2207,106 +4385,216 @@ function adoptPiFallbackTags(
 				);
 				if (candidates.length === 0) continue;
 				// Group candidates by their fallback message base id (strip the :pN
-				// suffix). A unique base means exactly one fallback message carried this
-				// fingerprint → safe to adopt; duplicates (same fingerprint on >1
-				// fallback message) are ambiguous → skip, let tagTranscript allocate
-				// fresh.
-				const baseIds = new Set<string>();
-				for (const c of candidates) {
-					const m = /^(.*):p\d+$/.exec(c.messageId);
-					baseIds.add(m ? m[1] : c.messageId);
-				}
-				if (baseIds.size !== 1) continue;
-				for (const c of candidates) {
-					const ordinalMatch = /:p(\d+)$/.exec(c.messageId);
-					if (!ordinalMatch) continue;
-					const realContentId = `${realMessageId}:p${ordinalMatch[1]}`;
-					const adoption = adoptPiFallbackMessageTag(
-						db,
-						sessionId,
-						c.tagNumber,
-						c.messageId,
-						realContentId,
-					);
-					if (adoption.action !== "skipped") {
-						// Drop stale fallback and collision aliases, then bind the survivor
-						// under the real key so the same-pass exact lookup hits it.
-						tagger.unbindTag(sessionId, c.messageId);
-						if (adoption.action === "folded") {
-							tagger.unbindTag(sessionId, realContentId);
-						}
-						tagger.bindTag(sessionId, realContentId, adoption.tagNumber);
+				// suffix). A unique base for a unique real id means exactly one fallback
+				// message carried this fingerprint → safe to adopt. Several bases, or
+				// several real ids, are ambiguous unless pairPiFallbackBases matches them
+				// in order and the served-number ledger agrees with that pairing;
+				// otherwise skip: guardPiMessageAllocations reports the id, and tagging
+				// allocates a new number for it (one logged cache change, no refusal).
+				const baseIds = new Set(
+					candidates.map((c) => piFallbackBaseId(c.messageId)),
+				);
+				let base: string | undefined;
+				if (baseIds.size === 1 && !sharedFingerprint) base = [...baseIds][0];
+				else {
+					if (!pairedBaseByRealId.has(realMessageId)) {
+						const pairs = pairPiFallbackBases(
+							(realIdsByFingerprint.get(fingerprint) ?? []).filter(
+								(id) => !id.startsWith("pi-msg-"),
+							),
+							candidates,
+							realIdPositions,
+						);
+						const proven = piPairingKeepsServedNumbers(
+							pairs,
+							candidates,
+							readServedNumbers(),
+							(realContentId) =>
+								getPiMessageTagCandidates(db, sessionId, realContentId),
+						);
+						for (const [id, paired] of pairs)
+							pairedBaseByRealId.set(id, proven ? paired : null);
 					}
+					base = pairedBaseByRealId.get(realMessageId) ?? undefined;
 				}
+				if (base === undefined) continue;
+				for (const candidate of candidates)
+					if (piFallbackBaseId(candidate.messageId) === base)
+						messageItems.push({
+							targetId: realMessageId,
+							fingerprint,
+							candidate,
+						});
+			}
+			// A message no lane maps keeps a position-independent fallback id
+			// (piContentFallbackIds). Rows an older build stored under the
+			// index-bearing `pi-msg-<index>-…` form move to that id, numbers
+			// unchanged, the way tool owners are re-keyed below. Only a fingerprint
+			// carried by exactly one message of this pass, and by no real entry, is
+			// re-keyed: otherwise the old rows cannot say which copy they tagged.
+			for (const [fallbackId, fingerprint] of fallbackTargetsFor(adoptable)) {
+				if (realIdsByFingerprint.has(fingerprint)) continue;
+				if ((fallbackIdsByFingerprint.get(fingerprint)?.length ?? 0) !== 1)
+					continue;
+				const legacy = findAdoptableFallbackTags(
+					db,
+					sessionId,
+					fingerprint,
+				).filter((c) => isPiIndexFallbackId(piFallbackBaseId(c.messageId)));
+				// Oldest first: the first old row is re-keyed, and any later old row
+				// for the same message is then merged into it (proven or repaired).
+				legacy.sort((left, right) => left.tagNumber - right.tagNumber);
+				for (const base of new Set(
+					legacy.map((c) => piFallbackBaseId(c.messageId)),
+				))
+					for (const candidate of legacy)
+						if (piFallbackBaseId(candidate.messageId) === base)
+							messageItems.push({
+								targetId: fallbackId,
+								fingerprint,
+								candidate,
+							});
 			}
 		}
 
 		if (
-			shouldRunToolOwnerMigration &&
-			options.messages &&
-			options.resolveStableId
+			ownerMap &&
+			(unchangedSinceDiscovery
+				? discoveredToolOwnerFallback
+				: hasPersistedPiFallbackToolOwnerTags(db, sessionId))
+		)
+			toolRows = findPiFallbackToolOwnerTags(db, sessionId);
+	};
+
+	/**
+	 * Adopt work-list entries from `next` until this chunk may have written
+	 * PI_ADOPTION_CHUNK_ROWS tag rows or has run PI_ADOPTION_CHUNK_MS.
+	 */
+	const runSlice = (): void => {
+		if (!prepared) {
+			prepare();
+			prepared = true;
+		}
+		const started = performance.now();
+		chunkRows = 0;
+		while (
+			next < messageItems.length + toolRows.length &&
+			chunkRows < PI_ADOPTION_CHUNK_ROWS &&
+			performance.now() - started < PI_ADOPTION_CHUNK_MS
 		) {
-			const ownerMap = buildPiToolOwnerMap(
-				options.messages,
-				options.resolveStableId,
-			);
-			for (const row of findPiFallbackToolOwnerTags(db, sessionId)) {
-				const parsed = parsePiFallbackToolOwnerId(row.toolOwnerMessageId);
-				if (parsed?.role !== "assistant") continue;
-				const owners = ownerMap.get(
-					piToolOwnerMapKey(parsed.timestamp, row.callId),
-				);
-				if (owners?.size !== 1) continue;
-				const [realOwnerId] = owners;
-				if (!realOwnerId || realOwnerId.startsWith("pi-msg-")) continue;
-				const adoption = adoptPiFallbackToolOwnerTag(
-					db,
-					sessionId,
-					row.tagNumber,
-					row.callId,
-					row.toolOwnerMessageId,
-					realOwnerId,
-				);
-				if (adoption.action !== "skipped") {
-					tagger.unbindToolTag(sessionId, row.toolOwnerMessageId, row.callId);
-					if (adoption.action === "folded") {
-						tagger.unbindToolTag(sessionId, realOwnerId, row.callId);
-					}
-					tagger.bindToolTag(
-						sessionId,
-						row.callId,
-						realOwnerId,
-						adoption.tagNumber,
-					);
-					const accounting = getPersistedToolTagAccounting(
-						db,
-						sessionId,
-						adoption.tagNumber,
-					);
-					if (accounting) {
-						// Collision folds can raise stored maxima; refresh the mirror before
-						// identity reuse uses it as the no-BPE growth baseline.
-						tagger.setToolTagAccounting(
-							sessionId,
-							adoption.tagNumber,
-							accounting,
-						);
-					}
-				}
+			const index = next++;
+			chunkRows++;
+			const message = messageItems[index];
+			if (message) adoptMessageCandidate(message);
+			else {
+				const row = toolRows[index - messageItems.length];
+				if (row) adoptToolRow(row);
 			}
 		}
-	});
+	};
+
+	/**
+	 * Run one chunk in one writer transaction: identity decisions are loaded
+	 * after the writer is taken, and the guards claimed in the chunk are
+	 * written before it commits. Tagger and outcome updates run only after the
+	 * commit. When the guards cannot be written, the chunk rolls back and runs
+	 * once more with every new claim answering `unpersisted`: re-keys and folds
+	 * that need no new guard still commit, and only the duplicates that need
+	 * one stay unmerged. Returns false when that second run fails too.
+	 */
+	const runChunk = (): boolean => {
+		const start = {
+			next,
+			prepared,
+			pausedDuplicates,
+			recurrences: recurrences.length,
+		};
+		for (let attempt = 0; ; attempt++) {
+			afterCommit = [];
+			try {
+				runImmediateTransaction(db, () => {
+					batch.load();
+					runSlice();
+					try {
+						batch.flush();
+					} catch (error) {
+						if (isPiPassEndingError(error)) throw error;
+						throw new PiIdentityGuardsUnwritten(
+							error instanceof Error ? error.message : String(error),
+						);
+					}
+				});
+			} catch (error) {
+				afterCommit = [];
+				if (!(error instanceof PiIdentityGuardsUnwritten)) throw error;
+				// The chunk's rows rolled back; so does its bookkeeping.
+				next = start.next;
+				prepared = start.prepared;
+				pausedDuplicates = start.pausedDuplicates;
+				recurrences.length = start.recurrences;
+				if (attempt > 0) return false;
+				sessionLog(
+					sessionId,
+					`tag identity fold guards could not be written; duplicates that need one are served unmerged this pass: ${error.message}`,
+				);
+				batch.refuseNewGuards = true;
+				claimed.clear();
+				repairing.clear();
+				continue;
+			}
+			const committed = afterCommit;
+			afterCommit = [];
+			for (const effect of committed) effect();
+			return true;
+		}
+	};
+
+	// Later chunks re-validate each row under their own writer: the adoption
+	// helpers skip a row another connection already moved.
+	do {
+		if (!runChunk()) break;
+	} while (next < messageItems.length + toolRows.length);
+	if (pausedDuplicates > 0)
+		sessionLog(
+			sessionId,
+			`tag identity adoption reached the pass budget: session=${sessionId} ${pausedDuplicates} duplicated identities stay unmerged until the next pass`,
+		);
+	if (unguardedKeys.size > 0)
+		sessionLog(
+			sessionId,
+			`tag identity repairs without a stored guard: ${unguardedKeys.size} duplicated identities served unmerged this pass (guard store full or unreadable)`,
+		);
+	for (const recurrence of recurrences) {
+		if (!recurrence.fresh) continue;
+		sessionLog(
+			sessionId,
+			`tag identity recurred after its one repair: serving without a second rebuild (one cache change) session=${sessionId} identity=${recurrence.key} numbers=${recurrence.numbers.join(",")}`,
+		);
+	}
+	if (newRebuilds.length) {
+		sessionLog(
+			sessionId,
+			`tag identity repair without last-served evidence: session=${sessionId} kept=${newRebuilds.map((repair) => repair.kept).join(",")} removed=${newRebuilds.flatMap((repair) => repair.removed).join(",")}`,
+		);
+	}
+	outcome.rebuilds = readPiIdentityRebuilds(db, sessionId);
+	return outcome;
 }
 
 interface PiHistorianStateSnapshot {
 	detectedContextLimit: number;
 	needsEmergencyRecovery: boolean;
+	emergencyRecoveryOrigin:
+		| "provider_overflow"
+		| "proactive_model_shrink"
+		| null;
 	historianFailureCount: number;
 }
 
 const EMPTY_PI_HISTORIAN_STATE_SNAPSHOT: PiHistorianStateSnapshot = {
 	detectedContextLimit: 0,
 	needsEmergencyRecovery: false,
+	emergencyRecoveryOrigin: null,
 	historianFailureCount: 0,
 };
 
@@ -2316,7 +4604,7 @@ function loadPiHistorianStateSnapshot(
 ): PiHistorianStateSnapshot {
 	const row = db
 		.prepare(
-			`SELECT detected_context_limit, needs_emergency_recovery,
+			`SELECT detected_context_limit, needs_emergency_recovery, emergency_recovery_origin,
 			        historian_failure_count
 			   FROM session_meta
 			  WHERE session_id = ?`,
@@ -2325,6 +4613,7 @@ function loadPiHistorianStateSnapshot(
 		| {
 				detected_context_limit?: unknown;
 				needs_emergency_recovery?: unknown;
+				emergency_recovery_origin?: unknown;
 				historian_failure_count?: unknown;
 		  }
 		| undefined;
@@ -2337,6 +4626,11 @@ function loadPiHistorianStateSnapshot(
 		needsEmergencyRecovery:
 			typeof row?.needs_emergency_recovery === "number" &&
 			row.needs_emergency_recovery > 0,
+		emergencyRecoveryOrigin:
+			row?.emergency_recovery_origin === "provider_overflow" ||
+			row?.emergency_recovery_origin === "proactive_model_shrink"
+				? row.emergency_recovery_origin
+				: null,
 		historianFailureCount:
 			typeof row?.historian_failure_count === "number" &&
 			row.historian_failure_count >= 0
@@ -2358,6 +4652,14 @@ export function registerPiContextHandler(
 	baseOptions: PiContextHandlerOptions,
 ): void {
 	const tagger = createTagger();
+	pi.on("message_end", (event, ctx) => {
+		const sessionId = resolveSessionId(ctx);
+		if (sessionId) recordPiAutoSearchUserMessage(sessionId, event.message);
+	});
+	pi.on("agent_end", (_event, ctx) => {
+		const sessionId = resolveSessionId(ctx);
+		if (sessionId) takePiAutoSearchUserMessage(sessionId);
+	});
 	const lkgCoordinator = createPiLkgCoordinator(
 		baseOptions.db,
 		undefined,
@@ -2392,6 +4694,48 @@ export function registerPiContextHandler(
 		return s;
 	};
 
+	pi.on("tool_call", (event, ctx) => {
+		if (event.toolName !== "ctx_reduce") return;
+		const sessionId = resolveSessionId(ctx);
+		if (sessionId)
+			trackPiDropLeaf(
+				baseOptions.db,
+				sessionId,
+				ctx.sessionManager.getLeafId(),
+			);
+	});
+	pi.on("session_tree", (event, ctx) => {
+		if (event.oldLeafId === event.newLeafId) return;
+		const sessionId = resolveSessionId(ctx);
+		if (!sessionId) return;
+		// Pi and Oh My Pi emit session_tree after committing the new leaf. Read
+		// that branch in the background instead of data captured by the previous turn.
+		let entries: readonly unknown[] = [];
+		let offset = 0;
+		scheduleClearAndReindex(baseOptions.db, sessionId, {
+			prepare: async () => {
+				if (resolveSessionId(ctx) !== sessionId) return false;
+				entries = ctx.sessionManager.getBranch();
+				const alignment = resolvePiOrdinalAlignment(
+					baseOptions.db,
+					sessionId,
+					entries,
+				);
+				offset = alignment.offset;
+				return !isPiOrdinalAlignmentUnanchored(alignment);
+			},
+			getCount: () => countPiRawMessages(entries, offset),
+			readPage: (_session, after, limit, watermark) =>
+				convertEntriesToRawMessagePage(
+					entries,
+					after,
+					limit,
+					watermark,
+					offset,
+				),
+		});
+	});
+
 	pi.on("thinking_level_select", async (event, ctx) => {
 		if (event.previousLevel === event.level) return;
 		const sessionId = resolveSessionId(ctx);
@@ -2405,7 +4749,11 @@ export function registerPiContextHandler(
 			);
 			historyRefreshSessions.add(sessionId);
 			systemPromptRefreshSessions.add(sessionId);
-			pendingMaterializationSessions.add(sessionId);
+			requestPendingMaterialization(
+				pendingMaterializationSessions,
+				sessionId,
+				"variant_change",
+			);
 			lastHeuristicsTurnIdBySession.delete(sessionId);
 			return;
 		}
@@ -2414,17 +4762,102 @@ export function registerPiContextHandler(
 		sessionLog(sessionId, message);
 	});
 
-	registerPiGuardedContext(pi, async (event, ctx) => {
-		const transformStartTime = performance.now();
+	const runHandler: Parameters<typeof registerPiGuardedContext>[1] = async (
+		event,
+		ctx,
+		budget,
+	) => {
+		// The guarded wrapper may start this handler late, after waiting for the
+		// foreground SQLite reservation. If the pass was replaced, ended or ran
+		// out of time meanwhile, stop before claiming the session's pass
+		// generation: claiming it would mark a newer pass as superseded.
+		budget.assertOutcome();
+		const passSessionId = ctx.sessionManager
+			? resolveSessionId(ctx)
+			: undefined;
+		const generation = Symbol();
+		const freshAutoSearchUser = passSessionId && !budget.sideTurn
+			? takePiAutoSearchUserMessage(passSessionId)
+			: undefined;
+		if (passSessionId && !budget.sideTurn)
+			contextPassGeneration.set(passSessionId, generation);
+		const signal = budget.signal;
+		budget.assertOwner = createPiContextGenerationGuard(
+			budget.assertOwner,
+			passSessionId,
+			generation,
+			budget.sideTurn,
+			signal,
+		);
+		let assertCurrentPass = budget.assert;
+		const guardAwait = budget.wait;
+		const passGuard = { assert: assertCurrentPass, wait: guardAwait };
+		guardSqliteTransformPass({
+			assert: assertCurrentPass,
+			remainingMs: budget.remainingWork,
+		});
+		budget.stage = "schema";
+		const toolWireSchema = await guardAwait(loadPiToolWireSchema());
+		const transformStartTime = budget.startedAt;
 		let rawMessageCount = 0;
 		let rawFallbackLimit: number | undefined;
 		let sessionIdForError: string | undefined;
-		let sessionMetaForPass:
-			| ReturnType<typeof getOrCreateSessionMeta>
-			| undefined;
+		let systemHashForPass: string | undefined;
+		const recordServedSystemHash = () => {
+			if (budget.sideTurn || !sessionIdForError) return;
+			if (systemHashForPass === undefined)
+				lastServedSystemHashBySession.delete(sessionIdForError);
+			else
+				lastServedSystemHashBySession.set(sessionIdForError, systemHashForPass);
+		};
 		let lkgPassSnapshot: PiLkgPassSnapshot | undefined;
 		let lkgCompactionOff = baseOptions.compactionOff === true;
+		let lkgOptions = baseOptions;
 		let lkgEmergencyRecoveryArmed = false;
+		const captureServedEvidence = (
+			...args: Parameters<typeof capturePiServedArray>
+		) => {
+			try {
+				return capturePiServedArray(...args);
+			} catch {
+				budget.assertOutcome();
+				notePiPublicationIssue(
+					args[0],
+					"identity_mirror_failed",
+					"mirror_failed",
+				);
+				return undefined;
+			}
+		};
+		// Runs one statement that follows the capture of this pass's request as the
+		// last good one. From that point the request is decided: a failure that
+		// reached the recovery path would leave the refused pass's output saved as
+		// the request to replay. So such a statement is best effort: its failure is
+		// logged under its name and the pass goes on with the next statement. The
+		// outcome clock's own checks still end the invocation, since a cancelled
+		// or expired invocation must not return a result at all.
+		const afterCapture = <T>(
+			sessionId: string,
+			statement: string,
+			run: () => T,
+		): T | undefined => {
+			try {
+				return run();
+			} catch (error) {
+				if (
+					budget.isCancelled(error) ||
+					error instanceof PiContextDeadlineError ||
+					error instanceof PiContextSupersededError
+				)
+					throw error;
+				sessionLog(
+					sessionId,
+					`${statement} failed after the request was decided; serving the pass:`,
+					error,
+				);
+				return undefined;
+			}
+		};
 		try {
 			const tFindSession = performance.now();
 			const sessionId = resolveSessionId(ctx);
@@ -2436,6 +4869,21 @@ export function registerPiContextHandler(
 				return;
 			}
 			sessionIdForError = sessionId;
+			// A history cut that cannot be placed is logged once per pass.
+			resetPiUnplacedCutLog(sessionId);
+			// Context runs after every before_agent_start handler. Measure the final
+			// host prompt before storage admission, so an early validated LKG replay
+			// also records the system bytes served alongside the replayed messages.
+			try {
+				const effectiveSystem = readHostSystemPrompt(ctx);
+				if (effectiveSystem !== undefined)
+					systemHashForPass = crypto
+						.createHash("sha256")
+						.update(effectiveSystem)
+						.digest("hex");
+			} catch {
+				// A failed getter cannot prove that the provider's cached system bytes changed.
+			}
 			// Resolve a DB-independent wall before the first storage operation can fail.
 			let piUsage:
 				| ReturnType<NonNullable<ExtensionContext["getContextUsage"]>>
@@ -2459,15 +4907,48 @@ export function registerPiContextHandler(
 			// resolver is wired (tests) or the resolver returns nothing.
 			const options =
 				baseOptions.resolveForProject?.(projectDirectory) ?? baseOptions;
-			const schedulerConfig = options.scheduler ?? DEFAULT_SCHEDULER_CONFIG;
-			const scheduler = schedulerFor(options);
-			lkgCompactionOff = options.compactionOff === true;
+			lkgOptions = options;
 			const projectIdentity =
 				resolveProjectIdentityForSession(
 					projectDirectory,
 					options.allowHomeProject,
 				) ?? "";
-			updateSessionProjectTracking(sessionId, projectIdentity, options.db);
+			// Queue history embedding before optional work can exhaust the context
+			// budget, including the tag snapshot wait below: a cold session whose
+			// tag load spends or refuses the pass must still schedule its backfill.
+			// The callback yields before storage work, outside the foreground writer scope.
+			withoutSqliteTransformPass(() =>
+				options.maybeAutoEmbedSession?.(
+					sessionId,
+					projectDirectory,
+					projectIdentity,
+				),
+			);
+			if (!options.compactionOff) {
+				budget.stage = "tag snapshot hydration";
+				const hydration = ensurePiTagSnapshotReady(
+					options.db,
+					sessionId,
+					budget,
+					"pass",
+				);
+				if (hydration) await guardAwait(hydration);
+			}
+			const deliveryModelKey = resolvePiContextModelKey(ctx);
+			if (!budget.sideTurn && deliveryModelKey) {
+				const parentId = ctx.sessionManager.getLeafId?.();
+				beginPiSystemPromptRequest(
+					options.db,
+					sessionId,
+					deliveryModelKey,
+					parentId === null || typeof parentId === "string"
+						? { parentId, readBranch: () => ctx.sessionManager.getBranch() }
+						: undefined,
+				);
+			}
+			const schedulerConfig = options.scheduler ?? DEFAULT_SCHEDULER_CONFIG;
+			const scheduler = schedulerFor(options);
+			lkgCompactionOff = options.compactionOff === true;
 			logTransformTiming(
 				sessionId,
 				"findSessionId",
@@ -2475,23 +4956,52 @@ export function registerPiContextHandler(
 				`messages=${event.messages.length}`,
 			);
 
+			budget.stage = "branch projection";
 			const tEntryBranch = performance.now();
 			const branchEntries = readPiBranchEntriesForContext(ctx, sessionId);
+			assertCurrentPass();
+			if (!budget.sideTurn)
+				repairPiHistoryBoundary(options.db, sessionId, ctx, branchEntries);
 			// Pi's live usage figure is a whole-raw-branch estimate while a context
 			// edit or compaction follows the last recorded usage (e.g. after a
 			// retried request); such a figure is never used as pressure.
 			const piLiveUsageIsRawBranchEstimate =
 				isPiLiveUsageRawBranchEstimate(branchEntries);
-			schedulePiTransformDecisionResolve({
-				db: options.db,
+			recordPiLiveUsageClassification(
 				sessionId,
-				branchEntries,
-			});
+				piLiveUsageIsRawBranchEstimate,
+			);
+			assertCurrentPass();
+			// Raw side-turn snapshots are not acknowledgments of the main served prefix.
+			if (!budget.sideTurn)
+				schedulePiTransformDecisionResolve({
+					db: options.db,
+					sessionId,
+					branchEntries,
+					assertCurrentPass,
+					assertQueuedWrite: budget.assertDecisionPublication,
+				});
+			let rawOrdinalCount: number | undefined;
+			// Stored ordinals may sit ahead of this branch walk; derive the offset
+			// once per pass, on first use, from the same entries every reader below
+			// numbers (pi-ordinal-alignment.ts).
+			let passOrdinalAlignment: PiOrdinalAlignment | undefined;
+			const ordinalAlignment = (): PiOrdinalAlignment =>
+				(passOrdinalAlignment ??=
+					branchEntries !== null
+						? resolvePiOrdinalAlignment(options.db, sessionId, branchEntries)
+						: resolvePiOrdinalAlignmentForContext(options.db, sessionId, ctx));
+			const ordinalOffset = (): number => ordinalAlignment().offset;
 			const rawMessageProvider = {
+				getMessageCount: () =>
+					(rawOrdinalCount ??=
+						branchEntries !== null
+							? countPiRawMessages(branchEntries, ordinalOffset())
+							: readPiSessionMessages(ctx, ordinalOffset()).length),
 				readMessages: () =>
 					branchEntries !== null
-						? convertEntriesToRawMessages([...branchEntries])
-						: readPiSessionMessages(ctx),
+						? convertEntriesToRawMessages(branchEntries, ordinalOffset())
+						: readPiSessionMessages(ctx, ordinalOffset()),
 				readMessagePage: (
 					afterOrdinal: number,
 					limit: number,
@@ -2503,15 +5013,17 @@ export function registerPiContextHandler(
 								afterOrdinal,
 								limit,
 								finalWatermark,
+								ordinalOffset(),
 							)
 						: readPiSessionMessagePage(
 								ctx,
 								afterOrdinal,
 								limit,
 								finalWatermark,
+								ordinalOffset(),
 							),
 				readMessageById: (messageId: string) =>
-					readPiSessionMessageById(ctx, messageId),
+					readPiSessionMessageById(ctx, messageId, ordinalOffset()),
 			};
 			rawMessageProviderUnregistersBySession.get(sessionId)?.();
 			const unregisterRaw = setRawMessageProvider(
@@ -2519,27 +5031,27 @@ export function registerPiContextHandler(
 				rawMessageProvider,
 			);
 			rawMessageProviderUnregistersBySession.set(sessionId, unregisterRaw);
-			scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
-			// Pi builds the context from this exact branch projection before cloning
-			// messages for extension handlers. A compaction-aware projection with the
-			// same length is therefore the lossless O(1) alignment lane. If another
-			// extension changed the message count, fall back to conservative fingerprint
-			// matching and leave ambiguous messages unresolved.
-			const branchLookup =
-				branchEntries === null ? null : getPiBranchEntryLookup(branchEntries);
-			const alignedEntryIds = branchLookup?.alignedEntryIds ?? null;
-			const resolvedEntryIds =
-				alignedEntryIds?.length === event.messages.length
-					? alignedEntryIds
-					: branchEntries === null
-						? null
-						: collectMessageEntryIdsByRef(
-								ctx,
-								event.messages as readonly PiAgentMessage[],
-								sessionId,
-								branchEntries,
-							);
+			// The search index files messages under stored ordinals; while those
+			// cannot be placed on this branch, indexing would file branch-local
+			// numbers under them, so it waits.
+			const indexOrdinalsPlaceable = (): boolean =>
+				!isPiOrdinalAlignmentUnanchored(ordinalAlignment());
+			if (indexOrdinalsPlaceable())
+				scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
+			const alignedEntryIds =
+				branchEntries === null
+					? null
+					: getPiBranchEntryLookup(branchEntries).alignedEntryIds;
+			const resolvedEntryIds = resolvePiEventEntryIds(
+				ctx,
+				event.messages as readonly PiAgentMessage[],
+				sessionId,
+				branchEntries,
+			);
 			const strictEntryIds = resolvedEntryIds ? [...resolvedEntryIds] : null;
+			// runPipeline trims positional ids along with a compacted prefix.
+			// Oh My Pi may present that raw prefix again, so remember the input ids.
+			const taggedInputEntryIds = strictEntryIds ? [...strictEntryIds] : null;
 			const lkgEntryIds = reconcilePiLkgEntryIds(
 				strictEntryIds,
 				alignedEntryIds,
@@ -2550,16 +5062,163 @@ export function registerPiContextHandler(
 				typeof lkgContextModel?.provider === "string"
 					? lkgContextModel.provider
 					: null;
-			lkgPassSnapshot = lkgCoordinator.beginPass({
+			const snapshot = lkgCoordinator.beginPass({
 				sessionId,
 				messages: event.messages,
 				entryIds: lkgEntryIds,
 				modelKey: lkgModelKey,
 				providerKey: lkgProviderKey,
+				apiKey: ctx.model?.api ?? null,
+				transport: (ctx.model as { transport?: string } | undefined)?.transport,
 			});
+			lkgPassSnapshot = snapshot;
+			const recovery =
+				budget.sideTurn || lkgCompactionOff
+					? {}
+					: lkgCoordinator.recoveryFor(snapshot);
+			const lkgInputFields = new WeakMap(
+				snapshot.inputs.flatMap((input) => {
+					const message = event.messages[input.messageIndex];
+					return message && typeof message === "object"
+						? [[message, input.fields] as const]
+						: [];
+				}),
+			);
+			let checkedReplay = false;
+			budget.stage = "writer admission";
+			assertCurrentPass();
+			const sessionMetaForUsage = await guardAwait(
+				withAsyncPrivilegedWriter(
+					options.db,
+					() => {
+						assertCurrentPass();
+						// Keep BEGIN held through the session-meta read/create. Acquiring and
+						// releasing an empty transaction would let another writer win before
+						// this write. Subsequent tagging/materialization failures refuse the
+						// turn rather than rerunning already committed work.
+						return getOrCreateSessionMeta(options.db, sessionId);
+					},
+					{
+						signal,
+						budgetMs: budget.writerAllowance(),
+						assertCurrentPass,
+						jitter: true,
+						beforeRetry: (error) => {
+							assertCurrentPass();
+							if (!lkgCompactionOff)
+								assertPiTagSnapshotReady(options.db, sessionId);
+							if (checkedReplay) return;
+							checkedReplay = true;
+							const state = loadPiHistorianStateSnapshot(options.db, sessionId);
+							lkgEmergencyRecoveryArmed = state.needsEmergencyRecovery;
+							if (state.detectedContextLimit > 0)
+								rawFallbackLimit = resolvePiWindowGeometry({
+									model: ctx.model,
+									rawContextWindow: piUsage?.contextWindow,
+									detectedContextLimit: state.detectedContextLimit,
+								})?.usableHard;
+							if (
+								lkgCompactionOff ||
+								recovery.rebuildReason ||
+								lkgEmergencyRecoveryArmed ||
+								isProviderOverflowFailClosedProven(sessionId)
+							)
+								return;
+							const replay = lkgCoordinator.replay(
+								snapshot,
+								(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+							);
+							if (!replay.ok) return;
+							try {
+								assertPiRawFallbackFits(
+									replay.messages,
+									rawFallbackLimit,
+									(line) => logPiLkgRecovery(sessionId, line),
+									error,
+									readPiLkgFitEnvelope(
+										ctx,
+										pi,
+										lkgModelKey,
+										sessionDecisionCalibration(options.db, sessionId),
+										toolWireSchema,
+									),
+									replay.measuredPrefix,
+								);
+							} catch {
+								return;
+							}
+							logPiLkgRecovery(
+								sessionId,
+								`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
+							);
+							throw new PiLkgAdmissionReplay(replay.messages);
+						},
+					},
+				),
+			);
+			assertCurrentPass();
+			// A subagent has no history head: no m[0]/m[1], so no summaries, project
+			// docs, user profile or memories (ARCHITECTURE.md, Session modes). Time
+			// markers are not part of the head and still follow options.injection.
+			const historyHead = sessionMetaForUsage.isSubagent
+				? undefined
+				: options.injection;
+			updateSessionProjectTracking(
+				sessionId,
+				projectIdentity,
+				options.db,
+				projectDirectory,
+			);
 			const lkgInputIdByRef = new Map<unknown, string>();
 			for (const input of lkgPassSnapshot.inputs)
 				lkgInputIdByRef.set(event.messages[input.messageIndex], input.id);
+			// A prefix-bound model binds every signed thinking block to the request's
+			// tools. Pi builds the request from the session's active tools, so a
+			// change there since the session's last pass on this model makes the
+			// kept thinking invalid: the pipeline releases it (no hold, every signed
+			// block stripped) and rides the cache loss the changed tools cause.
+			const requestToolsRelease = isPrefixBoundThinkingModel(
+				ctx.model?.provider,
+				ctx.model?.id,
+			)
+				? (() => {
+						const fingerprint = readPiRequestToolsFingerprint(
+							pi,
+							toolWireSchema,
+							event.messages as unknown[],
+							{
+								host: getHarness() === "omp" ? "omp" : "pi",
+								model: ctx.model,
+								oauth: (() => {
+									try {
+										const registry = (
+											ctx as {
+												modelRegistry?: {
+													isUsingOAuth?: (model: unknown) => unknown;
+												};
+											}
+										).modelRegistry;
+										return ctx.model &&
+											typeof registry?.isUsingOAuth === "function"
+											? registry.isUsingOAuth(ctx.model) === true
+											: false;
+									} catch {
+										return false;
+									}
+								})(),
+							},
+						);
+						return fingerprint
+							? evaluateRequestToolsRelease({
+									db: options.db,
+									sessionId,
+									modelKey: `${ctx.model?.provider}/${ctx.model?.id}`,
+									fingerprint,
+								})
+							: undefined;
+					})()
+				: undefined;
+			const requestToolsChange = requestToolsRelease?.change ?? null;
 			// Binding-mismatch strips normally run on the final array at the end of
 			// the pass, so every stage sees the same thinking on every pass. A
 			// session whose strips predate that order keeps stripping here, before
@@ -2570,6 +5229,7 @@ export function registerPiContextHandler(
 				messages: event.messages as unknown[],
 				entryIds: lkgEntryIds ?? [],
 				bustPermittedAtStart: hasPendingMaterialization(sessionId),
+				releasesAllThinking: requestToolsChange !== null,
 			});
 			const startOfPassBindingRecovery =
 				bindingStripOrder === "start"
@@ -2593,22 +5253,7 @@ export function registerPiContextHandler(
 				}
 			}
 			const tMeta = performance.now();
-			const sessionMetaForUsage = getOrCreateSessionMeta(options.db, sessionId);
-			sessionMetaForPass = sessionMetaForUsage;
-			const historianStateForPass = options.compactionOff
-				? EMPTY_PI_HISTORIAN_STATE_SNAPSHOT
-				: (() => {
-						try {
-							return loadPiHistorianStateSnapshot(options.db, sessionId);
-						} catch (error) {
-							sessionLog(
-								sessionId,
-								`historian state snapshot failed; using safe defaults: ${error instanceof Error ? error.message : String(error)}`,
-							);
-							return EMPTY_PI_HISTORIAN_STATE_SNAPSHOT;
-						}
-					})();
-			let piM0M1PassSnapshot = options.injection
+			let piM0M1PassSnapshot = historyHead
 				? createPiM0M1PassSnapshot({
 						db: options.db,
 						sessionId,
@@ -2620,7 +5265,7 @@ export function registerPiContextHandler(
 			if (
 				strictEntryIds &&
 				branchEntries &&
-				options.injection &&
+				historyHead &&
 				!options.compactionOff &&
 				stripMcOwnedPiCompactionSummary(
 					event.messages as PiAgentMessage[],
@@ -2634,7 +5279,7 @@ export function registerPiContextHandler(
 					tEntryBranch,
 				);
 			}
-			if (strictEntryIds && options.injection && !options.compactionOff) {
+			if (strictEntryIds && historyHead && !options.compactionOff) {
 				const removed = trimPiMessagesToCachedBoundary(
 					options.db,
 					sessionId,
@@ -2685,9 +5330,13 @@ export function registerPiContextHandler(
 			);
 			logTransformTiming(sessionId, "findLastUserMessageId", tLastUser);
 			const tMessageIndexScheduling = performance.now();
-			if (latestUser) {
+			if (latestUser && indexOrdinalsPlaceable()) {
 				const located = branchEntries
-					? convertLocatedPiUserEntry(branchEntries, latestUser.messageId)
+					? convertLocatedPiUserEntry(
+							branchEntries,
+							latestUser.messageId,
+							ordinalOffset(),
+						)
 					: null;
 				scheduleIncrementalIndex(
 					options.db,
@@ -2695,7 +5344,7 @@ export function registerPiContextHandler(
 					latestUser.messageId,
 					located ??
 						((_sessionId, messageId) =>
-							readPiSessionMessageById(ctx, messageId)),
+							readPiSessionMessageById(ctx, messageId, ordinalOffset())),
 				);
 			}
 			logTransformTiming(
@@ -2728,13 +5377,16 @@ export function registerPiContextHandler(
 			// branch is the session's last-used model; seeding it lets the
 			// comparison below fire. No-op when the branch has no model_change
 			// (older sessions) — previousModelKey stays undefined (today's behavior).
+			// A model_change newer than the last reply is seeded from that reply's
+			// model instead (see findRestartModelSeedFromBranch), so a switch made
+			// before the first prompt after the restart is still detected.
 			if (
 				isFirstContextPassForSession &&
 				liveModelBySession.get(sessionId) === undefined
 			) {
 				// Reuse the branch entries already read above (readPiBranchEntries
 				// ForContext) — getBranch() must be walked only once per event.
-				const seeded = findLastModelKeyFromBranch(branchEntries);
+				const seeded = findRestartModelSeedFromBranch(branchEntries);
 				if (seeded !== undefined) {
 					liveModelBySession.set(sessionId, seeded);
 				}
@@ -2742,12 +5394,13 @@ export function registerPiContextHandler(
 			const previousModelKey = liveModelBySession.get(sessionId);
 			const currentModelKey = resolvePiContextModelKey(ctx);
 			if (options.cacheTtlConfig !== undefined)
-				resolveSessionCacheTtl(
+				sessionMetaForUsage.cacheTtl = resolveSessionCacheTtl(
 					options.db,
 					sessionId,
 					options.cacheTtlConfig,
 					currentModelKey,
-				);
+					options.cacheTtlConfigured,
+				).value;
 			const modelChanged =
 				previousModelKey !== undefined &&
 				currentModelKey !== undefined &&
@@ -2756,9 +5409,11 @@ export function registerPiContextHandler(
 			if (currentModelKey !== undefined) {
 				liveModelBySession.set(sessionId, currentModelKey);
 			}
+			logTransformTiming(sessionId, "modelChangeDetection", tModelDetect);
+			const tPressureResolution = performance.now();
 
-			// Resolve scheduler decision: execute-vs-defer based on TTL
-			// + threshold. Drives whether heuristic cleanup runs on this
+			// Resolve scheduler decision: execute-vs-defer based on the
+			// execute threshold. Drives whether heuristic cleanup runs on this
 			// pass. Read live context usage from Pi (tokens/percent) and
 			// the persisted session-meta record (last_response_time,
 			// cache_ttl).
@@ -2791,7 +5446,7 @@ export function registerPiContextHandler(
 					clearPiInjectionTokenCountCache(sessionId);
 					sessionMetaForUsage.cachedM0Bytes = null;
 					sessionMetaForUsage.cachedM1Bytes = null;
-					piM0M1PassSnapshot = options.injection
+					piM0M1PassSnapshot = historyHead
 						? createPiM0M1PassSnapshot({
 								db: options.db,
 								sessionId,
@@ -2822,6 +5477,11 @@ export function registerPiContextHandler(
 			}
 			// Model change invalidates the safe-token baseline + alert state too
 			// (new model, new limits), so it clears all four pressure fields.
+			const usageResetAfterRefusal = shouldResetRefusedUsage(
+				options.db,
+				sessionId,
+				sessionMetaForUsage,
+			);
 			const usageReset = {
 				lastContextPercentage: 0,
 				lastInputTokens: 0,
@@ -2858,12 +5518,12 @@ export function registerPiContextHandler(
 				sessionMetaForUsage.observedSafeInputTokens = 0;
 				sessionMetaForUsage.cacheAlertSent = false;
 			} else if (
-				isFirstContextPassForSession &&
+				(isFirstContextPassForSession || usageResetAfterRefusal) &&
 				sessionMetaForUsage.lastContextPercentage > 0
 			) {
-				// First pass after restart (same model): clear ONLY the two stale
-				// pressure fields. Gate on lastContextPercentage>0 (matches OpenCode
-				// transform.ts first-pass). historian-failure state and the
+				// A restart, or history landed after a refused turn, invalidates only
+				// the pressure fields, not permission to rebuild the cached prefix.
+				// As on OpenCode, historian-failure state and the
 				// reasoning watermark MUST be preserved — restart recovery uses the
 				// failure backoff, and clearing the reasoning watermark would
 				// resurface previously cleared reasoning (a cache bust + larger
@@ -2873,7 +5533,7 @@ export function registerPiContextHandler(
 				// too — only lastContextPercentage/lastInputTokens are cleared).
 				sessionLog(
 					sessionId,
-					`transform: first pass reset — percentage=${sessionMetaForUsage.lastContextPercentage.toFixed(1)}% tokens=${sessionMetaForUsage.lastInputTokens} — clearing stale usage state`,
+					`transform: ${isFirstContextPassForSession ? "first pass" : "refused turn recovery"} reset — percentage=${sessionMetaForUsage.lastContextPercentage.toFixed(1)}% tokens=${sessionMetaForUsage.lastInputTokens} — clearing stale usage state`,
 				);
 				updateSessionMeta(options.db, sessionId, {
 					lastContextPercentage: 0,
@@ -2882,6 +5542,23 @@ export function registerPiContextHandler(
 				sessionMetaForUsage.lastContextPercentage = 0;
 				sessionMetaForUsage.lastInputTokens = 0;
 			}
+			// Read after the model-change reset above. The detected limit and the
+			// recovery flag in this row carry no check of which model they belong
+			// to, so a copy read before that reset would cap this pass's window
+			// with the previous model's limit and run its overflow recovery.
+			const historianStateForPass = options.compactionOff
+				? EMPTY_PI_HISTORIAN_STATE_SNAPSHOT
+				: (() => {
+						try {
+							return loadPiHistorianStateSnapshot(options.db, sessionId);
+						} catch (error) {
+							sessionLog(
+								sessionId,
+								`historian state snapshot failed; using safe defaults: ${error instanceof Error ? error.message : String(error)}`,
+							);
+							return EMPTY_PI_HISTORIAN_STATE_SNAPSHOT;
+						}
+					})();
 			let usagePercentage = 0;
 			let usageInputTokens = 0;
 			// Persisted usage (from message_end via persistPiPressureFromMessageEnd)
@@ -2897,7 +5574,9 @@ export function registerPiContextHandler(
 				usagePercentage = sessionMetaForUsage.lastContextPercentage;
 				usageInputTokens = sessionMetaForUsage.lastInputTokens;
 				usedPersistedUsage = true;
-			} else {
+			} else if (!usageResetAfterRefusal) {
+				// Pi's live figure still includes the old provider reading until a
+				// reply arrives, so it cannot undo a history-driven reset.
 				usagePercentage =
 					typeof piUsage?.percent === "number" ? piUsage.percent : 0;
 				usageInputTokens =
@@ -2925,8 +5604,9 @@ export function registerPiContextHandler(
 			//      fires regardless of pressure math.
 			//
 			// Mirrors OpenCode's transform.ts wiring. The recovery flag is
-			// cleared by the historian publication path on success (see
-			// signalPiHistoryRefresh), so we won't keep bumping forever.
+			// cleared when a recovery pass's request is counted within its limit
+			// (the recovery check before serving), or by the stale-flag disarms,
+			// so we won't keep bumping forever.
 			const tEmergencyRecovery = performance.now();
 			let needsEmergencyBump = false;
 			let emergencyRecoveryArmed = false;
@@ -2944,8 +5624,9 @@ export function registerPiContextHandler(
 				}
 				emergencyRecoveryArmed = overflowState.needsEmergencyRecovery;
 				lkgEmergencyRecoveryArmed = emergencyRecoveryArmed;
-				needsEmergencyBump =
-					overflowState.needsEmergencyRecovery && usagePercentage < 95;
+				// Pi's estimate of its entire unmodified history may be discarded below.
+				// Keep the persisted overflow flag so pressure still reaches 95% afterward.
+				needsEmergencyBump = overflowState.needsEmergencyRecovery;
 			} catch (err) {
 				sessionLog(
 					sessionId,
@@ -2953,11 +5634,20 @@ export function registerPiContextHandler(
 				);
 			}
 
-			const sessionMeta = sessionMetaForUsage;
+			let sessionMeta = sessionMetaForUsage;
 			const modelKey = liveModelBySession.get(sessionId);
 			const providerId =
 				typeof ctx.model?.provider === "string"
 					? ctx.model.provider
+					: undefined;
+			// With temporal markers disabled and thinking strips delayed until the
+			// end of the pass, adoption still sees these raw inputs. Reuse LKG's
+			// detached fields unless the intervening test hook may edit them.
+			const fallbackInputFields: RunPipelineArgs["fallbackInputFields"] =
+				bindingStripOrder === "end" &&
+				!options.injection?.temporalAwareness &&
+				!beforePipelineForTests
+					? lkgInputFields
 					: undefined;
 			const canUseEmptySentinels = modelAcceptsEmptyContent(providerId);
 			// Cold-start stable-limit fallback: if `getContextUsage()` hasn't
@@ -2982,42 +5672,15 @@ export function registerPiContextHandler(
 				detectedContextLimit,
 			});
 			rawFallbackLimit = baseWindowGeometry?.usableHard ?? rawFallbackLimit;
-			let provenInputTokens = sessionMeta.observedSafeInputTokens ?? 0;
-			if (
-				baseWindowGeometry &&
-				hasTrustedAbsoluteWall(baseWindowGeometry) &&
-				provenInputTokens > baseWindowGeometry.derivation.absoluteWall
-			) {
-				sessionLog(
-					sessionId,
-					`transform: persisted proven floor ${provenInputTokens} exceeds trusted absolute wall ${baseWindowGeometry.derivation.absoluteWall}; cleared and re-resolved to ${baseWindowGeometry.usableSoft}`,
-				);
-				updateSessionMeta(options.db, sessionId, {
-					observedSafeInputTokens: 0,
-					cacheAlertSent: false,
-					lastUsageContextLimit: baseWindowGeometry.usableSoft,
-					lastInputTokens:
-						sessionMeta.lastInputTokens >
-						baseWindowGeometry.derivation.absoluteWall
-							? baseWindowGeometry.derivation.absoluteWall
-							: sessionMeta.lastInputTokens,
-					lastContextPercentage:
-						sessionMeta.lastInputTokens >
-						baseWindowGeometry.derivation.absoluteWall
-							? (baseWindowGeometry.derivation.absoluteWall /
-									baseWindowGeometry.usableSoft) *
-								100
-							: sessionMeta.lastContextPercentage,
-				});
-				provenInputTokens = 0;
-				sessionMeta.observedSafeInputTokens = 0;
-				sessionMeta.cacheAlertSent = false;
-				if (usageInputTokens > baseWindowGeometry.derivation.absoluteWall) {
-					usageInputTokens = baseWindowGeometry.derivation.absoluteWall;
-					usagePercentage =
-						(usageInputTokens / baseWindowGeometry.usableSoft) * 100;
-				}
-			}
+			const providerInputLimit = piPressureEvidenceLimit(baseWindowGeometry);
+			const provenInputTokens = resolvePiProvenInputFloor({
+				db: options.db,
+				sessionId,
+				modelKey: currentModelKey,
+				readBranch: () => branchEntries ?? undefined,
+				providerInputLimit,
+			});
+
 			const windowGeometry = resolvePiWindowGeometry({
 				rawContextWindow: usageContextLimit,
 				rawContextWindowSource: usageContextWindowSource,
@@ -3052,15 +5715,56 @@ export function registerPiContextHandler(
 			) {
 				usagePercentage = (usageInputTokens / usageContextLimit) * 100;
 			}
+			let fallbackInputTokens: number | undefined;
+			const suspectReading = Math.max(usageInputTokens, piUsage?.tokens ?? 0);
+			if (
+				usageResetAfterRefusal ||
+				suspectReading > providerInputLimit ||
+				piProviderUsageWasRejected(sessionId)
+			) {
+				if (suspectReading > providerInputLimit)
+					noteRejectedPiUsage(
+						sessionId,
+						suspectReading,
+						providerInputLimit,
+						"transform",
+					);
+				// Count request messages, replaying the last served prefix where it is
+				// available. Pi rebuilds raw history on every pass; counting that old
+				// prefix again would forget reductions already served to the model.
+				const replay =
+					!lkgCompactionOff && lkgPassSnapshot
+						? lkgCoordinator.replay(
+								lkgPassSnapshot,
+								(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+							)
+						: undefined;
+				const counts = tokenizePiMessages(
+					replay?.ok ? replay.messages : event.messages,
+				);
+				const envelope = readPiLkgFitEnvelope(
+					ctx,
+					pi,
+					currentModelKey,
+					sessionDecisionCalibration(options.db, sessionId),
+				);
+				fallbackInputTokens =
+					counts.conversation +
+					counts.toolCall +
+					(envelope?.systemTokens ?? 0) +
+					(envelope?.toolDefinitionTokens ?? 0);
+			}
 			({ percentage: usagePercentage, inputTokens: usageInputTokens } =
 				resolvePiPressureSnapshotWithEstimateGuard({
+					providerInputLimit,
+					fallbackInputTokens,
 					sessionId,
 					source: "transform",
 					liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
 					persistedFromLive: !usedPersistedUsage,
 					persistedPercentage: usagePercentage,
 					persistedInputTokens: usageInputTokens,
-					liveInputTokens: piUsage?.tokens,
+					liveInputTokens: usageResetAfterRefusal ? undefined : piUsage?.tokens,
 					usableContextLimit: usageContextLimit,
 				}));
 			const realUsagePercentageBeforeEmergencyBump = usagePercentage;
@@ -3120,7 +5824,7 @@ export function registerPiContextHandler(
 					`transform: large imported session detected (${piMessageCount} messages, no usage baseline) — forcing execute on first pass`,
 				);
 			}
-			logTransformTiming(sessionId, "modelChangeDetection", tModelDetect);
+			logTransformTiming(sessionId, "pressureResolution", tPressureResolution);
 
 			// Pi stable-id scheme cutover (one-time, per session). When this
 			// session's persisted tags/source_contents/caveman/placeholder state
@@ -3159,7 +5863,7 @@ export function registerPiContextHandler(
 			}
 			if (stableIdSchemeCutover && !options.compactionOff) {
 				schedulerDecision = "execute";
-				signalPiPendingMaterialization(sessionId);
+				signalPiPendingMaterialization(sessionId, "tag_identity_repair");
 				// Re-keying of stripped_placeholder_ids from pi-msg-* to real ids is
 				// done by the strip's own prune this pass (forceDiscovery + carried
 				// map → finalIds = idsToStrip ∩ presentIds, and stale pi-msg-* ids
@@ -3192,10 +5896,8 @@ export function registerPiContextHandler(
 				clearEmergencyDropSample(options.db, sessionId);
 			}
 
-			// At 95%, wait up to 30s for an in-flight historian, then evaluate
-			// tiered reclaim with only open arcs and ctx_reduce exemplars protected.
-			// The wait does not abort the child: its own runner timeout still bounds
-			// execution, and a late publication can materialize on the next pass.
+			// Prefer already-published history and available tools. Prose-only history
+			// needs the historian's summary before its queued drops can reclaim bytes.
 			const hardUsagePercentage = needsEmergencyBump
 				? Math.max(EMERGENCY_BLOCK_PERCENTAGE, usagePercentage)
 				: windowGeometry?.usableHard && usageInputTokens > 0
@@ -3221,24 +5923,70 @@ export function registerPiContextHandler(
 					);
 					sessionLog(
 						sessionId,
-						`EMERGENCY: usage=${usagePercentage.toFixed(1)}% — notified user, awaiting in-flight historian + evaluating tiered emergency reclaim`,
+						`EMERGENCY: usage=${usagePercentage.toFixed(1)}% — notified user, evaluating available emergency reclaim`,
 					);
 				}
 
-				// Wait for in-flight historian (if any) so its drops can
-				// be applied on this pass. Bounded so a hung historian
-				// doesn't stall the user's turn.
-				const histPromise = inFlightHistorian.get(sessionId);
-				if (histPromise) {
+				const historian = inFlightHistorian.get(sessionId);
+				const visibleToolResults = new Set(
+					(event.messages as PiAgentMessage[]).flatMap((message) =>
+						message.role === "toolResult" ? [message.toolCallId] : [],
+					),
+				);
+				const toolTags = getTagsBySession(options.db, sessionId).filter(
+					(tag) => tag.type === "tool",
+				);
+				const knownTools = new Set(toolTags.map((tag) => tag.messageId));
+				const activeTools = new Set(
+					toolTags
+						.filter((tag) => tag.status === "active")
+						.map((tag) => tag.messageId),
+				);
+				const hasToolReclaim = (event.messages as PiAgentMessage[]).some(
+					(message) =>
+						message.role === "assistant" &&
+						message.content.some(
+							(part) =>
+								part.type === "toolCall" &&
+								visibleToolResults.has(part.id) &&
+								(!knownTools.has(part.id) || activeTools.has(part.id)),
+						),
+				);
+				if (
+					historian &&
+					!hasToolReclaim &&
+					getPendingOps(options.db, sessionId).length === 0 &&
+					!historyRefreshSessions.has(sessionId) &&
+					!deferredHistoryRefreshSessions.has(sessionId)
+				) {
+					budget.stage = "emergency historian";
+					// Charge the join to the existing optional clock, leaving the outcome
+					// reserve for replay or refusal. A timeout must not serve unreduced input.
+					const historianProgress = inFlightHistorianProgress.get(sessionId);
+					const historianWaitMs = budget.remainingWork();
 					try {
-						await withTimeout(histPromise, 30_000);
-						sessionLog(
+						await budget.wait(historian);
+					} catch (error) {
+						throw describeHistorianJoinDeadline(error, {
+							db: options.db,
 							sessionId,
-							"EMERGENCY: historian wait completed (or timed out)",
-						);
-					} catch {
-						// Historian already logged its own failure; just continue.
+							waitedMs: historianWaitMs,
+							usagePercentage,
+							run: historianProgress,
+						});
 					}
+					assertCurrentPass();
+					// Publication happened after the pass snapshot. Read both the new
+					// summary and its boundary so the queued drops are safe on this pass.
+					sessionMeta = getOrCreateSessionMeta(options.db, sessionId);
+					piM0M1PassSnapshot = historyHead
+						? createPiM0M1PassSnapshot({
+								db: options.db,
+								sessionId,
+								compactionOff: false,
+								sessionMeta,
+							})
+						: undefined;
 				}
 
 				// Disarm a stuck emergency-recovery flag only after real pressure has
@@ -3286,7 +6034,7 @@ export function registerPiContextHandler(
 			// re-renders the history block — busting Anthropic prompt
 			// cache on EVERY tool call once context crosses the execute
 			// threshold, exactly the regression Oracle flagged.
-			// PEEK-then-drain-on-success pattern (Oracle audit Round 8 #6):
+			// PEEK-then-drain-on-success pattern:
 			// capture the boolean here, but DELETE only after
 			// `injectSessionHistoryIntoPi(...)` succeeds inside
 			// `runPipeline`. If injection throws, the flag survives so
@@ -3339,31 +6087,140 @@ export function registerPiContextHandler(
 
 			logTransformTiming(sessionId, "prePipelineTotal", transformStartTime);
 			const tRunPipeline = performance.now();
-			const result = await runPipeline({
+			budget.stage = "pipeline";
+			// Tagging and reclaim must finish before the single 25s outcome deadline.
+			// Optional search remains limited to 21s from handler entry.
+			assertCurrentPass = budget.assertOutcome;
+			guardSqliteTransformPass({
+				assert: assertCurrentPass,
+				remainingMs: budget.remainingOutcome,
+			});
+			if (beforePipelineForTests)
+				await budget.waitMandatory(beforePipelineForTests());
+			assertCurrentPass();
+			const fitInputStart = hasPiTransformTimingObserver()
+				? performance.now()
+				: undefined;
+			const nativeFitPossible =
+				getHarness() === "pi" &&
+				!options.compactionOff &&
+				piFitOverflowPossible({
+					hasUI: ctx.hasUI,
+					inputTokens: usageInputTokens,
+					// Reuse the saved-request rebuild signal; do not scan the old prefix here.
+					recoveryArmed: emergencyRecoveryArmed || !!recovery.rebuildReason,
+					forceMaterialization,
+					imported:
+						looksLikeImportedSession ||
+						(usageInputTokens <= 0 &&
+							(isFirstContextPassForSession ||
+								lkgPassSnapshot?.replayFailure !== null)),
+					coldInjection: !!historyHead && !sessionMeta.cachedM0Bytes,
+					cacheBusting: isCacheBusting,
+					sessionId,
+					appendedMessages:
+						lkgPassSnapshot?.pristineTail ?? event.messages.slice(-1),
+					contextLimit: rawFallbackLimit,
+					forcePercentage: forceMaterializationPercentage,
+				});
+			// The fit inputs are copied just before the pipeline runs (below), once
+			// the signed-thinking hold is known. Nothing edits event.messages, its
+			// messages or their parts before then.
+			const fitPredictionMs =
+				fitInputStart === undefined
+					? undefined
+					: performance.now() - fitInputStart;
+			if (!options.compactionOff && !sessionMeta.isSubagent) {
+				let promptId: string | null = null;
+				for (let i = event.messages.length - 1; i >= 0; i--) {
+					const message = event.messages[i];
+					if (message?.role !== "user") continue;
+					const parts =
+						typeof message.content === "string"
+							? [{ type: "text", text: message.content }]
+							: message.content;
+					if (!hasMeaningfulUserText(parts)) continue;
+					promptId = entryIds?.[i] ?? null;
+					break;
+				}
+				maintainExecuteFloorMark(
+					options.db,
+					sessionId,
+					promptId,
+					usagePercentage < effectiveExecuteThresholdPercentage,
+				);
+			}
+			// Read on every pass: another extension can take ctx_reduce out of the
+			// session's active tools or put it back, and an Oh My Pi task child
+			// spawned from plan mode never has it. Tags, the reminder baseline and
+			// (in before_agent_start) the guidance all follow this one answer.
+			const ctxReduceCallable = piCtxReduceCallable(
+				pi,
+				options.compactionOff === true,
+				{ db: options.db, sessionId },
+			);
+			// An Oh My Pi side turn renders its own request for the tools it sends,
+			// but that request is not the session's next one and records nothing
+			// as served. Comparing it with the served answer would let it take the
+			// tool-list ride and land durable drops that the session's own next
+			// request then replays without permission, so for a side turn the
+			// served answer is its own: the tool list never counts as changed.
+			const servedCtxReduceCallable =
+				options.compactionOff || budget.sideTurn
+					? ctxReduceCallable
+					: readServedPiCtxReduceCallable(options.db, sessionId);
+			// Both reminders measure from this baseline. Without the tool there is
+			// none, so a reminder after the tool returns starts from a measurement
+			// taken while the tool was callable again, never from one taken before
+			// it left. The baseline belongs to the session's own requests, so a
+			// side turn leaves it alone.
+			if (!ctxReduceCallable && !budget.sideTurn)
+				clearPiChannel1State(sessionId);
+			const pipelineArgs: RunPipelineArgs = {
+				ctxReduceCallable,
+				servedCtxReduceCallable,
+				providerOverflowRecovery:
+					emergencyRecoveryArmed &&
+					historianStateForPass.emergencyRecoveryOrigin === "provider_overflow",
+				dropBranchEntries: branchEntries ?? undefined,
+				recoveryPrefix: recovery.prefix,
+				recoveryRebuildReason: recovery.rebuildReason,
+				assertCurrentPass,
+				remainingPassMs: budget.remainingOutcome,
 				db: options.db,
 				tagger,
 				sessionId,
 				projectIdentity,
 				projectDirectory,
 				sessionMeta,
+				effectiveSystemHash: systemHashForPass,
 				messages: event.messages,
 				lkgEntryIds: event.messages.map((message) =>
 					lkgInputIdByRef.get(message),
 				),
 				smartDrops: options.smartDrops === true,
+				protectedTools: options.protectedTools,
 				protectedTags: options.protectedTags ?? 20,
 				protectedTokens: options.protectedTokens,
 				protectedTokenTierOverrides: options.protectedTokenTierOverrides,
 				usableSoft: windowGeometry?.usableSoft ?? usageContextLimit ?? 200_000,
+				reclaimUsableWindow:
+					windowGeometry?.usableSoft ?? usageContextLimit ?? 0,
 				heuristics: options.heuristics,
 				emergencyCeilingTokens,
-				injection: options.injection
+				injection: historyHead
 					? {
-							...options.injection,
-							memoryEnabled: options.injection.memoryEnabled,
-							// v2 decay rendering needs the HISTORY budget (~60K), not the
-							// memory injection budget (~4K). Compute it from live usage +
-							// historian config, mirroring OpenCode's decayPressure budget.
+							...historyHead,
+							memoryEnabled: historyHead.memoryEnabled,
+							// History decay uses the history budget, not the smaller memory
+							// injection budget. Derive it from live usage and historian
+							// configuration so history is retained consistently across hosts.
+							historyBudgetPolicyIdentity: historyBudgetPolicyIdentity(
+								options.historian?.historyBudgetPercentage,
+								options.historian?.executeThresholdPercentage,
+								liveModelBySession.get(sessionId),
+								options.historian?.executeThresholdTokens,
+							),
 							historyBudgetTokens: resolveHistoryBudgetTokensForPi({
 								historyBudgetPercentage:
 									options.historian?.historyBudgetPercentage,
@@ -3381,116 +6238,309 @@ export function registerPiContextHandler(
 				entryIds,
 				entryIdByRef,
 				reusableMessageIds,
+				fallbackInputFields,
 				stableIdSchemeCutover,
 				schedulerDecision,
 				schedulerDeferReason,
-				// 95% emergency forces drop-all-tools regardless of the
-				// derived force gate, so the LLM call sees the smallest possible
-				// prompt before we hand control back to Pi.
+				// At 95% context usage, permit emergency materialization even
+				// when the configured force percentage has not been reached.
 				forceMaterialization: forceMaterialization || isEmergency,
 				forceMaterializationPercentage,
+				signedThinkingHold:
+					requestToolsChange === null &&
+					// A change of the tool list invalidates signed thinking like any
+					// other tools change, so it is never held.
+					ctxReduceCallable === servedCtxReduceCallable &&
+					resolvePiSignedThinkingHold({
+						sessionId,
+						db: options.db,
+						messages: event.messages,
+						prefixBound: isPrefixBoundThinkingModel(
+							ctx.model?.provider,
+							ctx.model?.id,
+						),
+						usagePercentage,
+						executeThresholdPercentage: effectiveExecuteThresholdPercentage,
+						// The same inputs the pipeline's emergency gate reads below
+						// (`forceMaterialization` and `contextUsage`). Compaction-off
+						// runs its own pipeline with no force band.
+						forceBandPressure:
+							!options.compactionOff &&
+							piForceBandPressure({
+								forceMaterialization: forceMaterialization || isEmergency,
+								percentage: usagePercentage,
+								forceMaterializationPercentage,
+							}),
+					}),
+				requestToolsChange,
 				contextUsage: {
 					percentage: usagePercentage,
 					inputTokens: usageInputTokens,
 				},
 				isCacheBusting,
+				userFlushOrigin: hasPendingMaterializationOrigin(
+					pendingMaterializationSessions,
+					sessionId,
+					"user_flush",
+				),
 				reasoningClearing: {
-					clearReasoningAge:
-						options.heuristics?.clearReasoningAge ??
-						DEFAULT_CLEAR_REASONING_AGE,
+					keepReasoningTokens: resolveKeepReasoningTokens(
+						options.heuristics?.keepReasoningTokens,
+						resolvePiContextModelKey(ctx),
+					),
 					nativeReasoningMayClear: canClearNativeReasoning(ctx.model),
+					prefixBound: isPrefixBoundThinkingModel(
+						typeof ctx.model?.provider === "string"
+							? ctx.model.provider
+							: undefined,
+						typeof ctx.model?.id === "string" ? ctx.model.id : undefined,
+					),
 					preserveReasoningToolArcs:
 						ctx.model?.api !== "openai-codex-responses" &&
 						ctx.model?.api !== "openai-responses",
 				},
+				resolvedProviderID: ctx.model?.provider,
+				resolvedModelID: ctx.model?.id,
+				providerApi: ctx.model?.api,
+				modelAcceptsImages: piModelAcceptsImages(ctx.model),
 				canUseEmptySentinels,
 				temporalAwareness: options.injection?.temporalAwareness === true,
-				appendCompaction: resolvePiAppendCompaction(ctx),
+				appendCompaction: guardedPiAppendCompaction(ctx, assertCurrentPass),
 				readBranchEntries: resolvePiReadBranchEntries(ctx),
 				isSubagent: sessionMeta.isSubagent,
 				compactionOff: options.compactionOff === true,
 				injectionPassSnapshot: piM0M1PassSnapshot,
+				readLastServedMessages: () => {
+					const serialized = getPiLastServedArray(sessionId);
+					try {
+						return serialized ? JSON.parse(serialized) : null;
+					} catch {
+						return null;
+					}
+				},
+				tryReplayHeldIdentityRebuild: () => {
+					const replay = lkgCoordinator.replay(
+						snapshot,
+						(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+					);
+					if (!replay.ok) {
+						sessionLog(
+							sessionId,
+							`Pi held identity rebuild: prior prefix unavailable (${replay.reason}); applying the declared rebuild`,
+						);
+						return;
+					}
+					try {
+						assertPiRawFallbackFits(
+							replay.messages,
+							rawFallbackLimit,
+							(line) => logPiLkgRecovery(sessionId, line),
+							undefined,
+							readPiLkgFitEnvelope(
+								ctx,
+								pi,
+								lkgModelKey,
+								sessionDecisionCalibration(options.db, sessionId),
+								toolWireSchema,
+							),
+							replay.measuredPrefix,
+						);
+					} catch (error) {
+						sessionLog(
+							sessionId,
+							`Pi held identity rebuild: prior prefix cannot fit (${String(error)}); applying the declared rebuild`,
+						);
+						return;
+					}
+					logPiLkgRecovery(
+						sessionId,
+						"Pi held identity rebuild: replaying the served prefix and retaining the pending repair",
+					);
+					throw new PiLkgAdmissionReplay(
+						replay.messages,
+						"held tag-identity rebuild: replaying the served prefix",
+						"held_identity_repair",
+					);
+				},
+			};
+			if (!options.compactionOff)
+				assertPiTagSnapshotReady(options.db, sessionId);
+			let historianEvaluatedThisPass = false;
+			// A subagent has no summarizer (ARCHITECTURE.md, Session modes).
+			const historian = sessionMeta.isSubagent ? undefined : options.historian;
+			const scheduleHistorian = (
+				result: Pick<
+					RunPipelineResult,
+					"activeTags" | "eligiblePendingDropTagIds" | "strictThinkingKept"
+				>,
+			) => {
+				if (historianEvaluatedThisPass) return;
+				historianEvaluatedThisPass = true;
+				const tHistorianScheduling = performance.now();
+				budget.stage = "historian scheduling";
+				if (historian && !options.compactionOff && budget.remainingWork() > 0) {
+					guardSqliteTransformPass({
+						assert: budget.assert,
+						remainingMs: budget.remainingWork,
+					});
+					try {
+						budget.assert();
+						maybeFireHistorian({
+							startGuard: () => {
+								// A completed pass has already admitted the background run;
+								// a following context pass must not cancel that admission.
+								if (!budget.completed) budget.assertOwner();
+								if (budget.abandoned || budget.remainingWork() === 0)
+									throw new PiContextDeadlineError(budget.diagnostic());
+							},
+							pi,
+							ctx,
+							sessionId,
+							db: options.db,
+							historian,
+							isFirstContextPassForSession,
+							activeTags: result.activeTags,
+							eligiblePendingDropTagIds: result.eligiblePendingDropTagIds,
+							rawMessageProvider,
+							ordinalAlignment: ordinalAlignment(),
+							taggerFloor,
+							sessionMeta,
+							piUsage,
+							pressureSnapshot: {
+								percentage: usagePercentage,
+								inputTokens: usageInputTokens,
+							},
+							minimumPercentage: usagePercentage,
+							liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
+							historianStateSnapshot: historianStateForPass,
+							publishedHistoryRide: isCacheBusting,
+							primaryExecute:
+								schedulerDecision === "execute" && !sessionMeta.isSubagent,
+							signedThinkingHeld: result.strictThinkingKept,
+						});
+					} catch (error) {
+						budget.assertOutcome();
+						sessionLog(
+							sessionId,
+							`historian scheduling skipped: ${String(error)}`,
+						);
+					} finally {
+						guardSqliteTransformPass({
+							assert: budget.assertOutcome,
+							remainingMs: budget.remainingOutcome,
+						});
+					}
+				}
+				logTransformTiming(
+					sessionId,
+					"historianScheduling",
+					tHistorianScheduling,
+				);
+			};
+			pipelineArgs.evaluateHistorianBeforeReclaim = scheduleHistorian;
+			const fitCopyStart =
+				fitPredictionMs === undefined ? undefined : performance.now();
+			// The signed-thinking fit retry below runs only when the pipeline kept a
+			// held signed turn (strictThinkingKept), which requires this pass's hold.
+			// An unheld pass therefore never needs this copy and does not take it.
+			let inputForThinkingFit: unknown[] | null =
+				(getHarness() !== "pi" || nativeFitPossible) &&
+				isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id) &&
+				pipelineArgs.signedThinkingHold === true
+					? structuredClone(event.messages)
+					: null;
+			// Renderers can mutate parts, and JSONL lacks context added by extensions.
+			// Preserve the original only for recovery, missing usage, near-capacity
+			// input, a large new tail, or an invalidated cache; not steady low-pressure turns.
+			let inputForFitReclaim: unknown[] | undefined = nativeFitPossible
+				? (inputForThinkingFit ?? structuredClone(event.messages))
+				: undefined;
+			if (fitPredictionMs !== undefined && fitCopyStart !== undefined)
+				recordPiTransformTiming({
+					sessionId,
+					stage: "fitInputPreparation",
+					elapsedMs: fitPredictionMs + (performance.now() - fitCopyStart),
+					extra: inputForFitReclaim ? "snapshot" : "no-snapshot",
+				});
+			let result = await budget.waitMandatory(runPipeline(pipelineArgs));
+			thinkingFitInputObserverForTests?.({
+				sessionId,
+				held: pipelineArgs.signedThinkingHold === true,
+				strictThinkingKept: result.strictThinkingKept,
+				thinkingCopy: inputForThinkingFit,
+				fitReclaimCopy: inputForFitReclaim,
 			});
+			observePipelineResultForTests(sessionId, result);
 			logTransformTiming(sessionId, "runPipeline", tRunPipeline);
+			if (result.identityRebuilt || result.lkgFrozenReleaseReason)
+				schedulerDecision = "execute";
 			const postPipelineStart = performance.now();
 			const tTransformDecision = performance.now();
-			// Replace the reuse window only after a successful pass. An id absent from
-			// the current branch must take one full derivation pass if it later returns,
-			// and bounding the set to the live branch prevents session-long growth.
+			// Replace the reuse window only after a successful pass. Bound it to the
+			// latest raw context input, which can include entries the branch APIs no
+			// longer expose, rather than accumulating every id seen in the session.
 			if (strictEntryIds) {
-				recordSuccessfulTaggedMessageIds(sessionId, strictEntryIds);
-			}
-			const piDecisionSnapshotNewestAssistant = result.bustedThisPass
-				? findNewestPiAssistantEntryId(branchEntries)
-				: undefined;
-			if (piDecisionSnapshotNewestAssistant !== undefined) {
-				recordPendingPiTransformDecision(
+				assertCurrentPass();
+				recordSuccessfulTaggedMessageIds(
 					sessionId,
-					{
-						tsMs: Date.now(),
-						decision: schedulerDecision,
-						materialized: result.materialized,
-						materializeReason: normalizeMaterializeReason(
-							"pi",
-							result.materializeReason,
-							result.materialized,
-						),
-						systemHashPrev: result.materialized
-							? (result.injectionResult?.systemHashPrev ?? null)
-							: null,
-						systemHashNew: result.materialized
-							? (result.injectionResult?.systemHashNew ?? null)
-							: null,
-						m0ModelKeyPrev: result.materialized
-							? (result.injectionResult?.m0ModelKeyPrev ?? null)
-							: null,
-						m0ModelKeyNew: result.materialized
-							? (result.injectionResult?.m0ModelKeyNew ?? null)
-							: null,
-						emergency: result.emergency,
-						droppedTokens: result.droppedTokens,
-						droppedCount: result.droppedCount,
-						inputTokens: usageInputTokens,
-						bustedThisPass: true,
-					},
-					piDecisionSnapshotNewestAssistant,
+					taggedInputEntryIds ?? strictEntryIds,
+					branchEntries,
 				);
 			}
+			const piDecisionSnapshotNewestAssistant =
+				result.bustedThisPass ||
+				result.latestTurnThinkingRemoved === true ||
+				hasPendingPiSystemPromptHashChange(sessionId)
+					? findNewestPiAssistantEntryId(branchEntries)
+					: undefined;
+			const publishTransformDecision =
+				!budget.sideTurn && piDecisionSnapshotNewestAssistant !== undefined
+					? () => {
+							recordPendingPiTransformDecision(
+								sessionId,
+								{
+									tsMs: Date.now(),
+									decision: schedulerDecision,
+									materialized: result.materialized,
+									materializeReason: normalizeMaterializeReason(
+										"pi",
+										result.materializeReason ??
+											(result.latestTurnThinkingRemoved
+												? LATEST_TURN_THINKING_REMOVED_REASON
+												: null),
+										result.materialized,
+									),
+									systemHashPrev: result.materialized
+										? (result.injectionResult?.systemHashPrev ?? null)
+										: null,
+									systemHashNew: result.materialized
+										? (result.injectionResult?.systemHashNew ?? null)
+										: null,
+									m0ModelKeyPrev: result.materialized
+										? (result.injectionResult?.m0ModelKeyPrev ?? null)
+										: null,
+									m0ModelKeyNew: result.materialized
+										? (result.injectionResult?.m0ModelKeyNew ?? null)
+										: null,
+									emergency: result.emergency,
+									droppedTokens: result.droppedTokens,
+									droppedCount: result.droppedCount,
+									inputTokens: usageInputTokens,
+									bustedThisPass: true,
+									lkgFrozenReleaseReason: result.lkgFrozenReleaseReason,
+								},
+								piDecisionSnapshotNewestAssistant,
+								budget.assertDecisionPublication,
+							);
+						}
+					: undefined;
 			logTransformTiming(
 				sessionId,
 				"transformDecisionAndReuseState",
 				tTransformDecision,
 			);
 
-			// After tagging+drops have committed, check whether historian
-			// should fire. Historian config is optional — tagging-only
-			// behavior is the Step 4b.2 contract, and historian is
-			// fire-and-forget so we never block the LLM call on it.
-			const tHistorianScheduling = performance.now();
-			if (options.historian && !options.compactionOff) {
-				maybeFireHistorian({
-					pi,
-					ctx,
-					sessionId,
-					db: options.db,
-					historian: options.historian,
-					isFirstContextPassForSession,
-					activeTags: result.activeTags,
-					rawMessageProvider,
-					taggerFloor,
-					sessionMeta,
-					piUsage,
-					minimumPercentage: usagePercentage,
-					liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
-					historianStateSnapshot: historianStateForPass,
-					publishedHistoryRide: isCacheBusting,
-				});
-			}
-			logTransformTiming(
-				sessionId,
-				"historianScheduling",
-				tHistorianScheduling,
-			);
+			scheduleHistorian(result);
 
 			// Step 4b.4: nudge + note-nudge + auto-search hint. All three
 			// run AFTER tagging/drops finish so they see the post-mutation
@@ -3512,9 +6562,19 @@ export function registerPiContextHandler(
 					return undefined;
 				}
 			})();
+			// Sticky reminders and the synthetic todo pair this pass adds or moves
+			// edit an earlier user or assistant message; the proactive thinking
+			// strip below needs to know.
+			const stickyBefore = postTransformSnapshot
+				? piStickyInjectionKeys(postTransformSnapshot)
+				: null;
+			const todoAnchorBefore = JSON.stringify(
+				getPersistedTodoSyntheticAnchor(options.db, sessionId),
+			);
 			const tNoteNudges = performance.now();
 			try {
-				if (!options.compactionOff) {
+				// Note nudges are primary-only (ARCHITECTURE.md, Session modes).
+				if (!options.compactionOff && !sessionMeta.isSubagent) {
 					outputMessages = applyNoteNudges({
 						sessionId,
 						db: options.db,
@@ -3524,9 +6584,11 @@ export function registerPiContextHandler(
 						// Use the map produced after commits and splices because those operations
 						// can change the final message-reference to entry-ID mapping.
 						entryIdByRef: result.postCommitEntryIdByRef,
-						// Same signal OpenCode uses to gate sticky-anchor GC
-						// (isCacheBustingPass = history-refresh OR work executed).
-						isCacheBusting: isCacheBusting || result.executedWorkThisPass,
+						// Sticky-anchor GC shares the pipeline's permission, including
+						// its signed-prefix hold, rather than a refresh request alone.
+						isCacheBusting:
+							result.prefixBustPermitted && !result.strictThinkingKept,
+						// Kept signatures also cover older reminder anchors.
 						// These leading synthetic messages have no persisted entry IDs, so
 						// exclude them from the sticky-anchor GC denominator.
 						syntheticLeadingCount: result.syntheticLeadingCount,
@@ -3542,37 +6604,86 @@ export function registerPiContextHandler(
 			logTransformTiming(sessionId, "noteNudges", tNoteNudges);
 
 			const tAutoSearch = performance.now();
-			if (options.autoSearch?.enabled && !options.compactionOff) {
+			budget.stage = "auto-search";
+			if (
+				options.autoSearch?.enabled &&
+				!options.compactionOff &&
+				!sessionMeta.isSubagent &&
+				result.prefixMutationAllowed &&
+				budget.remainingWork() > PI_CONTEXT_BUDGET.searchMs
+			) {
+				guardSqliteTransformPass({
+					assert: budget.assert,
+					remainingMs: budget.remainingWork,
+				});
 				try {
-					outputMessages = await runAutoSearchHintForPi({
-						sessionId,
-						db: options.db,
-						messages: outputMessages,
-						entryIds: strictEntryIds,
-						// Use the map produced after commits and splices because those operations
-						// can change the final message-reference to entry-ID mapping.
-						entryIdByRef: result.postCommitEntryIdByRef,
-						ensureProjectRegistered: () =>
-							ensureProjectRegisteredFromPiDirectory(
-								projectDirectory,
-								options.db,
-							),
-						decisions: postTransformSnapshot?.autoSearchDecisions,
-						options: {
-							enabled: true,
-							scoreThreshold: options.autoSearch.scoreThreshold,
-							minPromptChars: options.autoSearch.minPromptChars,
-							projectPath: projectIdentity,
-							visibleMemoryIds:
-								getVisibleMemoryIds(options.db, sessionId) ?? null,
-						},
-					});
+					outputMessages = await guardAwait(
+						runAutoSearchHintForPi({
+							passGuard,
+							sessionId,
+							db: options.db,
+							messages: outputMessages,
+							isFreshEntry: getHarness() === "pi"
+								? (id) => {
+										if (freshAutoSearchUser === undefined) return false;
+										const entry = ctx.sessionManager.getEntry(id);
+										return entry?.type === "message" && entry.message === freshAutoSearchUser;
+									}
+								: undefined,
+							entryIds: strictEntryIds,
+							// Use the map produced after commits and splices because those operations
+							// can change the final message-reference to entry-ID mapping.
+							entryIdByRef: result.postCommitEntryIdByRef,
+							ensureProjectRegistered: () =>
+								ensureProjectRegisteredFromPiDirectory(
+									projectDirectory,
+									options.db,
+								),
+							decisions: postTransformSnapshot?.autoSearchDecisions,
+							options: {
+								enabled: true,
+								scoreThreshold: options.autoSearch.scoreThreshold,
+								minPromptChars: options.autoSearch.minPromptChars,
+								projectPath: projectIdentity,
+								visibleMemoryIds:
+									getVisibleMemoryIds(options.db, sessionId) ?? null,
+								// `language` is user-level only; a project config cannot set it.
+								wordRules: cavemanWordRulesForLanguage(options.language),
+							},
+						}),
+					);
 				} catch (err) {
+					assertCurrentPass();
 					sessionLog(
 						sessionId,
 						`auto-search failed: ${err instanceof Error ? err.message : String(err)}`,
 					);
+				} finally {
+					guardSqliteTransformPass({
+						assert: budget.assertOutcome,
+						remainingMs: budget.remainingOutcome,
+					});
 				}
+			}
+			if (
+				options.autoSearch &&
+				!options.autoSearch.enabled &&
+				!options.compactionOff &&
+				result.prefixMutationAllowed
+			) {
+				await runAutoSearchHintForPi({
+					sessionId,
+					db: options.db,
+					messages: outputMessages,
+					entryIds: strictEntryIds,
+					entryIdByRef: result.postCommitEntryIdByRef,
+					options: {
+						enabled: false,
+						scoreThreshold: options.autoSearch.scoreThreshold,
+						minPromptChars: options.autoSearch.minPromptChars,
+						projectPath: projectIdentity,
+					},
+				});
 			}
 			logTransformTiming(sessionId, "autoSearch", tAutoSearch);
 
@@ -3584,46 +6695,42 @@ export function registerPiContextHandler(
 			// the same pair from the persisted snapshot to keep wire bytes
 			// byte-identical (Anthropic prompt cache stability).
 			//
-			// Cache-busting gate parity: OpenCode uses
-			// `isCacheBustingPass = shouldApplyPendingOps || shouldRunHeuristics`
-			// (transform-postprocess-phase.ts:273). Pi's `isCacheBusting`
-			// flag from the outer handler only covers history refresh
-			// (historian publication), so we OR it with
-			// `result.executedWorkThisPass` — pending-op materialization,
-			// heuristic cleanup, or reasoning clearing — to match
-			// OpenCode's broader "execute pass that actually mutated state"
-			// semantics.
+			// Reuse the pipeline's permission, including its signed-prefix hold;
+			// a pending history refresh alone cannot authorize a new todo pair.
 			//
-			// Subagents skip — they don't get synthetic injection in
-			// OpenCode either (see B7 `args.fullFeatureMode` gate).
+			// Subagents do not receive these synthetic todo reminders, matching
+			// OpenCode's primary-session-only policy.
 			const tTodoCapture = performance.now();
-			try {
-				const sessionMetaForTodo = sessionMeta;
-				if (
-					options.todowriteEnabled === true &&
-					!options.compactionOff &&
-					!sessionMetaForTodo.isSubagent &&
-					sessionMetaForTodo.lastTodoState !== ""
-				) {
-					const isCacheBustingForTodo =
-						isCacheBusting || result.executedWorkThisPass;
-					outputMessages = injectSyntheticTodowriteForPi({
-						db: options.db,
+			const injectTodo = () => {
+				try {
+					const sessionMetaForTodo = sessionMeta;
+					if (
+						options.todowriteEnabled === true &&
+						!options.compactionOff &&
+						!sessionMetaForTodo.isSubagent &&
+						sessionMetaForTodo.lastTodoState !== ""
+					) {
+						const isCacheBustingForTodo =
+							result.prefixBustPermitted && !result.strictThinkingKept;
+						outputMessages = injectSyntheticTodowriteForPi({
+							db: options.db,
+							sessionId,
+							isSubagent: sessionMetaForTodo.isSubagent,
+							isCacheBusting: isCacheBustingForTodo,
+							lastTodoState: sessionMetaForTodo.lastTodoState,
+							messages: outputMessages as unknown as Parameters<
+								typeof injectSyntheticTodowriteForPi
+							>[0]["messages"],
+						}) as unknown as typeof outputMessages;
+					}
+				} catch (err) {
+					sessionLog(
 						sessionId,
-						isSubagent: sessionMetaForTodo.isSubagent,
-						isCacheBusting: isCacheBustingForTodo,
-						lastTodoState: sessionMetaForTodo.lastTodoState,
-						messages: outputMessages as unknown as Parameters<
-							typeof injectSyntheticTodowriteForPi
-						>[0]["messages"],
-					}) as unknown as typeof outputMessages;
+						`synthetic todowrite injection failed: ${err instanceof Error ? err.message : String(err)}`,
+					);
 				}
-			} catch (err) {
-				sessionLog(
-					sessionId,
-					`synthetic todowrite injection failed: ${err instanceof Error ? err.message : String(err)}`,
-				);
-			}
+			};
+			injectTodo();
 			logTransformTiming(sessionId, "todoCapture", tTodoCapture);
 
 			// Thinking-binding strips run last, on the array this pass serves, so the
@@ -3636,6 +6743,23 @@ export function registerPiContextHandler(
 			// Sessions that still strip before the pipeline stages had their strips
 			// applied at the start of the pass and skip this step.
 			const tThinkingBinding = performance.now();
+			let hostEditBeforeNewestThinking = true;
+			try {
+				const stickyAfter = piStickyInjectionKeys(
+					loadPiPostTransformSnapshot(options.db, sessionId),
+				);
+				hostEditBeforeNewestThinking =
+					stickyBefore === null ||
+					[...stickyAfter].some((key) => !stickyBefore.has(key)) ||
+					JSON.stringify(
+						getPersistedTodoSyntheticAnchor(options.db, sessionId),
+					) !== todoAnchorBefore;
+			} catch {
+				// The reminder and todo state could not be read, so whether this
+				// pass edited an earlier message is unknown. Treat it as edited:
+				// stripping a still-valid block costs a cache rewrite, keeping an
+				// invalidated one costs a rejected request.
+			}
 			const outputEntryIds = resolvePiLkgOutputEntryIds(
 				outputMessages,
 				result.syntheticLeadingCount,
@@ -3654,13 +6778,19 @@ export function registerPiContextHandler(
 							provider: lkgProviderKey ?? undefined,
 							model: ctx.model?.id,
 							endOfPassOrder: true,
+							// A rebuild already records any new omissions it needs, but
+							// must also replay saved omissions on every model. The proactive
+							// stripper below does nothing for non-prefix-bound models.
+							replayOnly:
+								result.signedPrefixRewritten && result.prefixBustPermitted,
 						})
 					: startOfPassBindingRecovery;
-			// Subagents are left out, as in OpenCode.
 			if (
-				!options.compactionOff &&
-				!sessionMeta.isSubagent &&
-				bindingStripOrder === "end"
+				shouldRunPiProactiveThinkingStrip({
+					compactionOff: options.compactionOff === true,
+					bindingStripOrder,
+					isSubagent: sessionMeta.isSubagent === true,
+				})
 			) {
 				try {
 					applyPiProactiveThinkingStrip({
@@ -3670,15 +6800,25 @@ export function registerPiContextHandler(
 						entryIds: outputEntryIds,
 						provider: lkgProviderKey ?? undefined,
 						model: ctx.model?.id,
-						// Same permission as synthetic todo injection:
-						// executedWorkThisPass is true when the pipeline was allowed to
-						// bust the cache (a HARD fold included). bustedThisPass is not
-						// used, because replaying saved drop statuses sets it even on
-						// a defer pass.
-						cacheBustingPass: isCacheBusting || result.executedWorkThisPass,
+						// Host-side mutations share the pipeline's permission. A history
+						// refresh alone cannot authorize changes before kept thinking:
+						// signatures bind all preceding bytes. A permitted prefix rewrite
+						// omits every signed block, including those in the active turn.
+						cacheBustingPass:
+							result.prefixBustPermitted &&
+							!result.strictThinkingKept &&
+							(result.signedPrefixRewritten ||
+								isCacheBusting ||
+								result.prefixRebuildAlreadyPriced ||
+								(result.executedWorkThisPass &&
+									(result.prefixEditBesidesReasoningTrim ||
+										hostEditBeforeNewestThinking))),
+						stripActiveTurn: result.signedPrefixRewritten,
+						requirePersistence: !!recovery.rebuildReason,
 						report: (line) => sessionLog(sessionId, line),
 					});
 				} catch (err) {
+					if (recovery.rebuildReason) throw err;
 					sessionLog(
 						sessionId,
 						`proactive thinking strip failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -3687,170 +6827,217 @@ export function registerPiContextHandler(
 			}
 			logTransformTiming(sessionId, "thinkingBinding", tThinkingBinding);
 
-			// Walk Pi's final rendered entry stream once to calculate both nudge-channel
-			// totals. A cache-busting pass replaces the saved baseline; a deferred pass
-			// keeps it and adds only newly appended content and protection-boundary moves.
-			const tChannelAccounting = performance.now();
-			try {
-				const sessionMetaForCh1 = sessionMeta;
-				if (!options.compactionOff && !sessionMetaForCh1.isSubagent) {
-					const { tags, protectedTagNumbers, pendingDropTagNumbers } =
-						result.channelBaselineSnapshot;
-					const stableId = (message: unknown): string | undefined =>
-						message && typeof message === "object"
-							? result.postCommitEntryIdByRef.get(message)
-							: undefined;
-					const hygieneCalibration = sessionDecisionCalibration(
-						options.db,
-						sessionId,
-					);
-					const hygieneUnitsVersion = transitionSessionHygieneUnits(
-						options.db,
-						sessionId,
-						result.bustedThisPass,
-						hygieneCalibration,
-					);
-					const baseline = refreshPiTailHygieneBaseline({
-						messages: outputMessages,
-						tags,
-						protectedTagNumbers,
-						pendingDropTagNumbers,
-						stableId,
-						syntheticLeadingCount: result.syntheticLeadingCount,
-						cacheBusting: result.bustedThisPass,
-						previous: getPiChannel1Baseline(sessionId),
-						calibration:
-							hygieneUnitsVersion >= HYGIENE_PROVIDER_UNITS_VERSION
-								? hygieneCalibration
-								: undefined,
-						hygieneUnitsVersion,
-					});
-					const effective = effectivePiTailHygiene(baseline);
-					// One line per invalidation event, not one per pass: the baseline
-					// only carries a mismatch on the pass that re-measured because of it.
-					if (baseline.lastPrefixMismatch) {
-						sessionLog(
+			// Restore previously sent recovery bytes before counting the returned
+			// content for nudge decisions and work totals. The content-unchanged
+			// assertion must also compare that final array, not the temporary
+			// renderer output which the provider never receives.
+			if (recovery.prefix && !result.recoveryNormalized) {
+				const priorIds = new Set(
+					recovery.prefix.inputs.map((input) => input.id),
+				);
+				const newIds = new Set(
+					snapshot.inputs
+						.filter((input) => !priorIds.has(input.id))
+						.map((input) => input.id),
+				);
+				const suffix = outputMessages.filter((message) => {
+					const id =
+						result.postCommitEntryIdByRef.get(message) ??
+						result.lkgEntryIdByRef.get(message);
+					return id !== undefined && newIds.has(id);
+				});
+				const prefix = JSON.parse(recovery.prefix.json) as PiAgentMessage[];
+				const recoveredEntryIds = new Map(result.postCommitEntryIdByRef);
+				prefix.forEach((message, index) => {
+					const id = recovery.prefix?.outputEntryIds[index];
+					if (id) recoveredEntryIds.set(message, id);
+				});
+				result.postCommitEntryIdByRef = recoveredEntryIds;
+				outputMessages = [...prefix, ...suffix];
+				result.syntheticLeadingCount = recovery.prefix.outputEntryIds.findIndex(
+					(id) => id !== null,
+				);
+				if (result.syntheticLeadingCount < 0)
+					result.syntheticLeadingCount = prefix.length;
+			}
+
+			// Only the request that survives recovery may publish nudge baselines or metrics.
+			const publishFinalRequestAccounting = () => {
+				// Walk Pi's final rendered entry stream once to calculate both nudge-channel
+				// totals. A cache-busting pass replaces the saved baseline; a deferred pass
+				// keeps it and adds newly appended content and changes in which tags are protected.
+				const tChannelAccounting = performance.now();
+				try {
+					const sessionMetaForCh1 = sessionMeta;
+					// Both reminders read this baseline, so a session that cannot call
+					// ctx_reduce has none and is never reminded to.
+					if (ctxReduceCallable) {
+						const { tags, protectedTagNumbers, pendingDropTagNumbers } =
+							result.channelBaselineSnapshot;
+						const stableId = (message: unknown): string | undefined =>
+							message && typeof message === "object"
+								? result.postCommitEntryIdByRef.get(message)
+								: undefined;
+						const hygieneCalibration = sessionDecisionCalibration(
+							options.db,
 							sessionId,
-							formatTailHygienePrefixMismatch(
-								baseline.lastPrefixMismatch,
-								baseline.baselineGeneration,
-							),
 						);
-					}
-					const durableGrace =
-						baseline.evaluable && !baseline.generationInvalidated
-							? captureChannel1PostReduceGraceBaseline(
-									options.db,
-									sessionId,
-									effective.u,
-								)
-							: getChannel1NudgeState(options.db, sessionId);
-					baseline.channel1PostReduceGrace =
-						durableGrace.postReduceGracePending ||
-						durableGrace.postReduceGraceBaselineU !== undefined
-							? {
-									pending: durableGrace.postReduceGracePending === true,
-									baselineU: durableGrace.postReduceGraceBaselineU,
-									preReduceLevel:
-										durableGrace.postReduceGracePreLevel ?? durableGrace.level,
-								}
-							: undefined;
-					const oldestReclaimableToolTags = getOldestActiveUnprotectedToolTags(
-						options.db,
-						sessionId,
-						protectedTagNumbers,
-					);
-					const channelState = {
-						...baseline,
-						usableWindow: usageContextLimit ?? 0,
-						realUserTurnCount: countRealPiUserMessages({
+						const hygieneUnitsVersion = transitionSessionHygieneUnits(
+							options.db,
+							sessionId,
+							result.bustedThisPass,
+							hygieneCalibration,
+						);
+						const previousBaseline = getPiChannel1Baseline(sessionId);
+						const baseline = refreshPiTailHygieneBaseline({
 							messages: outputMessages,
+							providerApi: ctx.model?.api,
 							tags,
+							tagCacheKey: result.channelBaselineSnapshot.tagCacheKey,
 							protectedTagNumbers,
+							protectedTools: options.protectedTools,
 							pendingDropTagNumbers,
 							stableId,
+							// Only active rows can be protected; the active projection gives
+							// the same numbers without sorting every historical tag.
+							protectedToolTags: protectedToolTagNumbers(
+								result.channelBaselineSnapshot.activeTags,
+								options.protectedTools,
+							),
 							syntheticLeadingCount: result.syntheticLeadingCount,
-						}),
-						reducedSinceRefresh: false,
-						agentDropsAppliedThisPass: result.agentDropsAppliedThisPass,
-						oldestReclaimableToolTags,
-					};
-					setPiChannel1Baseline(sessionId, channelState);
-
-					const channel2Evaluation = evaluateChannel2(channelState);
-					if (channel2Evaluation.evaluable) {
-						try {
-							rearmChannel2AfterMeasuredCollapse({
-								db: options.db,
-								sessionId,
-								baseline: channelState,
-							});
-						} catch (error) {
+							cacheBusting: result.bustedThisPass,
+							previous: previousBaseline,
+							calibration:
+								hygieneUnitsVersion >= HYGIENE_PROVIDER_UNITS_VERSION
+									? hygieneCalibration
+									: undefined,
+							hygieneUnitsVersion,
+						});
+						const effective = effectivePiTailHygiene(baseline);
+						// One line per invalidation event, not one per pass: the baseline
+						// only carries a mismatch on the pass that re-measured because of it.
+						if (baseline.lastPrefixMismatch) {
 							sessionLog(
 								sessionId,
-								`pi channel2 U-collapse reset failed: ${error instanceof Error ? error.message : String(error)}`,
+								formatTailHygienePrefixMismatch(
+									baseline.lastPrefixMismatch,
+									baseline.baselineGeneration,
+								),
 							);
 						}
-						if (channel2Evaluation.shouldTrigger) {
-							casChannel2NudgeState(options.db, sessionId, "", "pending");
-						} else {
-							casChannel2NudgeState(options.db, sessionId, "pending", "");
+						const durableGrace =
+							baseline.evaluable && !baseline.generationInvalidated
+								? captureChannel1PostReduceGraceBaseline(
+										options.db,
+										sessionId,
+										effective.u,
+									)
+								: getChannel1NudgeState(options.db, sessionId);
+						baseline.channel1PostReduceGrace =
+							durableGrace.postReduceGracePending ||
+							durableGrace.postReduceGraceBaselineU !== undefined
+								? {
+										pending: durableGrace.postReduceGracePending === true,
+										baselineU: durableGrace.postReduceGraceBaselineU,
+										preReduceLevel:
+											durableGrace.postReduceGracePreLevel ??
+											durableGrace.level,
+									}
+								: undefined;
+						const oldestReclaimableToolTags =
+							getOldestActiveUnprotectedToolTags(
+								options.db,
+								sessionId,
+								protectedTagNumbers,
+							);
+						const channelState = {
+							...baseline,
+							usableWindow: usageContextLimit ?? 0,
+							realUserTurnCount: baseline.realUserTurnCount,
+							reducedSinceRefresh: false,
+							agentDropsAppliedThisPass: result.agentDropsAppliedThisPass,
+							oldestReclaimableToolTags,
+						};
+						setPiChannel1Baseline(sessionId, channelState);
+
+						const channel2Evaluation = evaluateChannel2(channelState);
+						if (channel2Evaluation.evaluable) {
+							try {
+								rearmChannel2AfterMeasuredCollapse({
+									db: options.db,
+									sessionId,
+									baseline: channelState,
+									rebuilding: result.bustedThisPass,
+									previous: previousBaseline,
+								});
+							} catch (error) {
+								sessionLog(
+									sessionId,
+									`pi channel2 U-collapse reset failed: ${error instanceof Error ? error.message : String(error)}`,
+								);
+							}
+							if (channel2Evaluation.shouldTrigger) {
+								casChannel2NudgeState(options.db, sessionId, "", "pending");
+							} else {
+								casChannel2NudgeState(options.db, sessionId, "pending", "");
+							}
 						}
+
+						assertTailHygieneLastWriter = () =>
+							assertPiTailHygieneContentUnchanged({
+								messages: outputMessages,
+								tags,
+								protectedTagNumbers,
+								pendingDropTagNumbers,
+								stableId,
+								syntheticLeadingCount: result.syntheticLeadingCount,
+								expectedSignature: baseline.contentSignature,
+							});
+					} else {
+						clearPiChannel1State(sessionId);
 					}
-
-					assertTailHygieneLastWriter = () =>
-						assertPiTailHygieneContentUnchanged({
-							messages: outputMessages,
-							tags,
-							protectedTagNumbers,
-							pendingDropTagNumbers,
-							stableId,
-							syntheticLeadingCount: result.syntheticLeadingCount,
-							expectedSignature: baseline.contentSignature,
-						});
-				} else {
-					clearPiChannel1State(sessionId);
+				} catch (err) {
+					const stale = getPiChannel1Baseline(sessionId);
+					if (stale) {
+						stale.evaluable = false;
+						stale.generationInvalidated = true;
+					}
+					sessionLog(
+						sessionId,
+						`channel1 baseline / channel2 trigger failed: ${err instanceof Error ? err.message : String(err)}`,
+					);
 				}
-			} catch (err) {
-				const stale = getPiChannel1Baseline(sessionId);
-				if (stale) {
-					stale.evaluable = false;
-					stale.generationInvalidated = true;
-				}
-				sessionLog(
+				logTransformTiming(
 					sessionId,
-					`channel1 baseline / channel2 trigger failed: ${err instanceof Error ? err.message : String(err)}`,
+					"channelNudgeAccounting",
+					tChannelAccounting,
 				);
-			}
-			logTransformTiming(
-				sessionId,
-				"channelNudgeAccounting",
-				tChannelAccounting,
-			);
 
-			// Work-metrics update runs on EVERY transform pass (not just
-			// execute passes). The Pi compute helper is pure-read on
-			// outputMessages; setSessionWorkMetrics is a pure write to
-			// session_meta (no tag state, no message[0] mutation, no
-			// cache-busting). Gating on executedWorkThisPass would mean
-			// sessions sitting below execute threshold never see populated
-			// values, making Pi's status surface permanently zero.
-			const tWorkMetrics = performance.now();
-			try {
-				const metrics = computePiWorkMetrics(outputMessages as unknown[]);
-				setSessionWorkMetrics(
-					options.db,
-					sessionId,
-					metrics.newWorkTokens,
-					metrics.totalInputTokens,
-				);
-			} catch (err) {
-				sessionLog(
-					sessionId,
-					`work-metrics update failed: ${err instanceof Error ? err.message : String(err)}`,
-				);
-			}
-			logTransformTiming(sessionId, "workMetrics", tWorkMetrics);
+				// Work-metrics update runs on EVERY transform pass (not just
+				// execute passes). The Pi compute helper is pure-read on
+				// outputMessages; setSessionWorkMetrics is a pure write to
+				// session_meta (no tag state, no message[0] mutation, no
+				// cache-busting). Gating on executedWorkThisPass would mean
+				// sessions sitting below execute threshold never see populated
+				// values, making Pi's status surface permanently zero.
+				const tWorkMetrics = performance.now();
+				budget.stage = "bookkeeping";
+				try {
+					const metrics = computePiWorkMetrics(outputMessages as unknown[]);
+					setSessionWorkMetrics(
+						options.db,
+						sessionId,
+						metrics.newWorkTokens,
+						metrics.totalInputTokens,
+					);
+				} catch (err) {
+					sessionLog(
+						sessionId,
+						`work-metrics update failed: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				}
+				logTransformTiming(sessionId, "workMetrics", tWorkMetrics);
+			};
 
 			const tStableIdSchemePersist = performance.now();
 			if (stableIdSchemeCutover && !options.compactionOff) {
@@ -3886,11 +7073,6 @@ export function registerPiContextHandler(
 				sessionId,
 				sessionMeta.lastTransformError,
 			);
-			options.maybeAutoEmbedSession?.(
-				sessionId,
-				projectDirectory,
-				projectIdentity,
-			);
 			logTransformTiming(sessionId, "postPipelineTotal", postPipelineStart);
 			const transformElapsedMs = performance.now() - transformStartTime;
 			recordPiTransformTiming({
@@ -3903,29 +7085,688 @@ export function registerPiContextHandler(
 				sessionId,
 				`transform completed in ${transformElapsedMs.toFixed(1)}ms (${outputMessages.length} messages, ${result.targetCount} targets, watermark: ${result.reasoningWatermark})`,
 			);
-			if (
-				assertTailHygieneLastWriter &&
-				process.env.NODE_ENV !== "production"
-			) {
-				assertTailHygieneLastWriter();
-			}
-			if (!lkgCompactionOff && lkgPassSnapshot) {
-				lkgCoordinator.captureAppliedPass({
-					snapshot: lkgPassSnapshot,
+			runPiDebugAssertion(assertTailHygieneLastWriter);
+			const fitSelectionStart = hasPiTransformTimingObserver()
+				? performance.now()
+				: undefined;
+			const checkOutgoingFit =
+				!options.compactionOff &&
+				(getHarness() === "pi"
+					? nativeFitPossible ||
+						result.bustedThisPass ||
+						result.materialized ||
+						isCacheBusting ||
+						schedulerDecision === "execute"
+					: result.executedWorkThisPass ||
+						isCacheBusting ||
+						schedulerDecision === "execute");
+			if (fitSelectionStart !== undefined)
+				recordPiTransformTiming({
+					sessionId,
+					stage: "fitAdmissionSelection",
+					elapsedMs: performance.now() - fitSelectionStart,
+					extra: checkOutgoingFit ? "estimate" : "skip",
+				});
+			if (checkOutgoingFit) {
+				const envelope = readPiLkgFitEnvelope(
+					ctx,
+					pi,
+					resolvePiContextModelKey(ctx),
+					sessionDecisionCalibration(options.db, sessionId),
+					toolWireSchema,
+				);
+				const measuredPrefix = lkgPassSnapshot
+					? lkgCoordinator.measureOutgoingPrefix(
+							lkgPassSnapshot,
+							outputMessages,
+							(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+						)
+					: undefined;
+				// Exceeding Magic Context's earlier reclaim threshold or replay output
+				// reservation is not proof that the model's actual window is exceeded.
+				const outgoingFitLimit =
+					getHarness() === "pi" && baseWindowGeometry
+						? baseWindowGeometry.derivation.absoluteWall
+						: rawFallbackLimit;
+				// Reuse the counts this pass's token accounting just took for the
+				// same served messages; a message whose token-relevant fields differ
+				// from its cached fingerprint is counted again.
+				const fitTokenCounts = () => {
+					const cache = piMessageTokenCacheBySession.get(sessionId);
+					return cache
+						? {
+								cache,
+								stableId: (message: object) =>
+									result.postCommitEntryIdByRef.get(message),
+							}
+						: undefined;
+				};
+				let estimate = estimatePiOutgoingInputTokens(
 					outputMessages,
-					outputEntryIds: resolvePiLkgOutputEntryIds(
+					envelope,
+					measuredPrefix,
+					outgoingFitLimit,
+					fitTokenCounts(),
+				);
+				let fitReclaimedThisPass = false;
+				if (
+					!inputForThinkingFit &&
+					result.strictThinkingKept &&
+					rawFallbackLimit &&
+					estimate.refusalGrade &&
+					(estimate.refusalTokens ?? estimate.tokens) > rawFallbackLimit
+				) {
+					const restored = restorePiLkgInputForFit(
+						lkgPassSnapshot,
+						branchEntries,
+					);
+					if (restored) inputForThinkingFit = restored;
+				}
+				if (
+					inputForThinkingFit &&
+					result.strictThinkingKept &&
+					rawFallbackLimit &&
+					estimate.refusalGrade &&
+					(estimate.refusalTokens ?? estimate.tokens) > rawFallbackLimit
+				) {
+					result = await budget.waitMandatory(
+						runPipeline({
+							...pipelineArgs,
+							messages: inputForThinkingFit,
+							forceSignedRebuildForFit: true,
+							forceMaterialization: true,
+							// Rebuilding signed thinking does not turn estimated fit pressure
+							// into real 95% usage or release the protected tool tail.
+							contextUsage: pipelineArgs.contextUsage,
+						}),
+					);
+					observePipelineResultForTests(sessionId, result);
+					fitReclaimedThisPass = true;
+					// This input was consumed by the retry; it is no longer pristine.
+					inputForFitReclaim = undefined;
+					outputMessages = result.messages as PiAgentMessage[];
+					const retryIds = resolvePiLkgOutputEntryIds(
 						outputMessages,
 						result.syntheticLeadingCount,
 						(message) =>
-							result.postCommitEntryIdByRef.get(message) ??
-							result.lkgEntryIdByRef.get(message),
+							result.lkgEntryIdByRef.get(message) ??
+							result.postCommitEntryIdByRef.get(message),
+					);
+					applyPiProactiveThinkingStrip({
+						db: options.db,
+						sessionId,
+						messages: outputMessages,
+						entryIds: retryIds.map((id) => id ?? undefined),
+						provider: ctx.model?.provider,
+						model: ctx.model?.id,
+						cacheBustingPass: result.prefixBustPermitted,
+						stripActiveTurn: true,
+					});
+					estimate = estimatePiOutgoingInputTokens(
+						outputMessages,
+						envelope,
+						undefined,
+						rawFallbackLimit,
+						fitTokenCounts(),
+					);
+				}
+				const opaqueFallbackSteps =
+					piOpaqueThinkingFallbackSteps(outputMessages);
+				if (opaqueFallbackSteps > 0)
+					sessionLog(
+						sessionId,
+						`opaque thinking fallback: steps=${opaqueFallbackSteps} tokensPerStep=1000 (native usage unavailable; telemetry only)`,
+					);
+				if (
+					measuredPrefix?.previousMessages?.some((raw) => {
+						const message = raw as {
+							content?: Array<{ thinkingSignature?: string }>;
+						};
+						return (
+							Array.isArray(message.content) &&
+							message.content.some((part) => part.thinkingSignature)
+						);
+					})
+				) {
+					const previous = estimatePiOutgoingInputTokens(
+						measuredPrefix.previousMessages,
+						envelope,
+					);
+					sessionLog(
+						sessionId,
+						`thinking estimate drift: estimate=${previous.tokens} provider=${measuredPrefix.inputTokens} ratio=${(previous.tokens / measuredPrefix.inputTokens).toFixed(4)} (previous served request; telemetry only)`,
+					);
+				}
+				if (
+					result.signedPrefixRewritten &&
+					rawFallbackLimit &&
+					estimate.refusalGrade &&
+					(estimate.refusalTokens ?? estimate.tokens) > rawFallbackLimit
+				)
+					throw contextRefusalError(
+						"The request remains over the model window after stripping signed thinking and reclaiming context",
+					);
+				if (getHarness() === "pi") {
+					const fitCase = classifyPiOutgoingFit(estimate, outgoingFitLimit);
+					// Only an already-permitted rebuild may price recovery from the
+					// rendered request. Pi's original message list still contains tool outputs removed
+					// from previous outgoing requests. The provider's last successful
+					// input-token reading also predates the rejected request.
+					const recoverUnknownUsage =
+						usageInputTokens <= 0 &&
+						result.prefixBustPermitted &&
+						emergencyRecoveryArmed &&
+						historianStateForPass.emergencyRecoveryOrigin ===
+							"provider_overflow";
+					let unknownUsageRecovered = false;
+					const recoveryUsage = resolvePiOverflowRecoveryUsage({
+						usage: pipelineArgs.contextUsage,
+						pricedPass: result.prefixBustPermitted,
+						providerOverflow: recoverUnknownUsage,
+						messages: outputMessages,
+						envelope,
+						usableHardLimit: outgoingFitLimit,
+					});
+					if (
+						recoverUnknownUsage &&
+						(!(recoveryUsage.inputTokens > 0) ||
+							!((emergencyCeilingTokens ?? 0) > 0) ||
+							!Number.isFinite(outgoingFitLimit) ||
+							!((outgoingFitLimit ?? 0) > 0))
+					)
+						throw contextRefusalError(
+							"Provider overflow recovery has unknown-usage: a complete outgoing request estimate and context limit are required before retrying",
+						);
+					const currentUpperCursor = () =>
+						piUpperReclaimCursor({
+							sessionId,
+							modelKey: resolvePiContextModelKey(ctx) ?? null,
+							contextWindow: outgoingFitLimit,
+							head: getOrCreateSessionMeta(options.db, sessionId),
+							messageCount: fullWireMessageCount,
+							snapshot: lkgPassSnapshot,
+							input: inputForFitReclaim ?? event.messages,
+						});
+					const upperCursor =
+						fitCase === "upper-estimate-pressure" && !recoverUnknownUsage
+							? currentUpperCursor()
+							: undefined;
+					if (fitCase === "over-window-proof") {
+						requestPiFitReclaimInput(sessionId);
+					}
+					if (fitCase === "fits-or-unknown") clearPiFitReclaimInput(sessionId);
+					// Active thinking signatures bind earlier messages to the provider's
+					// reasoning. Uncertain metadata size cannot authorize rewriting them;
+					// provider overflow or proof that the request cannot fit can do so.
+					const upperPassEligible =
+						schedulerDecision === "execute" ||
+						result.bustedThisPass ||
+						result.prefixRebuildAlreadyPriced ||
+						isCacheBusting ||
+						forceMaterialization ||
+						isEmergency;
+					const reclaimHeld =
+						!recoverUnknownUsage &&
+						fitCase === "upper-estimate-pressure" &&
+						(result.strictThinkingKept ||
+							!upperPassEligible ||
+							!shouldReclaimPiUpperEstimate(options.db, upperCursor));
+					if (reclaimHeld)
+						sessionLog(
+							sessionId,
+							"outgoing fit: upper-estimate-pressure; reclaim held by signed prefix, deferred pass or used session latch",
+						);
+					if (
+						fitCase === "upper-estimate-pressure" &&
+						!reclaimHeld &&
+						!inputForFitReclaim
+					)
+						// An unexpected over-count can prepare a clean input next pass.
+						// Never copy an already-rendered prefix to retry its injection.
+						requestPiFitReclaimInput(sessionId);
+					if (
+						(fitCase !== "fits-or-unknown" || recoverUnknownUsage) &&
+						!reclaimHeld &&
+						!fitReclaimedThisPass &&
+						!inputForFitReclaim
+					)
+						inputForFitReclaim = restorePiLkgInputForFit(
+							lkgPassSnapshot,
+							branchEntries,
+						);
+					if (
+						(fitCase !== "fits-or-unknown" || recoverUnknownUsage) &&
+						!reclaimHeld &&
+						!fitReclaimedThisPass &&
+						inputForFitReclaim
+					) {
+						const reservation = upperCursor
+							? reservePiUpperEstimateReclaim(options.db, upperCursor)
+							: undefined;
+						if (!upperCursor || reservation) {
+							let reclaimCompleted = false;
+							const recoveryRetryStart = performance.now();
+							try {
+								sessionLog(
+									sessionId,
+									`outgoing fit: ${fitCase}; attempting emergency reclaim`,
+								);
+								// Upper estimates may include metadata the provider never sees.
+								// They request reclaim; only a proven minimum above the window
+								// can block the outgoing request.
+								if (
+									fitCase === "over-window-proof" &&
+									!ctx.hasUI &&
+									historian
+								) {
+									maybeFireHistorian({
+										pi,
+										ctx,
+										sessionId,
+										db: options.db,
+										historian,
+										startGuard: budget.assert,
+										isFirstContextPassForSession: false,
+										activeTags: result.activeTags,
+										eligiblePendingDropTagIds: result.eligiblePendingDropTagIds,
+										rawMessageProvider,
+										ordinalAlignment: ordinalAlignment(),
+										taggerFloor,
+										sessionMeta: getOrCreateSessionMeta(options.db, sessionId),
+										piUsage,
+										pressureSnapshot: {
+											percentage: Math.max(95, usagePercentage),
+											inputTokens: usageInputTokens,
+										},
+										minimumPercentage: 95,
+										publishedHistoryRide: false,
+										signedThinkingHeld: result.strictThinkingKept,
+										historianStateSnapshot: loadPiHistorianStateSnapshot(
+											options.db,
+											sessionId,
+										),
+									});
+									const pending = inFlightHistorian.get(sessionId);
+									if (pending) {
+										budget.stage = "headless fit historian";
+										await waitForPiHistorianInTurn(
+											sessionId,
+											() =>
+												Math.max(
+													0,
+													budget.remainingOutcome() -
+														PI_CONTEXT_BUDGET.completionReserveMs,
+												),
+											() => budget.wait(pending),
+										);
+									}
+								}
+								budget.stage = "outgoing fit reclaim";
+								const freshMeta = getOrCreateSessionMeta(options.db, sessionId);
+								// This rerun forces emergency pressure (forceMaterialization),
+								// which lifts the hold's gate, while it keeps the main pass's
+								// signedThinkingHold. The hold cannot stay on here with the gate
+								// lifted: an unknown-usage recovery needs overflow recovery armed,
+								// so the main pass was at the 95% emergency line and unheld; an
+								// over-window proof sets forceSignedRebuildForFit, which strips the
+								// turn first; and an upper estimate whose main pass kept held
+								// thinking (strictThinkingKept) never gets here (reclaimHeld). What
+								// remains is an upper estimate whose main pass started held but
+								// released the turn; this rerun starts from the same pristine
+								// input and so re-derives that release.
+								result = await budget.waitMandatory(
+									runPipeline({
+										...pipelineArgs,
+										messages: inputForFitReclaim,
+										sessionMeta: freshMeta,
+										schedulerDecision: "execute",
+										schedulerDeferReason: null,
+										forceMaterialization: true,
+										upperEstimateOnly:
+											!recoverUnknownUsage &&
+											fitCase === "upper-estimate-pressure",
+										forceSignedRebuildForFit: fitCase === "over-window-proof",
+										isCacheBusting:
+											historyRefreshSessions.has(sessionId) ||
+											deferredHistoryRefreshSessions.has(sessionId),
+										injectionPassSnapshot: historyHead
+											? createPiM0M1PassSnapshot({
+													db: options.db,
+													sessionId,
+													compactionOff: false,
+													sessionMeta: freshMeta,
+												})
+											: undefined,
+										contextUsage: recoverUnknownUsage
+											? recoveryUsage
+											: pipelineArgs.contextUsage,
+									}),
+								);
+								outputMessages = result.messages as PiAgentMessage[];
+								observePipelineResultForTests(sessionId, result);
+								unknownUsageRecovered = recoverUnknownUsage;
+								if (recoverUnknownUsage)
+									sessionLog(
+										sessionId,
+										`overflow unknown-usage recovery: inputTokens=${recoveryUsage.inputTokens} retryMs=${(performance.now() - recoveryRetryStart).toFixed(1)}`,
+									);
+								// Reclaim replaces the postprocessed output with a pristine-input
+								// rebuild. Restore the todo pair before stripping and measuring it.
+								injectTodo();
+								if (upperCursor)
+									recordPiUpperEstimateReclaim(
+										options.db,
+										currentUpperCursor() ?? upperCursor,
+										reservation,
+									);
+								reclaimCompleted = true;
+								applyPiProactiveThinkingStrip({
+									db: options.db,
+									sessionId,
+									messages: outputMessages,
+									entryIds: resolvePiLkgOutputEntryIds(
+										outputMessages,
+										result.syntheticLeadingCount,
+										(message) =>
+											result.lkgEntryIdByRef.get(message) ??
+											result.postCommitEntryIdByRef.get(message),
+									).map((id) => id ?? undefined),
+									provider: ctx.model?.provider,
+									model: ctx.model?.id,
+									cacheBustingPass: result.prefixBustPermitted,
+									stripActiveTurn: result.signedPrefixRewritten,
+								});
+								estimate = estimatePiOutgoingInputTokens(
+									outputMessages,
+									envelope,
+									undefined,
+									outgoingFitLimit,
+									fitTokenCounts(),
+								);
+							} finally {
+								if (!reclaimCompleted && upperCursor && reservation)
+									// Releasing this owner's claim is safe after cancellation or
+									// deadline expiry; it cannot publish a superseded request.
+									releasePiUpperEstimateReclaim(
+										options.db,
+										upperCursor,
+										reservation,
+									);
+							}
+						}
+					}
+					if (recoverUnknownUsage && !unknownUsageRecovered)
+						throw contextRefusalError(
+							"Provider overflow recovery has unknown-usage: a pristine request is required for emergency reclaim",
+						);
+				}
+				const refusal = outgoingContextRefusal(
+					estimate,
+					rawFallbackLimit,
+					protectedToolTokenCount(
+						getActiveTagsBySession(options.db, sessionId),
+						options.protectedTools,
+						envelope ? calibrationForModelKey(envelope.modelKey) : undefined,
 					),
-					// Refresh every successful SOFT/SOFT+ pass; a cache-busting pass
-					// first invalidates the stale representation until the async capture lands.
-					cacheBusting: result.bustedThisPass,
-				});
+				);
+				if (refusal) throw contextRefusalError(refusal);
+				if (
+					getHarness() === "pi" &&
+					classifyPiOutgoingFit(estimate, outgoingFitLimit) ===
+						"over-window-proof"
+				)
+					throw new PiDegradedPassError("outgoing-over-window");
 			}
-			capturePiServedArray(sessionId, outputMessages);
+			// A pass in overflow recovery whose request is over its limit is not
+			// sent, whatever it reclaimed. The limit is the 95% line of the model's
+			// usable window while a historian run can still summarize older history,
+			// and the whole usable window once none can: the line could not be
+			// reached then, and a request within the window fits. The check above
+			// refuses only a request whose byte count proves it is over the whole
+			// context window, and text with many tokens per byte can be far over
+			// the window without that proof. The count is the served-request count
+			// OpenCode uses: calibrated, neutral for an unseeded model.
+			// The recovery flag is read again here, because this pass may have
+			// cleared it (the no-eligible-history disarm above), and that clear
+			// holds for the rest of the pass.
+			const recoveryWindow = windowGeometry?.usableHard;
+			const recoveryLatch =
+				!options.compactionOff &&
+				isEmergency &&
+				emergencyRecoveryArmed &&
+				typeof recoveryWindow === "number" &&
+				recoveryWindow > 0
+					? getOverflowState(options.db, sessionId)
+					: undefined;
+			if (
+				recoveryLatch?.needsEmergencyRecovery === true &&
+				recoveryLatch.emergencyRecoveryOrigin !== null &&
+				typeof recoveryWindow === "number"
+			) {
+				const served = estimatePiOverflowRecoveryInputTokens(
+					outputMessages,
+					readPiLkgFitEnvelope(
+						ctx,
+						pi,
+						resolvePiContextModelKey(ctx),
+						sessionDecisionCalibration(options.db, sessionId),
+						toolWireSchema,
+					),
+					{ fitEnvelope: false },
+				);
+				// The historian was scheduled earlier in this pass; a run in flight
+				// now is summarizing history this request still carries. With none
+				// in flight there was nothing it could start on.
+				const historyRemains = inFlightHistorian.has(sessionId);
+				const limit = recoveryAdmissionLimitTokens(
+					recoveryWindow,
+					historyRemains,
+				);
+				if (served !== undefined && served > limit) {
+					sessionLog(
+						sessionId,
+						historyRemains
+							? `transform: recovery request still over the window: about ${served} tokens against the 95% line ${limit} of ${recoveryWindow}; not sending it, recovery stays armed for the next turn`
+							: `transform: recovery request still over the window: about ${served} tokens against the whole window ${limit}, with no older history left to summarize; not sending it`,
+					);
+					throw contextRefusalError(recoveryRefusalNotice(historyRemains));
+				}
+				if (served === undefined) {
+					// Sent without this check (only the byte-count check above
+					// applies). Recovery stays armed for the existing disarms, which
+					// need real pressure below the force-materialization threshold
+					// and nothing left to summarize.
+					if (!untrustedRecoveryCountLoggedSessions.has(sessionId)) {
+						untrustedRecoveryCountLoggedSessions.add(sessionId);
+						sessionLog(
+							sessionId,
+							"transform: recovery request not counted: the fit envelope is untrusted (system prompt or tool definitions not measured yet), so only the byte-count check above applies",
+						);
+					}
+				} else {
+					// The request was counted within its limit, so it fits. This is
+					// where a recovery pass ends its recovery; a historian run that
+					// publishes a summary does not.
+					clearEmergencyRecovery(options.db, sessionId);
+					sessionLog(
+						sessionId,
+						`transform: recovery request admitted: about ${served} tokens, within ${limit} of ${recoveryWindow}; ${recoveryLatch.emergencyRecoveryOrigin} recovery ends`,
+					);
+				}
+			}
+			publishFinalRequestAccounting();
+			// The system prompt hook of this same request reads whether the history
+			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
+			// signed thinking. It is
+			// recorded before the capture below: skipping it would let that hook move
+			// the date in front of thinking bound to the old one, and a failure here
+			// still refuses the pass before anything is saved as the last good request.
+			if (
+				!budget.sideTurn &&
+				((result.strictThinkingKept && !result.signedPrefixRewritten) ||
+					result.heldHeadReleasedForSystemChange === true) &&
+				!result.materialized
+			)
+				recordPiHeldSystemHead(sessionId, (ownsHistory) =>
+					deferPiDeliveredSystemRefresh(sessionId, ownsHistory),
+				);
+			let serializedOutput: PiLkgSerializedOutput | undefined;
+			let numbersCommitted = false;
+			budget.stage = "LKG/served publication";
+			// The outcome/ownership guard admits the request before reserving tag numbers.
+			// They do not prove the provider saw the bytes: Oh My Pi can later refuse a
+			// late, stale or ended turn. Keep its reservations and any saved last-good
+			// request; ambiguous number conflicts use the existing one-time identity repair.
+			// Normal transform work is finished. Serialization and publication use
+			// the reserved completion margin, never a new budget or a raw fallback.
+			budget.assertOutcome();
+			guardSqliteTransformPass({
+				assert: budget.assertOutcome,
+				remainingMs: budget.remainingOutcome,
+			});
+			// Empty host history has neither new identities nor an input prefix to publish.
+			if (
+				!budget.sideTurn &&
+				!lkgCompactionOff &&
+				lkgPassSnapshot &&
+				(rawMessageCount > 0 || result.servedTagNumbers?.size)
+			) {
+				let hostEnvelopeSignature: string | undefined;
+				try {
+					hostEnvelopeSignature = readPiLkgFitEnvelope(
+						ctx,
+						pi,
+						resolvePiContextModelKey(ctx),
+						sessionDecisionCalibration(baseOptions.db, sessionId),
+						toolWireSchema,
+					)?.envelopeSignature;
+				} catch {
+					/* Missing optional attribution must not prevent capturing the good prefix. */
+				}
+				budget.assertOutcome();
+				// Once captureAppliedPass below has taken this pass's output, the request
+				// is decided: no failure after it may turn the pass into a refusal, or the
+				// refused output would stay saved as the last good request. Statements
+				// after it are guarded or run through afterCapture; only the outcome
+				// clock's own checks may still end the invocation.
+				try {
+					// Preserve unreadable or newer-version session replay JSON rather than
+					// overwrite state this build cannot interpret. The transformed request can still be served.
+					readPiCommittedServedNumbers(options.db, sessionId);
+					serializedOutput = lkgCoordinator.captureAppliedPass({
+						publishServedNumbers: () =>
+							publishPiServedNumbers(options.db, sessionId, [
+								...getPiServedTagNumbers(sessionId, undefined, options.db),
+								...(result.servedTagNumbers ?? []),
+							]),
+						assertCurrentPass: budget.assertOutcome,
+						hostEnvelopeSignature,
+						snapshot: lkgPassSnapshot,
+						outputMessages,
+						outputEntryIds: resolvePiLkgOutputEntryIds(
+							outputMessages,
+							result.syntheticLeadingCount,
+							(message) =>
+								result.postCommitEntryIdByRef.get(message) ??
+								result.lkgEntryIdByRef.get(message),
+						),
+						// Refresh the replay request on every successful managed pass. If reductions
+						// changed its representation, invalidate the stale request before replacement.
+						cacheBusting: result.bustedThisPass,
+						releaseRecovery:
+							result.recoveryNormalized || !!recovery.rebuildReason,
+					});
+					numbersCommitted = true;
+				} catch (error) {
+					// Publication failure cannot admit an expired, cancelled or superseded context invocation.
+					if (error instanceof LkgRecoveryFenceError)
+						throw new PiServedIdentityError(error);
+					try {
+						invalidateCleanLkgRecoveryFence(sessionId, () =>
+							loadPersistedLkgSlot(options.db, sessionId),
+						);
+					} catch (fenceError) {
+						throw new PiServedIdentityError(fenceError);
+					}
+					budget.assertOutcome();
+					// Do not attach the next assistant's provider-usage measurement to a
+					// previous request when this newly served request was not captured.
+					clearPiLkgSessionState(sessionId);
+					if (error instanceof PiLkgUncapturable) {
+						try {
+							// Even without a replay snapshot, the tag numbers on the served bytes
+							// must remain immutable. Record them only while the outcome clock admits this invocation.
+							budget.assertOutcome();
+							options.db
+								.transaction(() => {
+									budget.assertOutcome();
+									publishPiServedNumbers(options.db, sessionId, [
+										...getPiServedTagNumbers(sessionId, undefined, options.db),
+										...(result.servedTagNumbers ?? []),
+									]);
+								})
+								.immediate();
+							budget.assertOutcome();
+							numbersCommitted = true;
+							notePiPublicationIssue(sessionId, error.reason, "numbers_only");
+						} catch (numberError) {
+							budget.assertOutcome();
+							notePiPublicationIssue(
+								sessionId,
+								numberError instanceof PiServedEnvelopeUnavailable
+									? "envelope_unreadable"
+									: "number_write_failed",
+								numberError instanceof PiServedEnvelopeUnavailable
+									? "skipped"
+									: "commit_failed",
+							);
+						}
+					} else {
+						const reason =
+							error instanceof PiServedEnvelopeUnavailable
+								? "envelope_unreadable"
+								: error instanceof Error &&
+										error.message === "Pi LKG/served publication failed"
+									? "pair_commit_failed"
+									: "capture_failed";
+						notePiPublicationIssue(
+							sessionId,
+							reason,
+							reason === "pair_commit_failed" ? "commit_failed" : "skipped",
+						);
+					}
+				}
+			}
+			budget.assertOutcome();
+			if (
+				!budget.sideTurn &&
+				(numbersCommitted || lkgCompactionOff || rawMessageCount === 0)
+			)
+				captureServedEvidence(sessionId, outputMessages, {
+					db: !lkgCompactionOff ? options.db : undefined,
+					servedTagNumbers: result.servedTagNumbers,
+					serializedOutput,
+					assertCurrentPass: budget.assertOutcome,
+				});
+			if (
+				!budget.sideTurn &&
+				result.identityRebuilt &&
+				(numbersCommitted || lkgCompactionOff)
+			)
+				acknowledgePiIdentityRebuilds(options.db, sessionId);
+			if (!budget.sideTurn)
+				afterCapture(sessionId, "reasoning budget status", () =>
+					captureOpencodeReasoningBudgetStatus(
+						sessionId,
+						piReasoningStatusMessages(outputMessages),
+						resolveKeepReasoningTokens(
+							options.heuristics?.keepReasoningTokens,
+							resolvePiContextModelKey(ctx),
+						),
+						isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id),
+						sessionDecisionCalibration(options.db, sessionId).proseRatio,
+					),
+				);
 			if (thinkingBindingRecoveryApplied) {
 				try {
 					clearThinkingBindingRecoveryIf(
@@ -3940,10 +7781,92 @@ export function registerPiContextHandler(
 					);
 				}
 			}
+			budget.assertOutcome();
+			afterCapture(sessionId, "transform decision record", () =>
+				publishTransformDecision?.(),
+			);
+			// The pass succeeded, and the pipeline persisted the strip a tools
+			// release required (or refused the pass), so the new tool list becomes
+			// the one later passes compare with. A release pass is served in the end
+			// strip order, which is recorded only now, so a release pass that fails
+			// leaves a start-order session unchanged; if that record cannot be
+			// written, the release is not recorded either and the next pass
+			// releases again.
+			afterCapture(sessionId, "request tools release record", () => {
+				if (
+					requestToolsChange === null ||
+					recordPiBindingStripEndOrder(options.db, sessionId)
+				)
+					requestToolsRelease?.commit();
+				else
+					sessionLog(
+						sessionId,
+						"request tools release not recorded: the end strip order could not be written",
+					);
+			});
+			afterCapture(
+				sessionId,
+				"served system hash record",
+				recordServedSystemHash,
+			);
+			// The request this pass returns carries the tags this answer decided,
+			// so later passes compare their own answer with it. A side turn serves
+			// a temporary conversation, not the session's request.
+			if (!budget.sideTurn && !options.compactionOff)
+				afterCapture(sessionId, "ctx_reduce served record", () =>
+					recordServedPiCtxReduceCallable(
+						options.db,
+						sessionId,
+						ctxReduceCallable,
+					),
+				);
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
 			};
 		} catch (err) {
+			// Cancellation must not enter recovery or queue a failed-turn diagnostic,
+			// including on hosts that report AbortError without exposing a signal.
+			if (budget.isCancelled(err)) throw err;
+			if (err instanceof PiTagHydrationError) {
+				budget.failureReason = err.message;
+				if (sessionIdForError) {
+					try {
+						prewarmPiTagSnapshot(lkgOptions.db, sessionIdForError, "pass");
+					} catch {}
+				}
+				throw err;
+			}
+			budget.assertOutcome();
+			budget.stage = "recovery";
+			if (err instanceof PiServedIdentityError) {
+				// Identity safety errors outside optional publication retain their existing
+				// refusal policy. Post-commit mirror failures are handled at the successful-result boundary.
+				if (sessionIdForError) clearPiLkgSessionState(sessionIdForError);
+				throw piFallbackRefusal("served-identity-unavailable", err);
+			}
+			if (err instanceof PiLkgAdmissionReplay && sessionIdForError) {
+				budget.assertOutcome();
+				assertPiTagSnapshotReady(lkgOptions.db, sessionIdForError);
+				// A queued tag-number repair uses its durable database row to keep
+				// replaying the saved request until a rebuild may change old bytes.
+				// It is not a failure to get SQLite's writer. Only replay caused by
+				// that failure records new raw tail bytes here; marking the repair
+				// path dirty would make an ordinary restart change a held prefix.
+				if (lkgPassSnapshot && err.trigger === "writer_busy")
+					lkgCoordinator.noteRecovery(lkgPassSnapshot, err.messages);
+				if (!budget.sideTurn)
+					captureServedEvidence(sessionIdForError, err.messages, {
+						recoveryWithoutTagState: true,
+						assertCurrentPass: budget.assertOutcome,
+					});
+				budget.assertOutcome();
+				budget.recovery = err.recovery;
+				recordServedSystemHash();
+				noteServedReplay(sessionIdForError);
+				return { messages: err.messages } as {
+					messages: typeof event.messages;
+				};
+			}
 			// Loud fail-closed / emergency aborts must reach the user — do not
 			// swallow into native-compaction fallthrough.
 			if (
@@ -3963,18 +7886,106 @@ export function registerPiContextHandler(
 				);
 			}
 			const message = err instanceof Error ? err.message : String(err);
+			budget.failureReason = message;
 			const stack = err instanceof Error ? err.stack : undefined;
 			const transientStorageFailure = isTransientPiStorageError(err);
+			const identityConflict = findPiTagIdentityConflict(err);
+			if (identityConflict) {
+				if (sessionIdForError)
+					taggersBySession.get(sessionIdForError)?.cleanup(sessionIdForError);
+				throw identityConflict;
+			}
+			// Every failed managed pass is handled like a busy store: Pi's own
+			// messages lack the session's persisted reductions, even if they fit.
+			const degradedPass = !lkgCompactionOff;
+			const replayOrRefuse = transientStorageFailure || degradedPass;
+			const failureLabel = transientStorageFailure
+				? "TRANSIENT STORAGE FAILURE"
+				: "DEGRADED PASS";
 			if (
-				transientStorageFailure &&
+				replayOrRefuse &&
 				sessionIdForError &&
 				lkgPassSnapshot &&
 				!lkgCompactionOff &&
 				!lkgEmergencyRecoveryArmed
 			) {
 				try {
-					const replay = lkgCoordinator.replay(lkgPassSnapshot);
+					const replay = lkgCoordinator.recoveryFor(lkgPassSnapshot)
+						.rebuildReason
+						? {
+								ok: false as const,
+								reason:
+									lkgPassSnapshot.replayFailure ?? "lkg_recovery_unproven",
+							}
+						: lkgCoordinator.replay(
+								lkgPassSnapshot,
+								(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+							);
 					if (replay.ok) {
+						const reasoningPrefixes = recoveryReasoningPrefixes(
+							replay.messages,
+							"content",
+						);
+						// A later write can fail after earlier drops committed. Render those
+						// decisions on the saved request now, not for the first time on defer.
+						const entryIds = lkgCoordinator.recoveryEntryIds(lkgPassSnapshot);
+						const recoverySessionId = sessionIdForError;
+						const recoveryTranscript = createPiTranscript(
+							replay.messages,
+							sessionIdForError,
+							entryIds.map((id) => id ?? undefined),
+							{
+								preserveReasoningToolArcs:
+									ctx.model?.api !== "openai-codex-responses" &&
+									ctx.model?.api !== "openai-responses",
+								authorizeToolRemoval: (callId) =>
+									authorizePiToolRemoval({
+										db: lkgOptions.db,
+										sessionId: recoverySessionId,
+										callId,
+										saved: getNativeReplayState(
+											lkgOptions.db,
+											recoverySessionId,
+										).toolInputs,
+										canApply: false,
+									}),
+							},
+						);
+						assertPiTagSnapshotReady(lkgOptions.db, sessionIdForError);
+						const drops = projectPiReplayDrops(
+							recoveryTranscript,
+							getPiPassTagSnapshotView(lkgOptions.db, sessionIdForError),
+						);
+						const changed = applyFlushedStatuses(
+							sessionIdForError,
+							lkgOptions.db,
+							buildPersistedDropTargets(recoveryTranscript, drops, {
+								allowReasoningPrefixRewrite: true,
+							}),
+							drops,
+						);
+						const working = recoveryTranscript.getWorkingMessages();
+						recoveryTranscript.commit();
+						const idsByOutput = new Map<unknown, string | null>(
+							working.map((message, index) => [message, entryIds[index]]),
+						);
+						recoveryTranscript.finalizeToolRemovals();
+						// Applying already stored drops does not authorize new history edits.
+						// Removing every thinking block needs a successful rebuild that also
+						// persists those omissions. Refuse here instead of removing thinking
+						// on a fallback that may run while scheduled edits are deferred.
+						if (
+							JSON.stringify(
+								recoveryReasoningPrefixes(replay.messages, "content"),
+							) !== JSON.stringify(reasoningPrefixes)
+						)
+							throw new DegradedPassRefusalError(
+								"lkg-reasoning-prefix-changed",
+								{ cause: err },
+							);
+						const recoveryIds = replay.messages.map(
+							(message) => idsByOutput.get(message) ?? null,
+						);
 						// A valid stored prefix does not bound the newly appended raw tail.
 						assertPiRawFallbackFits(
 							replay.messages,
@@ -3984,29 +7995,55 @@ export function registerPiContextHandler(
 									logPiLkgRecovery(sessionIdForError, line);
 							},
 							err,
+							readPiLkgFitEnvelope(
+								ctx,
+								pi,
+								resolvePiContextModelKey(ctx),
+								sessionDecisionCalibration(baseOptions.db, sessionIdForError),
+								toolWireSchema,
+							),
+							changed ? undefined : replay.measuredPrefix,
 						);
 						const reason = piStorageErrorReason(err);
 						logPiLkgRecovery(
 							sessionIdForError,
-							`TRANSIENT STORAGE FAILURE ${reason}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
+							`${failureLabel} ${reason}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
 						);
-						capturePiServedArray(sessionIdForError, replay.messages);
+						budget.assertOutcome();
+						lkgCoordinator.noteRecovery(
+							lkgPassSnapshot,
+							replay.messages,
+							recoveryIds,
+						);
+						if (!budget.sideTurn)
+							captureServedEvidence(sessionIdForError, replay.messages, {
+								recoveryWithoutTagState: true,
+								assertCurrentPass: budget.assertOutcome,
+							});
+						budget.assertOutcome();
+						budget.recovery = "fitting LKG replay";
+						recordServedSystemHash();
+						noteServedReplay(sessionIdForError);
 						return { messages: replay.messages } as unknown as {
 							messages: typeof event.messages;
 						};
 					}
 					logPiLkgRecovery(
 						sessionIdForError,
-						`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(err)}: LKG unavailable (${replay.reason}); checking raw ${rawMessageCount}-message input`,
+						`${failureLabel} ${piStorageErrorReason(err)}: LKG unavailable (${replay.reason}); refusing unreduced ${rawMessageCount}-message input`,
 					);
 				} catch (replayError) {
+					if (replayError instanceof PiTagHydrationError) throw replayError;
+					budget.assertOutcome();
+					if (replayError instanceof DegradedPassRefusalError)
+						throw replayError;
 					if (replayError instanceof PiStorageBusyError) throw replayError;
 					logPiLkgRecovery(
 						sessionIdForError,
-						`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(err)}: LKG replay unavailable (${replayError instanceof Error ? replayError.message : String(replayError)}); checking raw ${rawMessageCount}-message input`,
+						`${failureLabel} ${piStorageErrorReason(err)}: LKG replay unavailable (${replayError instanceof Error ? replayError.message : String(replayError)}); refusing unreduced ${rawMessageCount}-message input`,
 					);
 				}
-			} else if (transientStorageFailure && sessionIdForError) {
+			} else if (replayOrRefuse && sessionIdForError) {
 				const refusal = lkgCompactionOff
 					? "compaction_off"
 					: lkgEmergencyRecoveryArmed
@@ -4014,40 +8051,79 @@ export function registerPiContextHandler(
 						: (lkgPassSnapshot?.preparationFailure ?? "lkg_miss");
 				logPiLkgRecovery(
 					sessionIdForError,
-					`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(err)}: LKG unavailable (${refusal}); checking raw ${rawMessageCount}-message input`,
+					`${failureLabel} ${piStorageErrorReason(err)}: LKG unavailable (${refusal}); refusing unreduced ${rawMessageCount}-message input`,
 				);
 			}
 			// Keep refusal outside the replay try/catch: it must reach Pi, not be
 			// mistaken for another replay failure and swallowed into raw fallthrough.
-			if (transientStorageFailure) {
-				assertPiRawFallbackFits(
-					event.messages,
-					rawFallbackLimit,
-					(line) => {
-						if (sessionIdForError) logPiLkgRecovery(sessionIdForError, line);
-						else log(line);
-					},
-					err,
+			if (transientStorageFailure) throw new PiStorageBusyError({ cause: err });
+			if (
+				err instanceof PiDegradedPassError &&
+				err.site === "outgoing-over-window"
+			)
+				throw contextRefusalError(
+					"The request exceeds the model's context window after reclaim, and no fitting saved request is available; this turn was not sent.",
 				);
+			// Fit is not enough: raw messages omit persisted decisions even when
+			// small. Only a validated last-good replay may serve a failed pass.
+			// Without a resolved session there are no persisted decisions to omit
+			// (Pi's runtime manager is missing), so the host's input passes through.
+			if (!lkgCompactionOff && sessionIdForError) {
+				// A pass that ran out of time waiting for its historian names the
+				// run and the session's summary failures, in the same words as
+				// OpenCode, followed by the deadline diagnostic.
+				const historianJoin = findPiHistorianJoinDeadline(err);
+				if (historianJoin)
+					throw new PiDegradedPassError("emergency-historian-join", {
+						cause: err,
+						message: `${historianJoin.refusal} (${historianJoin.message})`,
+					});
+				throw piFallbackRefusal("context-handler-failed", err);
 			}
 			log(
 				`[magic-context][pi] context handler failed (continuing without mutation): ${message}`,
 				stack,
 			);
-			if (sessionIdForError && !transientStorageFailure) {
-				// baseOptions.db (not the per-pass `options`, which is scoped to
-				// the try). The DB handle is shared across all projects.
-				persistLastTransformErrorIfChanged(
-					baseOptions.db,
-					sessionIdForError,
-					summarizeTransformError(err),
-					sessionMetaForPass?.lastTransformError,
-				);
-			}
 			// Fall through with no mutation — Pi proceeds with original
 			// messages, equivalent to a no-op transform pass.
 			return;
 		}
+	};
+	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
+		...args
+	) =>
+		withTransformTimingSummary(
+			async () => (await runHandler(...args)) ?? undefined,
+		);
+	registerPiGuardedContext(pi, contextHandler, {
+		compactionOff: (ctx) =>
+			(baseOptions.resolveForProject?.(ctx.cwd) ?? baseOptions)
+				.compactionOff === true,
+		onRefusal: (ctx, budget, message, isCurrent) => {
+			const sessionId = resolveSessionId(ctx);
+			if (!sessionId) return;
+			// The guarded hook calls this only for an actual unsent turn, not an LKG replay.
+			if (!budget.sideTurn) recordUsageRefusal(baseOptions.db, sessionId);
+			withoutSqliteTransformPass(() =>
+				setImmediate(() => {
+					if (!isCurrent()) return;
+					try {
+						withSqliteBackgroundWriter(() =>
+							persistLastTransformErrorIfChanged(
+								baseOptions.db,
+								sessionId,
+								budget.failureReason ?? message,
+							),
+						);
+					} catch (error) {
+						log(
+							`[magic-context][pi] refused-turn diagnostic not persisted ${budget.diagnostic()}`,
+							error,
+						);
+					}
+				}),
+			);
+		},
 	});
 	log(
 		"[magic-context][pi] registered context handler (tagging + drops + nudges)",
@@ -4064,9 +8140,15 @@ export function registerPiContextHandler(
  *
  * We store the actual Promise (not just the session id) so the
  * `session_shutdown` handler can cancel and await outstanding runs.
- * Headless sessions do not launch background historians.
+ * Headless requests proven too large also join the tracked run within their
+ * foreground context deadline before retrying reclaim and the fit check.
  */
 const inFlightHistorian = new Map<string, Promise<unknown>>();
+/**
+ * What each in-flight run has done so far (start, chunk, end), so a pass whose
+ * wait for it runs out can name the run in its refusal.
+ */
+const inFlightHistorianProgress = new Map<string, HistorianRunProgress>();
 const historianAbortControllers = new Map<string, AbortController>();
 
 export function abortInFlightHistorians(sessionId: string): void {
@@ -4102,7 +8184,7 @@ export function resolvePiHistorianTriggerInputs(args: {
 	executeThresholdPercentage: number;
 	triggerBudget: number;
 	protectedTags: number | undefined;
-	clearReasoningAge: number;
+	keepReasoningTokens: number;
 	commitClusterTrigger: { enabled: boolean; min_clusters: number } | undefined;
 	contextLimit: number;
 	/** ceiling = contextLimit × executeThreshold% (tiered emergency drop). */
@@ -4136,8 +8218,10 @@ export function resolvePiHistorianTriggerInputs(args: {
 			executeThresholdPercentage,
 		),
 		protectedTags: args.historian.protectedTags,
-		clearReasoningAge:
-			args.historian.clearReasoningAge ?? DEFAULT_CLEAR_REASONING_AGE,
+		keepReasoningTokens: resolveKeepReasoningTokens(
+			args.historian.keepReasoningTokens,
+			args.modelKey,
+		),
 		commitClusterTrigger: args.historian.commitClusterTrigger,
 		contextLimit,
 		emergencyCeilingTokens: Math.floor(
@@ -4211,22 +8295,24 @@ function startPiCompartmentLeaseRenewal(
 	sessionId: string,
 	holderId: string,
 ): ReturnType<typeof setInterval> {
-	return setInterval(() => {
-		try {
-			if (!renewCompartmentLease(db, sessionId, holderId)) {
+	return inRootAsyncContext(() =>
+		setInterval(() => {
+			try {
+				if (!renewCompartmentLease(db, sessionId, holderId)) {
+					sessionLog(
+						sessionId,
+						"compartment lease renewal failed; publish will be skipped if holder is stale",
+					);
+				}
+			} catch (err) {
+				// A missed renewal is safe because the compartment lease has a five-minute TTL.
 				sessionLog(
 					sessionId,
-					"compartment lease renewal failed; publish will be skipped if holder is stale",
+					`compartment lease renewal threw; publish will be skipped if holder is stale (${err instanceof Error ? err.message : String(err)})`,
 				);
 			}
-		} catch (err) {
-			// A missed renewal is safe because the compartment lease has a five-minute TTL.
-			sessionLog(
-				sessionId,
-				`compartment lease renewal threw; publish will be skipped if holder is stale (${err instanceof Error ? err.message : String(err)})`,
-			);
-		}
-	}, COMPARTMENT_LEASE_RENEWAL_MS);
+		}, COMPARTMENT_LEASE_RENEWAL_MS),
+	);
 }
 
 function ensureRunnablePiBoundaryForTests(
@@ -4249,6 +8335,10 @@ function ensureRunnablePiBoundaryForTests(
 		protectedTailStart: endOrdinal,
 		eligibleEndOrdinal: endOrdinal,
 		trueRawEligibleTokens: Math.max(1, snapshot.trueRawEligibleTokens),
+		summaryRemovedEligibleTokens: Math.max(
+			1,
+			snapshot.summaryRemovedEligibleTokens,
+		),
 		rawRangeFingerprint: "",
 	};
 }
@@ -4273,6 +8363,55 @@ function hasEligiblePiCompartmentHistory(
 		);
 		return false;
 	}
+}
+
+/**
+ * A deadline reached while the pass waited for its historian run becomes a
+ * PiHistorianJoinDeadlineError carrying the refusal the user is shown if the
+ * pass is refused for it. Any other error is returned unchanged, and so is the
+ * deadline when the session's failure record cannot be read.
+ */
+function describeHistorianJoinDeadline(
+	error: unknown,
+	facts: {
+		db: ContextDatabase;
+		sessionId: string;
+		waitedMs: number;
+		usagePercentage: number;
+		run: HistorianRunProgress | undefined;
+	},
+): unknown {
+	if (!(error instanceof PiContextDeadlineError)) return error;
+	try {
+		return new PiHistorianJoinDeadlineError(
+			error.message,
+			describeHistorianJoinRefusal({
+				waitedMs: facts.waitedMs,
+				usagePercentage: facts.usagePercentage,
+				run: facts.run,
+				failures: readHistorianFailureStreak(facts.db, facts.sessionId),
+			}),
+		);
+	} catch (readError) {
+		sessionLog(
+			facts.sessionId,
+			`historian join refusal could not read the failure record: ${readError instanceof Error ? readError.message : String(readError)}`,
+		);
+		return error;
+	}
+}
+
+function findPiHistorianJoinDeadline(
+	error: unknown,
+): PiHistorianJoinDeadlineError | undefined {
+	const seen = new Set<unknown>();
+	let current = error;
+	while (current && typeof current === "object" && !seen.has(current)) {
+		if (current instanceof PiHistorianJoinDeadlineError) return current;
+		seen.add(current);
+		current = (current as { cause?: unknown }).cause;
+	}
+	return undefined;
 }
 
 function sendPiIgnoredNotification(
@@ -4301,6 +8440,7 @@ function sendPiIgnoredNotification(
 }
 
 function spawnPiHistorianRun(args: {
+	startGuard?: () => void;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	sessionId: string;
@@ -4308,11 +8448,15 @@ function spawnPiHistorianRun(args: {
 	historian: PiHistorianOptions;
 	provider: { readMessages: () => ReturnType<typeof readPiSessionMessages> };
 	unregister: () => void;
-	boundarySnapshot: ProtectedTailBoundarySnapshot;
-	refreshBoundarySnapshot?: () => ProtectedTailBoundarySnapshot;
+	boundarySnapshot:
+		| ProtectedTailBoundarySnapshot
+		| (() => ProtectedTailBoundarySnapshot | undefined);
+	refreshBoundarySnapshot?: (
+		stale: ProtectedTailBoundarySnapshot,
+	) => ProtectedTailBoundarySnapshot;
 	currentContextLimit: number;
 	fallbackModelId?: string;
-	recovery?: boolean;
+	recoveryTriggerReason?: PiHistorianDeps["recoveryTriggerReason"];
 }): void {
 	const {
 		pi,
@@ -4326,192 +8470,205 @@ function spawnPiHistorianRun(args: {
 		refreshBoundarySnapshot,
 		currentContextLimit,
 		fallbackModelId,
-		recovery,
 	} = args;
+	args.startGuard?.();
 	const holderId = crypto.randomUUID();
 	const controller = new AbortController();
 	historianAbortControllers.set(sessionId, controller);
-	const runPromise = (async () => {
-		if (controller.signal.aborted) return;
-		const lease = acquireCompartmentLease(db, sessionId, holderId);
-		if (!lease) {
-			sessionLog(
-				sessionId,
-				"historian skipped: compartment lease held by another process",
-			);
-			return;
-		}
-		if (isWrapupInProgress(db, sessionId)) {
-			// Close the cross-process check/lease race: /ctx-wrapup may have published
-			// its marker after the first check but before this process won the lease.
-			sessionLog(sessionId, "historian skipped: /ctx-wrapup became active");
-			releaseCompartmentLeaseBestEffort(db, sessionId, holderId, sessionLog);
-			return;
-		}
-		const renewal = startPiCompartmentLeaseRenewal(db, sessionId, holderId);
-		try {
-			if (recovery) {
-				const failure = getHistorianFailureState(db, sessionId);
-				if (failure.failureCount <= 0) {
-					historianRecoveryPendingBySession.set(sessionId, false);
-					return;
-				}
-				if (getPiHistorianRetryDelayMs(failure) > 0) return;
-				// Only consume intent after abort, lease, wrapup and cooldown admission.
-				// Keeping this inside try also releases the lease if the fresh read throws.
-				historianRecoveryPendingBySession.set(sessionId, false);
-				if (isContextHandlerSessionActive(sessionId)) {
-					sendPiIgnoredNotification(
-						ctx,
-						`## Historian recovery\n\nHistorian previously failed ${failure.failureCount} time(s); Magic Context is retrying on this eligible context pass.`,
-					);
-				}
-			}
-			await runPiHistorian({
-				db,
-				sessionId,
-				directory: ctx.cwd,
-				provider,
-				appendCompaction: resolvePiAppendCompaction(ctx),
-				readBranchEntries: resolvePiReadBranchEntries(ctx),
-				runner: historian.runner,
-				signal: controller.signal,
-				historianModel: historian.model,
-				fallbackModels: historian.fallbackModels,
-				fallbackModelId,
-				historianChunkTokens: historian.historianChunkTokens,
-				historianContextLimit: historian.historianContextLimit,
-				resolveHostOutputLimit: (model) => {
-					const slash = model.indexOf("/");
-					if (slash < 1) return undefined;
-					return ctx.modelRegistry?.find(
-						model.slice(0, slash),
-						model.slice(slash + 1),
-					)?.maxTokens;
-				},
-				resolveHostContextLimit: (model) => {
-					const slash = model.indexOf("/");
-					if (slash < 1) return undefined;
-					const window = ctx.modelRegistry?.find(
-						model.slice(0, slash),
-						model.slice(slash + 1),
-					)?.contextWindow;
-					return isSaneLimit(window) ? window : undefined;
-				},
-				boundarySnapshot,
-				refreshBoundarySnapshot,
-				currentContextLimit,
-				historianTimeoutMs: historian.timeoutMs,
-				temperature: historian.temperature,
-				maxOutputTokens: historian.maxOutputTokens,
-				twoPass: historian.twoPass,
-				thinkingLevel: historian.thinkingLevel,
-				memoryEnabled: historian.memoryEnabled,
-				allowHomeProject: historian.allowHomeProject,
-				autoPromote: historian.autoPromote,
-				userMemoriesEnabled: historian.userMemoriesEnabled,
-				language: historian.language,
-				compartmentLeaseHolderId: holderId,
-				notifyIssue: (text) => {
-					if (!isContextHandlerSessionActive(sessionId)) {
-						sessionLog(
-							sessionId,
-							"historian failure notice skipped after session context cleared",
-						);
-						return;
-					}
-					sendCtxStatusMessage(pi, {
-						title: "Magic Context",
-						text,
-						level: "warning",
-					});
-				},
-				onPublished: () => {
-					const sessionStillActive = isContextHandlerSessionActive(sessionId);
-					try {
-						clearEmergencyRecovery(db, sessionId);
-					} catch (err) {
-						sessionLog(
-							sessionId,
-							`historian: clearEmergencyRecovery failed: ${err instanceof Error ? err.message : String(err)}`,
-						);
-					}
-					// Historian publication invalidates the injection cache AND
-					// queues drops for the messages now covered by new
-					// compartments. Mirrors OpenCode's onInjectionCacheCleared
-					// callback in transform.ts:502-505:
-					//   - signalPiHistoryRefresh: triggers ONE rebuild on the next
-					//     transform pass (drained immediately after rebuild).
-					//   - signalPiPendingMaterialization: queues the drops the
-					//     historian published; persists until the next pipeline
-					//     pass actually materializes them. Without this signal,
-					//     drops sit in pending_ops and context climbs until the
-					//     derived force-materialization threshold — exactly the
-					//     "context kept going up after historian ran" symptom
-					//     users observed at 64% → 69%+ on Pi.
-					//
-					// We deliberately do NOT signal systemPromptRefresh — historian
-					// doesn't change disk-backed adjuncts (docs/profile/key-files),
-					// so re-reading them would burn IO for nothing.
-					signalPiDeferredHistoryRefresh(sessionId);
-					signalPiDeferredMaterialization(sessionId);
-					if (sessionStillActive) {
-						historian.onStatusChange?.(ctx, sessionId);
-					} else {
-						sessionLog(
-							sessionId,
-							"historian publication recorded after session clear; status callback skipped",
-						);
-					}
-				},
-			});
-		} finally {
-			clearInterval(renewal);
-			releaseCompartmentLeaseBestEffort(db, sessionId, holderId, sessionLog);
-		}
-	})()
-		.catch((error) => {
-			sessionLog(
-				sessionId,
-				`pi historian run failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		})
-		.finally(() => {
-			try {
-				inFlightHistorian.delete(sessionId);
-				if (historianAbortControllers.get(sessionId) === controller)
-					historianAbortControllers.delete(sessionId);
-				unregister();
-				if (isContextHandlerSessionActive(sessionId)) {
-					historian.onStatusChange?.(ctx, sessionId);
-				}
-			} catch (error) {
+	const progress: HistorianRunProgress = { startedAt: Date.now() };
+	const runPromise = inPiHistorianRootContext(sessionId, () =>
+		(async () => {
+			// Yield before starting detached work. A headless context pass may
+			// await this run instead of returning first.
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			if (controller.signal.aborted) return;
+			// Do not start a historian after the pass's 21s optional cutoff.
+			// Background publication keeps its own lease and budget. Native lock
+			// waits borrow a turn's allowance only while that turn awaits this run.
+			args.startGuard?.();
+			const lease = acquireCompartmentLease(db, sessionId, holderId);
+			if (!lease) {
 				sessionLog(
 					sessionId,
-					`pi historian finalizer failed: ${error instanceof Error ? error.message : String(error)}`,
+					"historian skipped: compartment lease held by another process",
 				);
+				return;
 			}
-		});
+			if (isWrapupInProgress(db, sessionId)) {
+				// Close the cross-process check/lease race: /ctx-wrapup may have published
+				// its marker after the first check but before this process won the lease.
+				sessionLog(sessionId, "historian skipped: /ctx-wrapup became active");
+				releaseCompartmentLeaseBestEffort(db, sessionId, holderId, sessionLog);
+				return;
+			}
+			const renewal = startPiCompartmentLeaseRenewal(db, sessionId, holderId);
+			try {
+				const runBoundary =
+					typeof boundarySnapshot === "function"
+						? boundarySnapshot()
+						: boundarySnapshot;
+				if (!runBoundary) return;
+				if (args.recoveryTriggerReason === "startup_recovery")
+					historianRecoveryPendingBySession.set(sessionId, false);
+				await runPiHistorian({
+					db,
+					sessionId,
+					directory: ctx.cwd,
+					provider,
+					appendCompaction: resolvePiAppendCompaction(ctx),
+					readBranchEntries: resolvePiReadBranchEntries(ctx),
+					runner: historian.runner,
+					signal: controller.signal,
+					historianModel: historian.model,
+					modelConfigKey: historian.modelConfigKey,
+					fallbackModels: historian.fallbackModels,
+					fallbackModelId,
+					historianChunkTokens: historian.historianChunkTokens,
+					historianContextLimit: historian.historianContextLimit,
+					resolveHostOutputLimit: (model) => {
+						const slash = model.indexOf("/");
+						if (slash < 1) return undefined;
+						return ctx.modelRegistry?.find(
+							model.slice(0, slash),
+							model.slice(slash + 1),
+						)?.maxTokens;
+					},
+					resolveHostContextLimit: (model) => {
+						const slash = model.indexOf("/");
+						if (slash < 1) return undefined;
+						const window = ctx.modelRegistry?.find(
+							model.slice(0, slash),
+							model.slice(slash + 1),
+						)?.contextWindow;
+						return isSaneLimit(window) ? window : undefined;
+					},
+					boundarySnapshot: runBoundary,
+					refreshBoundarySnapshot,
+					currentContextLimit,
+					historianTimeoutMs: historian.timeoutMs,
+					temperature: historian.temperature,
+					maxOutputTokens: historian.maxOutputTokens,
+					twoPass: historian.twoPass,
+					expandTools: historian.expandTools,
+					thinkingLevel: historian.thinkingLevel,
+					memoryEnabled: historian.memoryEnabled,
+					memoryInjectionBudgetTokens: historian.memoryInjectionBudgetTokens,
+					recoveryTriggerReason: args.recoveryTriggerReason,
+					allowHomeProject: historian.allowHomeProject,
+					autoPromote: historian.autoPromote,
+					userMemoriesEnabled: historian.userMemoriesEnabled,
+					userObservationsRequested: historian.userObservationsRequested,
+					language: historian.language,
+					compartmentLeaseHolderId: holderId,
+					onChunkSelected: (chunk) => {
+						progress.chunk = chunk;
+					},
+					notifyIssue: (text) => {
+						if (!isContextHandlerSessionActive(sessionId)) {
+							sessionLog(
+								sessionId,
+								"historian failure notice skipped after session context cleared",
+							);
+							return;
+						}
+						sendCtxStatusMessage(pi, {
+							title: "Magic Context",
+							text,
+							level: "warning",
+						});
+					},
+					onPublished: () => {
+						const sessionStillActive = isContextHandlerSessionActive(sessionId);
+						try {
+							clearEmergencyRecovery(db, sessionId);
+						} catch (err) {
+							sessionLog(
+								sessionId,
+								`historian: clearEmergencyRecovery failed: ${err instanceof Error ? err.message : String(err)}`,
+							);
+						}
+						// Historian publication invalidates the injection cache AND
+						// queues drops for the messages now covered by new
+						// compartments. Mirrors OpenCode's onInjectionCacheCleared
+						// callback in transform.ts:502-505:
+						//   - signalPiHistoryRefresh: triggers ONE rebuild on the next
+						//     transform pass (drained immediately after rebuild).
+						//   - signalPiPendingMaterialization: queues the drops the
+						//     historian published; persists until the next pipeline
+						//     pass actually materializes them. Without this signal,
+						//     drops sit in pending_ops and context climbs until the
+						//     derived force-materialization threshold — exactly the
+						//     "context kept going up after historian ran" symptom
+						//     users observed at 64% → 69%+ on Pi.
+						//
+						// We deliberately do NOT signal systemPromptRefresh — historian
+						// doesn't change disk-backed adjuncts (docs/profile/key-files),
+						// so re-reading them would burn IO for nothing.
+						signalPiDeferredHistoryRefresh(sessionId);
+						signalPiDeferredMaterialization(sessionId);
+						if (sessionStillActive) {
+							historian.onStatusChange?.(ctx, sessionId);
+						} else {
+							sessionLog(
+								sessionId,
+								"historian publication recorded after session clear; status callback skipped",
+							);
+						}
+					},
+				});
+			} finally {
+				clearInterval(renewal);
+				releaseCompartmentLeaseBestEffort(db, sessionId, holderId, sessionLog);
+			}
+		})()
+			.catch((error) => {
+				sessionLog(
+					sessionId,
+					`pi historian run failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			})
+			.finally(() => {
+				progress.endedAt = Date.now();
+				try {
+					inFlightHistorian.delete(sessionId);
+					if (inFlightHistorianProgress.get(sessionId) === progress)
+						inFlightHistorianProgress.delete(sessionId);
+					if (historianAbortControllers.get(sessionId) === controller)
+						historianAbortControllers.delete(sessionId);
+					unregister();
+					if (isContextHandlerSessionActive(sessionId)) {
+						historian.onStatusChange?.(ctx, sessionId);
+					}
+				} catch (error) {
+					sessionLog(
+						sessionId,
+						`pi historian finalizer failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}),
+	);
 	inFlightHistorian.set(sessionId, runPromise);
+	inFlightHistorianProgress.set(sessionId, progress);
 	historian.onStatusChange?.(ctx, sessionId);
 }
 
 function resolvePiAppendCompaction(
 	ctx: ExtensionContext,
 ): PiHistorianDeps["appendCompaction"] {
-	const sm = ctx.sessionManager as
-		| {
-				appendCompaction?: (
-					summary: string,
-					firstKeptEntryId: string,
-					tokensBefore: number,
-					details?: unknown,
-					fromHook?: boolean,
-				) => string | undefined;
-		  }
-		| undefined;
-	if (typeof sm?.appendCompaction !== "function") return undefined;
-	return sm.appendCompaction.bind(sm);
+	return adaptPiAppendCompaction(ctx.sessionManager);
+}
+
+function guardedPiAppendCompaction(
+	ctx: ExtensionContext,
+	assertCurrentPass: () => void,
+): PiHistorianDeps["appendCompaction"] {
+	const append = resolvePiAppendCompaction(ctx);
+	return append
+		? (...args) => {
+				assertCurrentPass();
+				return append(...args);
+			}
+		: undefined;
 }
 
 function resolvePiReadBranchEntries(
@@ -4539,6 +8696,7 @@ function resolvePiReadBranchEntries(
  * agent turn continues regardless of historian outcome.
  */
 function maybeFireHistorian(args: {
+	startGuard?: () => void;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	sessionId: string;
@@ -4546,11 +8704,25 @@ function maybeFireHistorian(args: {
 	historian: PiHistorianOptions;
 	isFirstContextPassForSession?: boolean;
 	activeTags?: ReturnType<typeof getActiveTagsBySession>;
+	eligiblePendingDropTagIds?: ReadonlySet<number>;
 	rawMessageProvider?: {
 		readMessages: () => ReturnType<typeof readPiSessionMessages>;
+		readMessagePage?: (
+			after: number,
+			limit: number,
+			watermark: number,
+		) => ReturnType<typeof readPiSessionMessages>;
+		getMessageCount?: () => number;
 	};
+	/**
+	 * Where the session's stored ordinals sit relative to the branch the
+	 * provider numbers. Derived from the live branch when absent.
+	 */
+	ordinalAlignment?: PiOrdinalAlignment;
 	taggerFloor?: number;
 	sessionMeta: ReturnType<typeof getOrCreateSessionMeta>;
+	/** The transform and reclaim already admitted this request-pressure pair. */
+	pressureSnapshot?: { percentage: number; inputTokens: number };
 	liveIsRawBranchEstimate?: boolean;
 	piUsage:
 		| ReturnType<NonNullable<ExtensionContext["getContextUsage"]>>
@@ -4558,6 +8730,9 @@ function maybeFireHistorian(args: {
 	minimumPercentage: number;
 	historianStateSnapshot: PiHistorianStateSnapshot;
 	publishedHistoryRide: boolean;
+	primaryExecute?: boolean;
+	/** The pass kept the current turn's signed thinking under the bounded hold. */
+	signedThinkingHeld?: boolean;
 }): void {
 	const {
 		ctx,
@@ -4588,6 +8763,15 @@ function maybeFireHistorian(args: {
 		return;
 	}
 
+	// Every boundary the historian computes and every compartment it writes is
+	// an ordinal. When the stored ordinals cannot be placed on this branch,
+	// any range it chose would be a guess, so it does not run.
+	// resolvePiOrdinalAlignment has already logged why.
+	const ordinalAlignment =
+		args.ordinalAlignment ??
+		resolvePiOrdinalAlignmentForContext(db, sessionId, ctx);
+	if (isPiOrdinalAlignmentUnanchored(ordinalAlignment)) return;
+
 	if (isWrapupInProgress(db, sessionId)) {
 		// /ctx-wrapup owns compartment-state publication while this marker is live.
 		// The marker has a five-minute TTL renewed by wrapup, so a crashed wrapup
@@ -4609,7 +8793,7 @@ function maybeFireHistorian(args: {
 	let usage: { percentage: number; inputTokens: number };
 	let usageContextLimit: number | undefined;
 	try {
-		let usageSource: "session_meta" | "piUsage fallback";
+		let usageSource: "session_meta" | "piUsage fallback" | "request snapshot";
 		// Sane-bound (isSaneLimit, NOT `> 0`) so a garbage-but-positive window
 		// can't drive the trigger budget — mirrors the main pressure pass.
 		usageContextLimit = isSaneLimit(piUsage?.contextWindow)
@@ -4645,9 +8829,26 @@ function maybeFireHistorian(args: {
 			rawContextWindowSource: usageContextWindowSource,
 			model: ctx.model,
 			detectedContextLimit,
-			provenInputTokens: sessionMeta.observedSafeInputTokens ?? undefined,
+			provenInputTokens:
+				resolvePiProvenInputFloor({
+					db,
+					sessionId,
+					modelKey: resolvePiContextModelKey(ctx),
+					readBranch: () => ctx.sessionManager.getBranch(),
+					providerInputLimit: piPressureEvidenceLimit(
+						resolvePiWindowGeometry({
+							rawContextWindow: usageContextLimit,
+							rawContextWindowSource: usageContextWindowSource,
+							model: ctx.model,
+							detectedContextLimit,
+						}),
+					),
+				}) || undefined,
 		});
-		if (
+		if (args.pressureSnapshot) {
+			usage = args.pressureSnapshot;
+			usageSource = "request snapshot";
+		} else if (
 			sessionMeta.lastContextPercentage > 0 &&
 			sessionMeta.lastInputTokens > 0
 		) {
@@ -4687,17 +8888,19 @@ function maybeFireHistorian(args: {
 			};
 			usageSource = "piUsage fallback";
 		}
-		usage = resolvePiPressureSnapshotWithEstimateGuard({
-			sessionId,
-			source: "historian trigger",
-			liveIsRawBranchEstimate: args.liveIsRawBranchEstimate,
-			persistedFromLive: usageSource === "piUsage fallback",
-			persistedPercentage: usage.percentage,
-			persistedInputTokens: usage.inputTokens,
-			liveInputTokens: piUsage?.tokens,
-			usableContextLimit: usageContextLimit,
-			minimumPercentage: args.minimumPercentage,
-		});
+		usage =
+			args.pressureSnapshot ??
+			resolvePiPressureSnapshotWithEstimateGuard({
+				sessionId,
+				source: "historian trigger",
+				liveIsRawBranchEstimate: args.liveIsRawBranchEstimate,
+				persistedFromLive: usageSource === "piUsage fallback",
+				persistedPercentage: usage.percentage,
+				persistedInputTokens: usage.inputTokens,
+				liveInputTokens: piUsage?.tokens,
+				usableContextLimit: usageContextLimit,
+				minimumPercentage: args.minimumPercentage,
+			});
 		sessionLog(
 			sessionId,
 			`historian trigger eval: usage=${usage.percentage.toFixed(1)}% (${usage.inputTokens} tokens) [${usageSource}], checking trigger...`,
@@ -4715,15 +8918,22 @@ function maybeFireHistorian(args: {
 	// via the standard `readRawSessionMessages` etc. helpers. The
 	// provider stays registered while the historian runs and
 	// unregisters in finally.
+	const offsetSource = piRawOrdinalOffsetSource(db, sessionId);
 	const provider = args.rawMessageProvider ?? {
-		readMessages: () => readPiSessionMessages(ctx),
+		readMessages: () => readPiSessionMessages(ctx, offsetSource),
 		readMessagePage: (
 			afterOrdinal: number,
 			limit: number,
 			finalWatermark: number,
-		) => readPiSessionMessagePage(ctx, afterOrdinal, limit, finalWatermark),
+		) =>
+			readPiSessionMessagePage(
+				ctx,
+				afterOrdinal,
+				limit,
+				finalWatermark,
+				offsetSource,
+			),
 	};
-	const unregister = setRawMessageProvider(sessionId, provider);
 	const modelKey = liveModelBySession.get(sessionId);
 	const triggerInputs = resolvePiHistorianTriggerInputs({
 		db,
@@ -4736,8 +8946,25 @@ function maybeFireHistorian(args: {
 		triggerInputs.executeThresholdPercentage,
 	).forceMaterializationPercentage;
 	const boundaryContextLimit = triggerInputs.contextLimit;
+	if (
+		isHistorianDrainBudgetSpent({
+			db,
+			sessionId,
+			contextLimit: boundaryContextLimit,
+			executeThresholdPercentage: triggerInputs.executeThresholdPercentage,
+			usagePercentage: usage.percentage,
+		})
+	) {
+		if (sessionMeta.compartmentInProgress) {
+			updateSessionMeta(db, sessionId, { compartmentInProgress: false });
+			sessionMeta.compartmentInProgress = false;
+		}
+		return;
+	}
+	const unregister = setRawMessageProvider(sessionId, provider);
 	const resolvePiBoundarySnapshot = (
 		emergencyTailScale?: 0.5 | 0.25,
+		liftLivePromptFloor = false,
 	): ProtectedTailBoundarySnapshot =>
 		resolveProtectedTailBoundary(
 			resolveBoundaryContext({
@@ -4751,72 +8978,132 @@ function maybeFireHistorian(args: {
 				providerShapeVersion: "pi-folded-v1",
 				cacheNamespace: `pi:${sessionId}`,
 				emergencyTailScale,
+				recovery: historianStateSnapshot.needsEmergencyRecovery,
+				liftLivePromptFloor,
 			}),
 		);
-	const resolveRunnablePiBoundarySnapshot =
-		(): ProtectedTailBoundarySnapshot => {
-			let snapshot = ensureRunnablePiBoundaryForTests(
-				resolvePiBoundarySnapshot(),
+	// `stale` is the snapshot a historian run is refreshing. Only a snapshot the
+	// trigger resolved with the one-pass live-prompt floor lift passes that lift
+	// on; every other caller (and the recovery paths, which pass nothing) keeps
+	// the floor.
+	const resolveRunnablePiBoundarySnapshot = (
+		stale?: ProtectedTailBoundarySnapshot,
+	): ProtectedTailBoundarySnapshot => {
+		const liftLivePromptFloor = stale?.liftLivePromptFloor === true;
+		let snapshot = ensureRunnablePiBoundaryForTests(
+			resolvePiBoundarySnapshot(undefined, liftLivePromptFloor),
+		);
+		// Derived band, not literal 80: under a raised execute threshold the
+		// emergency-scaled retry must not relax the boundary below the force
+		// band (same escalation class as the OpenCode trigger's force gate).
+		if (
+			!hasRunnableCompartmentWindow(snapshot) &&
+			usage.percentage >= historianForceMaterializationPercentage
+		) {
+			snapshot = ensureRunnablePiBoundaryForTests(
+				resolvePiBoundarySnapshot(
+					usage.percentage >= 95 ? 0.25 : 0.5,
+					liftLivePromptFloor,
+				),
 			);
-			// Derived band, not literal 80: under a raised execute threshold the
-			// emergency-scaled retry must not relax the boundary below the force
-			// band (same escalation class as the OpenCode trigger's force gate).
-			if (
-				!hasRunnableCompartmentWindow(snapshot) &&
-				usage.percentage >= historianForceMaterializationPercentage
-			) {
-				snapshot = ensureRunnablePiBoundaryForTests(
-					resolvePiBoundarySnapshot(usage.percentage >= 95 ? 0.25 : 0.5),
-				);
-			}
-			return snapshot;
-		};
+		}
+		return snapshot;
+	};
 	let boundarySnapshot: ProtectedTailBoundarySnapshot | undefined;
 
 	let triggered = false;
 	try {
-		if (isFirstContextPassForSession) {
-			if (
-				sessionMeta.compartmentInProgress &&
-				!inFlightHistorian.has(sessionId)
-			) {
-				updateSessionMeta(db, sessionId, { compartmentInProgress: false });
-				sessionMeta.compartmentInProgress = false;
-				sessionLog(
-					sessionId,
-					"historian: cleared stale compartmentInProgress flag on first context pass after restart",
-				);
-			}
+		if (
+			isFirstContextPassForSession &&
+			sessionMeta.compartmentInProgress &&
+			!inFlightHistorian.has(sessionId)
+		) {
+			updateSessionMeta(db, sessionId, { compartmentInProgress: false });
+			sessionMeta.compartmentInProgress = false;
+			sessionLog(
+				sessionId,
+				"historian: cleared stale compartmentInProgress flag on first context pass after restart",
+			);
 		}
-
+		if (readPiHistoryRetirement(db, sessionId)) {
+			const failedAt =
+				getHistorianFailureState(db, sessionId).lastFailureAt ?? 0;
+			const now = Date.now();
+			if (
+				sessionMeta.compartmentInProgress ||
+				(failedAt > 0 &&
+					failedAt <= now &&
+					now - failedAt < EMERGENCY_DRAIN_FAILURE_BACKOFF_MS)
+			)
+				return;
+			const snapshot = resolveRunnablePiBoundarySnapshot();
+			if (!hasEligiblePiCompartmentHistory(db, sessionId, snapshot)) return;
+			// Retirement exposes a formerly summarized range even when it is too
+			// small for a normal tail-size trigger. All other admission, lease,
+			// protected-tail and producer checks remain on the ordinary path.
+			triggered = true;
+			spawnPiHistorianRun({
+				startGuard: args.startGuard,
+				pi: args.pi,
+				ctx,
+				sessionId,
+				db,
+				historian,
+				provider,
+				unregister,
+				boundarySnapshot: snapshot,
+				recoveryTriggerReason: "history_retirement",
+				refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
+				currentContextLimit: boundaryContextLimit,
+				fallbackModelId: modelKey,
+			});
+			return;
+		}
 		if (historianRecoveryPendingBySession.get(sessionId)) {
 			const failure = getHistorianFailureState(db, sessionId);
 			if (failure.failureCount <= 0) {
 				historianRecoveryPendingBySession.set(sessionId, false);
 			} else if (getPiHistorianRetryDelayMs(failure) === 0) {
-				boundarySnapshot = resolveRunnablePiBoundarySnapshot();
-				if (hasEligiblePiCompartmentHistory(db, sessionId, boundarySnapshot)) {
-					triggered = true;
+				triggered = true;
+				const prepareRecoveryBoundary = ():
+					| ProtectedTailBoundarySnapshot
+					| undefined => {
+					const freshFailure = getHistorianFailureState(db, sessionId);
+					if (freshFailure.failureCount <= 0) {
+						historianRecoveryPendingBySession.set(sessionId, false);
+						return undefined;
+					}
+					if (getPiHistorianRetryDelayMs(freshFailure) > 0) return undefined;
+					const failureCount = freshFailure.failureCount;
+					const snapshot = resolveRunnablePiBoundarySnapshot();
+					if (!hasEligiblePiCompartmentHistory(db, sessionId, snapshot))
+						return undefined;
 					sessionLog(
 						sessionId,
-						`historian recovery admitted after ${failure.failureCount} failure(s)`,
+						`historian recovery triggered on session load after ${failureCount} failure(s)`,
 					);
-					spawnPiHistorianRun({
-						pi: args.pi,
+					sendPiIgnoredNotification(
 						ctx,
-						sessionId,
-						db,
-						historian,
-						provider,
-						unregister,
-						boundarySnapshot,
-						refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
-						currentContextLimit: boundaryContextLimit,
-						fallbackModelId: modelKey,
-						recovery: true,
-					});
-					return;
-				}
+						`## Historian recovery\n\nHistorian previously failed ${failureCount} time(s), so Magic Context is retrying history comparting immediately after restart.`,
+					);
+					return snapshot;
+				};
+				spawnPiHistorianRun({
+					startGuard: args.startGuard,
+					pi: args.pi,
+					ctx,
+					sessionId,
+					db,
+					historian,
+					provider,
+					unregister,
+					boundarySnapshot: prepareRecoveryBoundary,
+					recoveryTriggerReason: "startup_recovery",
+					refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
+					currentContextLimit: boundaryContextLimit,
+					fallbackModelId: modelKey,
+				});
+				return;
 			}
 		}
 
@@ -4831,14 +9118,11 @@ function maybeFireHistorian(args: {
 			0, // _previousPercentage — unused by current trigger logic
 			triggerInputs.executeThresholdPercentage,
 			triggerInputs.triggerBudget,
-			triggerInputs.clearReasoningAge,
+			triggerInputs.keepReasoningTokens,
 			triggerInputs.commitClusterTrigger,
 			args.activeTags,
 			boundaryContextLimit,
-			() => {
-				const messages = provider.readMessages();
-				return { messages, absoluteMessageCount: messages.length };
-			},
+			() => readPiHistorianTail(db, sessionId, provider),
 			args.taggerFloor,
 			{ canClearReasoning: true },
 			{
@@ -4847,9 +9131,25 @@ function maybeFireHistorian(args: {
 					usage.percentage >= historianForceMaterializationPercentage &&
 					(usage.percentage >= 95 ||
 						getEmergencyInputSample(db, sessionId) === 0),
-				explicitFlush: hasPendingMaterialization(sessionId),
+				// The pipeline counts a pending materialization as the flush ride
+				// only when a user flush requested it.
+				explicitFlush: hasPendingMaterializationOrigin(
+					pendingMaterializationSessions,
+					sessionId,
+					"user_flush",
+				),
 				publishedHistory: args.publishedHistoryRide,
+				// The pipeline's own permission: a pass held for recent signed
+				// thinking took no ride unless it was under emergency pressure.
+				permission: {
+					signedThinkingHold: args.signedThinkingHeld === true,
+					firstRender: false,
+					emergency:
+						usage.percentage >= historianForceMaterializationPercentage,
+				},
 			},
+			args.eligiblePendingDropTagIds,
+			args.primaryExecute === true,
 		);
 
 		if (!trigger.shouldFire) {
@@ -4905,20 +9205,21 @@ function maybeFireHistorian(args: {
 			return;
 		}
 
-		// Headless Pi exits after agent_end without dispatching session_shutdown.
-		// Leave the eligible history in the store for the next interactive pass.
-		if (!ctx.hasUI) return;
+		// Archive summaries, drops and the checkpoint marker commit together.
+		// If a host without a UI exits, its publication lease can be reclaimed.
+		// Such hosts can run this background historian across turns; a request
+		// proven too large waits for its result before the final fit check.
 		triggered = true;
 		sessionLog(
 			sessionId,
 			`historian trigger fired (reason=${trigger.reason ?? "unknown"}) usage=${usage.percentage.toFixed(1)}% — spawning subagent`,
 		);
 
-		// Fire-and-forget for the user's LLM call: the parent agent
-		// turn never awaits this. But we DO track the Promise in
-		// inFlightHistorian so shutdown can cancel the child and wait for
-		// the run's finally block to release its compartment-state lease.
+		// Track the background promise so an oversized headless request can
+		// await it, and shutdown can cancel the child and wait for the run's
+		// finally block to release its compartment-state lease.
 		spawnPiHistorianRun({
+			startGuard: args.startGuard,
 			pi: args.pi,
 			ctx,
 			sessionId,
@@ -4945,25 +9246,81 @@ function maybeFireHistorian(args: {
 	}
 }
 interface RunPipelineArgs {
+	providerOverflowRecovery?: boolean;
+	dropBranchEntries?: readonly unknown[];
+	evaluateHistorianBeforeReclaim?: (
+		result: Pick<
+			RunPipelineResult,
+			"activeTags" | "eligiblePendingDropTagIds" | "strictThinkingKept"
+		>,
+	) => void;
+	/** Metadata estimates alone cannot rewrite messages bound to an active thinking signature. */
+	upperEstimateOnly?: boolean;
+	recoveryPrefix?: import("./pi-lkg").PiLkgRecoveryPrefix;
+	recoveryRebuildReason?: string;
+	tryReplayHeldIdentityRebuild?: () => void;
+	readLastServedMessages?: () => readonly unknown[] | null;
+	forceSignedRebuildForFit?: boolean;
+	/**
+	 * The caller's decideSignedThinkingHold verdict: true only right after
+	 * heavy reasoning and below the cap. Applies only to an active signed turn
+	 * of a prefix-bound model; omitted means not held.
+	 */
+	signedThinkingHold?: boolean;
+	/**
+	 * What changed in the request's tools since the session's last pass on this
+	 * prefix-bound model, or null. Signed thinking is bound to the tools, so the
+	 * pass strips every signed block and the caller passes no hold.
+	 */
+	requestToolsChange?: RequestToolsChange | null;
+	/**
+	 * The session can call ctx_reduce on this request: compaction is on and the
+	 * request's tool list carries the tool. Decides the tag prefixes and the
+	 * reminder baseline; queued drops and automatic reductions run either way.
+	 */
+	ctxReduceCallable: boolean;
+	/**
+	 * The same answer for the request this session last served. When the two
+	 * differ, ctx_reduce entered or left the request's tool list.
+	 */
+	servedCtxReduceCallable: boolean;
+	resolvedProviderID?: string;
+	resolvedModelID?: string;
+	providerApi?: string;
+	/**
+	 * False when the session's model declares no image input, so the host sends a
+	 * short note instead of each tool-result image. Missing means images are sent.
+	 */
+	modelAcceptsImages?: boolean;
+	assertCurrentPass?: () => void;
+	/** Milliseconds left before the pass's outcome deadline; bounds fallback-tag adoption. */
+	remainingPassMs?: () => number;
 	db: ContextDatabase;
 	tagger: Tagger;
 	sessionId: string;
 	projectIdentity: string;
 	projectDirectory: string;
 	sessionMeta: ReturnType<typeof getOrCreateSessionMeta>;
+	effectiveSystemHash?: string;
 	messages: Parameters<typeof createPiTranscript>[0];
 	lkgEntryIds?: readonly (string | undefined)[];
 	/** Smart-drops (experimental, default off): also reclaim tool output that a
 	 *  later call supersedes, on top of the age-based auto-drop. Off → messages
 	 *  sent to the model are byte-identical to the age-based-only behavior. */
 	smartDrops?: boolean;
+	protectedTools?: Readonly<Record<string, number>>;
 	protectedTags: number;
 	protectedTokens?: number;
 	protectedTokenTierOverrides?: ProtectedTokensTierOverrides;
 	usableSoft: number;
+	reclaimUsableWindow?: number;
 	/** Heuristic-cleanup config — when omitted, defaults to OpenCode parity values. */
 	heuristics?: {
-		caveman?: { enabled: boolean; minChars: number };
+		caveman?: {
+			enabled: boolean;
+			minChars: number;
+			wordRules?: CavemanWordRules;
+		};
 	};
 	isSubagent?: boolean;
 	/** Additive-only transform mode: no tags, drops, history trim, markers, or nudges. */
@@ -4981,6 +9338,7 @@ interface RunPipelineArgs {
 		/** v2 decay-render history budget (~60K), distinct from the memory
 		 *  injection budget. Drives compartment tier demotion in renderM0Pi. */
 		historyBudgetTokens?: number;
+		historyBudgetPolicyIdentity?: string;
 		temporalAwareness?: boolean;
 		/** mural.enabled — when enabled, generate a deterministic image of memories that did not fit the context budget whenever the system performs a full (HARD) context fold. */
 		muralEnabled?: boolean;
@@ -5010,6 +9368,10 @@ interface RunPipelineArgs {
 	entryIdByRef?: ReadonlyMap<object, string> | null;
 	/** Real entry ids whose append-only Pi message objects were tagged previously. */
 	reusableMessageIds?: ReadonlySet<string>;
+	fallbackInputFields?: WeakMap<
+		object,
+		PiLkgPassSnapshot["inputs"][number]["fields"]
+	>;
 	/**
 	 * True on the one-time stable-id-scheme cutover pass (Pi message identity
 	 * switched from index-based to real-entry-id). Forces placeholder rediscovery
@@ -5041,6 +9403,8 @@ interface RunPipelineArgs {
 	 * historyRefreshSessions set.
 	 */
 	isCacheBusting: boolean;
+	/** Preserve command authorization through retries of this context invocation only. */
+	userFlushOrigin?: boolean;
 	/**
 	 * Reasoning-clearing config. When provided, typed PiThinkingContent
 	 * blocks for messages older than `clearReasoningAge` from the newest
@@ -5056,9 +9420,13 @@ interface RunPipelineArgs {
 	 * needed prior reasoning preserved no longer reject the request.
 	 */
 	reasoningClearing?: {
-		clearReasoningAge: number;
+		keepReasoningTokens?: number;
+		/** Deprecated caller input, ignored. */
+		clearReasoningAge?: number;
 		nativeReasoningMayClear: boolean;
 		preserveReasoningToolArcs: boolean;
+		/** Model binds signed thinking to the request prefix (Fable 5.1, Opus 5.5, Sonnet 5.5). */
+		prefixBound?: boolean;
 	};
 	/** True only when the active provider filters empty sentinel content safely. */
 	canUseEmptySentinels: boolean;
@@ -5075,13 +9443,34 @@ interface RunPipelineArgs {
 }
 
 interface PiChannelBaselineSnapshot {
-	tags: ReturnType<typeof getTagsBySession>;
+	tagCacheKey?: object;
+	tags: readonly PiTagMetadata[];
+	/** The rows of `tags` whose status is "active", in the same order. */
+	activeTags: readonly ReturnType<typeof getTagsBySession>[number][];
 	protectedTagNumbers: Set<number>;
 	pendingDropTagNumbers: Set<number>;
 }
 
 interface RunPipelineResult {
+	recoveryNormalized?: boolean;
+	lkgFrozenReleaseReason?: string;
+	/** Shared permission for first applications in the pipeline and host-side lanes. */
+	prefixBustPermitted: boolean;
+	/** False while a signed-prefix hold defers new host-side work. */
+	prefixMutationAllowed: boolean;
+	strictThinkingKept: boolean;
+	signedPrefixRewritten: boolean;
+	/**
+	 * A held turn's system prompt changed: its signed thinking was stripped, but
+	 * the head the hold prepared was served unchanged, so the caller records
+	 * it as delivered with the new prompt, as for a held pass.
+	 */
+	heldHeadReleasedForSystemChange?: boolean;
+	/** A missing or cold cache already costs a rebuild; further eligible edits add no extra bust. */
+	prefixRebuildAlreadyPriced: boolean;
+	identityRebuilt?: boolean;
 	messages: unknown[];
+	servedTagNumbers?: ReadonlySet<number>;
 	/** Whether heuristic cleanup actually ran on this pass. */
 	heuristicsExecuted: boolean;
 	/** Whether any execute-only state mutation ran on this pass. */
@@ -5100,11 +9489,26 @@ interface RunPipelineResult {
 	injectionResult: PiInjectionResult | null;
 	materialized: boolean;
 	materializeReason: string | null;
+	/**
+	 * This pass removed the provider's latest turn's thinking after the provider
+	 * rejected it (the latest-turn thinking recovery's second remedy). Bytes
+	 * change from that turn on without a rebuild, so the pass records its own
+	 * decision reason.
+	 */
+	latestTurnThinkingRemoved?: boolean;
 	droppedTokens: number;
 	droppedCount: number;
 	emergency: boolean;
 	bustedThisPass: boolean;
 	agentDropsAppliedThisPass: boolean;
+	eligiblePendingDropTagIds?: ReadonlySet<number>;
+	/**
+	 * This pass edited bytes before newer thinking in some way other than the
+	 * oldest-prefix thinking clear of a prefix-bound model, or cannot say what
+	 * it changed (a first render, a requested materialization, published
+	 * history). The proactive thinking strip runs only when this is true.
+	 */
+	prefixEditBesidesReasoningTrim: boolean;
 	targetCount: number;
 	reasoningWatermark: number;
 	activeTags: ReturnType<typeof getTagsBySession>;
@@ -5198,32 +9602,219 @@ function captureReasoningMutationRollback(
 	};
 }
 
+/**
+ * Whether `served` carries `head` (m[0]'s text and mural image, m[1]'s text) at
+ * `index`, where this pass inserts its head. A mismatch here is also a mismatch
+ * of the full head messages, which contain these values; the reverse need not
+ * hold. The mural image is compared as stored, without building its data URL.
+ */
+function piServedHeadMatches(
+	served: readonly unknown[] | null,
+	index: number,
+	head: PiFoldHead,
+): boolean {
+	const contentOf = (message: unknown): unknown[] | null =>
+		isRecord(message) &&
+		message.role === "user" &&
+		Array.isArray(message.content)
+			? message.content
+			: null;
+	const isText = (part: unknown, text: string) =>
+		isRecord(part) && part.type === "text" && part.text === text;
+	const m0 = contentOf(served?.[index]);
+	const m1 = contentOf(served?.[index + 1]);
+	if (!m0 || !m1 || m1.length !== 1 || !isText(m1[0], head.m1Text))
+		return false;
+	if (m0.length !== (head.muralDataUrl ? 2 : 1) || !isText(m0[0], head.m0Text))
+		return false;
+	if (!head.muralDataUrl) return true;
+	const image = m0[1];
+	if (
+		!isRecord(image) ||
+		image.type !== "image" ||
+		typeof image.mimeType !== "string" ||
+		typeof image.data !== "string"
+	)
+		return false;
+	const prefix = `data:${image.mimeType};base64,`;
+	return (
+		head.muralDataUrl.length === prefix.length + image.data.length &&
+		head.muralDataUrl.startsWith(prefix) &&
+		head.muralDataUrl.endsWith(image.data)
+	);
+}
+
 async function runCompactionOffPipeline(
 	args: RunPipelineArgs,
 ): Promise<RunPipelineResult> {
 	let injectionResult: PiInjectionResult | null = null;
+	// The transcript before any head is injected: the thinking strip below
+	// addresses its entries by their index in this array.
+	const transcript = [...(args.messages as unknown[])];
+	// The transcript entries' stable ids, which the thinking strip records;
+	// resolved only on a pass that strips.
+	let stripEntryIdsMemo: ReturnType<typeof resolvePiRealStableId>[] | undefined;
+	const stripEntryIds = () => {
+		stripEntryIdsMemo ??= transcript.map((message, index) =>
+			resolvePiRealStableId(
+				message,
+				index,
+				args.entryIds,
+				args.entryIdByRef ?? undefined,
+			),
+		);
+		return stripEntryIdsMemo;
+	};
+	let headChangedUnderSignedThinking = false;
 	if (args.injection) {
+		const state: PiM0M1State = {
+			sessionId: args.sessionId,
+			projectIdentity: args.projectIdentity,
+			projectDirectory: args.projectDirectory,
+			memoryEnabled: args.injection.memoryEnabled,
+			injectDocs: args.injection.injectDocs,
+			injectionBudgetTokens: args.injection.injectionBudgetTokens,
+			historyBudgetTokens: args.injection.historyBudgetTokens,
+			historyBudgetPolicyIdentity: args.injection.historyBudgetPolicyIdentity,
+			muralEnabled: args.injection.muralEnabled === true,
+			compactionOff: true,
+		};
+		// Compaction-off has no bust permission. An open signed turn on a
+		// prefix-bound model keeps replaying its cached m[0]/m[1] until it ends,
+		// so a fold (a project memory change, for example) cannot re-render the
+		// head in front of its kept thinking. A pass whose request tools changed
+		// strips that thinking anyway (below), so nothing holds the head.
+		const signedTurnHoldsHead =
+			!args.requestToolsChange &&
+			args.reasoningClearing?.prefixBound === true &&
+			hasActiveAnthropicThinkingTurn(
+				args.messages,
+				args.resolvedProviderID,
+				args.resolvedModelID,
+			);
+		if (signedTurnHoldsHead)
+			state.preparedPrefix = prepareCachedM0M1PiReplay(
+				state,
+				args.db,
+				args.injectionPassSnapshot?.cachedRow,
+			);
+		// With no cached pair (a store rebase, a history repair, a migration or
+		// the switch to compaction-off cleared it) the first render proceeds.
+		// Unless it reproduces the head the last request carried, the turn's
+		// signed thinking is no longer valid behind it and is stripped below.
+		const servedBeforeFirstRender =
+			signedTurnHoldsHead && !state.preparedPrefix
+				? (args.readLastServedMessages?.() ?? null)
+				: undefined;
+		// The request this session last served, read at most once per pass.
+		let lastServed: readonly unknown[] | null | undefined;
+		const readLastServed = () => {
+			if (lastServed === undefined)
+				lastServed = args.readLastServedMessages?.() ?? null;
+			return lastServed;
+		};
+		if (!signedTurnHoldsHead && args.reasoningClearing?.prefixBound === true) {
+			// A fold that changes the head in front of the earlier turns' signed
+			// thinking saves the strip of that thinking in the fold's own
+			// transaction. Saved after the commit, a failed write would leave the
+			// new head saved with the thinking on the wire behind it; compaction-off
+			// strips only on the pass whose fold changed the head and never refuses
+			// a pass, so every later request would carry it and be rejected. Inside
+			// the transaction only the head's text and mural image are compared with
+			// the served head. A head whose text and image match but whose full
+			// messages differ (an envelope field such as a timestamp) is still
+			// stripped below, after the commit, so for that case a failed strip
+			// write can still leave the new head saved without its strip.
+			state.onFoldPrepare = () => {
+				const served = readLastServed();
+				const headIndex = placePiInitialSystemAtHead([
+					...(args.messages as unknown[]),
+				]);
+				return (db, head) => {
+					if (piServedHeadMatches(served, headIndex, head)) return;
+					applyPiProactiveThinkingStrip({
+						db,
+						sessionId: args.sessionId,
+						messages: transcript,
+						entryIds: stripEntryIds(),
+						provider: args.resolvedProviderID,
+						model: args.resolvedModelID,
+						cacheBustingPass: true,
+						stripActiveTurn: true,
+						persistOnly: true,
+						requirePersistence: true,
+						report: (line) => sessionLog(args.sessionId, line),
+					});
+				};
+			};
+		}
 		injectionResult = injectM0M1Pi(
-			{
-				sessionId: args.sessionId,
-				projectIdentity: args.projectIdentity,
-				projectDirectory: args.projectDirectory,
-				memoryEnabled: args.injection.memoryEnabled,
-				injectDocs: args.injection.injectDocs,
-				injectionBudgetTokens: args.injection.injectionBudgetTokens,
-				historyBudgetTokens: args.injection.historyBudgetTokens,
-				muralEnabled: args.injection.muralEnabled === true,
-				compactionOff: true,
-			},
+			state,
 			args.db,
 			args.messages as Parameters<typeof injectM0M1Pi>[2],
 			args.entryIds,
 			false,
 			args.injectionPassSnapshot,
 		);
+		if (servedBeforeFirstRender !== undefined) {
+			const headCount = injectionResult?.syntheticLeadingCount ?? 0;
+			const head = JSON.stringify(
+				(args.messages as unknown[]).slice(0, headCount),
+			);
+			headChangedUnderSignedThinking =
+				servedBeforeFirstRender === null ||
+				JSON.stringify(servedBeforeFirstRender.slice(0, headCount)) !== head;
+		} else if (
+			!signedTurnHoldsHead &&
+			args.reasoningClearing?.prefixBound === true &&
+			(injectionResult?.m0Materialized === true ||
+				injectionResult?.m1RenderedCoverage != null)
+		) {
+			// Nothing held the head on this pass (no open signed turn), so a fold
+			// could re-render it. The earlier turns' signed thinking is bound to
+			// the head it was served behind as well: when the new head differs from
+			// the one last served (or that one is unknown), those blocks are
+			// stripped below, on the same pass as the re-render. When the fold
+			// already saved that strip, the write below finds every entry saved and
+			// writes nothing.
+			const served = readLastServed();
+			const headCount = injectionResult?.syntheticLeadingCount ?? 0;
+			headChangedUnderSignedThinking =
+				served === null ||
+				JSON.stringify(served.slice(0, headCount)) !==
+					JSON.stringify((args.messages as unknown[]).slice(0, headCount));
+			if (headChangedUnderSignedThinking)
+				sessionLog(
+					args.sessionId,
+					"compaction-off fold changed the head: stripping signed thinking",
+				);
+		}
 	}
+	// The head changed in front of signed thinking (an open signed turn's, or
+	// an earlier turn's), or the request's tools did: strip every signed block
+	// on the wire, the open turn's included (removing every block is always
+	// accepted). The entries are persisted first; the binding-mismatch replay
+	// at the end of every pass, compaction-off included, keeps them stripped.
+	if (headChangedUnderSignedThinking || args.requestToolsChange)
+		applyPiProactiveThinkingStrip({
+			db: args.db,
+			sessionId: args.sessionId,
+			messages: transcript,
+			entryIds: stripEntryIds(),
+			provider: args.resolvedProviderID,
+			model: args.resolvedModelID,
+			cacheBustingPass: true,
+			stripActiveTurn: true,
+			requirePersistence: true,
+			report: (line) => sessionLog(args.sessionId, line),
+		});
 	return {
 		messages: args.messages as unknown[],
+		prefixBustPermitted: false,
+		prefixMutationAllowed: false,
+		strictThinkingKept: false,
+		signedPrefixRewritten: false,
+		prefixRebuildAlreadyPriced: false,
 		heuristicsExecuted: false,
 		executedWorkThisPass: false,
 		historyInjected: false,
@@ -5237,11 +9828,15 @@ async function runCompactionOffPipeline(
 		emergency: false,
 		bustedThisPass: injectionResult?.m0Materialized === true,
 		agentDropsAppliedThisPass: false,
+		// Compaction-off passes never reach the proactive strip. True is the
+		// value that would strip if one ever did.
+		prefixEditBesidesReasoningTrim: true,
 		targetCount: 0,
 		reasoningWatermark: args.sessionMeta.clearedReasoningThroughTag ?? 0,
 		activeTags: [],
 		channelBaselineSnapshot: {
 			tags: [],
+			activeTags: [],
 			protectedTagNumbers: new Set(),
 			pendingDropTagNumbers: new Set(),
 		},
@@ -5250,19 +9845,276 @@ async function runCompactionOffPipeline(
 	};
 }
 
+const signedThinkingHoldLogKeys = new Map<string, string>();
+
+/**
+ * Pi's force-band pressure: the emergency gate that lets a pass held for signed
+ * thinking rewrite its prefix (runPipeline's ride permission). The bounded hold
+ * ends wherever this holds, so the hold and that permission agree on every
+ * pass. `forceMaterialization` is the caller's flag, which also covers the 95%
+ * emergency line read against the hard window.
+ */
+function piForceBandPressure(args: {
+	forceMaterialization?: boolean;
+	percentage: number;
+	forceMaterializationPercentage: number;
+}): boolean {
+	return (
+		args.forceMaterialization === true ||
+		args.percentage >= args.forceMaterializationPercentage
+	);
+}
+
+/**
+ * Pi's bounded signed-thinking hold (decideSignedThinkingHold). Pi records the
+ * provider's thinking-token count on `usage.reasoning` when the provider
+ * reports one; Oh My Pi declares `usage.reasoningTokens`. Without either the
+ * step's stored thinking text is estimated with the session's frozen
+ * calibration.
+ */
+function resolvePiSignedThinkingHold(args: {
+	sessionId: string;
+	db: ContextDatabase;
+	messages: readonly unknown[];
+	prefixBound: boolean;
+	usagePercentage: number;
+	executeThresholdPercentage: number;
+	/** `piForceBandPressure` for the reading the pipeline will read. */
+	forceBandPressure: boolean;
+}): boolean {
+	if (!args.prefixBound) return false;
+	let proseRatio: number | undefined;
+	const decision = decideSignedThinkingHold({
+		messages: args.messages,
+		usagePercentage: args.usagePercentage,
+		executeThresholdPercentage: args.executeThresholdPercentage,
+		forceBandPressure: args.forceBandPressure,
+		estimateTextTokens: (text) => {
+			proseRatio ??= sessionDecisionCalibration(
+				args.db,
+				args.sessionId,
+			).proseRatio;
+			return estimateTokens(text) * proseRatio;
+		},
+	});
+	const key = `${decision.reason}:${decision.heavyStepsBack ?? "none"}`;
+	if (signedThinkingHoldLogKeys.get(args.sessionId) !== key) {
+		signedThinkingHoldLogKeys.set(args.sessionId, key);
+		sessionLog(
+			args.sessionId,
+			`signed thinking hold: held=${decision.held} reason=${decision.reason} heavyStepsBack=${decision.heavyStepsBack ?? "none"} heavyStepTokens=${decision.heavyStepTokens} usage=${args.usagePercentage.toFixed(1)}% cap=${decision.capPercentage}%`,
+		);
+	}
+	return decision.held;
+}
+
 async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
+	args.assertCurrentPass?.();
 	if (args.compactionOff) return runCompactionOffPipeline(args);
+	const dropBranchEntries = args.dropBranchEntries;
+	const dropBranchIds = dropBranchEntries
+		? piDropBranchIds(dropBranchEntries)
+		: null;
+	trackPiDropLeaf(
+		args.db,
+		args.sessionId,
+		dropBranchIds ? ([...dropBranchIds].at(-1) ?? null) : null,
+	);
+	cancelPiAbandonedPendingDrops(args.db, args.sessionId, dropBranchIds);
+	const piStableId = (message: unknown, index: number) =>
+		resolvePiStableId(
+			message,
+			index,
+			args.entryIds,
+			args.entryIdByRef ?? undefined,
+		);
+	let stripRemovedTurnNow = false as boolean;
+	const thinkingRecovery = prepareLatestThinkingRecovery({
+		db: args.db,
+		sessionId: args.sessionId,
+		messages: args.messages,
+		id: piStableId,
+		parts: (message) =>
+			Array.isArray((message as { content?: unknown })?.content)
+				? (message as { content: unknown[] }).content
+				: [],
+		modelID: args.resolvedModelID,
+		providerID: args.resolvedProviderID,
+		persistRemoval: (ids) => {
+			const outcome = persistPiLatestTurnThinkingRemoval(
+				args.db,
+				args.sessionId,
+				ids,
+			);
+			stripRemovedTurnNow = outcome.stripNow;
+			return outcome.persisted;
+		},
+	});
+	// The recovery removed the provider's latest turn's thinking and saved the
+	// removal before this run's pipeline stages. A context event can run the
+	// pipeline more than once (an outgoing-fit rerun works on a copy taken
+	// before the first run saved the removal, and the session's own strip
+	// replays run once per event), so every run removes it again at the point
+	// where the session replays its strips: here for a start-order session,
+	// after the stages otherwise (just before this function returns).
+	const removedTurnIds = new Set(thinkingRecovery.removedIds ?? []);
+	const removedTurnAtStart =
+		removedTurnIds.size > 0 &&
+		(stripRemovedTurnNow || piBindingStripsAtStart(args.db, args.sessionId));
+	if (removedTurnAtStart)
+		stripPiThinkingOfIds(args.messages, removedTurnIds, piStableId);
+	if (thinkingRecovery.ended)
+		signalPiPendingMaterialization(args.sessionId, "thinking_hold");
+	let restoreOriginals:
+		| ReturnType<typeof captureOriginalTurn<unknown>>
+		| undefined;
+	let activeThinkingTurn = hasActiveAnthropicThinkingTurn(
+		args.messages,
+		args.resolvedProviderID,
+		args.resolvedModelID,
+	);
+	// A prefix-bound model holds prefix changes only while the caller's bounded
+	// hold is on (recent heavy reasoning, usage below the cap). An unheld pass
+	// busts like a pass of any other model and strips the turn's signed thinking
+	// when it does (stripUnheldSignedTurnOnBust below).
+	// After a mid-turn fold the turn's real user message can be summarized
+	// away, so no visible message starts the turn. Every thinking block in the
+	// window then belongs to the open turn, and a bust must still strip it.
+	const signedTurnOnPrefixBoundModel =
+		args.reasoningClearing?.prefixBound === true &&
+		(activeThinkingTurn ||
+			(activeAnthropicTurnStart(args.messages, true) === undefined &&
+				(args.messages as unknown[]).some(
+					(message) =>
+						(message as { role?: unknown }).role === "assistant" &&
+						Array.isArray((message as { content?: unknown }).content) &&
+						(message as { content: unknown[] }).content.some(
+							(part) =>
+								(part as { type?: unknown })?.type === "thinking" ||
+								(part as { type?: unknown })?.type === "redacted_thinking",
+						),
+				)));
+	let protectedSignedPrefix =
+		signedTurnOnPrefixBoundModel && args.signedThinkingHold === true;
+	let rewritingSignedPrefix = false;
+	// A changed recovery input or a new thinking omission rewrites the request.
+	// A restart that only replays already recorded decisions does not price cleanup.
+	let isCacheBustingPass =
+		args.recoveryRebuildReason === "lkg_recovery_input_rebuild" ||
+		((!!args.recoveryRebuildReason || args.forceSignedRebuildForFit === true) &&
+			hasUnfrozenPiThinking({
+				messages: args.messages,
+				entryIds: args.messages.map(
+					(message, index) =>
+						args.lkgEntryIds?.[index] ??
+						resolvePiRealStableId(
+							message,
+							index,
+							args.entryIds,
+							args.entryIdByRef ?? undefined,
+						),
+				),
+				frozen: frozenBindingEntryIds(args.db, args.sessionId),
+				provider: args.resolvedProviderID,
+				model: args.resolvedModelID,
+			}));
+	let workingForRewrite: unknown[] | undefined;
+	const stripForPrefixRewrite = (permitRewrite = true) => {
+		// Required prefix rewrites permit queued drops and cleanup on this request.
+		// Recovery that only replays stored decisions passes false instead, so it
+		// cannot introduce a fresh edit into an otherwise unchanged saved request.
+		isCacheBustingPass ||= permitRewrite;
+		const messages = workingForRewrite ?? args.messages;
+		const result = applyPiProactiveThinkingStrip({
+			db: args.db,
+			sessionId: args.sessionId,
+			messages: messages as unknown[],
+			entryIds: messages.map(
+				(message, index) =>
+					args.lkgEntryIds?.[index] ??
+					resolvePiRealStableId(
+						message,
+						index,
+						args.entryIds,
+						args.entryIdByRef ?? undefined,
+					),
+			),
+			provider: args.resolvedProviderID,
+			model: args.resolvedModelID,
+			cacheBustingPass: isCacheBustingPass,
+			stripActiveTurn: true,
+			persistOnly: true,
+			// A tools release records the new tool list once the pass ends, so its
+			// strip must persist or the pass must fail (the compaction-off pipeline
+			// already requires this): an entry without a stable id or a failed
+			// ledger write refuses the pass instead of serving thinking bound to
+			// the old list and recording the new one.
+			requirePersistence:
+				!!args.recoveryRebuildReason || !!args.requestToolsChange,
+		});
+		if (activeThinkingTurn && isCacheBustingPass && !result)
+			throw new Error(
+				"Cannot persist signed thinking omission before prefix rewrite",
+			);
+		rewritingSignedPrefix = true;
+		activeThinkingTurn = false;
+		protectedSignedPrefix = false;
+	};
+	// A fit rebuild strips an open signed turn whether or not it is held.
+	if (
+		args.recoveryRebuildReason ||
+		(args.forceSignedRebuildForFit && signedTurnOnPrefixBoundModel)
+	)
+		stripForPrefixRewrite(isCacheBustingPass);
+	// The request's tools changed (the caller logged what changed and passed
+	// no hold). Tools come first in the request, so this pass already loses the
+	// whole provider cache: strip every signed block, completed turns included,
+	// and let queued work ride the rewrite. The m[0] fold decision is unaffected.
+	if (args.requestToolsChange && !rewritingSignedPrefix)
+		stripForPrefixRewrite();
+	// An unheld bust invalidates the signed thinking still kept in the turn.
+	// Strip every block before any lane edits, so latest-turn protection is
+	// lifted and queued drops and cleanup land on this bust as on any other
+	// model. Every such bust is treated as changing bytes before the kept
+	// thinking; removing every block is always accepted.
+	const stripUnheldSignedTurnOnBust = () => {
+		if (
+			isCacheBustingPass &&
+			signedTurnOnPrefixBoundModel &&
+			!protectedSignedPrefix &&
+			!rewritingSignedPrefix
+		)
+			stripForPrefixRewrite();
+	};
+	// Messages without a real entry id get a position-independent fallback id
+	// computed once from this pass's input, before any stage edits content.
+	// Every stage below resolves by the index it was given into this same array
+	// (nothing splices it before the post-commit maps), so they all see one id.
+	const realStableId = (msg: unknown, index: number): string | undefined =>
+		resolvePiRealStableId(
+			msg,
+			index,
+			args.entryIds,
+			args.entryIdByRef ?? undefined,
+		);
+	const passFallbackIds = settlePiFallbackOccurrences(
+		args.db,
+		args.sessionId,
+		piContentFallbackIds(args.messages, realStableId),
+	);
+	const stableIdResolver = (msg: unknown, index: number): string | undefined =>
+		realStableId(msg, index) ??
+		passFallbackIds[index] ??
+		resolvePiStableId(msg, index);
 	let foldingSystemState: PiEffectiveSystemState | null = null;
 	try {
 		// Capture the provider-visible system state before transforming the served
 		// array. A pending compaction marker must compare this input state with the
 		// system state that Pi persists in its session.
-		foldingSystemState = resolvePiEffectiveSystemState(args.messages);
-	} catch (error) {
-		sessionLog(
-			args.sessionId,
-			`Pi folding-input system state could not be resolved; native marker drain will remain pending: ${error instanceof Error ? error.message : String(error)}`,
-		);
+		foldingSystemState = resolvePiEffectiveSystemStateForRun(args.messages);
+	} catch {
+		// If effective system state is unavailable, continue without it; a pending
+		// marker's gate below logs this failure using IDs and ordinals only.
 	}
 	const forceMaterializationPercentage =
 		args.forceMaterializationPercentage ??
@@ -5272,8 +10124,96 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	let pendingBatchCommitted = false;
 	let pendingBatchTotal = 0;
 	let pendingOpsDidMutate = false;
+	let eligiblePendingDropTagIds: ReadonlySet<number> | undefined;
 	let heuristicOrReasoningDidMutate = false;
-	let didMutateFromFlushedStatuses = false;
+	// An edit this pass made before newer thinking other than the oldest-prefix
+	// thinking clear of a prefix-bound model; see RunPipelineResult.
+	let prefixEditBesidesReasoningTrim = false;
+	// Only first application changes the served prefix. Frozen-id replay rebuilds
+	// prior bytes from raw history and must not create a new bust or invalidation.
+	const recordFirstApplicationWireEdit = (
+		beforeNewerThinking: boolean,
+	): void => {
+		heuristicOrReasoningDidMutate = true;
+		prefixEditBesidesReasoningTrim ||= beforeNewerThinking;
+		executedWorkThisPass = true;
+	};
+	// Retain source order through later splices. A terminal edit must not move
+	// the rewrite backward into thinking whose preceding bytes did not change.
+	let firstEditSourceOrder: Map<string, number> | undefined;
+	const firstEditParts = new Map<string, number>();
+	const recordFirstApplicationAt = (
+		message: unknown,
+		index: number,
+		partIndex: number,
+		resolveId: (
+			message: unknown,
+			index: number,
+		) => string | undefined = stableIdResolver,
+	): void => {
+		firstEditSourceOrder ??= new Map(
+			args.messages.flatMap((item, sourceIndex) => {
+				const id = resolveId(item, sourceIndex);
+				return id ? [[id, sourceIndex] as const] : [];
+			}),
+		);
+		const id = resolveId(message, index);
+		if (!id || !firstEditSourceOrder.has(id)) {
+			recordFirstApplicationWireEdit(true);
+			return;
+		}
+		recordFirstApplicationWireEdit(false);
+		firstEditParts.set(
+			id,
+			Math.min(firstEditParts.get(id) ?? Infinity, partIndex),
+		);
+	};
+	// Call ids can repeat across owners; only the matched arc and its paired
+	// results contribute locations, not unrelated turns reusing the same id.
+	const recordStaleReduceEdit = (tag: {
+		messageId: string;
+		toolOwnerMessageId: string | null;
+	}): void => {
+		let matchedOwner = false;
+		let located = false;
+		for (let index = 0; index < args.messages.length; index++) {
+			const raw = args.messages[index];
+			if (!raw || typeof raw !== "object") continue;
+			const message = raw as {
+				role?: string;
+				toolCallId?: string;
+				content?: unknown;
+			};
+			if (message.role === "assistant" && Array.isArray(message.content)) {
+				for (
+					let partIndex = 0;
+					partIndex < message.content.length;
+					partIndex++
+				) {
+					const part = message.content[partIndex] as {
+						type?: string;
+						id?: string;
+					};
+					if (part?.type !== "toolCall" || part.id !== tag.messageId) continue;
+					matchedOwner =
+						tag.toolOwnerMessageId === null ||
+						stableIdResolver(raw, index) === tag.toolOwnerMessageId;
+					if (matchedOwner) {
+						recordFirstApplicationAt(raw, index, partIndex);
+						located = true;
+					}
+				}
+			} else if (
+				message.role === "toolResult" &&
+				message.toolCallId === tag.messageId &&
+				matchedOwner
+			) {
+				recordFirstApplicationAt(raw, index, 0);
+				located = true;
+			}
+		}
+		if (!located) recordFirstApplicationWireEdit(true);
+	};
 	let droppedCount = 0;
 	let droppedTokens = 0;
 	const droppedTokenReductions: DroppedTokenReduction[] = [];
@@ -5281,126 +10221,20 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	let autoReclaimDidMutateThisPass = false;
 	let suppressDeferredHistoryDrain = false;
 	let deferredMaterializationConsumedThisPass = false;
+	let pendingOpsAppliedThisPass = false;
+	let materializationSatisfiedThisPass = false;
 	let casLost = false;
 	let injectionPassSnapshot = args.injectionPassSnapshot;
 	const deferredHistoryWasPendingAtPassStart =
 		deferredHistoryRefreshSessions.has(args.sessionId);
 
-	// 0. Inject temporal `<!-- +Xm -->` markers into user messages
-	// BEFORE tagging so the §N§ tag prefix wraps around our marker on
-	// re-tagging. Idempotent: existing markers are detected by regex
-	// and skipped. Same invariants as OpenCode's `injectTemporalMarkers`
-	// at transform.ts:648 — runs on every pass, deterministic from
-	// timestamps, retroactive when the flag flips.
-	if (args.temporalAwareness) {
-		const tTemporal = performance.now();
-		try {
-			const injected = injectPiTemporalMarkers(args.messages);
-			if (injected > 0) {
-				sessionLog(
-					args.sessionId,
-					`temporal-awareness: injected ${injected} gap markers`,
-				);
-			}
-		} catch (err) {
-			sessionLog(
-				args.sessionId,
-				`temporal-awareness failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
-			);
-		}
-		logTransformTiming(args.sessionId, "injectTemporalMarkers", tTemporal);
-	}
-
-	// Pass entryIds so the transcript tags each message under its real SessionEntry
-	// id (position-independent) instead of the index-based pi-msg-* id that drifts
-	// when the visible array shifts (compaction trim / custom_message inserts),
-	// orphaning tags/source_contents/caveman/drop-state. Positional entryIds is
-	// exactly aligned here: tagging runs at transcript-build time, before any splice.
-	let nativeRemovalInputs: Map<string, string> | undefined;
-	try {
-		nativeRemovalInputs = getNativeReplayState(
-			args.db,
-			args.sessionId,
-		).toolInputs;
-	} catch {
-		/* Invalid native state must retain the whole pair. */
-	}
-	const tTranscriptBuild = performance.now();
-	const transcript = createPiTranscript(
-		args.messages,
-		args.sessionId,
-		args.entryIds,
-		{
-			preserveReasoningToolArcs:
-				args.reasoningClearing?.preserveReasoningToolArcs,
-			// Legacy full drops were skeletons even without a native envelope. The
-			// existing tool-input lane freezes their first priced structural removal.
-			authorizeToolRemoval: (callId) =>
-				authorizePiToolRemoval({
-					db: args.db,
-					sessionId: args.sessionId,
-					callId,
-					saved: nativeRemovalInputs,
-					canApply: isCacheBustingPass,
-				}),
-		},
-	);
-	logTransformTiming(args.sessionId, "transcriptBuild", tTranscriptBuild);
-	// Reasoning clearing/replay mutate `part.thinking` in place. They MUST target
-	// the transcript's `working` array (the channel commit() flushes), not the
-	// original `args.messages`: tagging/drops/caveman reassign working[idx] to
-	// fresh objects, so a reasoning mutation written to args.messages[idx] (a
-	// now-divergent object) would be discarded when commit() does
-	// source[idx] = working[idx], leaving the cleared-reasoning watermark ahead
-	// of the actual wire bytes → defer-pass replay divergence → cache bust.
-	const workingMessages = transcript.getWorkingMessages();
-	// Stable-id resolver for the reasoning/placeholder paths. MUST match the id the
-	// transcript assigned each message (so reasoning's messageIdToMaxTag lookup
-	// hits). Reasoning runs on `workingMessages` where tagging may have cloned
-	// working[i] → entryIdByRef misses those, so positional args.entryIds is the
-	// mandatory fallback (same precedence resolvePiStableId enforces).
-	const stableIdResolver = (msg: unknown, index: number): string | undefined =>
-		resolvePiStableId(
-			msg,
-			index,
-			args.entryIds,
-			args.entryIdByRef ?? undefined,
-		);
-	const currentTurnId = (() => {
-		const ids = buildPiMessageIdByIndex(
-			args.messages as PiAgentMessage[],
-			args.entryIds ?? null,
-		);
-		return (
-			findLatestUserMessageIdPi(args.messages as PiAgentMessage[], ids)
-				?.messageId ?? null
-		);
-	})();
-	const alreadyRanHeuristicsThisTurn =
-		currentTurnId !== null &&
-		lastHeuristicsTurnIdBySession.get(args.sessionId) === currentTurnId;
-	// Pi's primary process always registers ctx_reduce. Hidden/no-session child
-	// processes do not use this context handler; if a future path marks a session
-	// as subagent here, suppress visible tags and nudges so the prompt never points
-	// at a missing session-scoped tool.
-	const ctxReduceCallable = !args.sessionMeta.isSubagent;
-	// Deferred publication signals may be consumed only on a pass that already
-	// has a genuine bust opportunity. Pi's historian is detached and signals via
-	// the deferred sets post-publish, so there is no inline await to special-case.
-	const canConsumeDeferredLate =
-		args.schedulerDecision === "execute" ||
-		args.forceMaterialization === true ||
-		args.contextUsage.percentage >= forceMaterializationPercentage;
-	const deferredMaterializeEligible =
-		canConsumeDeferredLate &&
-		deferredMaterializationSessions.has(args.sessionId);
 	// Prepare prefix work on a shadow array. An execute with unchanged m[1] is
 	// not a ride; changed published bytes or an executed fold price the reductions.
 	const piHardSignals = args.injection
 		? (() => {
 				// HARD-bust signals (parity with OpenCode). systemHash + TTL idle
 				// derive from freshly-read session_meta; modelKey from the volatile live
-				// map.
+				// map. The TTL idle flag is recorded only; it never triggers a fold.
 				const hardMeta = args.sessionMeta;
 				let piTtlMs = 5 * 60 * 1000;
 				try {
@@ -5423,9 +10257,11 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				};
 			})()
 		: undefined;
-	const emergencyDropEligible =
-		args.forceMaterialization === true ||
-		args.contextUsage.percentage >= forceMaterializationPercentage;
+	const emergencyDropEligible = piForceBandPressure({
+		forceMaterialization: args.forceMaterialization,
+		percentage: args.contextUsage.percentage,
+		forceMaterializationPercentage,
+	});
 	// Build the fold state once and reuse it for both the preflight and the wire
 	// injection. Omitting a render-affecting field from only one of those calls can
 	// manufacture a HARD signal that the real injection immediately disproves.
@@ -5439,6 +10275,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					injectDocs: args.injection.injectDocs,
 					injectionBudgetTokens: args.injection.injectionBudgetTokens,
 					historyBudgetTokens: args.injection.historyBudgetTokens,
+					historyBudgetPolicyIdentity:
+						args.injection.historyBudgetPolicyIdentity,
 					hardSignals: piHardSignals,
 					muralEnabled: args.injection.muralEnabled === true,
 					freezePrefixForPass: true,
@@ -5454,13 +10292,22 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				injectionPassSnapshot,
 			)
 		: { value: false, reason: null };
+	// Without history injection, first-time real entry tagging still builds a
+	// fresh prefix. A later marker retry has a served snapshot and cannot use it.
 	const firstRenderBust =
-		piM0State !== undefined &&
-		!(
-			injectionPassSnapshot?.cachedRow?.cached_m0_bytes &&
-			injectionPassSnapshot.cachedRow.cached_m1_bytes
-		);
+		piM0State !== undefined
+			? !(
+					injectionPassSnapshot?.cachedRow?.cached_m0_bytes &&
+					injectionPassSnapshot.cachedRow.cached_m1_bytes
+				)
+			: args.stableIdSchemeCutover === true &&
+				args.readLastServedMessages?.() === null;
 	let foldExecutedThisPass = false;
+	const effectiveSystemChangedThisPass =
+		args.effectiveSystemHash !== undefined &&
+		lastServedSystemHashBySession.has(args.sessionId) &&
+		lastServedSystemHashBySession.get(args.sessionId) !==
+			args.effectiveSystemHash;
 	// The one bust permission an executed fold grants: true only when the fold
 	// also loses the provider's cached prefix (see foldBustsServedPrefix). Every
 	// lane that rides a fold consults it: legacy skeleton conversion, pending-op
@@ -5486,7 +10333,18 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		persistedM0BeforeFold.cachedM0Bytes === null
 			? -1
 			: persistedM0BeforeFold.cachedM0MaxCompartmentSeq;
-	if ((foldDueDecision.value || softRefreshOpportunity) && piM0State) {
+	if (protectedSignedPrefix && !firstRenderBust && piM0State) {
+		piM0State.preparedPrefix = prepareCachedM0M1PiReplay(
+			piM0State,
+			args.db,
+			injectionPassSnapshot?.cachedRow,
+		);
+	}
+	if (
+		(!protectedSignedPrefix || firstRenderBust) &&
+		(foldDueDecision.value || softRefreshOpportunity) &&
+		piM0State
+	) {
 		try {
 			// Persist the fold before opening mutation gates. The shadow array keeps
 			// this pre-execution off the outgoing wire; the normal injection below
@@ -5499,6 +10357,18 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				softRefreshOpportunity,
 				injectionPassSnapshot,
 			);
+			if (protectedSignedPrefix && firstRenderBust) {
+				const candidate = getOrCreateSessionMeta(args.db, args.sessionId);
+				if (
+					!servedPrefixMatches({
+						messages: args.readLastServedMessages?.(),
+						m0Text: candidate.cachedM0Bytes?.toString(),
+						m1Text: candidate.cachedM1Bytes?.toString(),
+						muralDataUrl: candidate.cachedM0MuralDataUrl,
+					})
+				)
+					stripForPrefixRewrite();
+			}
 			prefixPreflightContended =
 				preFoldInjectionResult.contentionExhausted === true;
 			publishedM1RefreshedThisPass =
@@ -5514,19 +10384,26 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			);
 			if (foldExecutedThisPass) {
 				const afterFold = getOrCreateSessionMeta(args.db, args.sessionId);
-				foldBustsServedPrefixThisPass = foldBustsServedPrefix(
-					foldDueDecision.reason,
-					{
-						m0Bytes: persistedM0BeforeFold.cachedM0Bytes ?? null,
-						m1Bytes: persistedM0BeforeFold.cachedM1Bytes ?? null,
-						muralDataUrl: persistedM0BeforeFold.cachedM0MuralDataUrl ?? null,
-					},
-					{
-						m0Bytes: afterFold.cachedM0Bytes ?? null,
-						m1Bytes: afterFold.cachedM1Bytes ?? null,
-						muralDataUrl: afterFold.cachedM0MuralDataUrl ?? null,
-					},
-				);
+				foldBustsServedPrefixThisPass =
+					!protectedSignedPrefix &&
+					foldBustsServedPrefix(
+						// Pi's fold reason uses upstream metadata. Effective system
+						// changes are measured separately at the context boundary.
+						foldDueDecision.reason === "system_hash" &&
+							!effectiveSystemChangedThisPass
+							? undefined
+							: foldDueDecision.reason,
+						{
+							m0Bytes: persistedM0BeforeFold.cachedM0Bytes ?? null,
+							m1Bytes: persistedM0BeforeFold.cachedM1Bytes ?? null,
+							muralDataUrl: persistedM0BeforeFold.cachedM0MuralDataUrl ?? null,
+						},
+						{
+							m0Bytes: afterFold.cachedM0Bytes ?? null,
+							m1Bytes: afterFold.cachedM1Bytes ?? null,
+							muralDataUrl: afterFold.cachedM0MuralDataUrl ?? null,
+						},
+					);
 			}
 			if (preFoldInjectionResult.m0Materialized) {
 				injectionPassSnapshot = createPiM0M1PassSnapshot({
@@ -5567,9 +10444,232 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			: "";
 		sessionLog(
 			args.sessionId,
-			`pi m[0] HARD fold decision: reason=${foldDueDecision.reason ?? "unknown"}${mismatch} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
+			`pi m[0] HARD fold decision: reason=${preFoldInjectionResult?.m0Reason ?? foldDueDecision.reason ?? "soft_refresh"}${mismatch} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
 		);
 	}
+	// A held signed turn whose system prompt changed (mid-turn, as Pi's
+	// setActiveTools rebuilds it) is invalid behind the new prompt, and the
+	// changed prompt already loses the provider cache. The head stays as the
+	// hold prepared it: it is delivered with the new prompt and acknowledged
+	// once the provider accepts the request (recordPiHeldSystemHead), so no
+	// later fold is needed for this change. But every signed block is
+	// stripped, and queued drops and cleanup ride this pass instead of a
+	// second rewrite later.
+	let heldHeadReleasedForSystemChange = false;
+	if (effectiveSystemChangedThisPass && protectedSignedPrefix) {
+		sessionLog(
+			args.sessionId,
+			"system prompt changed under a held signed turn: releasing signed thinking",
+		);
+		// The hold prepared a replay of the cached head unless this is its first
+		// render, which the fold block above rendered (and stripped for).
+		heldHeadReleasedForSystemChange =
+			!firstRenderBust && piM0State !== undefined;
+		stripForPrefixRewrite();
+	}
+	// Observe candidates before any history cut. Replay only durable decisions
+	// until the independently priced rebuild permission below is known.
+	const temporalCandidates = args.temporalAwareness
+		? collectPiTemporalCandidates(args.messages, args.entryIds ?? [])
+		: new Map<string, string>();
+	// Older versions removed a gap at a compaction seam. Preserve those already
+	// served choices; new seams no longer create a position-dependent removal.
+	for (const entry of readPiIdentityDecisions(args.db, args.sessionId) ?? []) {
+		const decision = decodePiContentDecision(entry);
+		if (decision?.[0] === "seam-temporal-strip")
+			temporalCandidates.set(decision[1], "");
+	}
+	let temporalDecisions = args.temporalAwareness
+		? observeTemporalDecisions(
+				args.db,
+				args.sessionId,
+				temporalCandidates,
+				(ids) =>
+					readServedTemporalDecisions(args.db, args.sessionId, "pi", ids),
+			)
+		: new Map<string, string>();
+	if (args.temporalAwareness) {
+		const tTemporal = performance.now();
+		try {
+			const injected = injectPiTemporalMarkers(
+				args.messages,
+				temporalDecisions,
+				stableIdResolver,
+			);
+			if (injected > 0) {
+				sessionLog(
+					args.sessionId,
+					`temporal-awareness: injected ${injected} gap markers`,
+				);
+			}
+		} catch (err) {
+			sessionLog(
+				args.sessionId,
+				`temporal-awareness failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+		logTransformTiming(args.sessionId, "injectTemporalMarkers", tTemporal);
+	}
+
+	// Pass entryIds so the transcript tags each message under its real SessionEntry
+	// id (position-independent) instead of the index-based pi-msg-* id that drifts
+	// when the visible array shifts (compaction trim / custom_message inserts),
+	// orphaning tags/source_contents/caveman/drop-state. Positional entryIds is
+	// exactly aligned here: tagging runs at transcript-build time, before any splice.
+	let nativeRemovalInputs: Map<string, string> | undefined;
+	let probingExecuteRemoval = false;
+	try {
+		nativeRemovalInputs = getNativeReplayState(
+			args.db,
+			args.sessionId,
+		).toolInputs;
+	} catch {
+		/* Invalid native state must retain the whole pair. */
+	}
+	const removalBatch = <T>(edit: (flush: () => void) => T): T =>
+		withPiToolRemovalBatch(
+			{ db: args.db, sessionId: args.sessionId, saved: nativeRemovalInputs },
+			edit,
+		);
+	const applyToolRemovalGroup = <T>(edit: () => T): T => {
+		const savedRemovalInputs = nativeRemovalInputs;
+		nativeRemovalInputs = savedRemovalInputs && new Map(savedRemovalInputs);
+		try {
+			return args.db
+				.transaction(() =>
+					removalBatch((flush) => {
+						const result = edit();
+						flush();
+						return result;
+					}),
+				)
+				.immediate();
+		} catch (cause) {
+			nativeRemovalInputs = savedRemovalInputs;
+			// A failed group cannot expose transcript edits whose tag writes rolled back.
+			throw cause instanceof PiToolRemovalBatchError
+				? cause
+				: new PiToolRemovalBatchError(cause);
+		}
+	};
+	const tTranscriptBuild = performance.now();
+	// The ids the processed-image strip froze, read once per pass and only when
+	// an image is priced (tag counts, the emergency planner's image mass).
+	let frozenImageMessageIds: ReadonlySet<string> | undefined;
+	const imageStrippedMessage = (message: unknown, index: number) => {
+		const id = stableIdResolver(message, index);
+		frozenImageMessageIds ??= getProcessedImageStrippedIds(
+			args.db,
+			args.sessionId,
+		);
+		return id !== undefined && frozenImageMessageIds.has(id);
+	};
+	const transcript = createPiTranscript(
+		args.messages,
+		args.sessionId,
+		// Reusing a stored tag and assigning a new one must see the same assistant
+		// entry id. A branch message reference can resolve even when an extension
+		// edit made its positional entry-id slot unavailable.
+		args.messages.map(stableIdResolver),
+		{
+			preserveReasoningToolArcs:
+				args.reasoningClearing?.preserveReasoningToolArcs,
+			// Legacy full drops were skeletons even without a native envelope. The
+			// existing tool-input lane freezes their first priced structural removal.
+			authorizeToolRemoval: (callId) =>
+				authorizePiToolRemoval({
+					db: args.db,
+					sessionId: args.sessionId,
+					callId,
+					saved: nativeRemovalInputs,
+					canApply: isCacheBustingPass || probingExecuteRemoval,
+				}),
+			authorizeToolRemovals: (callIds) =>
+				preparePiToolRemovalMeasurements({
+					db: args.db,
+					sessionId: args.sessionId,
+					callIds,
+					saved: nativeRemovalInputs,
+					canApply: isCacheBustingPass,
+				}),
+			// A tool result's token count is what the request carries for it: an
+			// image the processed-image strip froze, or one the model cannot take,
+			// counts as the text sent in its place.
+			toolImageTokens: (messageIndex, partIndex) => {
+				const message = args.messages[messageIndex] as
+					| { content?: unknown }
+					| undefined;
+				return piToolImageWireTokens({
+					block: Array.isArray(message?.content)
+						? message.content[partIndex]
+						: undefined,
+					stripped: imageStrippedMessage(message, messageIndex),
+					modelAcceptsImages: args.modelAcceptsImages !== false,
+				});
+			},
+		},
+	);
+	logTransformTiming(args.sessionId, "transcriptBuild", tTranscriptBuild);
+	// Reasoning clearing/replay mutate `part.thinking` in place. They MUST target
+	// the transcript's `working` array (the channel commit() flushes), not the
+	// original `args.messages`: tagging/drops/caveman reassign working[idx] to
+	// fresh objects, so a reasoning mutation written to args.messages[idx] (a
+	// now-divergent object) would be discarded when commit() does
+	// source[idx] = working[idx], leaving the cleared-reasoning watermark ahead
+	// of the actual wire bytes → defer-pass replay divergence → cache bust.
+	const workingMessages = transcript.getWorkingMessages();
+	workingForRewrite = workingMessages;
+	// Stable-id resolver for the reasoning/placeholder paths. MUST match the id the
+	// transcript assigned each message (so reasoning's messageIdToMaxTag lookup
+	// hits). Reasoning runs on `workingMessages` where tagging may have cloned
+	// working[i] → entryIdByRef misses those, so positional args.entryIds is the
+	// mandatory fallback (same precedence resolvePiStableId enforces).
+	const currentTurnId = (() => {
+		const ids = buildPiMessageIdByIndex(
+			args.messages as PiAgentMessage[],
+			args.entryIds ?? null,
+		);
+		return (
+			findLatestUserMessageIdPi(args.messages as PiAgentMessage[], ids)
+				?.messageId ?? null
+		);
+	})();
+	const alreadyRanHeuristicsThisTurn =
+		currentTurnId !== null &&
+		lastHeuristicsTurnIdBySession.get(args.sessionId) === currentTurnId;
+	// Tag prefixes go out only while the session can call ctx_reduce. Tags are
+	// still assigned and stored when they are not shown, so queued drops and
+	// automatic reductions keep working, and the prefixes that come back with
+	// the tool carry the same numbers.
+	const ctxReduceCallable = args.ctxReduceCallable;
+	// ctx_reduce entered or left the request's tool list since the last served
+	// request. Tools come first in the request, so the provider has already lost
+	// the cache from the tool definitions on, and this pass adds or removes the
+	// tag prefixes anyway: it is a rebuild already paid for, and queued work
+	// rides it. The ctx_reduce guidance in the system prompt is rebuilt only when
+	// a turn starts. When the tool list changed between turns, the guidance
+	// changes on this same pass, and because the system prompt changed, the
+	// history head is rebuilt on this pass as well.
+	// When it changed inside a turn, the old guidance stays until the next turn
+	// starts, and that later prompt change is a second cache loss of its own.
+	const requestToolListChanged =
+		args.ctxReduceCallable !== args.servedCtxReduceCallable;
+	if (requestToolListChanged)
+		sessionLog(
+			args.sessionId,
+			`request tool list changed: ctx_reduce ${args.ctxReduceCallable ? "added; tag prefixes return" : "removed; tag prefixes stop"} on this rebuild`,
+		);
+	// Deferred publication signals may be consumed only on a pass that already
+	// has a genuine bust opportunity. Pi's historian is detached and signals via
+	// the deferred sets post-publish, so there is no inline await to special-case.
+	const canConsumeDeferredLate =
+		args.schedulerDecision === "execute" ||
+		args.forceMaterialization === true ||
+		args.contextUsage.percentage >= forceMaterializationPercentage;
+	let deferredMaterializeEligible =
+		canConsumeDeferredLate &&
+		deferredMaterializationSessions.has(args.sessionId) &&
+		!protectedSignedPrefix;
 	// Primary sessions run routine age-sensitive cleanup only once during an
 	// unbroken stretch of execute/emergency pressure. Later passes still evaluate
 	// emergency drops, but another batch requires pressure to clear and rise again.
@@ -5584,27 +10684,72 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		!args.sessionMeta.isSubagent &&
 		executePressureEligible &&
 		routinePressureAppliedBySession.get(args.sessionId) === true;
-	const hasPendingMaterializeSignal = hasPendingMaterialization(args.sessionId);
-	// Pi sessions are primary-equivalent today. If Pi adds subagents on this
-	// transform path, subagents should bypass this once-per-turn guard like
-	// OpenCode does, because they do not share the primary agent's turn cache.
+	let hasPendingMaterializeSignal =
+		!protectedSignedPrefix && hasPendingMaterialization(args.sessionId);
+	// Subagents have no history fold to ride. Their execute pass admits every
+	// eligible cleanup lane together, without rewriting bytes when none acts.
+	// An expired provider cache admits nothing: when only the provider forgot
+	// the cache, the pass replays byte-identically, keeping signed thinking and
+	// queued drops until a real ride.
+	const systemPrefixChangedThisPass =
+		!prefixPreflightContended && effectiveSystemChangedThisPass;
+	// Deferred render requests and native marker retries do not prove that the
+	// served system/m[0]/m[1] prefix changed. A user flush is explicit permission;
+	// bounded execute reclaim is admitted separately after target checks below.
 	const rideSignals = {
-		hardFold: foldBustsServedPrefixThisPass || firstRenderBust,
+		executeReclaim: false,
+		subagentExecute:
+			args.sessionMeta.isSubagent && args.schedulerDecision === "execute",
+		hardFold:
+			foldBustsServedPrefixThisPass ||
+			systemPrefixChangedThisPass ||
+			requestToolListChanged ||
+			firstRenderBust ||
+			isCacheBustingPass,
 		force:
 			(args.forceMaterialization === true || emergencyDropEligible) &&
 			(args.contextUsage.percentage >= 95 ||
 				getEmergencyInputSample(args.db, args.sessionId) === 0),
 		explicitFlush:
-			hasPendingMaterializeSignal ||
-			(deferredMaterializeEligible && !prefixPreflightContended),
-		publishedHistory:
-			!prefixPreflightContended &&
-			(args.isCacheBusting ||
-				publishedM1RefreshedThisPass ||
-				(canConsumeDeferredLate && deferredHistoryWasPendingAtPassStart)),
+			!protectedSignedPrefix &&
+			(args.userFlushOrigin === true ||
+				hasPendingMaterializationOrigin(
+					pendingMaterializationSessions,
+					args.sessionId,
+					"user_flush",
+				)),
+		publishedHistory: !prefixPreflightContended && publishedM1RefreshedThisPass,
 	};
-	const isCacheBustingPass = hasReclaimRide(rideSignals);
-	const publishedWorkDrainAllowed = isCacheBustingPass;
+	// Thinking holds defer every new prefix edit, whether or not the provider
+	// cache is still warm. First render and pressure relief can admit work, but
+	// target guards still forbid edits before retained signatures. A genuine
+	// rewrite omits all signed blocks.
+	// The same predicate as OpenCode's postprocess and the historian's
+	// redundancy skip.
+	const ridePermissionGate = {
+		signedThinkingHold: protectedSignedPrefix,
+		firstRender: firstRenderBust,
+		emergency: emergencyDropEligible,
+	};
+	let prefixMutationAllowed = prefixMutationPermitted(ridePermissionGate);
+	isCacheBustingPass = reclaimRidePermitted(rideSignals, ridePermissionGate);
+	let publishedWorkDrainAllowed = isCacheBustingPass;
+	// The served check (served-check.ts) compares the request this pass returns
+	// with the one served before it and needs the pass's permission to say
+	// whether a change was allowed. A memory note only; every later write of
+	// the permission below notes it again, so the last value wins.
+	const noteServedPermission = () =>
+		noteServedPassPermission(args.sessionId, {
+			permitted: isCacheBustingPass,
+			rides: reclaimRideLabel(rideSignals),
+			signedThinkingHold: protectedSignedPrefix,
+			firstRender: firstRenderBust,
+			hostCheckpointHead: false,
+			emergency: emergencyDropEligible,
+			schedulerDecision: args.schedulerDecision,
+		});
+	noteServedPermission();
+	stripUnheldSignedTurnOnBust();
 	const usesTokenProtection =
 		args.protectedTokenTierOverrides !== undefined ||
 		args.protectedTokens !== undefined;
@@ -5618,10 +10763,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				sessionLog(args.sessionId, warning),
 		});
 	let protectionFloorResolution = resolveProtectionFloor();
-	const shouldRunHeuristics =
+	let shouldRunHeuristics =
 		args.heuristics !== undefined &&
 		isCacheBustingPass &&
 		(rideSignals.publishedHistory ||
+			systemPrefixChangedThisPass ||
+			requestToolListChanged ||
+			rideSignals.explicitFlush ||
 			args.forceMaterialization === true ||
 			hasPendingMaterializeSignal ||
 			deferredMaterializeEligible ||
@@ -5629,7 +10777,23 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// reductions may ride it without causing an independent bust.
 			foldBustsServedPrefixThisPass ||
 			firstRenderBust ||
+			(args.recoveryRebuildReason !== undefined && isCacheBustingPass) ||
+			rideSignals.subagentExecute ||
 			(args.schedulerDecision === "execute" && !alreadyRanHeuristicsThisTurn));
+	let unavoidableCarriedIdentityRebuild = false;
+	if (
+		protectedSignedPrefix &&
+		readPiIdentityRebuilds(args.db, args.sessionId).length > 0
+	) {
+		// Try the last served prefix before tagging can expose new numbers that
+		// another writer committed to the database but never sent to the provider.
+		args.tryReplayHeldIdentityRebuild?.();
+		stripForPrefixRewrite();
+		unavoidableCarriedIdentityRebuild = true;
+		prefixMutationAllowed = true;
+		args.tagger.cleanup(args.sessionId);
+		args.tagger.initFromDb(args.sessionId, args.db);
+	}
 
 	// 1. Tagging: assigns tag numbers + injects §N§ prefixes when ctx_reduce
 	// is callable. DB-side tag IDs still get created when prefixes are skipped
@@ -5642,33 +10806,166 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// text) and migrate any fallback-id tag onto the real id up front, so the
 	// message keeps its tag_number/§N§ instead of getting a fresh tag. No-op for
 	// OpenCode (this path is Pi-only) and for messages already on a real id.
+	// Sync the tag snapshot (and its cached fallback rows) before taking
+	// preflightRevision. Syncing deletes consumed rows from a TEMP change table;
+	// if that write came after preflightRevision, adoptPiFallbackTags would count
+	// it as a tag change since preflight and take its slower rebuild path.
+	const tTagSnapshotSync = performance.now();
+	readPiFallbackTagRows(args.db, args.sessionId);
+	logTransformTiming(args.sessionId, "tagSnapshotSync", tTagSnapshotSync);
 	const tFallbackIdentity = performance.now();
 	// This indexed preflight avoids rebuilding fingerprints for every old message.
-	// A negative result is rechecked by adoption after this map is complete, while
-	// tool-owner adoption performs its only existence probe at that later point.
+	// adoptPiFallbackTags rechecks a negative result with a table query once the
+	// fingerprint map built below is complete; its tool-owner probe also runs
+	// only at that point.
+	const preflightRevision = readPiAdoptionRevision(args.db);
 	const hasFallbackMessageTags = hasPiFallbackMessageTags(
 		args.db,
 		args.sessionId,
 	);
-	const entryFingerprintByMessageId = buildEntryFingerprintMap(
-		args.messages as PiAgentMessage[],
-		stableIdResolver,
-		args.reusableMessageIds,
-		// Existing fallback rows may match any old real-id message. Once the
-		// indexed gate is empty, only the newly observed tail needs fingerprints.
-		hasFallbackMessageTags,
+	let fallbackCache = piFallbackIndexesBySession.get(args.sessionId);
+	if (!fallbackCache || fallbackCache.db !== args.db) {
+		fallbackCache = { db: args.db, index: createPiFallbackIndex() };
+		piFallbackIndexesBySession.set(args.sessionId, fallbackCache);
+	}
+	const fallbackIndex = fallbackCache.index.update({
+		messages: args.messages as PiAgentMessage[],
+		fields: args.fallbackInputFields,
+		resolveId: stableIdResolver,
+		header: piMessageEntryFingerprintHeader,
+		fingerprint: piMessageEntryFingerprint,
+		toolOwners: (message, id) => buildPiToolOwnerMap([message], () => id),
+		reusable: args.reusableMessageIds,
+	});
+	const entryFingerprintByMessageId = fallbackIndex.fingerprints(
+		hasFallbackMessageTags
+			? readPiFallbackFingerprintHeaders(args.db, args.sessionId)
+			: undefined,
 	);
-	adoptPiFallbackTags(
+	args.assertCurrentPass?.();
+	const identityAdoption = adoptPiFallbackTags(
 		args.db,
 		args.sessionId,
 		args.tagger,
 		entryFingerprintByMessageId,
 		{
+			allowUnprovenRebuild: true,
+			deferUnprovenRebuild: !prefixMutationAllowed,
 			messages: args.messages as PiAgentMessage[],
 			resolveStableId: stableIdResolver,
+			toolOwners: fallbackIndex.owners,
+			realIdPositions: fallbackIndex.positions,
 			hasFallbackMessageTags,
+			preflightRevision,
+			remainingMs: args.remainingPassMs,
+			rebuildFingerprints: args.reusableMessageIds?.size
+				? () => {
+						args.assertCurrentPass?.();
+						// Runs with the writer held, so the fallback rows read here are
+						// authoritative. Only messages sharing a fallback row's header
+						// can match it; retrieve those indexed fingerprints, not history.
+						const full = fallbackIndex.fingerprints(
+							readPiFallbackFingerprintHeaders(args.db, args.sessionId),
+						);
+						for (const [id, fingerprint] of full)
+							entryFingerprintByMessageId.set(id, fingerprint);
+						return entryFingerprintByMessageId;
+					}
+				: undefined,
 		},
 	);
+	let identityRebuild =
+		unavoidableCarriedIdentityRebuild || identityAdoption.rebuilds.length > 0;
+	if (identityRebuild) {
+		if (!prefixMutationAllowed) {
+			// A pending repair can arrive after the entry check. Try the previously
+			// served numbers again, keeping its pending record when replay succeeds.
+			if (!unavoidableCarriedIdentityRebuild) {
+				args.tryReplayHeldIdentityRebuild?.();
+				stripForPrefixRewrite();
+				args.tagger.cleanup(args.sessionId);
+				args.tagger.initFromDb(args.sessionId, args.db);
+			}
+			// Without a replayable prefix, guessing old numbers is unsafe and a
+			// refusal would repeat on every tool step. Pay for the declared rebuild
+			// once instead, and let eligible riders share that unavoidable bust.
+			prefixMutationAllowed = true;
+		}
+		args.schedulerDecision = "execute";
+		hasPendingMaterializeSignal = hasPendingMaterialization(args.sessionId);
+		deferredMaterializeEligible =
+			canConsumeDeferredLate &&
+			deferredMaterializationSessions.has(args.sessionId);
+		isCacheBustingPass = prefixMutationAllowed;
+		publishedWorkDrainAllowed = isCacheBustingPass;
+		noteServedPermission();
+		stripUnheldSignedTurnOnBust();
+		shouldRunHeuristics = args.heuristics !== undefined;
+		if (piM0State && prefixMutationAllowed) {
+			try {
+				clearM0M1PiCache(
+					args.db,
+					args.sessionId,
+					PI_TAG_IDENTITY_REPAIR_REASON,
+				);
+				piM0State.preparedPrefix = undefined;
+				piM0State.freezePrefixForPass = false;
+				injectionPassSnapshot = createPiM0M1PassSnapshot({
+					db: args.db,
+					sessionId: args.sessionId,
+					compactionOff: false,
+				});
+			} catch (error) {
+				if (claimPiIdentityRebuildFailure(args.db, args.sessionId) === "first")
+					throw error;
+				identityRebuild = false;
+				piM0State.preparedPrefix ??= prepareCachedM0M1PiReplay(
+					piM0State,
+					args.db,
+					injectionPassSnapshot?.cachedRow,
+				);
+				piM0State.freezePrefixForPass = true;
+				sessionLog(
+					args.sessionId,
+					"Pi identity rebuild failed again; serving with the repair still pending",
+				);
+			}
+		}
+	}
+
+	const applyTemporalOnRide = () => {
+		if (!args.temporalAwareness || !isCacheBustingPass || protectedSignedPrefix)
+			return;
+		temporalDecisions = freezeTemporalDecisions(
+			args.db,
+			args.sessionId,
+			temporalCandidates,
+		);
+		if (
+			injectPiTemporalMarkers(
+				args.messages,
+				temporalDecisions,
+				stableIdResolver,
+			) > 0
+		)
+			recordFirstApplicationWireEdit(true);
+	};
+	applyTemporalOnRide();
+	logPiUnresolvedIdentities(args.sessionId, [
+		...guardPiToolAllocations(
+			args.db,
+			args.sessionId,
+			args.messages as PiAgentMessage[],
+			stableIdResolver,
+			args.tagger,
+			fallbackIndex.guardIndexes,
+		),
+		...guardPiMessageAllocations(
+			args.db,
+			args.sessionId,
+			entryFingerprintByMessageId,
+		),
+	]);
 	logTransformTiming(
 		args.sessionId,
 		"fallbackIdentityAndAdoption",
@@ -5683,6 +10980,35 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		args.reusableMessageIds,
 	);
 	const tTag = performance.now();
+	// Part getters build fresh proxy objects. Reuse one view for tagging and
+	// safety coordinates; its proxies still read/write the working messages.
+	const strippedSubagentThinking =
+		args.sessionMeta.isSubagent &&
+		(!thinkingRecovery.restore || rewritingSignedPrefix)
+			? frozenBindingEntryIds(args.db, args.sessionId)
+			: new Set<string>();
+	const mutationView = transcript.messages.map((message) => ({
+		...message,
+		parts: message.parts,
+		// Persisted thinking removals release subagent arcs even when tagging sees raw thinking.
+		requiresToolArcSkeleton: strippedSubagentThinking.has(message.info.id ?? "")
+			? false
+			: message.requiresToolArcSkeleton,
+	}));
+	// Storage recovery sent these messages without the §N§ message-number markers.
+	// Adding markers changes cached bytes, so wait for permission to rewrite the
+	// request or repair its tag identities. Release the recovery copy when that
+	// permission arrives, before applying drops, so it cannot hide saved changes
+	// that later requests will replay from the database.
+	const recoveryNormalized =
+		!!args.recoveryPrefix && (isCacheBustingPass || identityRebuild);
+	const taggingView =
+		args.recoveryPrefix && !recoveryNormalized
+			? mutationView.filter(
+					(message) =>
+						!args.recoveryPrefix?.untaggedInputIds.has(message.info.id ?? ""),
+				)
+			: mutationView;
 	let tagTextTokenCache = piTagTextTokenCacheBySession.get(args.sessionId);
 	if (!tagTextTokenCache) {
 		tagTextTokenCache = new Map();
@@ -5693,31 +11019,141 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		tagToolTokenCache = new Map();
 		piTagToolTokenCacheBySession.set(args.sessionId, tagToolTokenCache);
 	}
-	const { targets } = tagTranscript(
-		args.sessionId,
-		transcript,
-		args.tagger,
-		args.db,
-		{
-			skipPrefixInjection: !ctxReduceCallable,
-			entryFingerprintByMessageId,
-			reuseMessageIds: textIdentityPlan.reusableMessageIds,
-			textIdentityDriftMessageIds: textIdentityPlan.driftedMessageIds,
-			textIdentitySourceCache: textIdentityPlan.sourceCache,
-			textTokenCache: tagTextTokenCache,
-			toolTokenCache: tagToolTokenCache,
-			onTiming: hasPiTransformTimingObserver()
-				? (phase, elapsedMs) => {
-						recordPiTransformTiming({
-							sessionId: args.sessionId,
-							stage: `tag:${phase}`,
-							elapsedMs,
-						});
-					}
-				: undefined,
+	// Without tag targets none of the session's persisted drops can be
+	// replayed, so a tagging failure must not fall through to Pi's raw
+	// messages; see runPersistedReplayStage.
+	const { targets } = runPersistedReplayStage(
+		"tagging-persistence-failure",
+		() => args.tagger.cleanup(args.sessionId),
+		() => {
+			args.assertCurrentPass?.();
+			return tagTranscript(
+				args.sessionId,
+				{ ...transcript, messages: taggingView },
+				args.tagger,
+				args.db,
+				{
+					skipPrefixInjection: !ctxReduceCallable,
+					// A tag-only literal retained at save time stays inert after a provider switch.
+					preserveTagOnlyAssistantText: PI_PRESERVE_TAG_ONLY_ASSISTANT_TEXT,
+					entryFingerprintByMessageId,
+					reuseMessageIds: textIdentityPlan.reusableMessageIds,
+					reuseTextMessageIds: textIdentityPlan.reusableTextMessageIds,
+					textIdentityDriftMessageIds: textIdentityPlan.driftedMessageIds,
+					textIdentitySourceCache: textIdentityPlan.sourceCache,
+					textTokenCache: tagTextTokenCache,
+					toolTokenCache: tagToolTokenCache,
+					onTiming: hasPiTransformTimingObserver()
+						? (phase, elapsedMs) => {
+								recordPiTransformTiming({
+									sessionId: args.sessionId,
+									stage: `tag:${phase}`,
+									elapsedMs,
+								});
+							}
+						: undefined,
+				},
+			);
 		},
 	);
 	logTransformTiming(args.sessionId, "tagMessages", tTag);
+	const reasoningTagsForProtection = buildMessageIdToMaxTag(targets);
+	const frozenThinkingForProtection = activeThinkingTurn
+		? frozenBindingEntryIds(args.db, args.sessionId)
+		: new Set<string>();
+	const protectedThinkingProxies = new Set<unknown>();
+	if (activeThinkingTurn) {
+		// mutationView is the filtered transcript message array: dropped/empty
+		// messages are absent. Its indices and IDs, not workingMessages indices,
+		// locate the thinking whose preceding bytes must remain unchanged.
+		const rawById = new Map(
+			workingMessages.map((message, index) => [
+				stableIdResolver(message, index),
+				message,
+			]),
+		);
+		for (
+			let i = latestAssistantTurnStart(mutationView);
+			i < mutationView.length;
+			i++
+		) {
+			const id = mutationView[i].info.id;
+			if (
+				!thinkingRecovery.restore &&
+				id &&
+				frozenThinkingForProtection.has(id)
+			)
+				continue;
+			for (let p = 0; p < mutationView[i].parts.length; p++) {
+				const part = mutationView[i].parts[p];
+				if (part.kind !== "thinking") continue;
+				const raw = rawById.get(id) as
+					| { content?: { redacted?: boolean }[] }
+					| undefined;
+				const redacted = raw?.content?.some((part) => part.redacted === true);
+				if (
+					!thinkingRecovery.restore &&
+					!redacted &&
+					id &&
+					(reasoningTagsForProtection.get(id) ?? Infinity) <=
+						(args.sessionMeta.clearedReasoningThroughTag ?? 0)
+				)
+					continue;
+				protectedThinkingProxies.add(part);
+			}
+		}
+	}
+	const newTargets = new Map(
+		protectNewTagMutations(
+			mutationView.map((message) => ({
+				info: message.info,
+				parts: message.parts,
+			})),
+			targets,
+			protectedThinkingProxies,
+			args.reasoningClearing?.prefixBound === true,
+		),
+	);
+	// No usage-based release of a held turn here: a pass held for signed
+	// thinking never reaches 95%. The main pass ends the hold in force-band
+	// pressure (piForceBandPressure), and no threshold puts the force band at
+	// or above 95% (see escalation-bands.test.ts). The fit reruns either strip
+	// (forceSignedRebuildForFit) or keep the main pass's reading and hold; the
+	// unknown-usage recovery rerun, the one with a new reading, follows only an
+	// unheld main pass (see the outgoing fit reclaim).
+	for (const number of identityAdoption.protectedTagNumbers) {
+		if (rewritingSignedPrefix) break;
+		const target = newTargets.get(number);
+		if (!target) continue;
+		// A drop recovered from the deleted tag remains queued. This request must
+		// keep the active bytes already returned; a later execute may change them.
+		// Its own flag, not thinkingDropProtected: that one also keeps a pending
+		// flush signal alive (thinking retries on the next pass), which would make
+		// the next scheduler-deferred pass apply this queued drop as a second bust.
+		newTargets.set(number, {
+			...target,
+			identityRepairProtected: true,
+			thinkingRewriteProtected: true,
+			canDrop: () => false,
+			drop: () => "incomplete",
+			truncate: () => "incomplete",
+			skeletonReal: () => "incomplete",
+			skeletonStripped: () => "incomplete",
+			editMarker: () => "incomplete",
+			editMarkerStripped: () => "incomplete",
+			setContent: () => false,
+		});
+	}
+	if (thinkingRecovery.restore && !rewritingSignedPrefix) {
+		transcript.commit();
+		restoreOriginals = captureOriginalTurn(
+			args.messages as unknown[],
+			(message) => (message as { content: unknown }).content,
+			(message, content) => {
+				(message as { content: unknown }).content = content;
+			},
+		);
+	}
 
 	// Legacy dropped-tool skeletons (argument marker) convert to the
 	// real-or-absent rule only on a pass whose HARD fold executed and loses the
@@ -5728,31 +11164,114 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// crash between the two leaves the tags legacy until the next HARD fold.
 	// Either way the next served request already carries the fold's new cached
 	// prefix, so it is a cache bust regardless of the tool bytes.
-	if (foldBustsServedPrefixThisPass) {
-		try {
-			let converted = 0;
-			args.db
-				.transaction(() => {
-					converted = convertLegacyToolSkeletons(
-						args.db,
+	// Delay both conversion paths until branch reconciliation has restored any
+	// abandoned drops; their target methods can change the outgoing tool pairs.
+	const applyExistingToolConversions = () => {
+		const tLegacyToolConversion = performance.now();
+		if (foldBustsServedPrefixThisPass) {
+			const savedRemovalInputs = nativeRemovalInputs;
+			try {
+				// Marker writes share the conversion transaction. Publish their in-memory
+				// view only with that commit, not with a nested savepoint that may roll back.
+				nativeRemovalInputs = savedRemovalInputs && new Map(savedRemovalInputs);
+				let converted = 0;
+				args.db
+					.transaction(() =>
+						removalBatch((flush) => {
+							converted = convertLegacyToolSkeletons(
+								args.db,
+								args.sessionId,
+								targets,
+								{
+									prepareRemovals: (rows) =>
+										preparePiToolRemovalChecks({
+											db: args.db,
+											rows,
+											targets,
+											messages: args.messages,
+											prepare: transcript.prepareToolRemovalMeasurements,
+										}),
+									// A full drop with a recorded tool-pair removal was removed, not
+									// served as a marker. Keep it full even when this pass's model
+									// must keep tool pairs, so passes that can remove it still do
+									// and the placeholder strip never sees its call come back.
+									// Unreadable removal records keep every full drop as it is.
+									keepFullDrop: (callId) =>
+										nativeRemovalInputs === undefined ||
+										(callId !== null &&
+											authorizePiToolRemoval({
+												db: args.db,
+												sessionId: args.sessionId,
+												callId,
+												saved: nativeRemovalInputs,
+												canApply: false,
+											}) === true),
+								},
+							).size;
+							flush();
+						}),
+					)
+					.immediate();
+				if (converted > 0) {
+					sessionLog(
 						args.sessionId,
-						targets,
-					).size;
-				})
-				.immediate();
-			if (converted > 0) {
+						`pi HARD fold converted ${converted} legacy dropped-tool skeleton(s) to real-or-absent`,
+					);
+				}
+			} catch (error) {
+				nativeRemovalInputs = savedRemovalInputs;
 				sessionLog(
 					args.sessionId,
-					`pi HARD fold converted ${converted} legacy dropped-tool skeleton(s) to real-or-absent`,
+					`pi legacy dropped-tool skeleton conversion failed (kept legacy bytes): ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
-		} catch (error) {
-			sessionLog(
-				args.sessionId,
-				`pi legacy dropped-tool skeleton conversion failed (kept legacy bytes): ${error instanceof Error ? error.message : String(error)}`,
-			);
 		}
-	}
+
+		logTransformTiming(
+			args.sessionId,
+			"convertLegacyToolSkeletons",
+			tLegacyToolConversion,
+		);
+		if (
+			args.sessionMeta.isSubagent &&
+			isCacheBustingPass &&
+			!protectedSignedPrefix &&
+			!args.compactionOff
+		) {
+			const savedRemovalInputs = nativeRemovalInputs;
+			try {
+				nativeRemovalInputs = savedRemovalInputs && new Map(savedRemovalInputs);
+				const converted = args.db
+					.transaction(() =>
+						removalBatch((flush) => {
+							const conversions = prepareAgedToolSkeletonConversions(
+								args.db,
+								args.sessionId,
+								newTargets,
+								{
+									prepareRemovals: (rows) =>
+										preparePiToolRemovalChecks({
+											db: args.db,
+											rows,
+											targets: newTargets,
+											messages: args.messages,
+											prepare: transcript.prepareToolRemovalMeasurements,
+										}),
+								},
+							);
+							conversions.persist(args.db);
+							flush();
+							return conversions.converted.size;
+						}),
+					)
+					.immediate();
+				if (converted > 0) recordFirstApplicationWireEdit(true);
+			} catch (error) {
+				nativeRemovalInputs = savedRemovalInputs;
+				throw error;
+			}
+		}
+	};
 
 	// 1b. Note-nudge `commit_detected` trigger. Mirrors OpenCode's logic
 	// in `tag-messages.ts` + `transform.ts:677-690`: only fire on the
@@ -5793,7 +11312,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// Normal drains wait while this session's historian is in flight. Force
 	// materialization and successfully executed m[0] folds may bypass that veto.
 	//
-	// PEEK-then-drain-on-success pattern (Oracle audit Round 8 #6):
+	// PEEK-then-drain-on-success pattern:
 	// the signal is only deleted AFTER applyPendingOperations succeeds.
 	// If the call throws, the flag survives so the next pass retries.
 	//
@@ -5813,33 +11332,211 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			hasPendingMaterializeSignal ||
 			foldExecutedThisPass ||
 			firstRenderBust);
-	const pendingOps = shouldReadPendingOps
-		? getPendingOps(args.db, args.sessionId)
-		: [];
-	const protectionWindowForPass = getProtectionWindowForSession(
-		args.db,
-		args.sessionId,
-		protectionFloorResolution.floor,
-	);
-	const protectedTagNumbersForPass = usesTokenProtection
-		? protectionWindowForPass.protectedTagNumbers
-		: newestActiveTagNumbersByCount(
-				getActiveTagsBySession(args.db, args.sessionId),
-				args.protectedTags,
-			);
-	const pendingOperationTags =
-		pendingOps.length > 0
-			? getTagsForPendingOperations(
-					args.db,
-					args.sessionId,
-					pendingOps.map((operation) => operation.tagId),
-					usesTokenProtection ? 0 : args.protectedTags,
-					RECENT_TOOL_SKELETON_WINDOW,
-				)
+	const readPendingDropState = () => {
+		const pendingOps = shouldReadPendingOps
+			? getPendingOps(args.db, args.sessionId)
 			: [];
+		const protectedToolTags = protectedToolTagNumbers(
+			getActiveTagsBySession(args.db, args.sessionId),
+			args.protectedTools,
+		);
+		for (const number of identityAdoption.protectedTagNumbers)
+			protectedToolTags.add(number);
+		const protectionWindowForPass = getProtectionWindowForSession(
+			args.db,
+			args.sessionId,
+			protectionFloorResolution.floor,
+		);
+		const protectedTagNumbersForPass = usesTokenProtection
+			? protectionWindowForPass.protectedTagNumbers
+			: newestActiveTagNumbersByCount(
+					getActiveTagsBySession(args.db, args.sessionId),
+					args.protectedTags,
+				);
+		const pendingOperationTags =
+			pendingOps.length > 0
+				? getTagsForPendingOperations(
+						args.db,
+						args.sessionId,
+						pendingOps.map((operation) => operation.tagId),
+						usesTokenProtection ? 0 : args.protectedTags,
+						RECENT_TOOL_SKELETON_WINDOW,
+					)
+				: [];
+		return {
+			pendingOps,
+			protectedToolTags,
+			protectionWindowForPass,
+			protectedTagNumbersForPass,
+			pendingOperationTags,
+		};
+	};
+	const executeReclaimSnapshot = readPendingDropState();
+	if (!args.sessionMeta.isSubagent && args.schedulerDecision === "execute") {
+		args.evaluateHistorianBeforeReclaim?.({
+			activeTags: getActiveTagsBySession(args.db, args.sessionId),
+			eligiblePendingDropTagIds,
+			strictThinkingKept: protectedSignedPrefix,
+		});
+	}
+	rideSignals.executeReclaim = originateExecuteReclaim({
+		db: args.db,
+		sessionId: args.sessionId,
+		primaryExecute:
+			!args.sessionMeta.isSubagent &&
+			args.schedulerDecision === "execute" &&
+			args.contextUsage.percentage < forceMaterializationPercentage,
+		alreadyBusting: isCacheBustingPass || identityRebuild,
+		summaryCanCome:
+			args.sessionMeta.compartmentInProgress ||
+			inFlightHistorian.has(args.sessionId) ||
+			((prefixPreflightContended || protectedSignedPrefix) &&
+				(deferredHistoryRefreshSessions.has(args.sessionId) ||
+					deferredMaterializationSessions.has(args.sessionId) ||
+					historyRefreshSessions.has(args.sessionId))) ||
+			readExecuteReclaimState(args.db, args.sessionId).floorOrdinal !== null,
+		reclaimableTokens: estimateExecuteReclaimTokens({
+			db: args.db,
+			sessionId: args.sessionId,
+			pendingOps: executeReclaimSnapshot.pendingOps,
+			tags: executeReclaimSnapshot.pendingOperationTags,
+			targets: newTargets,
+			protectedTagIds: new Set([
+				...executeReclaimSnapshot.protectedTagNumbersForPass,
+				...executeReclaimSnapshot.protectedToolTags,
+			]),
+			probePreparation: (targets) => {
+				const saved = nativeRemovalInputs;
+				const rollback = Symbol("execute removal probe");
+				const allowed = new Set<number>();
+				try {
+					// Exercise every candidate's marker write under one writer lock,
+					// then roll back the document write and restore nativeRemovalInputs.
+					nativeRemovalInputs = saved && new Map(saved);
+					probingExecuteRemoval = true;
+					args.db
+						.transaction(() =>
+							removalBatch((flush) => {
+								for (const [number, target] of targets) {
+									if (target.prepareDrop?.() !== false) allowed.add(number);
+								}
+								flush();
+								throw rollback;
+							}),
+						)
+						.immediate();
+				} catch (error) {
+					if (error !== rollback) allowed.clear();
+				} finally {
+					nativeRemovalInputs = saved;
+					probingExecuteRemoval = false;
+				}
+				return allowed;
+			},
+		}),
+		usableWindow:
+			args.usableSoft ??
+			args.contextUsage.inputTokens / (args.contextUsage.percentage / 100),
+	});
+	if (rideSignals.executeReclaim) {
+		isCacheBustingPass = reclaimRidePermitted(rideSignals, ridePermissionGate);
+		publishedWorkDrainAllowed = isCacheBustingPass;
+		noteServedPermission();
+		shouldRunHeuristics ||= isCacheBustingPass && args.heuristics !== undefined;
+		stripUnheldSignedTurnOnBust();
+		applyTemporalOnRide();
+	}
+	// Branch restoration rides the final permission, including late execute and
+	// signed-prefix rebuilds. Refresh the drain's tag and protection snapshots to
+	// include restored content; abandoned queued drops were cancelled before pricing.
+	if (
+		reconcilePiDropBranches(
+			args.db,
+			args.sessionId,
+			dropBranchIds,
+			isCacheBustingPass && !protectedSignedPrefix,
+		)
+	) {
+		args.tagger.cleanup(args.sessionId);
+		args.tagger.initFromDb(args.sessionId, args.db);
+		nativeRemovalInputs = getNativeReplayState(
+			args.db,
+			args.sessionId,
+		).toolInputs;
+		recordFirstApplicationWireEdit(true);
+	}
+	applyExistingToolConversions();
+	const {
+		pendingOps,
+		protectedToolTags,
+		protectionWindowForPass,
+		protectedTagNumbersForPass,
+		pendingOperationTags,
+	} = readPendingDropState();
+	const tReclaimDistance = performance.now();
+	const reclaimDistance = isCacheBustingPass
+		? toolReclaimDistanceEntries(mutationView, targets)
+		: [];
+	logTransformTiming(
+		args.sessionId,
+		"toolReclaimDistanceEntries",
+		tReclaimDistance,
+	);
+
 	const deferredMaterialize =
 		canConsumeDeferredLate && deferredMaterializationWasPending;
 	const shouldApplyPendingOps = publishedWorkDrainAllowed;
+	// The emergency planner reads the provider's measure of the previous
+	// request, while the queued drops landing first take content out of the
+	// request this pass serves. Measure the tagged content before anything
+	// lands, so the planner takes exactly that removed mass off the reading
+	// instead of treating it as fixed. Unlike OpenCode, Pi's targets do not name
+	// the reasoning a drop takes off the request, so that reasoning stays in the
+	// floor: the floor can only be too high, which may skip a pass but never
+	// drops more than needed. Only the queued drops' own tags can leave in the
+	// drain, so only they are measured, and only on a pass where the planner can
+	// run and the drain has work. A latched emergency episode is no reason to
+	// skip: the drain applying something is what rearms it.
+	const emergencyPlannerMayRun =
+		shouldRunHeuristics &&
+		args.heuristics !== undefined &&
+		args.forceMaterialization === true &&
+		args.emergencyCeilingTokens !== undefined &&
+		args.emergencyCeilingTokens > 0;
+	// Tags the previous reading never measured (the newest step's output and
+	// text): they must not lower the planner's fixed floor.
+	const tagsNewerThanReading = emergencyPlannerMayRun
+		? tagsSinceReading(transcript.messages, newTargets)
+		: undefined;
+	const queuedDropTags = new Set(pendingOps.map((op) => op.tagId));
+	// Images inside tool results are mass the emergency drop can remove, so
+	// both the planner and the measurement before the drain count them. During
+	// provider-overflow recovery they count at their serialized size, the units
+	// of recovery's own request estimate; otherwise at the per-image token cost
+	// the provider's reading of the request reflects. Only images the request
+	// carries count: one the processed-image strip froze, or one the model cannot
+	// take, goes out as text and is no image mass (piMessagesWithWireImages).
+	const emergencyToolImageTokens = () => {
+		const sent = piMessagesWithWireImages(workingMessages, {
+			modelAcceptsImages: args.modelAcceptsImages !== false,
+			strippedMessage: imageStrippedMessage,
+		});
+		return args.providerOverflowRecovery === true
+			? piRecoveryToolImageTokens(sent)
+			: piToolImageCostTokens(sent);
+	};
+	const emergencyServedBeforeDrain =
+		emergencyPlannerMayRun && shouldApplyPendingOps && queuedDropTags.size > 0
+			? snapshotPiEmergencyServedMass(
+					getPiActiveTagSnapshotView(args.db, args.sessionId).filter(
+						(tag) =>
+							queuedDropTags.has(tag.tagNumber) &&
+							!tagsNewerThanReading?.has(tag.tagNumber),
+					),
+					newTargets,
+					emergencyToolImageTokens(),
+				)
+			: undefined;
 	mutationGateObserverForTests?.({
 		foldDue: foldDueDecision.value,
 		foldExecuted: foldExecutedThisPass,
@@ -5851,7 +11548,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	});
 	if (shouldApplyPendingOps) {
 		const applyReason = hasPendingMaterializeSignal
-			? "explicit_flush"
+			? `pending_materialization origin=${pendingMaterializationOrigin(pendingMaterializationSessions, args.sessionId)}`
 			: deferredMaterialize
 				? "deferred_publication"
 				: args.forceMaterialization
@@ -5866,22 +11563,31 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		pendingDecisionLogObserverForTests?.(pendingDecisionLog);
 		try {
 			const tApplyPending = performance.now();
-			pendingOpsDidMutate = applyPendingOperations(
-				args.sessionId,
-				args.db,
-				targets,
-				args.contextUsage.percentage >= 95
-					? newestCtxReduceTagNumbers(getTagsBySession(args.db, args.sessionId))
-					: protectedTagNumbersForPass,
-				pendingOperationTags,
-				pendingOps,
-				[],
-				new Set(),
-				(reduction) => droppedTokenReductions.push(reduction),
-				(diagnostics) => {
-					pendingBatchCommitted = true;
-					pendingBatchTotal = diagnostics.total;
-				},
+			pendingOpsDidMutate = applyToolRemovalGroup(() =>
+				applyPendingOperations(
+					args.sessionId,
+					args.db,
+					newTargets,
+					new Set([
+						...(args.contextUsage.percentage >= 95
+							? []
+							: protectedTagNumbersForPass),
+						...protectedToolTags,
+						...identityAdoption.protectedTagNumbers,
+					]),
+					pendingOperationTags,
+					pendingOps,
+					[],
+					new Set(),
+					(reduction) => droppedTokenReductions.push(reduction),
+					(diagnostics) => {
+						pendingBatchCommitted = true;
+						pendingBatchTotal = diagnostics.total;
+					},
+					(eligible) => {
+						eligiblePendingDropTagIds = eligible;
+					},
+				),
 			);
 			if (pendingOpsDidMutate) {
 				droppedCount += pendingOps.length;
@@ -5895,6 +11601,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			executedWorkThisPass ||= pendingBatchCommitted;
 			// A normal false return can mean writer admission was busy or a committed
 			// no-op. Only onBatchComplete acknowledges the pending stage.
+			pendingOpsAppliedThisPass = pendingBatchCommitted;
+			materializationSatisfiedThisPass = pendingBatchCommitted;
 		} catch (err) {
 			sessionLog(
 				args.sessionId,
@@ -5934,12 +11642,45 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		`targets=${targetTagNumbers.length} fetched=${flushedDroppedTags.length}`,
 	);
 	const tFlushed = performance.now();
-	didMutateFromFlushedStatuses = applyFlushedStatuses(
-		args.sessionId,
-		args.db,
-		targets,
-		flushedDroppedTags,
-	);
+	runPersistedReplayStage("flushed-status-failure", undefined, () => {
+		const render = () =>
+			applyFlushedStatuses(
+				args.sessionId,
+				args.db,
+				targets,
+				flushedDroppedTags,
+			);
+		const savedRemovalInputs = nativeRemovalInputs;
+		const needsRemovalPreparation =
+			savedRemovalInputs !== undefined &&
+			flushedDroppedTags.some(
+				(tag) =>
+					tag.type === "tool" &&
+					tag.dropMode === "full" &&
+					savedRemovalInputs.get(tag.messageId) !== NATIVE_TOOL_REMOVAL_MARKER,
+			);
+		// Replaying existing permissions does not need a new write transaction.
+		if (!isCacheBustingPass || !needsRemovalPreparation) return render();
+		try {
+			// Eager markers and rendering have one failure boundary. A failed render
+			// must not publish durable or in-memory permission for unvisited calls.
+			nativeRemovalInputs = savedRemovalInputs && new Map(savedRemovalInputs);
+			return args.db
+				.transaction(() =>
+					removalBatch((flush) => {
+						prepareFlushedToolRemovals(targets, flushedDroppedTags);
+						flush();
+						return render();
+					}),
+				)
+				.immediate();
+		} catch (error) {
+			nativeRemovalInputs = savedRemovalInputs;
+			// Publication failed before rendering; retain the legacy per-call fallback.
+			if (error instanceof PiToolRemovalBatchError) return render();
+			throw error;
+		}
+	});
 	logTransformTiming(args.sessionId, "applyFlushedStatuses", tFlushed);
 	logTransformTiming(args.sessionId, "batchFinalize:flushed", tFlushed);
 
@@ -5953,10 +11694,41 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// `replayClearedReasoning` + `replayStrippedInlineThinking`
 	// in transform-postprocess-phase.ts.
 	const messageIdToMaxTag = buildMessageIdToMaxTag(targets);
+
+	// Pi rebuilds messages from raw history on every request. Replay persisted
+	// caveman compression first, then remove inline reasoning again. Compression
+	// reads pristine source, so running it last would restore reasoning text that
+	// an earlier request removed under the persisted reasoning-clear tag cutoff.
+	if (args.heuristics?.caveman?.enabled && !args.isSubagent) {
+		const tCavemanReplay = performance.now();
+		try {
+			const tags = getTagsByNumbers(args.db, args.sessionId, targetTagNumbers);
+			const replayed = replayCavemanCompression(
+				args.sessionId,
+				args.db,
+				targets,
+				tags,
+			);
+			if (replayed > 0) {
+				sessionLog(
+					args.sessionId,
+					`caveman replay: ${replayed} tags re-compressed from source`,
+				);
+			}
+		} catch (err) {
+			sessionLog(
+				args.sessionId,
+				`caveman replay failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+		logTransformTiming(args.sessionId, "cavemanReplay", tCavemanReplay);
+	}
+
 	if (args.reasoningClearing) {
 		try {
 			const tReplayReasoning = performance.now();
 			const clearedReplay = replayClearedReasoningPi({
+				protectLatestTurn: false,
 				db: args.db,
 				sessionId: args.sessionId,
 				messages: workingMessages,
@@ -5964,6 +11736,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				piMessageStableId: stableIdResolver,
 			});
 			const inlineReplay = replayStrippedInlineThinkingPi({
+				protectLatestTurn: false,
 				db: args.db,
 				sessionId: args.sessionId,
 				messages: workingMessages,
@@ -5995,46 +11768,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 	}
 
-	// 3c. Caveman compression replay (cache-stable, runs on EVERY pass).
-	// applyPiHeuristicCleanup persists per-tag caveman_depth on execute
-	// passes, but the actual compressed text only lives in memory; on
-	// the next defer pass the AgentMessage[] is rebuilt fresh from the
-	// JSONL and arrives uncompressed. Without replay, every defer pass
-	// after a caveman pass would bust the provider cache prefix because
-	// the compressed text vanishes and reverts to the original.
-	//
-	// Mirrors OpenCode's `replayCavemanCompression` call in
-	// transform.ts:793. Idempotent — `cavemanCompress(originalText, level)`
-	// is deterministic, so replay produces the exact text the original
-	// execute pass produced, regardless of how many times it runs.
-	if (args.heuristics?.caveman?.enabled && !args.isSubagent) {
-		const tCavemanReplay = performance.now();
-		try {
-			// P0 perf: caveman replay only acts on tags whose tag_number is in
-			// `targets`, so fetch just that slice instead of the whole session
-			// (~50k rows on long sessions).
-			const tags = getTagsByNumbers(args.db, args.sessionId, targetTagNumbers);
-			const replayed = replayCavemanCompression(
-				args.sessionId,
-				args.db,
-				targets,
-				tags,
-			);
-			if (replayed > 0) {
-				sessionLog(
-					args.sessionId,
-					`caveman replay: ${replayed} tags re-compressed from source`,
-				);
-			}
-		} catch (err) {
-			sessionLog(
-				args.sessionId,
-				`caveman replay failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
-			);
-		}
-		logTransformTiming(args.sessionId, "cavemanReplay", tCavemanReplay);
-	}
-
 	// 3d. Cleanup stages NOT applicable to Pi (intentionally omitted):
 	//
 	// - stripStructuralNoise: removes OpenCode AI-SDK-specific part
@@ -6058,10 +11791,17 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	let routineCleanupApplied = false;
 	let heuristicsResult: PiHeuristicCleanupResult | null = null;
 	const tActiveTags = performance.now();
-	// Load the canonical tag set once after pending operations. Heuristics use its
-	// active projection; Channel-1 baseline construction reuses the full set.
-	const allTagsForPass = getTagsBySession(args.db, args.sessionId);
-	const activeTags = allTagsForPass.filter((tag) => tag.status === "active");
+	// Read one immutable snapshot of the session's tags before heuristics change
+	// their statuses. Active tags have full rows; other tags keep only the identity
+	// and size/token fields needed to protect tags and match them to request parts.
+	const allTagsForPass = getPiPassTagSnapshotView(args.db, args.sessionId);
+	// Same rows as filtering allTagsForPass by status, kept current from changed
+	// rows instead of walking every tag the session ever had.
+	const activeTags = getPiActiveTagSnapshotView(
+		args.db,
+		args.sessionId,
+		allTagsForPass,
+	);
 	logTransformTiming(
 		args.sessionId,
 		"getTagsBySessionSnapshot",
@@ -6094,14 +11834,22 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	if (shouldRunHeuristics && args.heuristics) {
 		try {
 			const tHeuristic = performance.now();
+			const providerOverflow = args.providerOverflowRecovery === true;
+			const recoveryCalibration = sessionDecisionCalibration(
+				args.db,
+				args.sessionId,
+			);
 			const independentMutationBeforeHeuristics =
-				pendingOpsDidMutate || foldBustsServedPrefixThisPass;
-			// A queued drop or completed hard fold already changes provider-visible
-			// bytes on this pass. Rearm so accumulated candidates join that same cache
-			// rebuild instead of waiting for a new pressure period. Do not treat frozen
-			// status replay as a new mutation: Pi rebuilds raw messages every pass, so
-			// replay is expected restoration and must not authorize another emergency
-			// batch on every pass.
+				pendingOpsDidMutate ||
+				systemPrefixChangedThisPass ||
+				requestToolListChanged ||
+				foldBustsServedPrefixThisPass ||
+				identityRebuild ||
+				firstRenderBust;
+			// Applied work, new identity numbers or a missing cache already
+			// cost a rebuild. Under force pressure, reset the saved emergency
+			// sample so accumulated cleanup joins this pass. Restoring previously
+			// served drops is not new work and must not start another batch.
 			if (
 				args.forceMaterialization === true &&
 				independentMutationBeforeHeuristics &&
@@ -6118,58 +11866,76 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						getEmergencyInputSample(args.db, args.sessionId) === 0
 					: args.sessionMeta.isSubagent || !routinePressureAlreadyApplied) ||
 				hasPendingMaterializeSignal ||
+				rideSignals.explicitFlush ||
 				deferredMaterialize ||
 				independentMutationBeforeHeuristics;
-			heuristicsResult = applyPiHeuristicCleanup(
-				args.sessionId,
-				args.db,
-				targets,
-				args.messages,
-				{
-					protectedTags: args.protectedTags,
-					protectedCutoff: usesTokenProtection
-						? protectionWindowForPass.cutoff
-						: undefined,
-					routine: routineCleanupApplied,
-					staleReduceStripEnabled: args.canUseEmptySentinels,
-					// Tiered emergency drop fires only at the derived force band AND when the
-					// ceiling is known. forceMaterialization already incorporates
-					// the derived force-band / emergency condition for Pi (primary-equivalent).
-					emergency:
-						args.forceMaterialization === true &&
-						args.emergencyCeilingTokens !== undefined &&
-						args.emergencyCeilingTokens > 0
-							? {
-									currentTotalInputTokens: args.contextUsage.inputTokens,
-									ceilingTokens: args.emergencyCeilingTokens,
-									usagePercentage: args.contextUsage.percentage,
-								}
+			heuristicsResult = applyToolRemovalGroup(() =>
+				applyPiHeuristicCleanup(
+					args.sessionId,
+					args.db,
+					newTargets,
+					args.messages,
+					{
+						protectedTags: args.protectedTags,
+						prepareToolRemovalMeasurements:
+							transcript.prepareToolRemovalMeasurements,
+						protectedToolTags,
+						protectedCutoff: usesTokenProtection
+							? protectionWindowForPass.cutoff
 							: undefined,
-					caveman: args.isSubagent ? undefined : args.heuristics.caveman,
-				},
-				activeTags,
-				stableIdResolver,
+						routine: routineCleanupApplied,
+						staleReduceStripEnabled: true,
+						onStaleReduceEdit: recordStaleReduceEdit,
+						// Tiered emergency drop fires only at the derived force band AND when the
+						// ceiling is known. For Pi, forceMaterialization already includes
+						// the derived force-band and emergency conditions.
+						emergency:
+							args.forceMaterialization === true &&
+							args.emergencyCeilingTokens !== undefined &&
+							args.emergencyCeilingTokens > 0
+								? {
+										currentTotalInputTokens: args.contextUsage.inputTokens,
+										ceilingTokens: args.emergencyCeilingTokens,
+										usagePercentage: args.contextUsage.percentage,
+										passAlreadyPriced: independentMutationBeforeHeuristics,
+										toolImageTokens: emergencyToolImageTokens(),
+										fitCalibration: providerOverflow
+											? piRecoveryFitCalibration(recoveryCalibration)
+											: undefined,
+										servedBeforePass: emergencyServedBeforeDrain,
+										sinceReading: tagsNewerThanReading,
+									}
+								: undefined,
+						caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
+					},
+					activeTags,
+					stableIdResolver,
+				),
 			);
 			if (
 				!routineCleanupApplied &&
 				heuristicsResult.emergencyDroppedTools > 0
 			) {
-				const ridingCleanup = applyPiHeuristicCleanup(
-					args.sessionId,
-					args.db,
-					targets,
-					args.messages,
-					{
-						protectedTags: args.protectedTags,
-						protectedCutoff: usesTokenProtection
-							? protectionWindowForPass.cutoff
-							: undefined,
-						routine: true,
-						staleReduceStripEnabled: args.canUseEmptySentinels,
-						caveman: args.isSubagent ? undefined : args.heuristics.caveman,
-					},
-					getActiveTagsBySession(args.db, args.sessionId),
-					stableIdResolver,
+				const ridingCleanup = applyToolRemovalGroup(() =>
+					applyPiHeuristicCleanup(
+						args.sessionId,
+						args.db,
+						newTargets,
+						args.messages,
+						{
+							protectedTags: args.protectedTags,
+							protectedToolTags,
+							protectedCutoff: usesTokenProtection
+								? protectionWindowForPass.cutoff
+								: undefined,
+							routine: true,
+							staleReduceStripEnabled: true,
+							onStaleReduceEdit: recordStaleReduceEdit,
+							caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
+						},
+						getActiveTagsBySession(args.db, args.sessionId),
+						stableIdResolver,
+					),
 				);
 				heuristicsResult = {
 					droppedTools:
@@ -6219,7 +11985,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			if (heuristicsResult.droppedTokenReductions.length > 0) {
 				droppedTokenReductions.push(...heuristicsResult.droppedTokenReductions);
 			}
-			if (heuristicMutationCount > 0) heuristicOrReasoningDidMutate = true;
+			if (heuristicMutationCount > heuristicsResult.droppedStaleReduceCalls) {
+				recordFirstApplicationWireEdit(true);
+			}
 			heuristicsExecuted = true;
 			executedWorkThisPass = true;
 			if (currentTurnId !== null) {
@@ -6232,6 +12000,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				`droppedTools=${heuristicsResult.droppedTools} deduplicatedTools=${heuristicsResult.deduplicatedTools} droppedInjections=${heuristicsResult.droppedInjections} staleReduce=${heuristicsResult.droppedStaleReduceCalls} compressedTextTags=${heuristicsResult.compressedTextTags} mutatedTextTags=${heuristicsResult.mutatedTextTags}`,
 			);
 		} catch (err) {
+			if (err instanceof PiToolRemovalBatchError) throw err;
 			sessionLog(
 				args.sessionId,
 				`heuristic cleanup failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
@@ -6270,22 +12039,63 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// wire on a pass that already dropped tools (inconsistent + a missed
 	// same-pass mutation). shouldRunHeuristics is the broader, correct set.
 	let reasoningPersistenceFailed = false;
-	if (args.reasoningClearing && shouldRunHeuristics && routineCleanupApplied) {
+	let reasoningBudgetCutoffThisPass = 0;
+	const nativeBudgetClearingAllowed = Boolean(
+		args.reasoningClearing && args.reasoningClearing.prefixBound !== true,
+	);
+	if (
+		args.reasoningClearing &&
+		nativeBudgetClearingAllowed &&
+		shouldRunHeuristics &&
+		routineCleanupApplied &&
+		!protectedSignedPrefix
+	) {
 		const rollbackReasoning = captureReasoningMutationRollback(workingMessages);
 		try {
 			const tClearReasoning = performance.now();
 			const prevWatermark = args.sessionMeta.clearedReasoningThroughTag ?? 0;
-			const clearOutcome = clearOldReasoningPi({
+			// Both lanes share one replayed watermark, so both use the same bound:
+			// below the newest assistant, and on prefix-bound models below the
+			// first assistant that would leave a gap in the cleared prefix.
+			const prefixBound = args.reasoningClearing.prefixBound === true;
+			const bindingStripped = prefixBound
+				? frozenBindingEntryIds(args.db, args.sessionId)
+				: new Set<string>();
+			const nativeGone = getNativeReplayState(
+				args.db,
+				args.sessionId,
+			).reasoningIds;
+			const maxCutoff = piReasoningClearCutoff({
+				protectLatestTurn: activeThinkingTurn,
 				messages: workingMessages,
 				messageIdToMaxTag,
-				clearReasoningAge: args.reasoningClearing.clearReasoningAge,
+				keepReasoningTokens:
+					args.reasoningClearing.keepReasoningTokens ??
+					DEFAULT_KEEP_REASONING_TOKENS,
+				proseRatio: sessionDecisionCalibration(args.db, args.sessionId)
+					.proseRatio,
 				piMessageStableId: stableIdResolver,
+				prefixBound,
+				anthropic: args.canUseEmptySentinels || prefixBound,
+				alreadyGone: (id) => bindingStripped.has(id) || nativeGone.has(id),
 			});
-			const stripOutcome = stripInlineThinkingPi({
+			reasoningBudgetCutoffThisPass = maxCutoff;
+			const clearOutcome = clearOldReasoningPi({
+				protectLatestTurn: activeThinkingTurn,
 				messages: workingMessages,
 				messageIdToMaxTag,
-				clearReasoningAge: args.reasoningClearing.clearReasoningAge,
 				piMessageStableId: stableIdResolver,
+				maxCutoff,
+			});
+			// The inline strip rewrites assistant text, an edit of an earlier
+			// message, so it never starts on a prefix-bound model; the cutoff
+			// above already stops below any text it could reach on replay.
+			const stripOutcome = stripInlineThinkingPi({
+				protectLatestTurn: activeThinkingTurn,
+				messages: workingMessages,
+				messageIdToMaxTag,
+				piMessageStableId: stableIdResolver,
+				maxCutoff: prefixBound ? 0 : maxCutoff,
 			});
 			const combinedWatermark = Math.max(
 				clearOutcome.newWatermark,
@@ -6307,6 +12117,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				heuristicOrReasoningDidMutate = true;
 				droppedCount += clearOutcome.cleared + stripOutcome.stripped;
 			}
+			// On a prefix-bound model, clearing typed thinking is the
+			// oldest-prefix removal; rewriting text never is.
+			if (stripOutcome.stripped > 0) prefixEditBesidesReasoningTrim = true;
+			if (clearOutcome.cleared > 0 && !prefixBound) {
+				prefixEditBesidesReasoningTrim = true;
+			}
 			if (
 				combinedWatermark > prevWatermark ||
 				clearOutcome.cleared > 0 ||
@@ -6327,6 +12143,31 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 	}
 
+	// Fresh caveman compression in the heuristic cleanup above rebuilds text from
+	// its original source, which brings back inline thinking that the replay at the
+	// start of this pass removed. The fresh strip only reaches this pass's cutoff
+	// (and never runs on prefix-bound models), while every later pass replays up to
+	// the persisted watermark. Strip up to that watermark again so this pass serves
+	// the bytes the next deferred pass will replay. This also covers the rollback
+	// above. Not counted as a new edit: it only restores what replay already removed.
+	if (args.reasoningClearing && shouldRunHeuristics && routineCleanupApplied) {
+		try {
+			replayStrippedInlineThinkingPi({
+				protectLatestTurn: false,
+				db: args.db,
+				sessionId: args.sessionId,
+				messages: workingMessages,
+				messageIdToMaxTag,
+				piMessageStableId: stableIdResolver,
+			});
+		} catch (err) {
+			sessionLog(
+				args.sessionId,
+				`inline thinking re-strip after cleanup failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+	}
+
 	const toolReclaimApplicationOpportunity = isCacheBustingPass;
 	let autoReclaimTargetCount = 0;
 	let autoReclaimDidMutate = false;
@@ -6335,8 +12176,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		const syntheticPendingOps = buildSyntheticToolReclaimOps({
 			db: args.db,
 			sessionId: args.sessionId,
-			targets,
+			targets: newTargets,
 			watermark: reclaimMeta.toolReclaimWatermark ?? 0,
+			protectedToolTags,
 			pendingOps,
 		});
 		// Smart-drops: also reclaim older todowrite/ctx_reduce/meta outputs that
@@ -6345,7 +12187,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		// already-gated drop apply as the age-based sweep above. Dedupe (a tag
 		// can qualify under more than one rule).
 		const editMarkerTagIds = new Set<number>();
-		if (args.smartDrops) {
+		{
 			const recentMessageIds = recentSupersessionOwnerMessageIds(
 				args.db,
 				args.sessionId,
@@ -6354,9 +12196,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			const supersessionOps = buildSupersessionReclaimOps({
 				db: args.db,
 				sessionId: args.sessionId,
-				targets,
+				targets: newTargets,
 				pendingOps,
 				recentMessageIds,
+				protectedToolTags,
 			});
 			for (const op of supersessionOps) {
 				if (!selectedIds.has(op.tagId)) {
@@ -6365,11 +12208,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				}
 			}
 			const editReclaim = buildEditSupersessionReclaim({
+				watermark: reclaimMeta.toolReclaimWatermark ?? 0,
 				db: args.db,
 				sessionId: args.sessionId,
-				targets,
+				targets: newTargets,
 				pendingOps,
 				recentMessageIds,
+				protectedToolTags,
 			});
 			for (const op of editReclaim.ops) {
 				// Drop wins over compress: only compress an edit no earlier rule
@@ -6383,16 +12228,18 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 		autoReclaimTargetCount = syntheticPendingOps.length;
 		if (syntheticPendingOps.length > 0) {
-			autoReclaimDidMutate = applyPendingOperations(
-				args.sessionId,
-				args.db,
-				targets,
-				protectedTagNumbersForPass,
-				undefined,
-				[],
-				syntheticPendingOps,
-				editMarkerTagIds,
-				(reduction) => droppedTokenReductions.push(reduction),
+			autoReclaimDidMutate = applyToolRemovalGroup(() =>
+				applyPendingOperations(
+					args.sessionId,
+					args.db,
+					newTargets,
+					protectedTagNumbersForPass,
+					undefined,
+					[],
+					syntheticPendingOps,
+					editMarkerTagIds,
+					(reduction) => droppedTokenReductions.push(reduction),
+				),
 			);
 			if (autoReclaimDidMutate) {
 				droppedCount += syntheticPendingOps.length;
@@ -6401,25 +12248,93 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 	}
 
-	// 4c. Processed-image replay/detection. Pi carries base64 image data in
-	// user and tool-result parts. Frozen ids replay on every Anthropic pass;
-	// newly aged ids are detected only while this pass is already busting and
-	// are persisted before their bytes are replaced with empty text sentinels.
-	if (args.canUseEmptySentinels) {
+	// 4c. Replace answered images at/below the dropped-tag watermark with
+	// non-empty text markers. Discover new message ids only when this pass is
+	// already allowed to rewrite the prefix, and persist them before editing.
+	// Replay saved ids on every provider and pass so removed bytes cannot return.
+	{
 		const tProcessedImages = performance.now();
 		try {
+			const imagePositionTags = new Map<string, number>();
+			const noteImagePosition = (id: string | undefined, tag: number) => {
+				if (id && tag > (imagePositionTags.get(id) ?? 0))
+					imagePositionTags.set(id, tag);
+			};
+			for (const [tagNumber, target] of targets) {
+				for (const { message, part } of target.mutationParts ?? []) {
+					if (
+						typeof part === "object" &&
+						part !== null &&
+						"kind" in part &&
+						part.kind === "text"
+					)
+						noteImagePosition(message.info.id, tagNumber);
+				}
+			}
+			// Transcript user rows can contain several results and a later user's
+			// text. Associate tool tags with their native occurrences, never that row.
+			const imageToolCoordinates: Array<{
+				id: string | undefined;
+				key: string;
+			}> = [];
+			const imageToolOwners = new Map<string, string>();
+			for (let index = 0; index < workingMessages.length; index++) {
+				const message = workingMessages[index];
+				const id = stableIdResolver(message, index);
+				if (message.role === "assistant" && Array.isArray(message.content)) {
+					for (const part of message.content) {
+						if (part.type !== "toolCall") continue;
+						imageToolOwners.set(part.id, id ?? "");
+						imageToolCoordinates.push({ id, key: `${id ?? ""}\0${part.id}` });
+					}
+				} else if (message.role === "toolResult") {
+					imageToolCoordinates.push({
+						id,
+						key: `${imageToolOwners.get(message.toolCallId) ?? ""}\0${message.toolCallId}`,
+					});
+				}
+			}
+			// Index only owners/calls this rendered pass can ask about. Keep the
+			// pinned historical rows and canonical last-row-wins semantics intact.
+			const imageToolKeys = new Set(imageToolCoordinates.map(({ key }) => key));
+			const imageToolTags = new Map<string, number>();
+			for (const tag of allTagsForPass) {
+				if (tag.type !== "tool") continue;
+				const key = `${tag.toolOwnerMessageId ?? ""}\0${tag.messageId}`;
+				if (imageToolKeys.has(key)) imageToolTags.set(key, tag.tagNumber);
+			}
+			for (const { id, key } of imageToolCoordinates)
+				noteImagePosition(id, imageToolTags.get(key) ?? 0);
+			const protectedImageToolKeys = new Set(
+				activeTags
+					.filter(
+						(tag) =>
+							tag.type === "tool" && protectedToolTags.has(tag.tagNumber),
+					)
+					.map((tag) =>
+						tag.toolOwnerMessageId
+							? `${tag.toolOwnerMessageId}\x00${tag.messageId}`
+							: tag.messageId,
+					),
+			);
 			const imageResult = stripPiProcessedImages({
 				db: args.db,
 				sessionId: args.sessionId,
 				messages: workingMessages,
-				detect: isCacheBustingPass,
+				detect: isCacheBustingPass && !protectedSignedPrefix,
 				watermark: getMaxDroppedTagNumber(args.db, args.sessionId),
-				messageIdToMaxTag,
+				messageIdToMaxTag: imagePositionTags,
+				protectedCutoff: usesTokenProtection
+					? protectionWindowForPass.cutoff
+					: protectedTagNumbersForPass.size > 0
+						? Math.min(...protectedTagNumbersForPass)
+						: null,
+				usagePercentage: args.contextUsage.percentage,
+				protectedToolKeys: protectedImageToolKeys,
 				stableId: stableIdResolver,
+				onFirstApplication: recordFirstApplicationAt,
 			});
 			if (imageResult.newlyStrippedIds.length > 0) {
-				heuristicOrReasoningDidMutate = true;
-				executedWorkThisPass = true;
 				droppedCount += imageResult.stripped;
 			}
 		} catch (err) {
@@ -6435,66 +12350,19 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		);
 	}
 
-	// Caveman renders from pristine source, so frozen reminder cleanup must run
-	// after both its discovery and replay paths, including when cleanup is disabled.
-	const contentDecisions = getPiContentDecisions(args.db, args.sessionId);
-	const undecidedTagNumbers = activeTags
-		.filter(
-			(tag) =>
-				!contentDecisions.has(
-					encodePiContentDecision("reminder-strip", tag.messageId),
-				),
-		)
-		.map((tag) => tag.tagNumber);
-	const legacySources = new Map<number, string>();
-	for (let offset = 0; offset < undecidedTagNumbers.length; offset += 500) {
-		const loaded = getSourceContents(
-			args.db,
-			args.sessionId,
-			undecidedTagNumbers.slice(offset, offset + 500),
-		);
-		for (const [tagNumber, source] of loaded) {
-			legacySources.set(tagNumber, source);
-		}
-	}
-	for (const tag of activeTags) {
-		const target = targets.get(tag.tagNumber);
-		const content = target?.getContent?.();
-		if (!content) continue;
-		const encodedDecision = encodePiContentDecision(
-			"reminder-strip",
-			tag.messageId,
-		);
-		let frozen = contentDecisions.has(encodedDecision);
-		const legacySource = legacySources.get(tag.tagNumber) ?? "";
-		const isLegacyReminderProjection =
-			textIdentityPlan.legacyReminderTagNumbers.has(tag.tagNumber) ||
-			(legacySource.trimStart().startsWith("<!-- +") &&
-				withoutPiLeadingTemporalMarker(`${legacySource}\n`).trim().length ===
-					0);
-		if (
-			!frozen &&
-			isCacheBustingPass &&
-			isLegacyReminderProjection &&
-			freezePiContentDecision(
-				args.db,
-				args.sessionId,
-				"reminder-strip",
-				tag.messageId,
-			)
-		) {
-			contentDecisions.add(encodedDecision);
-			frozen = true;
-		}
-		const stripped = stripSystemInjection(content);
-		if (stripped === null) continue;
-		// Older releases could overwrite source_contents with the stripped body.
-		// Replaying that exact legacy source on defer prevents one unpriced
-		// resurrection; the next reclaim ride freezes the normal decision.
-		const legacyStripped =
-			!frozen && stripTagPrefix(legacySource) === stripTagPrefix(stripped);
-		if (frozen || legacyStripped) target?.setContent(stripped);
-	}
+	// Compression can restore original text, including system reminders that an
+	// earlier request omitted. Reproduce those omissions after compression even
+	// when new cleanup is disabled. Use the original targets: newTargets blocks
+	// newly changing text before signed thinking, but replay must restore the
+	// already-served text to preserve both the signed prefix and the prompt cache.
+	const contentDecisions = replayPiReminderStrips({
+		db: args.db,
+		sessionId: args.sessionId,
+		activeTags,
+		targets,
+		legacyReminderTagNumbers: textIdentityPlan.legacyReminderTagNumbers,
+		cacheBusting: isCacheBustingPass,
+	});
 
 	// 5. Commit tagging mutations back to Pi messages BEFORE injecting
 	// the history block. Otherwise the injection write target is the
@@ -6504,6 +12372,15 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const tTranscriptCommit = performance.now();
 	transcript.commit();
 	logTransformTiming(args.sessionId, "transcriptCommit", tTranscriptCommit);
+	if (
+		applyNativeResponseTagReplayPi({
+			db: args.db,
+			sessionId: args.sessionId,
+			messages: args.messages,
+			canApply: isCacheBustingPass,
+		}) > 0
+	)
+		recordFirstApplicationWireEdit(true);
 
 	// Legacy drop/watermark state does not authorize first native activation.
 	// Use committed canonical inputs, then publish only persisted native decisions.
@@ -6540,7 +12417,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						messageIdToMaxTag,
 						stableId: stableIdResolver,
 						localWatermark: args.sessionMeta.clearedReasoningThroughTag ?? 0,
-						clearReasoningAge: args.reasoningClearing.clearReasoningAge,
+						budgetCutoff: reasoningBudgetCutoffThisPass,
 						omissionAllowed: args.reasoningClearing.nativeReasoningMayClear,
 						canApply: isCacheBustingPass && !reasoningPersistenceFailed,
 						detectAged: shouldRunHeuristics && routineCleanupApplied,
@@ -6549,8 +12426,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				)
 			: 0;
 		if (nativeInputsApplied > 0 || nativeReasoningApplied > 0) {
-			heuristicOrReasoningDidMutate = true;
-			executedWorkThisPass = true;
+			recordFirstApplicationWireEdit(true);
 		}
 	}
 	// Finalize the shared episode after all reclaim producers, including processed
@@ -6569,7 +12445,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		);
 	}
 	if (toolReclaimApplicationOpportunity) {
-		advanceToolReclaimWatermarkToCurrentMax(args.db, args.sessionId);
+		advanceToolReclaimWatermarkByDistance(
+			args.db,
+			args.sessionId,
+			reclaimDistance,
+			args.reclaimUsableWindow ?? 0,
+		);
 	}
 	if (autoReclaimTargetCount > 0) {
 		sessionLog(
@@ -6590,8 +12471,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// reassignment), so positional entryIds[i] is still authoritative at build time.
 	//
 	// Two maps because the consumers have DIFFERENT identity contracts:
-	//   1. postCommitStableIdByRef (FULL fallback via resolvePiStableId, incl.
-	//      pi-msg-* index ids) — for stripPiDroppedPlaceholderMessages, which needs
+	//   1. postCommitStableIdByRef (FULL fallback via stableIdResolver, incl.
+	//      the pass's pi-msg-* fallback ids) — for stripPiDroppedPlaceholderMessages, which needs
 	//      a stable id for EVERY message (skip-on-miss + legacy path).
 	//   2. postCommitEntryIdByRef (REAL SessionEntry ids ONLY, no pi-msg-* fallback)
 	//      — for sticky reminder / note nudges / auto-search. These must fall to
@@ -6606,12 +12487,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	for (let i = 0; i < args.messages.length; i++) {
 		const m = args.messages[i];
 		if (!m || typeof m !== "object") continue;
-		const id = resolvePiStableId(
-			m,
-			i,
-			args.entryIds,
-			args.entryIdByRef ?? undefined,
-		);
+		const id = stableIdResolver(m, i);
 		if (id) postCommitStableIdByRef.set(m as object, id);
 		const lkgId = args.lkgEntryIds?.[i];
 		if (lkgId) lkgEntryIdByRef.set(m as object, lkgId);
@@ -6676,38 +12552,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						m0ModelKeyNew: preFoldInjectionResult.m0ModelKeyNew ?? null,
 					}
 				: wireInjectionResult;
-			// Temporal markers are derived before history injection trims raw messages.
-			// If that trim promotes a user message to the raw-history head, its marker
-			// was based on a predecessor that is no longer visible. Remove it now so the
-			// marker-applying pass matches the next pass, where trimming happens first.
-			if (
-				args.temporalAwareness &&
-				isCacheBustingPass &&
-				injectionResult.skippedVisibleMessages > 0
-			) {
-				const firstRetainedMessage =
-					args.messages[injectionResult.syntheticLeadingCount];
-				const id =
-					firstRetainedMessage && typeof firstRetainedMessage === "object"
-						? postCommitStableIdByRef.get(firstRetainedMessage)
-						: undefined;
-				if (
-					id &&
-					firstRetainedMessage !== null &&
-					typeof firstRetainedMessage === "object" &&
-					stripPiLeadingTemporalMarker({ ...firstRetainedMessage }) &&
-					freezePiContentDecision(
-						args.db,
-						args.sessionId,
-						"seam-temporal-strip",
-						id,
-					)
-				) {
-					contentDecisions.add(
-						encodePiContentDecision("seam-temporal-strip", id),
-					);
-				}
-			}
 			// A prior trim's marker removal remains authoritative after caveman
 			// restores pre-trim source, even when this pass trims nothing late.
 			for (const message of args.messages) {
@@ -6722,11 +12566,23 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					stripPiLeadingTemporalMarker(message);
 				}
 			}
-			// History has its own receipt: the served pair, not pending-op or optional
-			// reasoning success. A contention fallback is not a refreshed projection.
-			if (isCacheBustingPass && !injectionResult.contentionExhausted) {
-				if (args.isCacheBusting) historyRefreshSessions.delete(args.sessionId);
-				historyWasConsumedThisPass = true;
+			// PEEK-then-drain-on-success:
+			// only drain `historyRefreshSessions` if the rebuild
+			// succeeded AND this pass was busting the cache. If
+			// injection throws, the flag survives so the next pass
+			// retries the rebuild. Deferred-history is NOT drained
+			// here; Pi-native compaction marker application happens at
+			// the end of runPipeline after materializing work succeeds.
+			// A head held for signed thinking and then released for a system
+			// change was replayed, not rebuilt, so it consumes no refresh.
+			if (!heldHeadReleasedForSystemChange && !injectionResult.contentionExhausted) {
+				if (args.isCacheBusting && prefixMutationAllowed) {
+					historyRefreshSessions.delete(args.sessionId);
+					historyWasConsumedThisPass = true;
+				}
+				if (deferredHistoryWasPendingAtPassStart && isCacheBustingPass && prefixMutationAllowed) {
+					historyWasConsumedThisPass = true;
+				}
 			}
 			logTransformTiming(
 				args.sessionId,
@@ -6737,8 +12593,22 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		} catch (err) {
 			sessionLog(
 				args.sessionId,
-				`compartment injection failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
+				`compartment injection failed; replaying the last good request or refusing the turn: ${err instanceof Error ? err.message : String(err)}`,
 			);
+			// Serving this pass without the history head is wrong in both cases.
+			// Before any head is cached, the only cut is the one head insertion
+			// makes, so Pi's messages would go out with every summarized message and
+			// none of the summaries. Once a head is cached, the early trim to its
+			// boundary has already removed the summarized messages, so the request
+			// would carry neither those messages nor the summaries that replace
+			// them. Fail it like the other stages the request depends on (see
+			// runPersistedReplayStage): the handler's recovery replays the last good
+			// request if it fits and otherwise refuses the turn. A busy store keeps
+			// its own error so that path can treat it as one.
+			if (isTransientPiStorageError(err)) throw err;
+			throw new PiDegradedPassError("m0-m1-injection-degradation", {
+				cause: err,
+			});
 		}
 	}
 
@@ -6748,24 +12618,41 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		db: args.db,
 		sessionId: args.sessionId,
 		messages: args.messages,
-		// Discovery is gated to history-refresh passes ONLY (args.isCacheBusting) —
-		// deliberately NARROWER than OpenCode's `shouldApplyPendingOps ||
-		// shouldRunHeuristics`. The two harnesses diverge in strip SEMANTICS:
-		// OpenCode NEUTRALIZES a placeholder-only message in place (replaces parts
-		// with an empty sentinel, message stays in the array), so discovering on a
-		// fresh-drop execute pass is harmless. Pi REMOVES (splices) the message.
-		// A freshly-dropped tool stub renders as `[dropped §N§]`, which
-		// isDroppedOnlyText matches — so discovering on the same execute pass that
-		// created it would splice out the just-dropped turn and collapse it. We
-		// therefore discover only at history-refresh boundaries (where the array is
-		// rebuilt anyway); a stub created on a drop-only execute pass is tiny and
-		// gets discovered on the next refresh pass. Replay still runs every pass.
-		isCacheBusting: args.isCacheBusting,
+		// Removing an entire placeholder message changes the cached request prefix.
+		// Discover new removals only during an admitted rewrite with a history
+		// refresh; replay previously persisted removals on every pass. Subagent
+		// execute alone must not collapse a freshly dropped turn's placeholders.
+		isCacheBusting: args.isCacheBusting && isCacheBustingPass,
 		stableIdByRef: postCommitStableIdByRef,
-		// F4 cutover: when the stable-id scheme just changed, force rediscovery so
-		// previously-stripped placeholders get re-keyed under the new scheme this
-		// pass (discovery is otherwise gated on isCacheBusting = history-refresh).
-		forceDiscovery: args.stableIdSchemeCutover === true,
+		// A stable message-ID scheme change also needs rediscovery to re-key saved
+		// removals, but it must still wait for permission to rewrite the prefix.
+		forceDiscovery: args.stableIdSchemeCutover === true && isCacheBustingPass,
+		// Frozen ids whose message owns a tool call are forgotten only on a pass
+		// that already changes the served prefix, so the stored set never changes
+		// on a pass meant to replay the previous bytes.
+		canFirstApply: isCacheBustingPass,
+		onLegacyReplay: (previous, next) => {
+			const id = postCommitStableIdByRef.get(previous);
+			if (id) postCommitStableIdByRef.set(next, id);
+		},
+		// Oh My Pi converts a tool result whose call is absent into a
+		// <stale-tool-result> user message (pi-ai providers/transform-messages.ts,
+		// 18.10.4:1395-1449, 18.11.0:1391-1445). Responses/Anthropic request
+		// validation rejects that role change, so remove dropped results first.
+		// Chat validation accepts the exact placeholder note; defer its removal
+		// until another change already invalidates the provider's cached prefix.
+		retireOrphansBeforeRefusal: [
+			"openai-responses",
+			"openai-codex-responses",
+			"azure-openai-responses",
+			"anthropic-messages",
+		].includes(args.providerApi ?? ""),
+		onFirstApplication: (message, index) =>
+			recordFirstApplicationAt(message, index, 0, (item) =>
+				item && typeof item === "object"
+					? postCommitStableIdByRef.get(item)
+					: undefined,
+			),
 	});
 	logTransformTiming(
 		args.sessionId,
@@ -6773,48 +12660,124 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		tDroppedPlaceholders,
 	);
 
-	// A served history projection can be acknowledged independently of a busy
-	// pending batch. Native marker completion still requires coverage, journal
-	// equivalence and a CAS against that exact publication below.
+	// Once synthetic history messages m[0]/m[1] are served, their deferred render
+	// requests are complete even if no drop was admitted. The durable Pi compaction
+	// marker records unfinished native journal work and is retried independently.
 	const deferredHistoryDrainEligible =
-		historyWasConsumedThisPass &&
-		(deferredHistoryWasPendingAtPassStart || hasPendingMaterializeSignal) &&
+		((canConsumeDeferredLate && !firstRenderBust) ||
+			(historyWasConsumedThisPass &&
+				(deferredHistoryWasPendingAtPassStart ||
+					hasPendingMaterializeSignal))) &&
+		prefixMutationAllowed &&
+		injectionResult !== null &&
+		injectionResult.contentionExhausted !== true &&
+		!prefixPreflightContended &&
 		!suppressDeferredHistoryDrain &&
 		!casLost;
-	let preserveDeferredMaterializationForMarkerDrain =
-		injectionResult?.contentionExhausted === true;
-	if (deferredHistoryDrainEligible) {
+	const consumePublicationRender = () => {
+		// A marker-only retry must not consume a publication that arrived after
+		// this pass captured its rendering inputs.
+		if (!deferredHistoryWasPendingAtPassStart || !historyWasConsumedThisPass)
+			return;
+		consumeDeferredHistoryRefresh(args.sessionId);
+		if (
+			!publishedWorkDrainAllowed ||
+			(pendingOpsAppliedThisPass &&
+				(!shouldRunHeuristics || heuristicsExecuted))
+		)
+			deferredMaterializationConsumedThisPass =
+				consumeDeferredMaterialization(args.sessionId) ||
+				deferredMaterializationConsumedThisPass;
+	};
+	let pendingForDrain: PendingPiCompactionMarker | null = null;
+	if (
+		!deferredHistoryDrainEligible &&
+		(deferredHistoryWasPendingAtPassStart || hasPendingMaterializeSignal)
+	) {
 		try {
 			const pending = getPendingPiCompactionMarkerState(
 				args.db,
 				args.sessionId,
 			);
-			preserveDeferredMaterializationForMarkerDrain = pending !== null;
+			if (pending)
+				logPiCompactionMarkerDrainGateOnce(
+					args.sessionId,
+					pending,
+					"drain-not-eligible",
+					{
+						historyConsumed: historyWasConsumedThisPass,
+						materializationSatisfied: materializationSatisfiedThisPass,
+						drainSuppressed: suppressDeferredHistoryDrain,
+						casLost,
+					},
+				);
+		} catch {
+			// A failed marker-state read for logging must not abort sending the unchanged conversation.
+		}
+	}
+	if (deferredHistoryDrainEligible) {
+		try {
+			args.assertCurrentPass?.();
+			const pending = getPendingPiCompactionMarkerState(
+				args.db,
+				args.sessionId,
+			);
+			pendingForDrain = pending;
 			if (!pending) {
-				consumeDeferredHistoryRefresh(args.sessionId);
+				if (injectionResult?.contentionExhausted === true) {
+					suppressDeferredHistoryDrain = true;
+					sessionLog(
+						args.sessionId,
+						"Pi deferred-history drain skipped: m[0]/m[1] used a contention fallback; preserving deferred signals",
+					);
+				} else {
+					consumePublicationRender();
+				}
 			} else if (
 				!pendingPiMarkerCoveredByRenderedBoundary(pending, injectionResult)
 			) {
 				suppressDeferredHistoryDrain = true;
-				preserveDeferredMaterializationForMarkerDrain = true;
 				const boundary = injectionResult?.renderedBoundary;
 				const m1Coverage = injectionResult?.m1RenderedCoverage;
-				sessionLog(
+				logPiCompactionMarkerDrainGateOnce(
 					args.sessionId,
-					`Pi compaction-marker drain skipped: pending ordinal ${pending.ordinal} is newer than rendered boundary ${boundary?.ordinal ?? "<none>"} endMessageId=${boundary?.endMessageId ?? "<none>"} (m[1] coverage ${m1Coverage?.ordinal ?? "<none>"} endMessageId=${m1Coverage?.endMessageId ?? "<none>"}); preserving deferred signals`,
+					pending,
+					"rendered-history-not-covering-marker",
+					{
+						renderedCoverageOrdinal: boundary?.ordinal,
+						renderedCoverageEndMessageId: boundary?.endMessageId,
+						m1CoverageOrdinal: m1Coverage?.ordinal,
+						m1CoverageEndMessageId: m1Coverage?.endMessageId,
+					},
 				);
 			} else if (
 				!args.appendCompaction ||
 				!args.readBranchEntries ||
 				!foldingSystemState
 			) {
+				consumePublicationRender();
 				suppressDeferredHistoryDrain = true;
-				preserveDeferredMaterializationForMarkerDrain = true;
-				sessionLog(
-					args.sessionId,
-					"Pi compaction-marker drain skipped: sessionManager appendCompaction/getBranch or folding system state unavailable; preserving deferred signals",
-				);
+				if (!args.appendCompaction)
+					logPiCompactionMarkerDrainGateOnce(
+						args.sessionId,
+						pending,
+						"append-compaction-unavailable",
+					);
+				if (!args.readBranchEntries)
+					logPiCompactionMarkerDrainGateOnce(
+						args.sessionId,
+						pending,
+						"get-branch-unavailable",
+					);
+				if (!foldingSystemState)
+					logPiCompactionMarkerDrainGateOnce(
+						args.sessionId,
+						pending,
+						"folding-system-state-unavailable",
+					);
 			} else {
+				consumePublicationRender();
+				args.assertCurrentPass?.();
 				const outcome = applyDeferredPiCompactionMarker(
 					{
 						db: args.db,
@@ -6852,73 +12815,92 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						}
 					} else {
 						suppressDeferredHistoryDrain = true;
-						preserveDeferredMaterializationForMarkerDrain = true;
 						if (adoption.kind === "divergent") {
-							const promptLengthDelta =
-								adoption.persistedPromptLength - adoption.foldingPromptLength;
 							// appendCompaction has already persisted this entry. Pi exposes no
 							// retraction API, and 0.86 session-manager.js:187-190 re-emits
 							// [systemMessage, summary]. Keep MC's fold for this pass and retain
 							// the pending marker so the next pass rechecks the then-current
 							// journal instead of trusting the persisted snapshot.
-							sessionLog(
+							logPiCompactionMarkerDrainGateOnce(
 								args.sessionId,
-								`Pi compaction-marker equivalence refused compactionId=${outcome.compactionId}: foldingOnlyTools=${JSON.stringify(adoption.foldingOnlyTools)} persistedOnlyTools=${JSON.stringify(adoption.persistedOnlyTools)} changedTools=${JSON.stringify(adoption.changedTools)} promptLengthDelta=${promptLengthDelta} (folding=${adoption.foldingPromptLength}, persisted=${adoption.persistedPromptLength}); persisted entry cannot be retracted, pending marker retained for next-pass journal recheck`,
+								pending,
+								"equivalence-refused",
+								{
+									firstKeptEntryId: outcome.firstKeptEntryId,
+									foldingOnlyTools: adoption.foldingOnlyTools,
+									persistedOnlyTools: adoption.persistedOnlyTools,
+									changedTools: adoption.changedTools,
+									promptLengthDelta:
+										adoption.persistedPromptLength -
+										adoption.foldingPromptLength,
+									foldingPromptLength: adoption.foldingPromptLength,
+									persistedPromptLength: adoption.persistedPromptLength,
+								},
 							);
 						} else {
-							sessionLog(
+							logPiCompactionMarkerDrainGateOnce(
 								args.sessionId,
-								`Pi compaction-marker equivalence unavailable for compactionId=${outcome.compactionId}: ${adoption.reason}; preserving deferred signals`,
+								pending,
+								"equivalence-unavailable",
+								{ firstKeptEntryId: outcome.firstKeptEntryId },
 							);
 						}
 					}
 				}
 				if (outcome.kind === "waiting-for-entry") {
 					suppressDeferredHistoryDrain = true;
-					preserveDeferredMaterializationForMarkerDrain = true;
 				} else if (outcome.kind === "retryable-failure") {
-					sessionLog(
-						args.sessionId,
-						`Pi compaction-marker drain retryable failure: ${outcome.error.message}`,
-					);
+					// The compaction marker manager logged the retryable failure's gate
+					// classification without error text.
 				} else if (
 					markerEquivalent &&
 					clearPendingPiCompactionMarkerStateIf(
 						args.db,
 						args.sessionId,
 						pending,
+						outcome.kind === "stale-skip" ? outcome.reason : outcome.kind,
 					)
 				) {
-					preserveDeferredMaterializationForMarkerDrain = false;
-					consumeDeferredHistoryRefresh(args.sessionId);
+					consumePublicationRender();
 				} else if (markerEquivalent) {
 					casLost = true;
-					sessionLog(
+					logPiCompactionMarkerDrainGateOnce(
 						args.sessionId,
-						"CAS-clear failed (newer blob written or another actor cleared); preserving deferred-history signal",
+						pending,
+						"cas-clear-lost",
 					);
 				}
 			}
 		} catch (err) {
-			preserveDeferredMaterializationForMarkerDrain = true;
-			sessionLog(
-				args.sessionId,
-				`Pi compaction-marker drain failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
-			);
+			args.assertCurrentPass?.();
+			if (pendingForDrain)
+				logPiCompactionMarkerDrainGateOnce(
+					args.sessionId,
+					pendingForDrain,
+					"drain-threw",
+					getPiCompactionMarkerDrainErrorFields(err),
+				);
 		}
 	}
 	if (
-		preserveDeferredMaterializationForMarkerDrain &&
+		(prefixPreflightContended ||
+			injectionResult?.contentionExhausted === true) &&
 		deferredMaterializationConsumedThisPass
-	) {
+	)
 		signalPiDeferredMaterialization(args.sessionId);
-	}
 
 	logTransformTiming(
 		args.sessionId,
 		"batchFinalize:heuristics",
 		performance.now(),
 	);
+	if (args.temporalAwareness) {
+		injectPiTemporalMarkers(args.messages, temporalDecisions, (message) =>
+			message && typeof message === "object"
+				? postCommitStableIdByRef.get(message)
+				: undefined,
+		);
+	}
 
 	const outputMessages = transcript.getOutputMessages();
 
@@ -6959,22 +12941,79 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		);
 	}
 
+	restoreOriginals?.(workingMessages);
 	const materialized = injectionResult?.m0Materialized === true;
-	const materializeReason = injectionResult?.m0Reason ?? null;
+	if (
+		args.reasoningClearing?.prefixBound &&
+		firstEditSourceOrder &&
+		firstEditParts.size > 0 &&
+		!prefixEditBesidesReasoningTrim
+	) {
+		const frozenThinking = frozenBindingEntryIds(args.db, args.sessionId);
+		let firstEdit: { index: number; part: number } | undefined;
+		for (const [id, part] of firstEditParts) {
+			const index = firstEditSourceOrder.get(id);
+			if (
+				index !== undefined &&
+				(!firstEdit ||
+					index < firstEdit.index ||
+					(index === firstEdit.index && part < firstEdit.part))
+			)
+				firstEdit = { index, part };
+		}
+		for (const raw of outputMessages) {
+			if (!raw || typeof raw !== "object") continue;
+			const message = raw as { role?: string; content?: unknown };
+			if (message.role !== "assistant" || !Array.isArray(message.content))
+				continue;
+			const id = postCommitStableIdByRef.get(raw);
+			if (id && frozenThinking.has(id)) continue;
+			const index = id ? firstEditSourceOrder.get(id) : undefined;
+			for (let partIndex = 0; partIndex < message.content.length; partIndex++) {
+				const part = message.content[partIndex] as {
+					type?: string;
+					thinking?: string;
+				};
+				const thinking =
+					part?.type === "thinking" &&
+					part.thinking !== "" &&
+					part.thinking !== "[cleared]";
+				if (
+					!thinking &&
+					part?.type !== "redactedThinking" &&
+					part?.type !== "redacted_thinking"
+				)
+					continue;
+				if (
+					index === undefined ||
+					(firstEdit &&
+						(index > firstEdit.index ||
+							(index === firstEdit.index && partIndex >= firstEdit.part)))
+				)
+					prefixEditBesidesReasoningTrim = true;
+			}
+		}
+	}
+	const materializeReason = identityRebuild
+		? PI_TAG_IDENTITY_REPAIR_REASON
+		: (injectionResult?.m0Reason ?? null);
 	const bustedThisPass =
+		!!args.recoveryRebuildReason ||
+		recoveryNormalized ||
+		identityRebuild ||
 		firstRenderBust ||
-		didMutateFromFlushedStatuses ||
 		pendingOpsDidMutate ||
 		heuristicOrReasoningDidMutate ||
 		autoReclaimDidMutateThisPass ||
 		materialized ||
 		historyWasConsumedThisPass;
-	const calibrationBustReason =
-		materialized || firstRenderBust
+	const calibrationBustReason = identityRebuild
+		? PI_TAG_IDENTITY_REPAIR_REASON
+		: materialized || firstRenderBust
 			? "fold"
 			: args.forceMaterialization
 				? "force"
-				: pendingOpsDidMutate || didMutateFromFlushedStatuses
+				: pendingOpsDidMutate
 					? "flush"
 					: historyWasConsumedThisPass
 						? "refresh"
@@ -6992,12 +13031,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	);
 	protectionFloorResolution = resolveProtectionFloor();
 	const protectedTagNumbers = usesTokenProtection
-		? computeProtectionWindow(
+		? protectedPiPassTagNumbers(
 				allTagsForPass,
 				protectionFloorResolution.floor,
 				activeCalibration.toolsRatio,
-			).protectedTagNumbers
-		: newestActiveTagNumbersByCount(allTagsForPass, args.protectedTags);
+			)
+		: newestActiveTagNumbersByCount(activeTags, args.protectedTags);
 	// A defer pass cannot consume queue rows, so preserve the snapshot loaded at
 	// pass start. Execute passes may remove only a subset (protected/incomplete
 	// targets remain), and therefore retain the one correctness-required re-read.
@@ -7007,7 +13046,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			? pendingOps
 			: getPendingOps(args.db, args.sessionId);
 	const channelBaselineSnapshot: PiChannelBaselineSnapshot = {
+		tagCacheKey: fallbackCache.index,
 		tags: allTagsForPass,
+		activeTags,
 		protectedTagNumbers,
 		pendingDropTagNumbers: new Set(
 			channelPendingOps
@@ -7024,21 +13065,84 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		);
 	}
 
+	// A removed tool call/result pair never served its allocated number. Use
+	// surviving structured call IDs and this pass's tagged targets as evidence,
+	// not marker-like strings quoted in user content.
+	const visibleCallIds = new Set<string>();
+	for (const message of outputMessages as PiAgentMessage[]) {
+		if (message.role === "toolResult") visibleCallIds.add(message.toolCallId);
+		if (message.role === "assistant" && Array.isArray(message.content)) {
+			for (const part of message.content) {
+				if (part.type === "toolCall") visibleCallIds.add(part.id);
+			}
+		}
+	}
+	// Look up only this pass's target numbers in the tag-ordered snapshot, in
+	// ascending order, instead of filtering every tag the session ever had.
+	const servedTagNumbers = new Set<number>();
+	for (const number of [...targets.keys()].sort((a, b) => a - b)) {
+		for (const tag of tagsWithNumber(allTagsForPass, number)) {
+			if (
+				tag.type === "message"
+					? ctxReduceCallable || tag.status !== "active"
+					: tag.type === "tool" &&
+						visibleCallIds.has(tag.messageId) &&
+						(ctxReduceCallable || tag.status !== "active")
+			)
+				servedTagNumbers.add(tag.tagNumber);
+		}
+	}
+	if (bustedThisPass) clearExecuteReclaimState(args.db, args.sessionId);
+	if (removedTurnIds.size > 0 && !removedTurnAtStart)
+		stripPiThinkingOfIds(outputMessages, removedTurnIds, (message) =>
+			message && typeof message === "object"
+				? postCommitStableIdByRef.get(message)
+				: undefined,
+		);
 	return {
 		messages: outputMessages,
+		recoveryNormalized,
+		lkgFrozenReleaseReason:
+			args.recoveryRebuildReason ??
+			(recoveryNormalized ? "recovery_tail_normalized" : undefined),
+		prefixBustPermitted: isCacheBustingPass,
+		prefixMutationAllowed,
+		strictThinkingKept: protectedSignedPrefix,
+		heldHeadReleasedForSystemChange,
+		signedPrefixRewritten: rewritingSignedPrefix,
+		prefixRebuildAlreadyPriced:
+			firstRenderBust || (!!args.recoveryRebuildReason && isCacheBustingPass),
+		identityRebuilt: identityRebuild,
+		servedTagNumbers,
 		heuristicsExecuted,
-		executedWorkThisPass,
+		executedWorkThisPass: executedWorkThisPass || identityRebuild,
 		historyInjected: injectionResult?.injected ?? false,
 		syntheticLeadingCount: injectionResult?.syntheticLeadingCount ?? 0,
 		heuristicsResult,
 		injectionResult,
 		materialized,
 		materializeReason,
+		latestTurnThinkingRemoved: thinkingRecovery.removedThisPass === true,
 		droppedTokens,
 		droppedCount,
 		emergency,
 		bustedThisPass,
 		agentDropsAppliedThisPass: pendingOpsDidMutate,
+		eligiblePendingDropTagIds,
+		prefixEditBesidesReasoningTrim:
+			!!args.recoveryRebuildReason ||
+			prefixEditBesidesReasoningTrim ||
+			firstRenderBust ||
+			args.isCacheBusting ||
+			hasPendingMaterializeSignal ||
+			deferredMaterializationConsumedThisPass ||
+			foldBustsServedPrefixThisPass ||
+			publishedM1RefreshedThisPass ||
+			materialized ||
+			historyWasConsumedThisPass ||
+			pendingOpsDidMutate ||
+			autoReclaimDidMutateThisPass ||
+			emergency,
 		targetCount: targets.size,
 		reasoningWatermark: args.sessionMeta.clearedReasoningThroughTag ?? 0,
 		activeTags,
@@ -7106,6 +13210,20 @@ function isAutoSearchHintDecision(
 		typeof row.reason === "string" &&
 		AUTO_SEARCH_NO_HINT_REASONS.has(row.reason as AutoSearchHintNoHintReason)
 	);
+}
+
+/** Keys of the sticky reminders a pass appends to user messages. */
+function piStickyInjectionKeys(snapshot: PiPostTransformSnapshot): Set<string> {
+	const keys = new Set<string>();
+	for (const anchor of snapshot.noteAnchors) {
+		keys.add(JSON.stringify(["note", anchor]));
+	}
+	for (const decision of snapshot.autoSearchDecisions) {
+		if (decision.decision === "hint") {
+			keys.add(JSON.stringify(["hint", decision]));
+		}
+	}
+	return keys;
 }
 
 function loadPiPostTransformSnapshot(
@@ -7224,23 +13342,10 @@ function applyNoteNudges(args: {
 			anchor.text,
 		);
 	}
-	const autoSearchDecisions =
-		args.postTransformSnapshot?.autoSearchDecisions ??
-		getAutoSearchHintDecisions(db, sessionId);
-	for (const decision of autoSearchDecisions) {
-		if (decision.decision === "hint") {
-			appendReminderToUserMessageByIdPi(
-				messages,
-				replayMessageIdByIndex,
-				decision.messageId,
-				decision.text,
-			);
-		}
-	}
 	logTransformTiming(sessionId, "stickyReplayDecisions", tStickyReplay);
 
-	// Path 2: fresh delivery. Use the latest user message id (or null if
-	// no user messages yet) as the trigger-message hint to peekNoteNudgeText.
+	// Path 2: fresh delivery. Observe even when no trigger is pending, so a
+	// later trigger cannot change a user already served without the reminder.
 	//
 	// Visibility-aware suppression: peekNoteNudgeText suppresses the
 	// nudge when the agent already ran ctx_note(read) since the latest
@@ -7251,6 +13356,19 @@ function applyNoteNudges(args: {
 	// OpenCode's transform-postprocess-phase.ts:647 wiring.
 	const latestUser = findLatestUserMessageIdPi(messages, messageIdByIndex);
 	const latestUserId = latestUser?.messageId ?? null;
+	const eligibility = observeNoteNudgeServe({
+		db,
+		sessionId,
+		userMessageIds: [...messageIdByIndex]
+			.filter(([index]) => messages[index]?.role === "user")
+			.map(([, id]) => id),
+		anchorMessageId: latestUserId,
+		isLiveTail: latestUser?.index === messages.length - 1,
+		// Pi's cache-bust permission does not prove bytes before this user message
+		// actually changed. Without that evidence, append only to an unserved user
+		// message at the tail so the reminder cannot originate a prefix rewrite.
+		prefixRewriteCoversAnchor: false,
+	});
 	const noteReadStillVisible = hasVisibleNoteReadCallPi(messages);
 	// The row snapshot is the change signal for expensive note/smart-note reads.
 	// A false trigger cannot produce a nudge, so avoid entering the shared helper
@@ -7264,6 +13382,7 @@ function applyNoteNudges(args: {
 					latestUserId,
 					projectIdentity,
 					noteReadStillVisible,
+					eligibility,
 				);
 	if (deferredNoteText) {
 		if (entryIds === null) {
@@ -7301,6 +13420,26 @@ function applyNoteNudges(args: {
 		}
 	}
 
+	// Saved auto-search hints follow both saved and newly delivered note nudges;
+	// reversing that order on replay would rewrite the cached user message.
+	const autoSearchDecisions =
+		args.postTransformSnapshot?.autoSearchDecisions ??
+		getAutoSearchHintDecisions(db, sessionId);
+	for (const decision of autoSearchDecisions) {
+		if (
+			decision.decision === "hint" &&
+			getUnpublishedAutoSearchNoHint(sessionId, decision.messageId) ===
+				undefined
+		) {
+			appendReminderToUserMessageByIdPi(
+				messages,
+				replayMessageIdByIndex,
+				decision.messageId,
+				decision.text,
+			);
+		}
+	}
+
 	// Storage-only GC of stale sticky anchors — gated on cache-busting passes
 	// ONLY (parity with OpenCode). Pruning on a defer pass would mutate persisted
 	// sticky-injection state and could shift future replay bytes.
@@ -7325,7 +13464,12 @@ function applyNoteNudges(args: {
 		const allResolved = messageIdByIndex.size === realMessageCount;
 		if (allResolved && visibleIds.size > 0) {
 			pruneNoteNudgeAnchors(db, sessionId, visibleIds);
-			pruneAutoSearchHintDecisions(db, sessionId, visibleIds);
+			flushAutoSearchHintDecisionRetirement(db, sessionId, visibleIds);
+			// A branch switch can hide user messages that will later be served again.
+			// Keep their saved search hints, including no-hint omissions. Only the actual
+			// prefix trim records IDs covered by a summary; this prefix-rebuild opportunity
+			// may flush them to storage, while cached-prefix replay must not write them.
+			// Today's visible IDs are not proof of deletion.
 		}
 	}
 
@@ -7524,19 +13668,19 @@ function appendReminderToPiUserMessage(
 function clearPiCompactionOffInMemoryState(sessionId: string): void {
 	historyRefreshSessions.delete(sessionId);
 	deferredHistoryRefreshSessions.delete(sessionId);
-	pendingMaterializationSessions.delete(sessionId);
+	clearPendingMaterialization(pendingMaterializationSessions, sessionId);
 	deferredMaterializationSessions.delete(sessionId);
 	invalidatePiOrdinaryRecovery(sessionId);
 	clearPiChannel1State(sessionId);
 }
 
 /**
- * Per-session cleanup. Pi has no `session_deleted` event, but it does
- * fire `session_before_switch` when the user switches to a different
- * session within the same Pi process, and `session_shutdown` when the
- * process exits. Both are valid moments to drain caches keyed by the
- * outgoing session id so we don't leak unbounded memory across many
- * session switches in a long-lived Pi process.
+ * Per-session cleanup. Pi has no `session_deleted` event, but a completed
+ * switch to a different session within the same process tears the outgoing
+ * session down (`session_shutdown` on stock Pi, `session_switch` on OMP), and
+ * `session_shutdown` also fires when the process exits. Those are the moments
+ * to drain caches keyed by the outgoing session id so we don't leak unbounded
+ * memory across many session switches in a long-lived Pi process.
  *
  * Counterpart to OpenCode `session.deleted` cleanup in
  * `event-handler.ts:262-276`. We clean every per-session map this
@@ -7558,7 +13702,7 @@ function clearPiCompactionOffInMemoryState(sessionId: string): void {
  */
 // IMPORTANT: this clears only IN-MEMORY, process-local maps — it must NOT call
 // the durable DB `clearSession(db, sessionId)`. The two callers are
-// `session_shutdown` and `session_before_switch`, NEITHER of which means the
+// `session_shutdown` and OMP's `session_switch`, NEITHER of which means the
 // session was deleted — the session still exists on disk and may be resumed.
 // Pi has no `session_deleted` event (OpenCode's event-handler is the only place
 // the durable DB clearSession fires). Calling DB clearSession here would DESTROY
@@ -7567,23 +13711,36 @@ function clearPiCompactionOffInMemoryState(sessionId: string): void {
 // orphan-row cost for sessions that are genuinely abandoned and never resumed.
 // Do not add DB clearSession here.
 export function clearContextHandlerSession(sessionId: string): void {
+	// Pi left the session (shutdown, switch, or the tracked-session cap).
+	dropServedRecord(sessionId, "session_cleared");
+	cancelPiTagSnapshotSession(sessionId);
+	lastServedSystemHashBySession.delete(sessionId);
+	clearPiCtxReduceCallableSession(sessionId);
+	clearPiHistoryBoundaryRepairSession(sessionId);
+	clearPiUpperReclaimSession(sessionId);
 	invalidateTrueRawTokenCache({ sessionId, reason: "pi.branch.changed" });
+	clearPiLiveUsageClassification(sessionId);
 	clearPiLkgSessionState(sessionId);
+	clearPiServedArraySession(sessionId);
 	activeContextHandlerSessions.delete(sessionId);
 	clearAutoSearchForPiSession(sessionId);
 	lastEmergencyNotificationAtMs.delete(sessionId);
+	untrustedRecoveryCountLoggedSessions.delete(sessionId);
 	historyRefreshSessions.delete(sessionId);
-	pendingMaterializationSessions.delete(sessionId);
+	clearPendingMaterialization(pendingMaterializationSessions, sessionId);
 	systemPromptRefreshSessions.delete(sessionId);
 	deferredHistoryRefreshSessions.delete(sessionId);
 	deferredMaterializationSessions.delete(sessionId);
 	invalidatePiOrdinaryRecovery(sessionId);
 	firstContextPassSeenBySession.delete(sessionId);
 	historianRecoveryPendingBySession.delete(sessionId);
+	contextPassGeneration.delete(sessionId);
+	clearPiContextReceipt(sessionId);
 	commitSeenLastPass.delete(sessionId);
 	liveModelBySession.delete(sessionId);
 	latestAssistantModelTimestampBySession.delete(sessionId);
 	taggedStableMessageIdsBySession.delete(sessionId);
+	taggedEntryHeadersBySession.delete(sessionId);
 	const tagger = taggersBySession.get(sessionId);
 	if (tagger) {
 		tagger.cleanup(sessionId);
@@ -7593,13 +13750,24 @@ export function clearContextHandlerSession(sessionId: string): void {
 	piTagTextTokenCacheBySession.delete(sessionId);
 	piTagToolTokenCacheBySession.delete(sessionId);
 	piTextIdentitySourceCacheBySession.delete(sessionId);
+	piFallbackIndexesBySession.delete(sessionId);
 	piBranchProjectionBySession.delete(sessionId);
+	piAlignmentMismatchLoggedSessions.delete(sessionId);
+	clearPiOrdinalAlignmentSession(sessionId);
+	clearPiCompactionMarkerDrainLogState(sessionId);
 	clearPiInjectionTokenCountCache(sessionId);
+	clearPiMuralProcessCache(sessionId);
+	resetPiUnplacedCutLog(sessionId);
+	// The content memo is shared across sessions, not owned by one session id.
+	// Dropping it at teardown releases old bodies; deterministic counts rebuild.
+	clearPiTailHygieneContentMemo();
 	clearPiChannel1State(sessionId);
 	lastHeuristicsTurnIdBySession.delete(sessionId);
 	routinePressureAppliedBySession.delete(sessionId);
+	signedThinkingHoldLogKeys.delete(sessionId);
 	lastSeenProjectIdentityBySession.delete(sessionId);
 	persistedProjectIdentityBySession.delete(sessionId);
+	sessionProjectBindingFailureLogAtBySession.delete(sessionId);
 	for (const [projectIdentity, sessions] of sessionsByProject) {
 		sessions.delete(sessionId);
 		if (sessions.size === 0) sessionsByProject.delete(projectIdentity);
@@ -7612,3 +13780,51 @@ export function clearContextHandlerSession(sessionId: string): void {
 	clearSessionTracking(sessionId);
 	clearPiEmbedSessionState(sessionId);
 }
+
+/**
+ * Run a stage the served messages cannot do without. If it fails, the context
+ * handler's catch must not fall through to Pi's unmodified messages: they lack
+ * the session's persisted drops and can be far larger than the last request.
+ * A busy or locked store is rethrown as is (the handler's transient-storage
+ * path); any other error becomes a PiDegradedPassError, which that path
+ * handles the same way. `onFailure` runs first, for state the next pass must
+ * reload.
+ */
+function runPersistedReplayStage<T>(
+	site: string,
+	onFailure: (() => void) | undefined,
+	run: () => T,
+): T {
+	try {
+		return run();
+	} catch (error) {
+		try {
+			onFailure?.();
+		} catch (cleanupError) {
+			log(
+				`[magic-context][pi] cleanup after ${site} failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+			);
+		}
+		if (isTransientPiStorageError(error)) throw error;
+		throw new PiDegradedPassError(site, { cause: error });
+	}
+}
+
+import type { PendingMaterializationOrigin } from "@magic-context/core/hooks/magic-context/pending-materialization";
+import {
+	clearPendingMaterialization,
+	hasPendingMaterializationOrigin,
+	pendingMaterializationOrigin,
+	requestPendingMaterialization,
+} from "@magic-context/core/hooks/magic-context/pending-materialization";
+import {
+	deferDeliveredSystemRefresh,
+	recordSystemRefreshOwnership,
+} from "@magic-context/core/hooks/magic-context/system-prompt-delivery";
+import { inRootAsyncContext } from "@magic-context/core/shared/sqlite";
+import { PI_FALLBACK_PREFIXES_JSON } from "../../plugin/src/shared/tag-owner-id";
+import {
+	beginPiSystemPromptRequest,
+	recordPiHeldSystemHead,
+} from "./system-prompt-delivery-pi";
+import { piOpaqueThinkingFallbackSteps } from "./tokenize-pi-messages";

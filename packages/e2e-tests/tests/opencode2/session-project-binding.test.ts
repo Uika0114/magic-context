@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -52,7 +52,7 @@ async function runTurns(gitRepo: boolean) {
 				{ signal: AbortSignal.timeout(20000) },
 			);
 		}
-		const hostStore = new Database(
+		const hostStore = openTestDb(
 			join(host.env.XDG_DATA_HOME!, "opencode", host.env.OPENCODE_DB!),
 			{ readonly: true },
 		);
@@ -66,13 +66,11 @@ async function runTurns(gitRepo: boolean) {
 		} finally {
 			hostStore.close();
 		}
-		const db = new Database(
+		const db = openTestDb(
 			join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"),
 			{ readonly: true },
 		);
-		// The OpenCode 2 plugin logs under its own `opencode2` subtree of the
-		// host's temp directory, beside (not inside) the OpenCode 1 log.
-		const logPath = join(host.env.TMPDIR!, "opencode2", "magic-context", "magic-context.log");
+		const logPath = host.env.MAGIC_CONTEXT_LOG_PATH!;
 		try {
 			return {
 				sessionID: session.id,

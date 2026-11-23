@@ -1,4 +1,5 @@
 import { ensureInstallInstanceId } from "../../features/magic-context/install-instance-id";
+import { failedInvocationStatus } from "../../features/magic-context/subagent-token-capture";
 import type { PluginContext } from "../../plugin/types";
 import { log as defaultLog } from "../../shared/logger";
 import { promptSyncWithValidatedOutputRetry } from "../../shared/model-suggestion-retry";
@@ -6,7 +7,7 @@ import { getSdkOutputLimit, getSdkWindowGeometry } from "../../shared/models-dev
 import { modelBodyField } from "../../shared/resolve-fallbacks";
 import type { Database } from "../../shared/sqlite";
 import { createV1HiddenCompletionExecutor } from "./compartment-runner-historian";
-import type { HiddenCompletionExecutor } from "./compartment-runner-types";
+import type { HiddenCompletion, HiddenCompletionExecutor } from "./compartment-runner-types";
 import {
     resolveHistorianProducerLimits,
     resolveKnownHistorianContextLimit,
@@ -65,6 +66,20 @@ export type HistorianHostMethod =
     | "historian.claim"
     | "historian.heartbeat"
     | "historian.complete";
+
+/** Model-attempt usage sent to the Rust module, which assigns invocation ids and fallback parent ids. */
+interface HistorianHostInvocation {
+    provider_id: string | null;
+    model_id: string | null;
+    started_at: number;
+    ended_at: number;
+    status: string;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    error: string | null;
+}
 
 export interface HistorianHostPendingRun {
     runId: string;
@@ -130,6 +145,13 @@ export interface HistorianHostRunnerDeps {
      * both sides means each attempt may use the whole budget.
      */
     attemptTimeoutMs?(): number | undefined;
+    /**
+     * The configured OpenCode variant (for example a reasoning effort) for a chain
+     * model, read from the host's current config. Claims carry model names only, so
+     * without this every attempt would run the model with no variant, which leaves
+     * models such as Claude Sonnet 5.5 with thinking off.
+     */
+    resolveVariant?(model: string): string | undefined;
     now?(): number;
     log?(message: string): void;
     /** How long an idle loop waits before looking again. */
@@ -426,6 +448,14 @@ export class HistorianHostRunner {
             // A refusal means somebody else won or the run moved on. Both are answered
             // the same way: take the next run, never re-present this attempt.
             if (!claim) continue;
+            // stop() may have run while the claim was on the wire. It only aborts runs
+            // already started, so starting this one now would pay for a completion
+            // after shutdown. Leave it unreported, as stop() leaves every claim it
+            // abandons: the lease lapses and hands the run to the next claimant.
+            if (this.stopped) {
+                this.log(`run ${claim.runId} left for the lease: this host is stopping`);
+                return;
+            }
             // Started, not awaited. This is the head-of-line rule: a fold for one
             // session runs for minutes and must not delay claiming another's.
             this.start(claim);
@@ -486,6 +516,7 @@ export class HistorianHostRunner {
     }
 
     private async execute(claim: HistorianHostClaim, abort: AbortController): Promise<void> {
+        const invocations: HistorianHostInvocation[] = [];
         const budgetMs = Math.max(1, claim.awaitBudgetMs);
         const heartbeat = this.startHeartbeat(claim, abort);
         // The claim is never held past the budget the module handed out. Past it the
@@ -495,10 +526,11 @@ export class HistorianHostRunner {
             abort.abort(new Error(`historian host run ${claim.runId} exceeded its await budget`));
         }, budgetMs);
         try {
-            const completion = await this.runCompletion(claim, budgetMs, abort.signal);
+            const completion = await this.runCompletion(claim, budgetMs, abort.signal, invocations);
             if (heartbeat.claimOver) return;
             await this.report(claim, {
                 output: { text: completion.text, length_capped: completion.lengthCapped },
+                invocations,
             });
         } catch (error) {
             // The module already said this claim is over — replaced, or on a run it
@@ -521,6 +553,7 @@ export class HistorianHostRunner {
                     code: failureCode(error, abort.signal.aborted),
                     message: describeError(error),
                 },
+                invocations,
             });
         } finally {
             cancelDeadline();
@@ -584,10 +617,51 @@ export class HistorianHostRunner {
         };
     }
 
+    /**
+     * Why the claim's prompt cannot be sent to `key`, or null when it fits or the
+     * model's window is unknown (the prompt then goes out unguarded).
+     */
+    private admissionFailure(claim: HistorianHostClaim, key: string | undefined): string | null {
+        if (!key) return null;
+        const [provider, ...parts] = key.split("/");
+        const known = resolveKnownHistorianContextLimit(key);
+        const learned =
+            provider && parts.length
+                ? getSdkWindowGeometry(provider, parts.join("/"))?.derivation.window
+                : undefined;
+        const window =
+            known === undefined
+                ? learned
+                : learned === undefined
+                  ? known
+                  : Math.min(known, learned);
+        if (window === undefined && !this.unknownWindows.has(key)) {
+            this.unknownWindows.add(key);
+            this.log(`producer window unknown for ${key}: sending unguarded`);
+        }
+        const output =
+            provider && parts.length ? getSdkOutputLimit(provider, parts.join("/")) : undefined;
+        const producerLimits = resolveHistorianProducerLimits(key);
+        const context =
+            producerLimits.context ?? (producerLimits.input === undefined ? window : undefined);
+        const reserve = historianProducerReserve(context, undefined, output);
+        const failure = producerPromptFailureReason({
+            sourceLocal: estimateTokens(claim.user),
+            systemLocal: estimateTokens(claim.system),
+            toolsLocal: 0,
+            modelKey: key,
+            contextLimitTokens: context,
+            inputLimitTokens: producerLimits.input,
+            maxOutputTokens: reserve,
+        });
+        return failure ? `${key}: ${failure}` : null;
+    }
+
     private async runCompletion(
         claim: HistorianHostClaim,
         budgetMs: number,
         signal: AbortSignal,
+        invocations: HistorianHostInvocation[],
     ): Promise<{ text: string; lengthCapped: boolean }> {
         const binding = this.deps.openExecutor(claim.sessionId);
         if (!binding) {
@@ -600,6 +674,18 @@ export class HistorianHostRunner {
             typeof configuredAttemptMs === "number" && configuredAttemptMs > 0
                 ? Math.min(budgetMs, configuredAttemptMs)
                 : budgetMs;
+        // Admit the prompt before opening a child: when no model in the chain can
+        // hold it, every attempt would be refused, and opening first left one more
+        // hidden session behind per refused claim.
+        const admissionFailures = claim.modelChain.map((model) =>
+            this.admissionFailure(claim, model),
+        );
+        if (
+            admissionFailures.length > 0 &&
+            admissionFailures.every((failure) => failure !== null)
+        ) {
+            throw new Error(admissionFailures[0] ?? "historian prompt does not fit any model");
+        }
         const handle = await executor.open({
             parentSessionId: claim.sessionId,
             agent: "historian",
@@ -620,6 +706,42 @@ export class HistorianHostRunner {
         // waits inside `collect` would escape that timeout, so `collect` is held to
         // whatever is left of the same per-attempt window.
         let attemptStartedAt = Date.now();
+        const withVariant = (model: string) => {
+            const qualifier = this.deps.resolveVariant?.(model);
+            return qualifier ? { model, qualifier } : model;
+        };
+        let attemptModel = head;
+        let attemptRecorded = false;
+        const recordAttempt = (completion?: HiddenCompletion, error?: unknown): void => {
+            if (attemptRecorded) return;
+            attemptRecorded = true;
+            const split = attemptModel.indexOf("/");
+            const token = (value: number | undefined): number =>
+                typeof value === "number" && Number.isFinite(value)
+                    ? Math.max(0, Math.floor(value))
+                    : 0;
+            invocations.push({
+                provider_id:
+                    completion?.providerId ?? (split >= 0 ? attemptModel.slice(0, split) : null),
+                model_id:
+                    completion?.modelId ??
+                    (split >= 0 ? attemptModel.slice(split + 1) : attemptModel),
+                started_at: attemptStartedAt,
+                ended_at: Date.now(),
+                status: error
+                    ? signal.aborted
+                        ? "aborted"
+                        : failedInvocationStatus(error)
+                    : completion?.text?.trim()
+                      ? "completed"
+                      : "empty",
+                input_tokens: token(completion?.usage.input),
+                output_tokens: token(completion?.usage.output),
+                cache_read_tokens: token(completion?.usage.cacheRead),
+                cache_write_tokens: token(completion?.usage.cacheWrite),
+                error: error ? describeError(error) : null,
+            });
+        };
         try {
             if (!handle.id) throw new Error("hidden completion carrier returned no session id");
             const run = await promptSyncWithValidatedOutputRetry(
@@ -628,11 +750,12 @@ export class HistorianHostRunner {
                 undefined as never,
                 {
                     path: { id: handle.id },
+                    cacheTail: "skip",
                     query: { directory: sessionDirectory },
                     body: {
                         agent: "historian",
                         system: claim.system,
-                        ...modelBodyField(head),
+                        ...modelBodyField(withVariant(head)),
                         parts: [{ type: "text", text: claim.user, synthetic: true }],
                     },
                 },
@@ -644,50 +767,28 @@ export class HistorianHostRunner {
                                 model?.providerID && model?.modelID
                                     ? `${model.providerID}/${model.modelID}`
                                     : head;
-                            const [provider, ...parts] = key.split("/");
-                            const known = resolveKnownHistorianContextLimit(key);
-                            const learned =
-                                provider && parts.length
-                                    ? getSdkWindowGeometry(provider, parts.join("/"))?.derivation
-                                          .window
-                                    : undefined;
-                            const window =
-                                known === undefined
-                                    ? learned
-                                    : learned === undefined
-                                      ? known
-                                      : Math.min(known, learned);
-                            if (window === undefined && !this.unknownWindows.has(key)) {
-                                this.unknownWindows.add(key);
-                                this.log(`producer window unknown for ${key}: sending unguarded`);
-                            }
-                            const output =
-                                provider && parts.length
-                                    ? getSdkOutputLimit(provider, parts.join("/"))
-                                    : undefined;
-                            const producerLimits = resolveHistorianProducerLimits(key);
-                            const context =
-                                producerLimits.context ??
-                                (producerLimits.input === undefined ? window : undefined);
-                            const reserve = historianProducerReserve(context, undefined, output);
-                            const failure = producerPromptFailureReason({
-                                sourceLocal: estimateTokens(claim.user),
-                                systemLocal: estimateTokens(claim.system),
-                                toolsLocal: 0,
-                                modelKey: key,
-                                contextLimitTokens: context,
-                                inputLimitTokens: producerLimits.input,
-                                maxOutputTokens: reserve,
-                            });
-                            if (failure) throw new Error(`${key}: ${failure}`);
                             attemptStartedAt = Date.now();
-                            return executor.attempt(handle, request);
+                            attemptModel = key;
+                            attemptRecorded = false;
+                            try {
+                                const failure = this.admissionFailure(claim, key);
+                                if (failure) throw new Error(failure);
+                                return executor.attempt(handle, request).catch((error: unknown) => {
+                                    recordAttempt(undefined, error);
+                                    throw error;
+                                });
+                            } catch (error) {
+                                recordAttempt(undefined, error);
+                                throw error;
+                            }
                         },
                         { childSessionId: handle.childSessionId },
                     ),
                     timeoutMs: attemptMs,
                     signal,
-                    fallbackModels: rest,
+                    fallbackModels: rest.map(withVariant),
+                    // Rust supplies the complete allowed chain; provider suggestions are not entries.
+                    allowModelSuggestions: false,
                     callContext: `historian-host:${claim.runId}`,
                     fetchOutput: () =>
                         withinAttempt(
@@ -695,7 +796,10 @@ export class HistorianHostRunner {
                             attemptStartedAt + attemptMs - Date.now(),
                             attemptMs,
                             signal,
-                        ),
+                        ).catch((error: unknown) => {
+                            recordAttempt(undefined, error);
+                            throw error;
+                        }),
                     validateOutput: (completion) => {
                         const text = completion.text;
                         // A model that answered with nothing has failed, so the next
@@ -703,13 +807,21 @@ export class HistorianHostRunner {
                         // document is deliberately NOT rejected here: the module refuses
                         // it with the same rule it applies to its own producer, and
                         // swallowing it would trade that precise refusal for a vague one.
-                        if (!text) throw new Error("historian host completion returned no output");
+                        if (!text?.trim()) {
+                            const error = new Error("historian host completion returned no output");
+                            recordAttempt(completion, error);
+                            throw error;
+                        }
+                        recordAttempt(completion);
                         return { text, lengthCapped: completion.lengthCapped === true };
                     },
                 },
             );
             promptSettled = true;
             return run.validated;
+        } catch (error) {
+            recordAttempt(undefined, error);
+            throw error;
         } finally {
             await executor.close(handle, {
                 promptSettled,
@@ -729,9 +841,10 @@ export class HistorianHostRunner {
      */
     private async report(
         claim: HistorianHostClaim,
-        body:
+        body: (
             | { output: { text: string; length_capped: boolean } }
-            | { error: { code: string; message: string } },
+            | { error: { code: string; message: string } }
+        ) & { invocations?: HistorianHostInvocation[] },
     ): Promise<void> {
         let response: unknown;
         try {
@@ -810,6 +923,7 @@ export function createHistorianHostRunner(args: {
     enabled(): boolean;
     maxOutputTokens?: number;
     attemptTimeoutMs?(): number | undefined;
+    resolveVariant?(model: string): string | undefined;
     now?(): number;
     log?(message: string): void;
     idleIntervalMs?: number;
@@ -833,6 +947,7 @@ export function createHistorianHostRunner(args: {
         enabled: args.enabled,
         ...(args.maxOutputTokens !== undefined ? { maxOutputTokens: args.maxOutputTokens } : {}),
         ...(args.attemptTimeoutMs ? { attemptTimeoutMs: args.attemptTimeoutMs } : {}),
+        ...(args.resolveVariant ? { resolveVariant: args.resolveVariant } : {}),
         ...(args.now ? { now: args.now } : {}),
         ...(args.log ? { log: args.log } : {}),
         ...(args.idleIntervalMs !== undefined ? { idleIntervalMs: args.idleIntervalMs } : {}),

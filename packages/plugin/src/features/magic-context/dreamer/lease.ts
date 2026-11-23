@@ -107,8 +107,8 @@ function runImmediate<T>(
     site?: string,
     slowWriteThresholdMs?: number,
 ): T {
-    const transactionStartedAt = site === undefined ? undefined : performance.now();
     db.exec("BEGIN IMMEDIATE");
+    const transactionStartedAt = site === undefined ? undefined : performance.now();
     let committed = false;
     try {
         const result = body();
@@ -316,7 +316,7 @@ export function startLeaseHeartbeat(
 
     const timer = lost
         ? undefined
-        : setInterval(() => withSqliteBackgroundWriter(beat), intervalMs);
+        : inRootAsyncContext(() => setInterval(() => withSqliteBackgroundWriter(beat), intervalMs));
     return {
         stop: () => {
             if (timer) clearInterval(timer);
@@ -346,3 +346,5 @@ export function releaseLease(
         deleteDreamState(db, keys.expiry);
     });
 }
+
+import { inRootAsyncContext } from "../../../shared/sqlite";

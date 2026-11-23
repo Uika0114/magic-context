@@ -8,9 +8,10 @@
  * installation and native context/memory conflict handling.
  */
 import type { HarnessAdapter } from "../adapters/types";
-import { ensureDocsProposalGitignore } from "../lib/docs-proposal-gitignore";
+import { offerDashboardInstall } from "../lib/dashboard-install";
 import { resolveAdaptersForCommand } from "../lib/harness-select";
 import { intro, log, note, outro } from "../lib/prompts";
+import { runDoctorStoreInit } from "./doctor-store";
 import { runSetup as runOmpSetup } from "./setup-omp";
 import { runSetup as runOpenCodeSetup } from "./setup-opencode";
 import { runSetup as runPiSetup } from "./setup-pi";
@@ -34,6 +35,11 @@ export async function runSetup(argv: string[]): Promise<number> {
         return 1;
     }
 
+    if (!dryRun && runDoctorStoreInit(log.info) !== 0) {
+        outro("Setup stopped — shared store initialization failed.");
+        return 1;
+    }
+
     if (adapters.length === 0) {
         outro("No harness selected. Nothing to do.");
         return 0;
@@ -51,7 +57,6 @@ export async function runSetup(argv: string[]): Promise<number> {
             continue;
         }
         if (!dryRun) {
-            ensureDocsProposalGitignore(process.cwd());
             printNextSteps(adapter);
         }
     }
@@ -60,6 +65,9 @@ export async function runSetup(argv: string[]): Promise<number> {
         outro("Setup finished with warnings — see above.");
         return 1;
     }
+    // Offered only after every harness was set up. The offer handles its own
+    // failures, so it cannot change the exit code below.
+    if (!dryRun) await offerDashboardInstall(argv);
     outro(dryRun ? "Dry run done — no changes were made." : "Done.");
     return 0;
 }

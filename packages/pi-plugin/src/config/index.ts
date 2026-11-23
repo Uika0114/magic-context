@@ -8,6 +8,11 @@ import {
 import "@magic-context/core/config/prune-config-leaf";
 import { existsSync } from "node:fs";
 import { migrateLegacyAgentEnabledInMemory } from "@magic-context/core/config/agent-disable";
+import { applyCommitRetentionRecovery } from "@magic-context/core/config/commit-retention-recovery";
+import {
+	warnDeprecatedMuralModel,
+	warnDeprecatedWindowOverlayPath,
+} from "@magic-context/core/config/deprecated-config";
 import { migrateDreamerV2 } from "@magic-context/core/config/migrate-dreamer-v2";
 import { migrateLegacyExperimental } from "@magic-context/core/config/migrate-experimental";
 import { resolveConfigProfile } from "@magic-context/core/config/profiles";
@@ -15,6 +20,7 @@ import {
 	attachProtectedTokensTierOverrides,
 	constrainProjectThresholdOverrides,
 	dropInheritedEmbeddingKeyOnRedirect,
+	restoreTrustedValuesOverInvalidProjectValues,
 	stripUnsafeProjectConfigFields,
 } from "@magic-context/core/config/project-security";
 import { pruneNestedConfigLeaf } from "@magic-context/core/config/prune-config-leaf";
@@ -37,7 +43,6 @@ import {
 } from "@magic-context/core/shared/jsonc-parser";
 import { setOutputReserveConfig } from "@magic-context/core/shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "@magic-context/core/shared/prompt-surface";
-import { setWindowOverlayPath } from "@magic-context/core/shared/window-geometry";
 
 export interface LoadPiConfigOptions {
 	cwd?: string;
@@ -75,6 +80,7 @@ export interface LoadPiConfigResultDetailed extends LoadPiConfigResult {
 		message: string;
 	}>;
 	recoveredTopLevelKeys: string[];
+	recoveredFieldPaths: string[];
 }
 
 interface LoadedConfigFile {
@@ -294,11 +300,17 @@ function mergeRawConfigs(
 function parsePiConfig(
 	rawConfig: Record<string, unknown>,
 	recoveredTopLevelKeys: string[] = [],
+	recoveredFieldPaths: string[] = [],
 ): {
 	config: MagicContextConfig;
 	warnings: string[];
 } {
 	const preMigrationWarnings: string[] = [];
+	if (Object.hasOwn(rawConfig, "clear_reasoning_age")) {
+		preMigrationWarnings.push(
+			"clear_reasoning_age is deprecated and ignored. Magic Context now keeps reasoning up to a token budget, keep_reasoning_tokens (default 10,000). Remove the key, or set keep_reasoning_tokens to a token count.",
+		);
+	}
 	const configWithoutRemovedAgent = stripRemovedAgentConfig(
 		rawConfig,
 		preMigrationWarnings,
@@ -321,10 +333,13 @@ function parsePiConfig(
 	// top-level; auto_search, git_commit_indexing → memory.*; user_memories,
 	// pin_key_files → dreamer.*). Shared with OpenCode so both harnesses preserve
 	// a user's opt-in/opt-out across the upgrade.
-	const migrated = migrateDreamerV2(
-		migrateLegacyExperimental(agentMigrated, preMigrationWarnings),
+	const migratedExperimental = migrateLegacyExperimental(
+		agentMigrated,
 		preMigrationWarnings,
 	);
+	warnDeprecatedMuralModel(migratedExperimental, preMigrationWarnings);
+	warnDeprecatedWindowOverlayPath(migratedExperimental, preMigrationWarnings);
+	const migrated = migrateDreamerV2(migratedExperimental, preMigrationWarnings);
 	const parsed = MagicContextConfigSchema.safeParse(migrated);
 	if (parsed.success) {
 		return { config: parsed.data, warnings: preMigrationWarnings };
@@ -389,6 +404,9 @@ function parsePiConfig(
 			}
 			if (prunedLeaves.length === issuePaths.length) {
 				patched[key] = prunedBlock;
+				recoveredFieldPaths.push(
+					...prunedLeaves.map((leaf) => `${key}.${leaf}`),
+				);
 				warnings.push(
 					`"${key}": invalid nested field(s) ${prunedLeaves.map((leaf) => `"${key}.${leaf}"`).join(", ")}, using defaults for those.`,
 				);
@@ -398,6 +416,7 @@ function parsePiConfig(
 
 		// Root-level or unreachable agent errors cannot be repaired safely because
 		// guessing a model configuration could select an expensive unintended model.
+		recoveredFieldPaths.push(key);
 		if (isAgentConfig) {
 			delete patched[key];
 			warnings.push(
@@ -435,7 +454,41 @@ function parsePiConfig(
 	}
 
 	warnings.push("Config recovery failed, using all defaults.");
+	recoveredFieldPaths.push(
+		"embedding",
+		"memory",
+		"subc",
+		"shadow_embedding",
+		"allow_home_project",
+	);
 	return { config: defaults, warnings };
+}
+
+/**
+ * Every schema issue path parsePiConfig's real parse would report for
+ * `rawConfig`, after the same pre-schema migrations (their warnings are
+ * discarded here; the real parse reports them). Empty when valid.
+ */
+function collectPiSchemaIssuePaths(
+	rawConfig: Record<string, unknown>,
+): PropertyKey[][] {
+	const scratch: string[] = [];
+	const configToMigrate = { ...stripRemovedAgentConfig(rawConfig, scratch) };
+	delete configToMigrate.protected_tags;
+	const migrated = migrateDreamerV2(
+		migrateLegacyExperimental(
+			migrateLegacyAgentEnabledInMemory(configToMigrate, scratch),
+			scratch,
+		),
+		scratch,
+	);
+	const parsed = MagicContextConfigSchema.safeParse(migrated);
+	if (parsed.success) return [];
+	return parsed.error.issues.flatMap((issue) =>
+		issue.code === "unrecognized_keys"
+			? issue.keys.map((key) => [...issue.path, key])
+			: [[...issue.path]],
+	);
 }
 
 export function loadPiConfig(
@@ -608,6 +661,8 @@ export function loadPiConfigDetailed(
 	);
 	let rawConfig = trustedProfiledRaw;
 	const trustedBaseConfig = parsePiConfig(trustedProfiledRaw).config;
+	let projectRestoredTopLevelKeys: string[] = [];
+	let projectRestoredFieldPaths: string[] = [];
 	if (projectLayer) {
 		rawConfig = mergeRawConfigs(rawConfig, profileResolution.projectBase);
 		for (const warning of dropInheritedEmbeddingKeyOnRedirect(
@@ -624,6 +679,17 @@ export function loadPiConfigDetailed(
 		})) {
 			warnings.push(`[project config] ${warning}`);
 		}
+		const restoredOverProject = restoreTrustedValuesOverInvalidProjectValues({
+			mergedRaw: rawConfig,
+			trustedRaw: trustedProfiledRaw,
+			projectRaw: profileResolution.projectBase,
+			collectIssuePaths: collectPiSchemaIssuePaths,
+		});
+		for (const warning of restoredOverProject.warnings) {
+			warnings.push(`[project config] ${warning}`);
+		}
+		projectRestoredTopLevelKeys = restoredOverProject.restoredTopLevelKeys;
+		projectRestoredFieldPaths = restoredOverProject.restoredFieldPaths;
 	}
 
 	const hasDeprecatedProtectedTags =
@@ -631,8 +697,23 @@ export function loadPiConfigDetailed(
 		Object.hasOwn(projectRaw, "protected_tags") ||
 		Object.hasOwn(rawConfig, "protected_tags");
 	const recoveredTopLevelKeys: string[] = [];
+	const recoveredFieldPaths: string[] = [];
 	const cacheTtlConfigured = Object.hasOwn(rawConfig, "cache_ttl");
-	const parsed = parsePiConfig(rawConfig, recoveredTopLevelKeys);
+	const parsed = parsePiConfig(
+		rawConfig,
+		recoveredTopLevelKeys,
+		recoveredFieldPaths,
+	);
+	recoveredFieldPaths.push(...projectRestoredFieldPaths);
+	// This runtime-only flag records whether cache_ttl was present; do not expose it as a user setting.
+	Object.defineProperty(parsed.config, "cacheTtlConfigured", {
+		value: cacheTtlConfigured,
+	});
+	// An ignored invalid project value is still a config the user must fix, so
+	// keep reporting it as schema recovery (parity with the OpenCode loader).
+	for (const key of projectRestoredTopLevelKeys) {
+		if (!recoveredTopLevelKeys.includes(key)) recoveredTopLevelKeys.push(key);
+	}
 	attachProtectedTokensTierOverrides(parsed.config, {
 		trustedUser: trustedBaseConfig.protected_tokens,
 		project: projectLayer
@@ -643,8 +724,12 @@ export function loadPiConfigDetailed(
 		parsed.config.profile = profileResolution.activeProfile;
 	if (applyRuntimeGlobals) {
 		setOutputReserveConfig(parsed.config.output_reserve);
-		setWindowOverlayPath(parsed.config.models?.window_overlay_path);
 	}
+	applyCommitRetentionRecovery(
+		parsed.config,
+		recoveredFieldPaths,
+		parsed.warnings,
+	);
 	warnings.push(
 		...parsed.warnings.map((warning) => `[merged config] ${warning}`),
 	);
@@ -689,6 +774,7 @@ export function loadPiConfigDetailed(
 		sources,
 		substitutionFailures,
 		recoveredTopLevelKeys,
+		recoveredFieldPaths,
 		configParseFailures,
 		warningDetails,
 		cacheTtlConfigured,
