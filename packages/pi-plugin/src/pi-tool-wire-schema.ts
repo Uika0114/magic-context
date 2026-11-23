@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export type PiToolWireSchema = (tool: {
 	name: string;
@@ -20,10 +20,15 @@ export function loadPiToolWireSchema(): Promise<PiToolWireSchema | undefined> {
 		for (const base of [process.argv[1], import.meta.url]) {
 			if (!base || (!base.startsWith("file:") && !isAbsolute(base))) continue;
 			try {
-				const path = import.meta.resolve(
-					specifier,
-					base.startsWith("file:") ? base : pathToFileURL(base).href,
-				);
+				const parentUrl = base.startsWith("file:")
+					? base
+					: pathToFileURL(base).href;
+				// Windows Bun resolves the second argument as a native path; Node uses a URL.
+				const parent =
+					process.versions.bun && process.platform === "win32"
+						? fileURLToPath(parentUrl)
+						: parentUrl;
+				const path = import.meta.resolve(specifier, parent);
 				const host = await import(path);
 				if (typeof host.toolWireSchema === "function")
 					return host.toolWireSchema;
