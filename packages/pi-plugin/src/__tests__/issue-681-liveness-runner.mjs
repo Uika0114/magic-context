@@ -44,6 +44,10 @@ const sandbox = {
 	guardSqliteTransformPass() {},
 	loadPiToolWireSchema: async () => ({}),
 	createTagger: () => ({}),
+	takePiAutoSearchUserMessage: () => undefined,
+	findPiTagIdentityConflict(reason) {
+		throw new Error("Unexpected context refusal", { cause: reason });
+	},
 	createPiLkgCoordinator: () => ({}),
 	// Claim a generation, then use the handler's no-session return before any
 	// storage access. The refusal module still uses one stable session key.

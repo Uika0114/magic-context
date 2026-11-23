@@ -60,6 +60,12 @@ async function factoryProbe(spawned = false, inProcess = false) {
 			registered.push(api);
 		},
 		flushLogger: () => {},
+		startHostStallProfilerSwitch: () => {},
+		PI_HARNESS_KIND: "pi",
+		registerPiSubagentHostTools: (api: unknown) => {
+			calls.push("host-tools");
+			registered.push(api);
+		},
 		beginBootQuietPeriod: () => {},
 		ensureConfigLocationsMigrated: () => {},
 		loadPiConfig: () => ({ config: { enabled: false } }),
@@ -152,8 +158,17 @@ async function untilIdle(): Promise<void> {
 describe("Pi maintenance startup wiring", () => {
 	it("installs the facade before the first lifecycle registration", async () => {
 		const state = await factoryProbe();
-		expect(state.calls).toEqual(["facade", "init-context", "cleanup-hook"]);
-		expect(state.registered).toEqual([state.facade, state.facade]);
+		expect(state.calls).toEqual([
+			"facade",
+			"host-tools",
+			"init-context",
+			"cleanup-hook",
+		]);
+		expect(state.registered).toEqual([
+			state.facade,
+			state.facade,
+			state.facade,
+		]);
 	});
 
 	it("preserves the spawned child no-op without registering a responder", async () => {

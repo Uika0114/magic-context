@@ -1,9 +1,23 @@
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, sep } from "node:path";
 import {
     __setScheduleStartupMaintenanceOnOpenForTests,
     __waitForDatabaseStartupForTests,
     openDatabase,
 } from "../features/magic-context/storage-db";
 import { Database } from "./sqlite";
+
+/** Checks every file-backed fixture connection, including attached databases. */
+export function assertTestDatabaseWithinRoot(db: Database, root: string): void {
+    const realRoot = realpathSync(root);
+    for (const { file } of db.prepare("PRAGMA database_list").all() as Array<{ file: string }>) {
+        if (!file) continue;
+        const path = relative(realRoot, realpathSync(file));
+        if (path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
+            throw new Error(`Test database escaped isolated root: ${file}`);
+        }
+    }
+}
 
 /** A raw fixture connection, without changing the caller's SQLite lock policy. */
 export function openTestDb(

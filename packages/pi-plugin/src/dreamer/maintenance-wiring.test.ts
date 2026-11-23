@@ -7,6 +7,10 @@ import {
 	piMaintenance,
 	withPiMaintenanceWork,
 } from "@magic-context/core/features/magic-context/pi-maintenance";
+import {
+	noteModelActivityMonitored,
+	noteModelOutputReceived,
+} from "@magic-context/core/shared/model-suggestion-retry";
 import ts from "typescript";
 
 const owner = "dreamer-wiring-test";
@@ -19,8 +23,21 @@ function createProbe() {
 		ts.ScriptTarget.Latest,
 		true,
 	);
+	const timeoutConstants = new Set([
+		"RUNNER_TIMEOUT_HEADROOM_MINUTES",
+		"UNKNOWN_TASK_TIMEOUT_MINUTES",
+	]);
 	const declarations = ast.statements
-		.filter(ts.isFunctionDeclaration)
+		.filter(
+			(node) =>
+				ts.isFunctionDeclaration(node) ||
+				(ts.isVariableStatement(node) &&
+					node.declarationList.declarations.every(
+						(declaration) =>
+							ts.isIdentifier(declaration.name) &&
+							timeoutConstants.has(declaration.name.text),
+					)),
+		)
 		.map((node) => node.getText(ast).replace(/^export /, ""))
 		.join("\n");
 	const javascript = ts.transpileModule(declarations, {
@@ -62,6 +79,8 @@ function createProbe() {
 		isUsableProjectIdentity: () => true,
 		isPiMaintenancePaused,
 		withPiMaintenanceWork,
+		noteModelActivityMonitored,
+		noteModelOutputReceived,
 		registeredProjects: projects,
 		sessionsById: new Map(),
 		inFlightDreams: inFlight,

@@ -1,11 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { withContentLanguageDirective } from "@magic-context/core/agents/language-directive";
+import { externalHistorianFailureReason } from "@magic-context/core/features/magic-context/historian-failure-reason";
 import {
 	isPiMaintenancePaused,
 	piMaintenance,
 	withPiMaintenanceWork,
 } from "@magic-context/core/features/magic-context/pi-maintenance";
+import { COMPARTMENT_AGENT_SYSTEM_PROMPT } from "@magic-context/core/hooks/magic-context/compartment-prompt";
+import { PRODUCER_PROMPT_FIT_FAILURE_PATTERN } from "@magic-context/core/hooks/magic-context/historian-prompt-fit";
+import { describeError } from "@magic-context/core/shared/error-message";
 import ts from "typescript";
 
 const owner = "historian-maintenance-test";
@@ -99,7 +104,12 @@ function rootProbe() {
 		},
 		incrementHistorianFailure: () => ++state.failures,
 		buildHistorianFailureNotice: () => "synthetic historian failure",
-		describeError: (error: Error) => ({ brief: error.message }),
+		describeError,
+		withContentLanguageDirective,
+		COMPARTMENT_AGENT_SYSTEM_PROMPT,
+		PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
+		externalHistorianFailureReason,
+		takeRepeatedHistorianFailureWarning: () => null,
 		sessionLog: () => {},
 		resolvePiHarnessKind: () => "pi",
 		recordHistorianRun: () => {

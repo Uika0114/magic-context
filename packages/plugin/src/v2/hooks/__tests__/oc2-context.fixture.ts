@@ -1,5 +1,5 @@
 import { spyOn } from "bun:test";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as configLoader from "../../../config";
@@ -14,7 +14,11 @@ import { setHarness } from "../../../shared/harness";
 import * as logger from "../../../shared/logger";
 import { resetOpenCodeDbPathStateForTesting } from "../../../shared/opencode-db-path";
 import * as sqlite from "../../../shared/sqlite";
-import { openTestDatabase, openTestDb } from "../../../shared/test-db";
+import {
+    assertTestDatabaseWithinRoot,
+    openTestDatabase,
+    openTestDb,
+} from "../../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import { resetHostMediaForTests } from "../../fold/host-media";
 import { nativeFoldCache } from "../../fold/memory-cache";
@@ -114,11 +118,7 @@ export async function oc2ContextFixture(
         "CREATE TABLE IF NOT EXISTS session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT); CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, parent_id TEXT, fork_session_id TEXT, fork_boundary TEXT);",
     );
     const db = await openTestDatabase();
-    if (!db) throw new Error("isolated database unavailable");
-    const realRoot = realpathSync(root);
-    for (const row of db.prepare("PRAGMA database_list").all() as Array<{ file: string }>)
-        if (row.file && !row.file.startsWith(`${root}/`) && !row.file.startsWith(`${realRoot}/`))
-            throw new Error("database escaped isolated root");
+    assertTestDatabaseWithinRoot(db, root);
     const config = MagicContextConfigSchema.parse({
         auto_update: false,
         embedding: { provider: "off" },

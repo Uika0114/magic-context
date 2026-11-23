@@ -1,5 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { runMigrations } from "../../features/magic-context/migrations";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
@@ -58,12 +59,13 @@ describe("OpenCode 2 ctx_expand ordinal resolution", () => {
         runMigrations(contextDb);
         const reader = createV2RawMessageReader(() => new V2StoreReader(path), path);
         const sharedBefore = JSON.stringify(reader.findById(SESSION_ID, "user-1"));
+        const reportUrl = pathToFileURL(join(root, "report.pdf")).href;
         const files = [
             {
                 name: "report.pdf",
                 mime: "application/pdf",
                 data: "secret-file-bytes",
-                source: { type: "uri", uri: "file:///work/report.pdf" },
+                source: { type: "uri", uri: reportUrl },
             },
             {
                 name: "screenshot.png",
@@ -90,7 +92,7 @@ describe("OpenCode 2 ctx_expand ordinal resolution", () => {
                         type: "file",
                         filename: "report.pdf",
                         mime: "application/pdf",
-                        url: "file:///work/report.pdf",
+                        url: reportUrl,
                         partIndex: 1,
                     },
                     {
@@ -114,7 +116,7 @@ describe("OpenCode 2 ctx_expand ordinal resolution", () => {
             }).ctx_expand;
             const ctx = { sessionID: SESSION_ID } as never;
             const notices = [
-                "[file] report.pdf (application/pdf) — stored location: file:///work/report.pdf; content not recovered. If needed, ask the user to attach it again.",
+                `[file] report.pdf (application/pdf) — stored location: ${reportUrl}; content not recovered. If needed, ask the user to attach it again.`,
                 "[file] screenshot.png (image/png); content not recovered. If needed, ask the user to attach it again.",
             ];
             for (const [index, notice] of notices.entries()) {

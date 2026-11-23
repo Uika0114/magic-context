@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 
@@ -28,6 +29,7 @@ beforeAll(async () => {
 			"utf8",
 		)
 	)
+		.replace(/\r\n/g, "\n")
 		.replace(/^import\b[\s\S]*?;\n/gm, "")
 		.replace(/^export /gm, "");
 	sources.unshift(`const { createPiForeignSessionIndex, piForeignEvidence, piProtectPreparedRows } = (() => {
@@ -105,6 +107,8 @@ return { createPiForeignSessionIndex, piForeignEvidence, piProtectPreparedRows }
 			.transformSync(
 				sources
 					.join("\n")
+					// Source checkouts may use CRLF; the extraction patterns use LF.
+					.replace(/\r\n/g, "\n")
 					.replace(/^import\b[\s\S]*?;\n/gm, "")
 					// Joined modules already contain the declarations behind re-exports.
 					.replace(/^export \{[^}]*\} from [^\n]+;\n/gm, ""),
@@ -135,10 +139,9 @@ async function run(
 	runtime: "Node" | "Bun",
 	mode: "native" | "omp" | "side" | "retained-guards",
 ): Promise<LivenessResult> {
-	const runner = new URL(
-		"__tests__/issue-681-liveness-runner.mjs",
-		import.meta.url,
-	).pathname;
+	const runner = fileURLToPath(
+		new URL("__tests__/issue-681-liveness-runner.mjs", import.meta.url),
+	);
 	const subprocess = Bun.spawn(
 		[
 			...(runtime === "Node" ? ["node", "--expose-gc"] : [process.execPath]),
