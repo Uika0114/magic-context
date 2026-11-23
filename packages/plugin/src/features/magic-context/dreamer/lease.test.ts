@@ -254,14 +254,11 @@ describe("dreamer lease (serialized acquisition)", () => {
         const setup = makeDb(path);
         closeQuietly(setup);
         try {
-            const pluginRoot = process.cwd().endsWith("/packages/plugin")
-                ? process.cwd()
-                : join(process.cwd(), "packages", "plugin");
             const script = `
-                const sqlite = await import(${JSON.stringify(`file://${pluginRoot}/src/shared/sqlite.ts`)});
-                const storageDb = await import(${JSON.stringify(`file://${pluginRoot}/src/features/magic-context/storage-db.ts`)});
-                const migrations = await import(${JSON.stringify(`file://${pluginRoot}/src/features/magic-context/migrations.ts`)});
-                const lease = await import(${JSON.stringify(`file://${pluginRoot}/src/features/magic-context/dreamer/lease.ts`)});
+                const sqlite = await import(${JSON.stringify(new URL("../../../shared/sqlite.ts", import.meta.url).href)});
+                const storageDb = await import(${JSON.stringify(new URL("../storage-db.ts", import.meta.url).href)});
+                const migrations = await import(${JSON.stringify(new URL("../migrations.ts", import.meta.url).href)});
+                const lease = await import(${JSON.stringify(new URL("./lease.ts", import.meta.url).href)});
                 const db = new sqlite.Database(${JSON.stringify(path)});
                 storageDb.initializeDatabase(db);
                 migrations.runMigrations(db);
@@ -270,8 +267,12 @@ describe("dreamer lease (serialized acquisition)", () => {
                 console.log(JSON.stringify({ ok }));
             `;
             const [a, b] = await Promise.all([
-                $`bun -e ${script} holder-a`.json() as Promise<{ ok: boolean }>,
-                $`bun -e ${script} holder-b`.json() as Promise<{ ok: boolean }>,
+                $`${process.execPath} --no-install -e ${script} holder-a`.json() as Promise<{
+                    ok: boolean;
+                }>,
+                $`${process.execPath} --no-install -e ${script} holder-b`.json() as Promise<{
+                    ok: boolean;
+                }>,
             ]);
             expect([a.ok, b.ok].filter(Boolean)).toHaveLength(1);
         } finally {
@@ -481,18 +482,15 @@ describe("startLeaseHeartbeat", () => {
             // A running heartbeat is allowed to re-acquire its own expired lease while
             // nobody else holds it, so starting it first would race the subprocess.
             expireLease(db);
-            const pluginRoot = process.cwd().endsWith("/packages/plugin")
-                ? process.cwd()
-                : join(process.cwd(), "packages", "plugin");
             const script = `
-                const { Database } = await import(${JSON.stringify(`file://${pluginRoot}/src/shared/sqlite.ts`)});
-                const { acquireLease, getLeaseHolder } = await import(${JSON.stringify(`file://${pluginRoot}/src/features/magic-context/dreamer/lease.ts`)});
+                const { Database } = await import(${JSON.stringify(new URL("../../../shared/sqlite.ts", import.meta.url).href)});
+                const { acquireLease, getLeaseHolder } = await import(${JSON.stringify(new URL("./lease.ts", import.meta.url).href)});
                 const db = new Database(${JSON.stringify(path)});
                 const acquired = acquireLease(db, "holder-b");
                 console.log(JSON.stringify({ acquired, holder: getLeaseHolder(db) }));
                 db.close();
             `;
-            const other = (await $`bun -e ${script}`.json()) as {
+            const other = (await $`${process.execPath} --no-install -e ${script}`.json()) as {
                 acquired: boolean;
                 holder: string;
             };
