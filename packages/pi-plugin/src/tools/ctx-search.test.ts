@@ -1,6 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
-import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type { UnifiedSearchResult } from "@magic-context/core/features/magic-context/search";
 import * as searchModule from "@magic-context/core/features/magic-context/search";
 import { createPrimer } from "@magic-context/core/features/magic-context/storage-primers";
@@ -313,7 +312,7 @@ describe("createCtxSearchTool", () => {
 		const { insertMemory } = await import(
 			"@magic-context/core/features/magic-context/memory"
 		);
-		const projectIdentity = resolveProjectIdentity(process.cwd());
+		const projectIdentity = "git:pi-visible-search";
 		const memory = insertMemory(db, {
 			projectPath: projectIdentity,
 			category: "ARCHITECTURE",
@@ -325,6 +324,7 @@ describe("createCtxSearchTool", () => {
 		try {
 			const tool = createCtxSearchTool({
 				db,
+				resolveProjectIdentity: () => projectIdentity,
 				memoryEnabled: true,
 				embeddingEnabled: false,
 				gitCommitsEnabled: false,
@@ -354,7 +354,7 @@ describe("createCtxSearchTool", () => {
 		const { insertMemory } = await import(
 			"@magic-context/core/features/magic-context/memory"
 		);
-		const projectIdentity = resolveProjectIdentity(process.cwd());
+		const projectIdentity = "git:pi-id-search";
 		const memory = insertMemory(db, {
 			projectPath: projectIdentity,
 			category: "USER_DIRECTIVES",
@@ -368,6 +368,7 @@ describe("createCtxSearchTool", () => {
 		try {
 			const tool = createCtxSearchTool({
 				db,
+				resolveProjectIdentity: () => projectIdentity,
 				memoryEnabled: true,
 				embeddingEnabled: false,
 				gitCommitsEnabled: false,
@@ -400,7 +401,7 @@ describe("createCtxSearchTool", () => {
 		}) => {
 			const db = createTestDb();
 			try {
-				const projectIdentity = resolveProjectIdentity(process.cwd());
+				const projectIdentity = "git:pi-required-search";
 				for (const [content, label] of [
 					["Needle alpha", "first"],
 					["Needle alpha alpha", "second"],
@@ -414,6 +415,7 @@ describe("createCtxSearchTool", () => {
 				}
 				const tool = createCtxSearchTool({
 					db,
+					resolveProjectIdentity: () => projectIdentity,
 					memoryEnabled: true,
 					embeddingEnabled: false,
 					gitCommitsEnabled: false,

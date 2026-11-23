@@ -43,4 +43,4 @@ The facade preserves callback receiver/arguments, synchronous values/errors, reg
 
 ## Source and delivery evidence
 
-See [U1 execution](docs/execution/U1-MC-0.49.71上游同步与私有补丁收敛.md) and its final acceptance Record. Source regressions, clean tar contents, normal public/C1 npm assembly, and synthetic v91→v95 migration are separate gates. Do not reuse v91 D2/G1 acceptance or infer deployment. No production database, live migration, real provider or hot reload was used for U1.
+See [U1 execution](docs/execution/U1-MC-0.49.71上游同步与私有补丁收敛.md) and the [final acceptance Record](docs/research/2026-11-23-Record-MC-U1候选交付与离线验收.md). Source regressions, clean tar contents, normal public/C1 npm assembly, and synthetic v91→v95 migration are separate gates. Do not reuse v91 D2/G1 acceptance or infer deployment. No production database, live migration, real provider or hot reload was used for U1.
