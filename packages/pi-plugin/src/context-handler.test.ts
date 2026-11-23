@@ -6650,7 +6650,7 @@ describe("registerPiContextHandler", () => {
 				userMessage("first", 1),
 				assistantMessage("second", 2),
 				userMessage("third", 3),
-			...(args.extraTail ? [userMessage("fourth", 4)] : []),
+				...(args.extraTail ? [userMessage("fourth", 4)] : []),
 			]) as never[];
 			const ctx = fakeContext(
 				args.sessionId,
@@ -7329,12 +7329,15 @@ describe("registerPiContextHandler", () => {
 				setPendingPiCompactionMarkerState(db, sessionId, marker);
 				signalPiDeferredHistoryRefresh(sessionId);
 				signalPiDeferredMaterialization(sessionId);
+				// An earlier variant change must not hide the later explicit flush.
+				signalPiPendingMaterialization(sessionId, "variant_change");
 				signalPiPendingMaterialization(sessionId);
 				let canAppend = false;
 				const appendCompaction = mock(() =>
 					canAppend ? "gw-retry-compact" : undefined,
 				);
 				const first = await runDrainPass({ db, sessionId, appendCompaction });
+				expect(appendCompaction).toHaveBeenCalledTimes(1);
 				expect(first.messages.map(textOf).join("\n")).toContain("Compacted");
 				expect(getPendingPiCompactionMarkerState(db, sessionId)).toEqual(
 					marker,

@@ -10227,6 +10227,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	let injectionPassSnapshot = args.injectionPassSnapshot;
 	const deferredHistoryWasPendingAtPassStart =
 		deferredHistoryRefreshSessions.has(args.sessionId);
+	const retainExplicitMarkerWork =
+		args.userFlushOrigin === true ||
+		hasPendingMaterializationOrigin(
+			pendingMaterializationSessions,
+			args.sessionId,
+			"user_flush",
+		);
 
 	// Prepare prefix work on a shadow array. An execute with unchanged m[1] is
 	// not a ride; changed published bytes or an executed fold price the reductions.
@@ -12681,7 +12688,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			return;
 		consumeDeferredHistoryRefresh(args.sessionId);
 		if (
-			!publishedWorkDrainAllowed ||
+			(!publishedWorkDrainAllowed &&
+				getPendingOpsCount(args.db, args.sessionId) === 0) ||
 			(pendingOpsAppliedThisPass &&
 				(!shouldRunHeuristics || heuristicsExecuted))
 		)
@@ -12690,6 +12698,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				deferredMaterializationConsumedThisPass;
 	};
 	let pendingForDrain: PendingPiCompactionMarker | null = null;
+	let preserveMarkerWork = false;
 	if (
 		!deferredHistoryDrainEligible &&
 		(deferredHistoryWasPendingAtPassStart || hasPendingMaterializeSignal)
@@ -12699,6 +12708,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				args.db,
 				args.sessionId,
 			);
+			preserveMarkerWork = pending !== null;
 			if (pending)
 				logPiCompactionMarkerDrainGateOnce(
 					args.sessionId,
@@ -12712,7 +12722,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					},
 				);
 		} catch {
-			// A failed marker-state read for logging must not abort sending the unchanged conversation.
+			// A failed marker-state read cannot prove that earlier materialization may be drained.
+			preserveMarkerWork = true;
 		}
 	}
 	if (deferredHistoryDrainEligible) {
@@ -12723,6 +12734,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				args.sessionId,
 			);
 			pendingForDrain = pending;
+			preserveMarkerWork = pending !== null;
 			if (!pending) {
 				if (injectionResult?.contentionExhausted === true) {
 					suppressDeferredHistoryDrain = true;
@@ -12755,7 +12767,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				!args.readBranchEntries ||
 				!foldingSystemState
 			) {
-				consumePublicationRender();
+				if (!retainExplicitMarkerWork) consumePublicationRender();
 				suppressDeferredHistoryDrain = true;
 				if (!args.appendCompaction)
 					logPiCompactionMarkerDrainGateOnce(
@@ -12776,7 +12788,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						"folding-system-state-unavailable",
 					);
 			} else {
-				consumePublicationRender();
+				// A soft marker-only retry may acknowledge independently rendered
+				// history. A requested materialization keeps its soft retry work
+				// until this marker is reconciled against the journal.
+				if (!retainExplicitMarkerWork) consumePublicationRender();
 				args.assertCurrentPass?.();
 				const outcome = applyDeferredPiCompactionMarker(
 					{
@@ -12861,6 +12876,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						outcome.kind === "stale-skip" ? outcome.reason : outcome.kind,
 					)
 				) {
+					preserveMarkerWork = false;
 					consumePublicationRender();
 				} else if (markerEquivalent) {
 					casLost = true;
@@ -12873,6 +12889,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			}
 		} catch (err) {
 			args.assertCurrentPass?.();
+			preserveMarkerWork = true;
 			if (pendingForDrain)
 				logPiCompactionMarkerDrainGateOnce(
 					args.sessionId,
@@ -12883,7 +12900,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 	}
 	if (
-		(prefixPreflightContended ||
+		((preserveMarkerWork && retainExplicitMarkerWork) ||
+			prefixPreflightContended ||
 			injectionResult?.contentionExhausted === true) &&
 		deferredMaterializationConsumedThisPass
 	)

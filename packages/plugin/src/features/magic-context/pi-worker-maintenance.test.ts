@@ -105,26 +105,35 @@ test("the Pi worker warms a cold chunk pool; unchanged periodic checks leave pol
         VALUES ('session',0,1,2,'u1','a2','cache wiring','stored','stored',1)`).run();
     db.prepare(`INSERT INTO compartment_chunk_embeddings
         (compartment_id,session_id,project_path,window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,harness,created_at)
-        VALUES ((SELECT id FROM compartments LIMIT 1),'session','/fixture',0,1,2,'hash','model',2,?,'pi',1)`)
-        .run(new Uint8Array(new Float32Array([1, 0]).buffer));
-    const refreshed = spyOn(piMaintenance, "noteActivity").mockImplementation(() => state.noteActivity());
-    const search = () => searchAutoHint(db, "session", "/fixture", "cache wiring history", {
-        sources: ["message"], chunkPoolWarmOnly: true, chunkModelIdOverride: "model",
-        isEmbeddingRuntimeEnabled: () => true, embedQuery: async () => new Float32Array([1, 0]),
-    });
+        VALUES ((SELECT id FROM compartments LIMIT 1),'session','/fixture',0,1,2,'hash','model',2,?,'pi',1)`).run(
+        new Uint8Array(new Float32Array([1, 0]).buffer),
+    );
+    const refreshed = spyOn(piMaintenance, "noteActivity").mockImplementation(() =>
+        state.noteActivity(),
+    );
+    const search = () =>
+        searchAutoHint(db, "session", "/fixture", "cache wiring history", {
+            sources: ["message"],
+            chunkPoolWarmOnly: true,
+            chunkModelIdOverride: "model",
+            isEmbeddingRuntimeEnabled: () => true,
+            embedQuery: async () => new Float32Array([1, 0]),
+        });
     try {
-        expect((await search()).some(row => row.source === "compartment")).toBe(false);
+        expect((await search()).some((row) => row.source === "compartment")).toBe(false);
         const deadline = Date.now() + 3000;
         while (!refreshed.mock.calls.length && Date.now() < deadline) await Bun.sleep(5);
         expect(refreshed).toHaveBeenCalledTimes(1);
-        expect((await search()).some(row => row.source === "compartment")).toBe(true);
+        expect((await search()).some((row) => row.source === "compartment")).toBe(true);
         const revision = state.getActivityRevision();
         await Bun.sleep(5100);
         expect(state.getActivityRevision()).toBe(revision);
         pause();
         await drain();
         expect(seal()).toEqual([]);
-    } finally { refreshed.mockRestore(); }
+    } finally {
+        refreshed.mockRestore();
+    }
 }, 15000);
 
 test("backfill queued before pause can dispatch after pause, including its independent embedding", async () => {
@@ -181,7 +190,10 @@ test("the writable chunk lease spans the SQLite write and resource close, not th
     expect(seal()).toEqual([]);
 });
 
-test("boot migration, marker and warmup hold real worker leases through shutdown", async () => {
+test.each([
+    "done",
+    "failed",
+])("boot migration (%s), marker and warmup hold real worker leases through shutdown", async (result) => {
     db.exec("CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT)");
     const entry = join(fixture.dir, "controlled.mjs");
     writeFileSync(
@@ -191,7 +203,7 @@ test("boot migration, marker and warmup hold real worker leases through shutdown
         const path = workerData.path ?? workerData.dbPath;
         if (workerData.dbPath) {
             parentPort.postMessage({ type: "ready" });
-            parentPort.postMessage({ type: "done" });
+            parentPort.postMessage({ type: ${JSON.stringify(result)}, message: "synthetic migration failure" });
         } else parentPort.postMessage({ kind: "accepted" });
         const timer = setInterval(() => {
             if (!existsSync(path + ".release")) return;
@@ -213,7 +225,8 @@ test("boot migration, marker and warmup hold real worker leases through shutdown
         { path, sessionId: "warm", exactOrdinalIds: [] },
         { entry: url },
     );
-    expect(await migration).toBe("migrated");
+    if (result === "done") expect(await migration).toBe("migrated");
+    else await expect(migration).rejects.toThrow("synthetic migration failure");
     try {
         pause();
         expect(blockers().sort()).toEqual(["marker_worker", "migration_worker", "warmup_worker"]);

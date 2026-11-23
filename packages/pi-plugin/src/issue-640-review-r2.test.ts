@@ -76,15 +76,38 @@ for (const cancellation of ["successor", "signal"] as const) {
 				"Please find the previous implementation of writer admission",
 			),
 		];
-		const old = handler(
-			{ messages: raw },
-			{
-				...fakeContext(sessionId, process.cwd(), ["old"], raw),
-				signal: controller.signal,
-			},
-		).catch((error: Error) => error);
+		async function newTurn(
+			id: string,
+			messages: PiMessage[],
+			signal?: AbortSignal,
+		) {
+			const base = fakeContext(sessionId, process.cwd(), [id], messages);
+			const branch = base.sessionManager.getBranch();
+			const ctx = {
+				...base,
+				sessionManager: {
+					...base.sessionManager,
+					getEntry: (entryId: string) =>
+						branch.find((entry) => entry.id === entryId),
+				},
+				signal,
+			};
+			await fake.handlers.get("message_end")!(
+				{ message: messages[0] } as never,
+				ctx as never,
+			);
+			return handler({ messages }, ctx);
+		}
+		const old = newTurn("old", raw, controller.signal).catch(
+			(error: Error) => error,
+		);
 		try {
-			await entered.promise;
+			await Promise.race([
+				entered.promise,
+				old.then(() => {
+					throw new Error("context returned before search entered");
+				}),
+			]);
 			if (cancellation === "signal")
 				controller.abort(new Error("cancelled search"));
 			else {
@@ -94,10 +117,7 @@ for (const cancellation of ["successor", "signal"] as const) {
 					"<ctx-search-hint>already searched</ctx-search-hint>",
 					2,
 				);
-				await handler(
-					{ messages: newer },
-					fakeContext(sessionId, process.cwd(), ["new"], newer),
-				);
+				await newTurn("new", newer);
 			}
 			paused.resolve([]);
 			const outcome = await old;

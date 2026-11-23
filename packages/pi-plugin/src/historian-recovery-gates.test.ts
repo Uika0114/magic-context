@@ -2,11 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { inPiHistorianRootContext } from "./pi-historian-turn-wait";
-import { isPiOrdinalAlignmentUnanchored, piRawOrdinalOffsetSource } from "./pi-ordinal-alignment";
-import { piPressureEvidenceLimit } from "./pi-pressure";
 import { resolvePiWindowGeometry } from "./pi-context-limit";
 import { getPiHistorianRetryDelayMs } from "./pi-historian-runner";
+import { inPiHistorianRootContext } from "./pi-historian-turn-wait";
+import {
+	isPiOrdinalAlignmentUnanchored,
+	piRawOrdinalOffsetSource,
+} from "./pi-ordinal-alignment";
+import { piPressureEvidenceLimit } from "./pi-pressure";
 
 // Execute the actual admission and spawn functions, with no SDK, Provider,
 // process, timer or real Session. The normal pressure trigger stays false.

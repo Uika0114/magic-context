@@ -265,7 +265,9 @@ describe("source contract: peek-then-drain in runPipeline (pending materializati
 		// A normal false return may be SQLite busy. The existing batch callback,
 		// not lack of a throw, is the receipt. R12–R16 behavior lives in
 		// pending-recovery-ack.test.ts; this only pins the wiring/order.
-		const idx = code.indexOf("pendingOpsDidMutate = applyPendingOperations(");
+		const idx = code.search(
+			/pendingOpsDidMutate\s*=\s*applyToolRemovalGroup\(\(\)\s*=>\s*applyPendingOperations\(/,
+		);
 		expect(idx).toBeGreaterThan(0);
 		const catchIndex = code.indexOf("} catch", idx);
 		const batchSegment = code.slice(idx, catchIndex);

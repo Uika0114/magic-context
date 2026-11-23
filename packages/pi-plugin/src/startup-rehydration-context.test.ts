@@ -7,7 +7,6 @@ import {
 	__test as internals,
 	registerPiContextHandler,
 	signalPiDeferredMaterialization,
-	signalPiHistoryRefresh,
 	signalPiPendingMaterialization,
 	trackSessionForProject,
 } from "./context-handler";
@@ -234,7 +233,10 @@ describe("D2 current-session ordinary recovery", () => {
 			expect(state(f.sessionId).materialization).toBe(false);
 			// Publication can still signal after a successful empty recovery check.
 			signalPiDeferredMaterialization(f.sessionId);
-			signalPiHistoryRefresh(f.sessionId);
+			await f.pass();
+			expect(storage.getPendingOps(f.db, f.sessionId)).toHaveLength(1);
+			expect(state(f.sessionId).materialization).toBe(true);
+			signalPiPendingMaterialization(f.sessionId);
 			await f.pass();
 			expect(storage.getPendingOps(f.db, f.sessionId)).toHaveLength(0);
 			expect(state(f.sessionId).materialization).toBe(false);

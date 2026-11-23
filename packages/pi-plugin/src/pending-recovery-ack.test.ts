@@ -38,7 +38,9 @@ describe("D2 completion receipts", () => {
 			const samples: PiTransformTimingSample[] = [];
 			let lock = false;
 			let armLock = false;
-			const restore = setPiTransformTimingObserver((sample) => samples.push(sample));
+			const restore = setPiTransformTimingObserver((sample) =>
+				samples.push(sample),
+			);
 			const restoreGate = internals.setMutationGateObserverForTests((gate) => {
 				if (armLock && gate.shouldApplyPendingOps) {
 					blocker.exec("BEGIN IMMEDIATE");
@@ -64,8 +66,12 @@ describe("D2 completion receipts", () => {
 				expect(lock).toBe(true);
 				blocker.exec("ROLLBACK");
 				lock = false;
-				expect(samples.some((s) => s.stage === "applyPendingOperations")).toBe(false);
-				expect(samples.some((s) => s.stage === "applyHeuristicCleanup")).toBe(false);
+				expect(samples.some((s) => s.stage === "applyPendingOperations")).toBe(
+					false,
+				);
+				expect(samples.some((s) => s.stage === "applyHeuristicCleanup")).toBe(
+					false,
+				);
 				expect(getPendingOps(f.db, f.sessionId)).toHaveLength(1);
 				expect(
 					getTagsBySession(f.db, f.sessionId).find((t) => t.tagNumber === tag)
@@ -208,7 +214,9 @@ describe("D2 completion receipts", () => {
 				throw new Error("synthetic required heuristic failure");
 			});
 			try {
-				await expect(f.pass()).rejects.toThrow("synthetic required heuristic failure");
+				await expect(f.pass()).rejects.toThrow(
+					"synthetic required heuristic failure",
+				);
 				expect(fault).toHaveBeenCalled();
 				expect(getPendingOps(f.db, f.sessionId)).toHaveLength(0);
 				expect(state(f.sessionId)).toMatchObject({
@@ -373,7 +381,9 @@ describe("D2 completion receipts", () => {
 				if (opportunity !== "force") {
 					// Neither a cold TTL nor ordinary execute pressure on this small,
 					// signed transcript actually rewrites the prefix.
-					expect(samples.some((s) => s.stage === "applyPendingOperations")).toBe(false);
+					expect(
+						samples.some((s) => s.stage === "applyPendingOperations"),
+					).toBe(false);
 					expect(getPendingOps(f.db, f.sessionId)).toHaveLength(1);
 					expect(state(f.sessionId).materialization).toBe(true);
 					signalPiPendingMaterialization(f.sessionId);

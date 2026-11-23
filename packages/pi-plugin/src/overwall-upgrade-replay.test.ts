@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { copySessionStateForClone } from "@magic-context/core/features/magic-context/storage";
 import { getNativeToolInputs } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
@@ -190,8 +191,9 @@ for (const native of [false, true]) {
 					windowsHide: true,
 					cmd: [
 						process.execPath,
-						new URL("./overwall-restart-child.fixture.ts", import.meta.url)
-							.pathname,
+						fileURLToPath(
+							new URL("./overwall-restart-child.fixture.ts", import.meta.url),
+						),
 					],
 					cwd: process.cwd(),
 					env: {

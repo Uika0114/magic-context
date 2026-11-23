@@ -30,13 +30,13 @@ function db() {
 	return value;
 }
 
-function failedReply(errorMessage: string) {
+function failedReply(errorMessage: string, provider = "google") {
 	return {
 		role: "assistant",
 		stopReason: "error",
 		errorMessage,
-		provider: "google",
-		model: "gemini-3.8-flash",
+		provider,
+		model: provider === "cerebras" ? "fixture-model" : "gemini-3.8-flash",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	};
 }
@@ -44,24 +44,27 @@ function failedReply(errorMessage: string) {
 // Errors Pi's own check calls an overflow and Magic Context's patterns do not:
 // a session that hits one keeps compacting while Magic Context arms nothing.
 const HOST_ONLY_OVERFLOWS = [
-	'413 {"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
-	"413 status code (no body)",
-	"Token limit exceeded",
-];
+	failedReply(
+		'413 {"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+	),
+	// Pi only recognizes a bodyless 413 as an overflow from Cerebras.
+	failedReply("413 status code (no body)", "cerebras"),
+	failedReply("Token limit exceeded"),
+] as const;
 const BOTH_OVERFLOW = "prompt is too long: 213462 tokens > 200000 maximum";
 
 describe("provider-overflow recovery from the host's overflow check", () => {
 	it("arms recovery for an overflow only the host's check recognises", async () => {
 		const hostCheck = await loadPiHostOverflowCheck();
 		expect(hostCheck).toBeDefined();
-		for (const [index, errorMessage] of HOST_ONLY_OVERFLOWS.entries()) {
-			expect(detectOverflow(errorMessage).isOverflow).toBe(false);
+		for (const [index, message] of HOST_ONLY_OVERFLOWS.entries()) {
+			expect(detectOverflow(message.errorMessage).isOverflow).toBe(false);
 			const database = db();
 			const sessionId = `host-only-overflow-${index}`;
 			const result = handlePiProviderFailure({
 				db: database,
 				sessionId,
-				message: failedReply(errorMessage),
+				message,
 				hostOverflowCheck: hostCheck,
 			});
 			expect(result).toMatchObject({ kind: "overflow", source: "host" });
@@ -120,6 +123,7 @@ describe("provider-overflow recovery from the host's overflow check", () => {
 		for (const [index, errorMessage] of [
 			"429 rate limit exceeded",
 			"503 Service Unavailable",
+			"413 status code (no body)",
 			"System operation aborted",
 		].entries()) {
 			const sessionId = `not-overflow-${index}`;
@@ -166,7 +170,7 @@ describe("provider-overflow recovery from the host's overflow check", () => {
 				handlePiProviderFailure({
 					db: database,
 					sessionId: "fallback-host-only",
-					message: failedReply(HOST_ONLY_OVERFLOWS[1] as string),
+					message: HOST_ONLY_OVERFLOWS[1],
 					hostOverflowCheck: hostCheck,
 				}),
 			).toEqual({ kind: "none" });
@@ -253,7 +257,7 @@ describe("provider-overflow recovery from Pi's overflow compaction", () => {
 		handlePiProviderFailure({
 			db: database,
 			sessionId,
-			message: failedReply(HOST_ONLY_OVERFLOWS[0] as string),
+			message: HOST_ONLY_OVERFLOWS[0],
 			hostOverflowCheck: await loadPiHostOverflowCheck(),
 		});
 		expect(getOverflowState(database, sessionId).needsEmergencyRecovery).toBe(

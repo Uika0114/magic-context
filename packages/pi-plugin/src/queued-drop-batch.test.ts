@@ -97,7 +97,7 @@ for (const host of ["pi", "oc1", "oc2"] as const) {
 			writeFileSync(input, JSON.stringify(raw));
 			const child = join(root, "crash.ts");
 			const module = (path: string) =>
-				JSON.stringify(new URL(path, import.meta.url).pathname);
+				JSON.stringify(new URL(path, import.meta.url).href);
 			writeFileSync(
 				child,
 				`
@@ -129,8 +129,15 @@ throw new Error('No mutation boundary reached');
 					CARGO_BUILD_RUSTC_WRAPPER: "",
 				},
 			});
-			expect(result.signalCode).toBe("SIGKILL");
-			expect(result.stdout.toString()).toContain("FIRST-WIRE-MUTATION");
+			// Bun on Windows reports the forced termination as exit code 1, not a POSIX signal.
+			if (process.platform === "win32") {
+				expect(result.exitCode).toBe(1);
+				expect(result.signalCode).toBeUndefined();
+			} else {
+				expect(result.signalCode).toBe("SIGKILL");
+			}
+			expect(result.stdout.toString()).toBe("FIRST-WIRE-MUTATION\n");
+			expect(result.stderr.toString()).toBe("");
 			db = createTestDb(path);
 			expect(getPendingOps(db, session)).toEqual([]);
 			expect(
