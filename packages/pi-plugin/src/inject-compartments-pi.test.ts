@@ -901,7 +901,11 @@ describe("user-profile rendering fixture", () => {
 		}
 	});
 
-	it.each([undefined, 0, 10_000])("applies profile budget %s to m[0] and m[1]", (budget) => {
+	it.each([
+		undefined,
+		0,
+		10_000,
+	])("applies profile budget %s to m[0] and m[1]", (budget) => {
 		const db = createTestDb();
 		const cwd = createTestTempDirFromPath(
 			join(tmpdir(), "pi-user-profile-render-delta-"),

@@ -191,7 +191,7 @@ type IncrementalMessageSource = ReadSingleMessage | RawMessage;
 
 // Boot timers and worker resources deliberately drop request-local state. Restore only
 // the accepted ledger scope, so its nested workers can drain after pause.
-function scheduleIndexAfterBootQuiet(work: () => Promise<unknown> | void): void {
+function scheduleIndexAfterBootQuiet(work: () => Promise<unknown> | undefined): void {
     const job = piMaintenance.reserve("message_index");
     scheduleAfterBootQuiet(() => {
         defer(() => void job.run(async () => work()).finally(job.finish));

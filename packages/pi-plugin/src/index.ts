@@ -204,8 +204,8 @@ import {
 	unregisterPiProjectEmbeddings,
 } from "./embedding-bootstrap";
 import { registerPiFailClosedSurface } from "./fail-closed-pi";
-import { withPiMaintenance } from "./maintenance";
 import { loadPiHostOverflowCheck } from "./host-overflow-check-pi";
+import { withPiMaintenance } from "./maintenance";
 import { schedulePiAssistantIndexOnMessageEnd } from "./message-end-index-pi";
 import {
 	describeInertEmergencyDrainLatch,

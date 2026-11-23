@@ -160,7 +160,8 @@ describe("pi auto-search served decisions", () => {
 		});
 		const handler = fake.handlers.get("context");
 		const messageEnd = fake.handlers.get("message_end");
-		if (!handler || !messageEnd) throw new Error("Pi handlers were not registered");
+		if (!handler || !messageEnd)
+			throw new Error("Pi handlers were not registered");
 		const emitted = new Set<string>();
 		return {
 			...fixture,

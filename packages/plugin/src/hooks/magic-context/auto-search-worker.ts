@@ -105,7 +105,10 @@ serveWorkerJobs<AutoSearchWorkerInput>(async (initial, port) => {
             .finally(() => {
                 maintaining = false;
                 if (input.harness === "pi") {
-                    post({ kind: "warm-done", changed: getLastCompartmentChunkPoolWarm() !== previous });
+                    post({
+                        kind: "warm-done",
+                        changed: getLastCompartmentChunkPoolWarm() !== previous,
+                    });
                 }
             });
     }

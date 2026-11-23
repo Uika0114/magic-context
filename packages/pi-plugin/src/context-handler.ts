@@ -435,7 +435,11 @@ import {
 	reservePiUpperEstimateReclaim,
 	shouldReclaimPiUpperEstimate,
 } from "./pi-fit-reclaim";
-import { getPiHistorianRetryDelayMs, type PiHistorianDeps, runPiHistorian } from "./pi-historian-runner";
+import {
+	getPiHistorianRetryDelayMs,
+	type PiHistorianDeps,
+	runPiHistorian,
+} from "./pi-historian-runner";
 import {
 	inPiHistorianRootContext,
 	waitForPiHistorianInTurn,
@@ -4776,9 +4780,10 @@ export function registerPiContextHandler(
 			? resolveSessionId(ctx)
 			: undefined;
 		const generation = Symbol();
-		const freshAutoSearchUser = passSessionId && !budget.sideTurn
-			? takePiAutoSearchUserMessage(passSessionId)
-			: undefined;
+		const freshAutoSearchUser =
+			passSessionId && !budget.sideTurn
+				? takePiAutoSearchUserMessage(passSessionId)
+				: undefined;
 		if (passSessionId && !budget.sideTurn)
 			contextPassGeneration.set(passSessionId, generation);
 		const signal = budget.signal;
@@ -6623,13 +6628,17 @@ export function registerPiContextHandler(
 							sessionId,
 							db: options.db,
 							messages: outputMessages,
-							isFreshEntry: getHarness() === "pi"
-								? (id) => {
-										if (freshAutoSearchUser === undefined) return false;
-										const entry = ctx.sessionManager.getEntry(id);
-										return entry?.type === "message" && entry.message === freshAutoSearchUser;
-									}
-								: undefined,
+							isFreshEntry:
+								getHarness() === "pi"
+									? (id) => {
+											if (freshAutoSearchUser === undefined) return false;
+											const entry = ctx.sessionManager.getEntry(id);
+											return (
+												entry?.type === "message" &&
+												entry.message === freshAutoSearchUser
+											);
+										}
+									: undefined,
 							entryIds: strictEntryIds,
 							// Use the map produced after commits and splices because those operations
 							// can change the final message-reference to entry-ID mapping.
@@ -12582,12 +12591,19 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// the end of runPipeline after materializing work succeeds.
 			// A head held for signed thinking and then released for a system
 			// change was replayed, not rebuilt, so it consumes no refresh.
-			if (!heldHeadReleasedForSystemChange && !injectionResult.contentionExhausted) {
+			if (
+				!heldHeadReleasedForSystemChange &&
+				!injectionResult.contentionExhausted
+			) {
 				if (args.isCacheBusting && prefixMutationAllowed) {
 					historyRefreshSessions.delete(args.sessionId);
 					historyWasConsumedThisPass = true;
 				}
-				if (deferredHistoryWasPendingAtPassStart && isCacheBustingPass && prefixMutationAllowed) {
+				if (
+					deferredHistoryWasPendingAtPassStart &&
+					isCacheBustingPass &&
+					prefixMutationAllowed
+				) {
 					historyWasConsumedThisPass = true;
 				}
 			}

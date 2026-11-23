@@ -43,9 +43,9 @@ export class PiMaintenance {
         const finish = () => {
             scope.active = false;
             if (resetsIdle) this.noteActivity();
-            const count = this.active.get(kind)! - 1;
-            if (count === 0) this.active.delete(kind);
-            else this.active.set(kind, count);
+            const count = this.active.get(kind) ?? 1;
+            if (count === 1) this.active.delete(kind);
+            else this.active.set(kind, count - 1);
         };
         return { run: <T>(work: () => T): T => this.scope.run(scope, work), finish };
     }

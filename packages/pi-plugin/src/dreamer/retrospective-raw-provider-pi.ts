@@ -56,7 +56,10 @@ export class PiRetrospectiveRawProvider implements RetrospectiveRawProvider {
 			? { directory: sessionDir, nested: false }
 			: listSessions
 				? null
-				: await resolvePiDreamerSessionScope(hostSessionDir, this.deps.projectCwd);
+				: await resolvePiDreamerSessionScope(
+						hostSessionDir,
+						this.deps.projectCwd,
+					);
 		const sessions = listSessions
 			? await listSessions(sessionDir ?? hostSessionDir)
 			: scope

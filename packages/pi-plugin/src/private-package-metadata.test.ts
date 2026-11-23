@@ -81,7 +81,9 @@ describe("private Pi candidate metadata", () => {
 		);
 		expect(manifest.scripts.build).toContain("migration-worker.js");
 		expect(manifest.scripts.build).toContain("auto-search-worker.ts");
-		expect(manifest.scripts.build).toContain("--external @earendil-works/pi-ai");
+		expect(manifest.scripts.build).toContain(
+			"--external @earendil-works/pi-ai",
+		);
 		expect(manifest.scripts.build).not.toMatch(/\brm\s|clean-dist\.mjs --all/);
 		expect(manifest.scripts.clean).toBe("node scripts/clean-dist.mjs --all");
 		expect(manifest.scripts["test:clean"]).toBe(

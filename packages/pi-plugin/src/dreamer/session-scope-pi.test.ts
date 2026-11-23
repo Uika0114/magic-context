@@ -9,7 +9,9 @@ import { createPiPrimerRawProviderFactory } from "./primer-raw-provider-pi";
 import { PiRetrospectiveRawProvider } from "./retrospective-raw-provider-pi";
 
 test("Dreamer follows the host-selected session root and checks JSONL project ownership", async () => {
-	const root = createTestTempDirFromPath(join(tmpdir(), "mc-pi-session-scope-"));
+	const root = createTestTempDirFromPath(
+		join(tmpdir(), "mc-pi-session-scope-"),
+	);
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "cwd");
 	const otherCwd = join(root, "foreign-cwd");
@@ -28,10 +30,15 @@ test("Dreamer follows the host-selected session root and checks JSONL project ow
 		);
 	}
 
-	async function expectScope(hostSessionDir: string, id: string, excluded: string[]) {
+	async function expectScope(
+		hostSessionDir: string,
+		id: string,
+		excluded: string[],
+	) {
 		const deps = { hostSessionDir, projectCwd: cwd };
 		const retrospective = new PiRetrospectiveRawProvider(deps);
-		const sessions = await retrospective.listProjectSessions("synthetic-project");
+		const sessions =
+			await retrospective.listProjectSessions("synthetic-project");
 		expect(sessions.map((session) => session.sessionId)).toEqual([id]);
 		const primer = createPiPrimerRawProviderFactory(deps);
 		expect(await primer(id)).not.toBeNull();
@@ -56,11 +63,11 @@ test("Dreamer follows the host-selected session root and checks JSONL project ow
 		// The embedded SDK's default ignores the process env; the CLI resolves
 		// that env into a flat manager, with --session-dir taking precedence.
 		await expectScope(defaultDir, "default", ["env", "nested-default"]);
-		await expectScope(SessionManager.create(cwd, envDir).getSessionDir(), "env", [
-			"default",
-			"other-project",
-			"nested-env",
-		]);
+		await expectScope(
+			SessionManager.create(cwd, envDir).getSessionDir(),
+			"env",
+			["default", "other-project", "nested-env"],
+		);
 		await expectScope(
 			SessionManager.create(cwd, explicitDir).getSessionDir(),
 			"explicit",

@@ -1,9 +1,9 @@
-import { startPiWorker } from "./pi-worker-maintenance";
 import { Worker } from "node:worker_threads";
 import { log, writeForwardedLogLine } from "../../shared/logger";
 import { beginOffThreadMigration } from "../../shared/off-thread-migration-clock";
 import { reuseWorker } from "../../shared/reusable-worker";
 import type { MigrationWorkerData, MigrationWorkerMessage } from "./migration-worker-protocol";
+import { startPiWorker } from "./pi-worker-maintenance";
 
 /**
  * - `migrated`: the worker applied every pending migration, or found none left.
@@ -57,11 +57,13 @@ export function runMigrationsOffThread(
     return new Promise<OffThreadMigrationOutcome>((resolve, reject) => {
         let worker: Worker;
         try {
-            worker = startPiWorker("migration_worker", () => inRootAsyncContext(() =>
-                workerEntryOverride
-                    ? new Worker(workerEntryOverride, { workerData: data })
-                    : reuseWorker(defaultWorkerEntry(), { workerData: data }),
-            ));
+            worker = startPiWorker("migration_worker", () =>
+                inRootAsyncContext(() =>
+                    workerEntryOverride
+                        ? new Worker(workerEntryOverride, { workerData: data })
+                        : reuseWorker(defaultWorkerEntry(), { workerData: data }),
+                ),
+            );
         } catch (error) {
             reject(workerStartError(error instanceof Error ? error.message : String(error)));
             return;

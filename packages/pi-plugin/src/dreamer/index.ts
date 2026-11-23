@@ -642,7 +642,8 @@ function createPiDreamerClient(
 				// fallbackModels: undefined; passing the dreamer-level chain here would
 				// double-iterate and override a task's own (possibly empty) chain.
 				const perTaskModel = extractBodyModel(args);
-				const requestedAgent = extractBodyAgent(args) ?? "magic-context-dreamer";
+				const requestedAgent =
+					extractBodyAgent(args) ?? "magic-context-dreamer";
 				const accountingTask = accountingTaskFromTitle(dreamSession.title);
 				const taskConfig = accountingTask
 					? buildDreamTaskRuntimeConfigs(getDreamerConfig(), opts.harness).find(
@@ -715,7 +716,8 @@ function createPiDreamerClient(
 						budgetStates.set(budgetTask, {
 							spent: (prior?.spent ?? 0) + budget.spent,
 							finalizeFired:
-								(prior?.finalizeFired ?? false) || budget.finalizeFired === true,
+								(prior?.finalizeFired ?? false) ||
+								budget.finalizeFired === true,
 						});
 					}
 					assertRegistrationOwnerActive();

@@ -35,21 +35,22 @@ describe("private development SDK lock contract", () => {
 		expect(Object.keys(root.overrides)).toHaveLength(9);
 	});
 
-	test("has eight target records and no nested 1.x replacement", () => {
-		const target = Object.values(lock.packages)
-			.map(([identity]) => identity)
-			.filter((identity) =>
-				sdk.some((name) => identity.startsWith(`${name}@1.`)),
-			);
+	test("uses the exact default host graph alongside upstream test aliases", () => {
 		expect(lock.lockfileVersion).toBe(3);
-		expect(target.sort()).toEqual(sdk.map((name) => `${name}@1.0.0`).sort());
+		for (const name of sdk) {
+			expect(lock.packages[name]?.[0]).toBe(`${name}@1.0.0`);
+		}
+		expect(lock.packages["pi-ai-130"]?.[0]).toBe("@earendil-works/pi-ai@1.3.0");
+		expect(lock.packages["pi-coding-agent-130"]?.[0]).toBe(
+			"@earendil-works/pi-coding-agent@1.3.0",
+		);
 	});
 
 	test("retains every explicit older compatibility alias", () => {
 		const aliases = Object.entries<string>(pkg.devDependencies).filter(
 			([name]) => /^pi-(agent-core|ai|coding-agent)-0(86|87)$/.test(name),
 		);
-		expect(aliases).toHaveLength(4);
+		expect(aliases).toHaveLength(5);
 		for (const [name, spec] of aliases) {
 			expect(lock.packages[name][0]).toBe(spec.slice(4));
 		}

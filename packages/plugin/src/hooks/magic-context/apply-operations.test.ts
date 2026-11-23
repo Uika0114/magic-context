@@ -13,8 +13,7 @@ import {
     queuePendingOp,
 } from "../../features/magic-context/storage";
 import { createTagger } from "../../features/magic-context/tagger";
-import { Database } from "../../shared/sqlite";
-import { getSqliteDatabasePath, withSqliteTransformPass } from "../../shared/sqlite";
+import { Database, getSqliteDatabasePath, withSqliteTransformPass } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { applyPendingOperations } from "./apply-operations";
 import { type MessageLike, type TagTarget, tagMessages } from "./tag-messages";

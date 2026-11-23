@@ -1362,11 +1362,20 @@ describe("Pi dreamer wiring", () => {
 			database: db,
 			projectIdentity: "git:pi-session-root-change",
 		});
-		registerPiDreamerProject({ ...opts, sessionDir: "/tmp/first-session-root" });
+		registerPiDreamerProject({
+			...opts,
+			sessionDir: "/tmp/first-session-root",
+		});
 		await flushMicrotasks();
-		registerPiDreamerProject({ ...opts, sessionDir: "/tmp/second-session-root" });
+		registerPiDreamerProject({
+			...opts,
+			sessionDir: "/tmp/second-session-root",
+		});
 		await flushMicrotasks();
-		registerPiDreamerProject({ ...opts, sessionDir: "/tmp/second-session-root" });
+		registerPiDreamerProject({
+			...opts,
+			sessionDir: "/tmp/second-session-root",
+		});
 		await flushMicrotasks();
 
 		expect(starts).toBe(2);

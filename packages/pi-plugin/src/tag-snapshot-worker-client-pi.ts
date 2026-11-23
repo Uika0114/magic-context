@@ -1,7 +1,7 @@
-import { startPiWorker } from "@magic-context/core/features/magic-context/pi-worker-maintenance";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { createFailClosedBlockingError } from "@magic-context/core/features/magic-context/fail-closed-block";
+import { startPiWorker } from "@magic-context/core/features/magic-context/pi-worker-maintenance";
 import { reuseWorker } from "@magic-context/core/shared/reusable-worker";
 import { inRootAsyncContext } from "@magic-context/core/shared/sqlite";
 import { createWorkerShutdown } from "@magic-context/core/shared/worker-shutdown";
@@ -328,11 +328,13 @@ export function startPiTagSnapshotWorker(
 		options.byteLimit,
 		options.cachedFallback,
 	);
-	const worker = startPiWorker("tag_snapshot_worker", () => inRootAsyncContext(() =>
-		options.entry
-			? new Worker(entry, { workerData: request })
-			: reuseWorker(entry, { workerData: request }),
-	));
+	const worker = startPiWorker("tag_snapshot_worker", () =>
+		inRootAsyncContext(() =>
+			options.entry
+				? new Worker(entry, { workerData: request })
+				: reuseWorker(entry, { workerData: request }),
+		),
+	);
 	// The worker reads a close request between pages, while it waits for a
 	// packet's credit, and then exits at once. A page is one read transaction of
 	// at most 256 rows; the connection's 50 ms busy timeout bounds only its lock

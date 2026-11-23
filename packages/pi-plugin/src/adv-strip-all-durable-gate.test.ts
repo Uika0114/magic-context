@@ -6,11 +6,11 @@ import {
 	getMergedReasoningStrippedIds,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { Database } from "@magic-context/core/shared/sqlite";
-import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,
 } from "@magic-context/core/shared/test-temp-dir";
+import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	applyPiProactiveThinkingStrip,
 	applyPiThinkingBindingRecovery,
