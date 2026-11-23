@@ -44,3 +44,8 @@ The facade preserves callback receiver/arguments, synchronous values/errors, reg
 ## Source and delivery evidence
 
 See [U1 execution](docs/execution/U1-MC-0.49.71上游同步与私有补丁收敛.md) and the [final acceptance Record](docs/research/2026-11-23-Record-MC-U1候选交付与离线验收.md). Source regressions, clean tar contents, normal public/C1 npm assembly, and synthetic v91→v95 migration are separate gates. Do not reuse v91 D2/G1 acceptance or infer deployment. No production database, live migration, real provider or hot reload was used for U1.
+
+### Windows Node 24.16 的 Pi 交付修补
+
+- 只在 Windows 的原生 Node Pi 服务连接上，将压缩开关过渡意图和确认写入既有 IMMEDIATE 事务。拿到写锁后、SQL 写入前复查当前回合时限；已有事务提交门禁再次复查。这样 WAL 写锁晚释放时不会把已经超时的压缩状态落库。未切换 SQLite 驱动或修改 Bun/CLI/OpenCode 的行为。
+- 签名历史的冷启动回放仍使用原 fail-closed 保护。现有 Pi 1.0.0 / C1 回调不能作为最终出站与 Entry 落盘的权威，未放宽门禁。见原验收 Record。
