@@ -2,14 +2,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import {
-	copyFileSync,
 	mkdirSync,
+	readFileSync,
 	realpathSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 
 import {
@@ -59,6 +59,23 @@ function writeFixturePackage(
 		mkdirSync(dirname(p), { recursive: true });
 		writeFileSync(p, content);
 	}
+}
+
+/** Relocate only the project's dependency; host imports must stay bare. */
+function copyResolverSource(target: string): void {
+	const projectKey = "@magic-context/core/shared/project-directory-key";
+	const source = readFileSync(
+		new URL("./pi-session-api.ts", import.meta.url),
+		"utf8",
+	);
+	mkdirSync(dirname(target), { recursive: true });
+	writeFileSync(
+		target,
+		source.replace(
+			JSON.stringify(projectKey),
+			JSON.stringify(import.meta.resolve(projectKey)),
+		),
+	);
 }
 
 /** Loader that stands in for "the next strategy" when the first must fail. */
@@ -160,8 +177,8 @@ describe("loadDefaultPiSessionApi", () => {
 			// cannot be undone, so mocking the OMP package here would leak into
 			// every later test in the process; and spawning a `bun -e` child to
 			// contain that mock once hung until the 30 s test timeout on CI.
-			// The resolver imports only node: builtins. If it ever gains a
-			// relative import, the copy fails to load and this test goes red.
+			// Its project-key dependency is resolved from this checkout; the host
+			// specifiers still resolve from the copy's fixture node_modules.
 			const dir = createTestTempDir("omp-bare-import-").dir;
 			writeFixturePackage(
 				join(dir, "node_modules", "@oh-my-pi", "pi-coding-agent"),
@@ -175,11 +192,7 @@ describe("loadDefaultPiSessionApi", () => {
 				},
 			);
 			const resolverCopy = join(dir, "src", "pi-session-api.ts");
-			mkdirSync(dirname(resolverCopy), { recursive: true });
-			copyFileSync(
-				fileURLToPath(new URL("./pi-session-api.ts", import.meta.url)),
-				resolverCopy,
-			);
+			copyResolverSource(resolverCopy);
 
 			const resolver = (await import(
 				pathToFileURL(resolverCopy).href
@@ -212,11 +225,7 @@ describe("loadDefaultPiSessionApi", () => {
 				},
 			);
 			const resolverCopy = join(dir, "src", "pi-session-api.ts");
-			mkdirSync(dirname(resolverCopy), { recursive: true });
-			copyFileSync(
-				fileURLToPath(new URL("./pi-session-api.ts", import.meta.url)),
-				resolverCopy,
-			);
+			copyResolverSource(resolverCopy);
 
 			const resolver = (await import(
 				pathToFileURL(resolverCopy).href

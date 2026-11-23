@@ -101,6 +101,7 @@ for (const disable of [true, false]) {
 				{
 					cwd: root,
 					hasUI: true,
+					sessionManager: { getSessionDir: () => undefined },
 					ui: { notify() {}, setStatus() {}, setWidget() {} },
 				},
 			);
