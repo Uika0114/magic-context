@@ -19,7 +19,13 @@ import {
 	resolveCompactionModeRecord,
 	setCompactionModeRecord,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
+import { getHarness } from "@magic-context/core/shared/harness";
 import { sessionLog } from "@magic-context/core/shared/logger";
+import {
+	assertTransformWrite,
+	detectSqliteRuntime,
+	hasSqliteTurnDeadlineRouting,
+} from "@magic-context/core/shared/sqlite";
 
 /** Exact refusal text shared by Pi's context-management commands. */
 export const COMPACTION_OFF_COMMAND_UNAVAILABLE = `Unavailable: magic-context is in compaction-off mode (${COMPACTION_ENABLED_PATH}=false).`;
@@ -97,7 +103,7 @@ export function reconcilePiCompactionMode(args: {
 		});
 		// Stage notice delivery before the context handler reaches the UI. This
 		// record is shared with OpenCode and survives a process restart.
-		setCompactionModeRecord(args.db, args.sessionId, "on_notice_pending");
+		commitPiCompactionModeRecord(args.db, args.sessionId, "on_notice_pending");
 		return {
 			recordToWrite: "on",
 			invalidatedBaseline: true,
@@ -146,7 +152,7 @@ export function reconcilePiCompactionMode(args: {
 	const notice = clearedSomething ? PI_COMPACTION_OFF_NOTICE : null;
 	if (notice) {
 		// Persist the notice intent before returning to the caller for delivery.
-		setCompactionModeRecord(args.db, args.sessionId, "off_notice_pending");
+		commitPiCompactionModeRecord(args.db, args.sessionId, "off_notice_pending");
 	}
 	return {
 		recordToWrite: "off",
@@ -162,5 +168,19 @@ export function commitPiCompactionModeRecord(
 	sessionId: string,
 	record: CompactionModeRecord,
 ): void {
+	if (
+		process.platform === "win32" &&
+		getHarness() === "pi" &&
+		detectSqliteRuntime() === "Node.js" &&
+		hasSqliteTurnDeadlineRouting(db)
+	) {
+		// Windows can acquire the WAL writer after the native timeout. Recheck
+		// ownership after acquisition; the tracked COMMIT rechecks it again.
+		db.transaction(() => {
+			assertTransformWrite();
+			setCompactionModeRecord(db, sessionId, record);
+		}).immediate();
+		return;
+	}
 	setCompactionModeRecord(db, sessionId, record);
 }
