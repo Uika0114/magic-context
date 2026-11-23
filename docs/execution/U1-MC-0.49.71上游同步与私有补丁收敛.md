@@ -4,7 +4,7 @@
 
 目标是 **Pi 侧离线候选**：同步上游、逐项复核私有补丁、按裁决纳入 MC-13、实现共享 Dreamer 批次取消（MC-14），并完成候选的离线验收。Pi 与 Hermes 各实例物理拆库；本单不触及现役 Pi Web、Hermes 固定包 `0.44.3-uika.4`（v91）、共享配置、现役库或部署。
 
-**当前停点：**仅修订执行单并完成[隔离实测 Record](../research/2026-11-23-Record-MC-U1上游同步前隔离实测.md)；等待审读与裁决，未获继续指令前不拉取到工作仓、不合线、不构建正式候选。
+**当前状态：**[隔离实测 Record](../research/2026-11-23-Record-MC-U1上游同步前隔离实测.md) 已审读并完成 `MC-13` 全部裁决（见下节），前置停点解除，可按本单进入正式合线与 G1/G2 离线候选构建验收。
 
 ## 基线与边界
 
@@ -34,15 +34,15 @@
 | **MC-11** | `packages/pi-plugin/src/context-handler.ts`：基于 `onBatchComplete` 批次完成回执确认待办阶段 | **对齐保留**：在 `0.49.71` 的 `execute-reclaim.ts` / `pending-materialization.ts` 管线中保留 `pendingBatchCommitted` 与必选启发式完成门禁 |
 | **MC-12** | Pi adapter `src/commands/ctx-export.ts`、`src/commands/historian-export.ts` 与 `src/tools/todowrite.ts` | **保留净行为**：在适用入口保留当前 Session 的只读导出及窄化的待办提示词；核对命令注册、类型与原提示词测试，不假设必然零冲突。 |
 
-## MC-13：运行调优候选与裁决门槛
+## MC-13：已确认运行调优与验收边界
 
-先看[隔离实测 Record](../research/2026-11-23-Record-MC-U1上游同步前隔离实测.md)。旧版热修证据不能代替目标提交与固定宿主的证据。以下歧义在合线前裁决；不把测量建议写成已批准默认值。
+依据[隔离实测 Record](../research/2026-11-23-Record-MC-U1上游同步前隔离实测.md) 审读结果，5 项调优裁决如下：
 
-1. **Primer 聚类 / 晋升**：共享 `primer-clustering.ts` 的 `PRIMER_CLUSTER_THRESHOLD = 0.815`、`PRIMER_MIN_SPAN_DAYS = 1`，仍要求至少两个不同 UTC 日期，且最早、最晚支持样本相差满 24 小时；跨 UTC 午夜不等于满一天。验阈值两侧、同日、跨 UTC 午夜但不足 24 小时及恰满 24 小时。
-2. **显式 `ctx_search`**：仅显式调用给模型的最终工具结果返回完整 Primer 答案。核对 `search.ts::searchPrimers` 普通、FTS、向量及 rerank 结果路径，长答案尾哨兵真能送达，非显式继续限长。
-3. **自动检索纳入 Primer，待裁决**：`packages/pi-plugin/src/auto-search-pi.ts` 故意排除 Primer 保护历史缓存前缀。分别验证首次命中、Primer 更新、旧消息同进程/冷重放、后续新消息及 legacy/fallback 历史。旧回合的前缀按序列化字节比较；不可拿新回合命中代替。证据不足时沿用上游排除行为。
-4. **用户画像与 SQLite 分开**：画像预算默认 0 需在共享和 Pi 的实际预算分配点保证 m[0]/m[1] 零注入，并验证显式正预算仍生效；不承诺零读取/分词。SQLite `256 MiB / 2 GiB` 须依据多进程/后台 Worker 的实际连接、内存和读写结果裁决；无裁决前保留上游 `64 MiB / 0`。正式接线时核对 `config/schema/magic-context.ts` 内外层默认、`storage-db.ts` 连接默认以及实际 Worker 所用连接，不以进程虚拟地址空间判断物理内存。
-5. **会话根目录，待裁决**：以固定公开 Pi 1.0.0 与 C1 的实际写入路径确定 `PI_CODING_AGENT_SESSION_DIR`、显式宿主路径、默认目录的优先级和布局。对 `retrospective-raw-provider-pi.ts` / `primer-raw-provider-pi.ts` 保留项目/会话边界，不默认递归扫 env 指定目录；只为实证布局保留所需逻辑。
+1. **Primer 聚类 / 晋升（已确认）**：共享 `primer-clustering.ts` 采用 `PRIMER_CLUSTER_THRESHOLD = 0.815`、`PRIMER_MIN_SPAN_DAYS = 1`，保留至少两个不同 UTC 日期且最早、最晚支持样本间隔满 24 小时（跨 UTC 午夜不足 24 小时不晋升）。验阈值两侧、同日、跨午夜不足 24 小时及恰满 24 小时。
+2. **显式 `ctx_search`（已确认）**：仅显式调用给模型的最终工具结果返回完整 Primer 答案。覆盖 `search.ts::searchPrimers` 普通、FTS、向量及 rerank 结果路径，断言长答案尾哨兵完整送达；非显式路径继续限长。
+3. **自动检索纳入 Primer（已裁决：受控开启 Pi 可靠回执路径）**：在 `packages/pi-plugin/src/auto-search-pi.ts` 的自动检索 `sources` 中纳入 `"primer"`，严格限定于具备可靠消息 Entry ID 的新回合生成提示并落盘持久化回执；已有回执的旧回合（含同进程热重放、切分支恢复与关库冷进程重启）一律原样回放当时的 `hint`/`no-hint` 字节，缺少可靠 Entry ID 或无持久回执的旧消息/legacy/fallback 路径不得补查重搜，其他未具备等价回执契约的宿主不开启。将首次命中、更新 Primer 后旧回合冷热重放前缀序列化字节不变、新回合命中新答案及无证据拒绝重查正式收进回归套件。
+4. **用户画像默认 `0` 注入；SQLite 包内默认值保持上游 `64 MiB / 0`（已裁决）**：画像预算默认设为 `0`，在共享和 Pi 的实际预算分配点保证未显式指定正预算时 `m[0]/m[1]` 零注入，显式正预算仍生效（不承诺零读取/分词）。**SQLite 包内 Schema 与连接默认常量保持上游 `64 MiB / 0` 不变**（不将 `256 MiB / 2 GiB` 写入包内共享默认，单实例调优仅走各自 `magic-context.jsonc` 配置覆写）。
+5. **会话根目录布局（已裁决）**：默认会话根保留一层编码 `cwd` 子目录枚举；CLI 的 `PI_CODING_AGENT_SESSION_DIR` 与显式目录按平铺根目录读取（不递归扫子目录）并保留 JSONL 头项目归属校验；嵌入 SDK 遵循宿主明确会话目录契约，不凭进程环境变量推断会话目录。
 
 ## 新增共享核心项 MC-14（Dreamer 分组调度器批次取消信号，承接 HMC-14）
 
