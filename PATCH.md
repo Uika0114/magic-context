@@ -48,4 +48,8 @@ See [U1 execution](docs/execution/U1-MC-0.49.71上游同步与私有补丁收敛
 ### Windows Node 24.16 的 Pi 交付修补
 
 - 只在 Windows 的原生 Node Pi 服务连接上，将压缩开关过渡意图和确认写入既有 IMMEDIATE 事务。拿到写锁后、SQL 写入前复查当前回合时限；已有事务提交门禁再次复查。这样 WAL 写锁晚释放时不会把已经超时的压缩状态落库。未切换 SQLite 驱动或修改 Bun/CLI/OpenCode 的行为。
-- 签名历史的冷启动回放仍使用原 fail-closed 保护。现有 Pi 1.0.0 / C1 回调不能作为最终出站与 Entry 落盘的权威，未放宽门禁。见原验收 Record。
+- Windows 的目录 fsync 原语未获证实；固定上游 `db30d54a` 有意关闭跨重启恢复证书，冷启动首轮走健康重建，可能剥离旧前缀绑定的签名。保留这一 fail-closed 边界；公开 Pi `1.0.0` 与固定 C1 `1.0.0+uika.1` 均保持原样。此边界独立于新回合 Primer 回执的字节级历史回放。
+
+### Pi U1 终版（离线验收）
+
+- `D:/Pi/Package-Lab/runs/mc-u1-0.49.71-20261123/artifacts/node-final-9f219a40/uika0114-pi-magic-context-0.49.71-uika.1.tgz`，SHA-256 `26125d4f21dd967699f66b1f57e22abab30075d994f88769868c3c358710333b`，由干净源提交 `9f219a40` 构建。Node 24.16.0 下公开 Pi `1.0.0` 与固定 C1 `1.0.0+uika.1` 的 G1 真实装配、Worker、Primer 冷热回放，及 G2 合成 v91→v95、注错重试、回退全部通过。详细回执见上方 [验收 Record](docs/research/2026-11-23-Record-MC-U1候选交付与离线验收.md#终版制品与验收通过2026-11-23)。
