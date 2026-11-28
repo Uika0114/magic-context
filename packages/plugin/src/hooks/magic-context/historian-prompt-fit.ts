@@ -44,7 +44,7 @@ import {
     trimWorkspaceMemoriesToBudgetV2,
 } from "./inject-compartments";
 import { historianProducerReserve, producerInputTokenLimit } from "./producer-window-guard";
-import { estimateFixedPromptTokens } from "./read-session-formatting";
+import { estimateFixedPromptTokens, estimateTokens } from "./read-session-formatting";
 import {
     type ReferenceCompartment,
     renderSeedExamplesBlock,
@@ -126,6 +126,7 @@ export interface HistorianPromptFitArgs {
      */
     fallbackWindows?: readonly HistorianProducerWindow[];
     systemPrompt: string;
+    historianReferences?: string;
     /** Chunk budget the caller would use without a window, in local tokens. */
     requestedChunkTokens: number;
     sessionId: string;
@@ -169,6 +170,12 @@ export type HistorianPromptFit =
           seedExamples: string;
           sessionReferences: string;
           projectMemory: string;
+          /** Finish the actual draft without changing the fitted blocks or atomic source allowance. */
+          finishDraft(inputSource: string): {
+              prompt: string;
+              historianReferences: string;
+              omittedReason?: "unknown_window" | "exceeds_window";
+          };
           /** True when any fixed context was dropped to make room. */
           trimmed: boolean;
           kept: HistorianPromptFitKept;
@@ -299,12 +306,42 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
             (entry): entry is FitLimit =>
                 entry !== undefined && Number.isFinite(entry.mass(0)) && entry.mass(0) > 0,
         );
+    // Optional parent data is never part of minimal-route admission or chunk sizing.
+    const unknownRoute = !primary || fallbackLimits.length !== (args.fallbackWindows?.length ?? 0);
+    const draftBlocks = (refs: number, memoryCount: number, seedCount: number, limits: FitLimit[]) => {
+        const blocks = render(refs, memoryCount, seedCount);
+        const finishDraft = (inputSource: string) => {
+            const inputs = {
+                ...blocks,
+                inputSource,
+                memoryEnabled: args.memoryEnabled,
+                extractionFree: args.extractionFree,
+                userObservationsRequested: args.userObservationsRequested,
+            };
+            const historianReferences =
+                args.memoryEnabled && !args.extractionFree ? args.historianReferences : undefined;
+            let omittedReason: "unknown_window" | "exceeds_window" | undefined;
+            if (historianReferences) {
+                if (unknownRoute || !limits.length) omittedReason = "unknown_window";
+                else {
+                    const prompt = buildCompartmentAgentPrompt({ ...inputs, historianReferences });
+                    const local = estimateTokens(prompt);
+                    if (limits.every(({ mass, limit }) => mass(local) <= limit)) {
+                        return { prompt, historianReferences };
+                    }
+                    omittedReason = "exceeds_window";
+                }
+            }
+            return { prompt: buildCompartmentAgentPrompt(inputs), historianReferences: "", omittedReason };
+        };
+        return { ...blocks, finishDraft };
+    };
     // An unknown window sends the budgeted fixed context without producer trimming.
     const unguarded = (): HistorianPromptFit => ({
         ok: true,
         guarded: false,
         chunkTokens: requested,
-        ...render(references.length, memories.length, seeds.length),
+        ...draftBlocks(references.length, memories.length, seeds.length, []),
         trimmed: false,
         kept: kept(references.length, memories.length, seeds.length),
     });
@@ -376,7 +413,7 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
         guarded: true,
         chunkTokens,
         roomTokens: Math.max(chunkTokens, roomFor(render(refs, memoryCount, seedCount))),
-        ...render(refs, memoryCount, seedCount),
+        ...draftBlocks(refs, memoryCount, seedCount, sizedFor),
         trimmed:
             refs < references.length || memoryCount < memories.length || seedCount < seeds.length,
         kept: kept(refs, memoryCount, seedCount),

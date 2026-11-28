@@ -37,7 +37,7 @@ const PARTNER_FRAME_CLOSER_NO_REDUCE_LIGHT = `\nWhen ctx_reduce is unavailable, 
 
 const CTX_NOTE_GUIDANCE = `\`ctx_note\` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note. When the user says "take a note", it always goes in the tray.`;
 
-const MEMORY_GUIDANCE = `\`<project-memory>\` is the pinboard: facts about this project that stay true for the months this work lasts, as \`#id: fact\` lines — for you, and for every other agent working on this project. \`ctx_memory\` pins a new one when you learn something that must not have to be found again, and especially when it cost you several turns to find.`;
+const MEMORY_GUIDANCE = `\`<project-memory>\` shows selected \`#id: fact\` lines shared across sessions. Use \`ctx_memory\` for verified project knowledge missing from standing instructions and skills, not rules that must apply every turn. On writable tasks maintain known entries as encountered; do not sweep for them.`;
 
 export const MEMORY_MURAL_GUIDANCE =
     "The memory mural image lists project memories that did not fit `<project-memory>`, as compressed cues under category banners. A red cue is a prohibition (`⊘thing (reason)`), `→` means leads to. Run `ctx_search` with a cue's identifiers to recall the full memory.";
@@ -97,7 +97,7 @@ Some things on the desk are Magic Context's own markings, not conversation. \`<s
 
 const CTX_NOTE_GUIDANCE_LIGHT = `\`ctx_note\` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note; "take a note" from the user always goes there`;
 
-const MEMORY_GUIDANCE_LIGHT = `\`<project-memory>\` is the pinboard of facts that stay true for the months this work lasts (\`#id: fact\`), for you and every agent on the project; \`ctx_memory\` pins what must not have to be found again, especially what cost you turns.`;
+const MEMORY_GUIDANCE_LIGHT = `\`<project-memory>\` shows selected \`#id: fact\` lines. \`ctx_memory\` is for verified facts missing from standing instructions or skills. Maintain known ids only as authorized; never sweep.`;
 
 const TOOL_HISTORY_GUIDANCE_LIGHT = `Older work is filed off the desk into \`<session-history>\` — one \`## start-end · date · title\` heading per stretch, a summary under each, \`ctx_expand(start, end)\` to open the stretch in full. So your earlier messages may mention actions whose tool call is gone; that is normal and never a reason to fabricate: no tool result on the desk, no action, and never inline an invented call, output, search result or diff.`;
 

@@ -18982,17 +18982,12 @@ pub fn dev_descriptor_at(data_home: &str) -> StorageDescriptor {
 }
 
 fn ctx_memory_description() -> String {
-    r#"Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.
+    r#"Save one verified, lasting fact about this project that standing instructions and skills do not cover. A mechanism, constraint or convention can qualify; PROJECT_RULES is for undocumented practices specific to a project workflow. Never repeat material covered by system prompts, AGENTS.md, CLAUDE.md, profiles, channel context or skills. Rules needed every turn belong in standing files, not here. Skip snapshots, completion receipts, guesses and unrelated repository details. Follow-ups go in ctx_note.
 
-Your active memories are already in <project-memory> as `#id: fact` lines. Write one when you learn something that must not have to be found again — a project rule, an architectural fact, a hard-won constraint, a config value, a naming convention — and especially when it cost you turns to find. One standalone fact per memory, phrased to make sense on its own. A pending intention with its evidence ("do X later, here is what we know") is ctx_note, not memory.
+For a writable foreground task, maintain only this project's known ids encountered in the work. Update changed facts in place; archive only if obsolete or fully covered by a standing source in the same scope. Merge true same-category duplicates without losing details. Leave uncertain or partly covered entries alone. Do not change pinned entries or safety boundaries unasked. No cleanup searches, reads or file edits.
 
-Actions:
-- write: new memory (content + category).
-- update: rewrite one memory whose fact changed (ids: [one], content; category optional to recategorize).
-- archive: retire wrong or obsolete memories (ids: [one or more], optional reason).
-- merge: collapse duplicates into one (ids: [two or more], content).
-- get: fetch by id (ids: 1–20), readable in every status.
-Examples: category="CONFIG_VALUES", content="OpenCode source is at ~/Work/OSS/opencode" · category="CONSTRAINTS", content="Dashboard Tauri build needs RGBA PNGs, not grayscale""#.to_string()
+write: one fact, category, ids=[]. update: one id and new content. archive: one or more ids, optional reason. merge: two or more distinct ids and combined content. get: 1–20 visible ids, any status. <project-memory> shows selected #id: fact lines, not the whole store.
+Example: {"action":"write","content":"Retrying the legacy importer requires the original manifest order because it assigns ids by position.","category":"CONSTRAINTS","ids":[]}"#.to_string()
 }
 
 fn ctx_search_description() -> String {

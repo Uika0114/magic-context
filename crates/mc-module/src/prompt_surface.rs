@@ -26,7 +26,7 @@ const TOOL_LIGHT_DESCRIPTIONS: Option<&[(&str, &str)]> = Some(&[
     ),
     (
         "ctx_memory",
-        r#"Durable facts about this project, shared with every agent on it and kept for the months this work lasts; active ones are already in <project-memory> as `#id: fact`. Write one standalone fact when it must not have to be found again — a rule, an architecture fact, a constraint, a config value, a naming convention — especially what cost you turns. A pending intention with evidence is ctx_note, not memory. write (content + category); update one id (content; category optional); archive one or more ids (reason optional); merge two or more ids (content); get 1–20 ids in any status."#,
+        r#"Write one verified lasting project fact missing from AGENTS.md, other standing prompts and skills. No global rules, snapshots, receipts, guesses or unrelated repo details; follow-ups go to ctx_note. On writable tasks maintain only known own ids encountered: update a changed fact; archive only if obsolete or fully covered by a standing source in the same scope; merge true same-category duplicates, keeping distinct details. Leave uncertain or pinned entries alone. No cleanup searches, reads or file edits. get 1–20 visible ids, any status."#,
     ),
     (
         "ctx_search",

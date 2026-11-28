@@ -166,8 +166,13 @@ describe("fitHistorianPrompt", () => {
             },
         });
         expect(reads).toBe(1);
-        expect(fit).toEqual(fitHistorianPrompt(input));
-        if (!fit.ok) throw new Error(fit.reason);
+        const eager = fitHistorianPrompt(input);
+        if (!fit.ok || !eager.ok) throw new Error("both inputs must fit");
+        const { finishDraft, ...blocks } = fit;
+        const { finishDraft: eagerDraft, ...eagerBlocks } = eager;
+        expect(blocks).toEqual(eagerBlocks);
+        expect(finishDraft("source")).toEqual(eagerDraft("source"));
+        expect(reads).toBe(1);
         expect(fit.projectMemory).toContain("Fact 0:");
     });
 
@@ -398,6 +403,37 @@ describe("fitHistorianPrompt across the attempt chain", () => {
     };
     // A chunk request the small window cannot hold.
     const oversized = { requestedChunkTokens: 400_000, memories: [] };
+
+    test("optional data yields before the selected chunk, atomic headroom or fitted memory", () => {
+        const input = args({ requestedChunkTokens: 1000, window: large, fallbackWindows: [small] });
+        const baseline = fitHistorianPrompt(input);
+        const source = `Messages 61-62:\n\n${"one indivisible tool result ".repeat(3000)}`;
+        const refs = "parent reference ".repeat(100_000);
+        const fitted = fitHistorianPrompt({ ...input, historianReferences: refs });
+        if (!baseline.ok || !fitted.ok) throw new Error("baseline must fit");
+        expect(fitted.chunkTokens).toBe(baseline.chunkTokens);
+        expect(fitted.roomTokens).toBe(baseline.roomTokens);
+        expect(fitted.projectMemory).toBe(baseline.projectMemory);
+        expect(fitted.finishDraft(source)).toEqual({ ...baseline.finishDraft(source), omittedReason: "exceeds_window" });
+        const primaryOnly = fitHistorianPrompt({ ...input, fallbackWindows: [], historianReferences: refs });
+        if (!primaryOnly.ok) throw new Error(primaryOnly.reason);
+        expect(primaryOnly.finishDraft(source).historianReferences).toBe(refs);
+    });
+
+    test("unknown routes omit references; an ineligible known fallback does not", () => {
+        const unknown = { modelKey: MODEL, maxOutputTokens: 1000 };
+        const tiny = { ...unknown, contextLimitTokens: 4000 };
+        for (const [primary, fallback, expected] of [
+            [unknown, unknown, ""], [large, unknown, ""], [unknown, small, ""], [large, tiny, "parent data"],
+        ] as const) {
+            const fit = fitHistorianPrompt(args({ window: primary, fallbackWindows: [fallback], historianReferences: "parent data" }));
+            if (!fit.ok) throw new Error(fit.reason);
+            const draft = fit.finishDraft("Messages 1-1:\n\natomic result");
+            expect(draft.historianReferences).toBe(expected);
+            expect(draft.prompt.includes("parent data")).toBe(Boolean(expected));
+            expect(draft.omittedReason).toBe(expected ? undefined : "unknown_window");
+        }
+    });
 
     test("a small primary gets a chunk that fits it ahead of a large fallback", () => {
         const input = args({ ...oversized, window: small, fallbackWindows: [large] });

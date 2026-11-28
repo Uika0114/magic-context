@@ -41,6 +41,7 @@ import {
 import { ensureProjectRegisteredFromPiDirectory } from "../embedding-bootstrap";
 import { repairPiHistoryBoundary } from "../history-boundary-repair-pi";
 import { resolvePiUsableContextLimit } from "../pi-context-limit";
+import { captureHistorianContextFiles } from "../historian-context-files";
 import { runPiHistorian } from "../pi-historian-runner";
 import {
 	isPiOrdinalAlignmentUnanchored,
@@ -215,6 +216,8 @@ export async function runPiWrapup(
 	sessionId: string,
 	messagesToKeep: number,
 ): Promise<string> {
+	const directory = ctx.cwd;
+	const historianContextFiles = captureHistorianContextFiles(pi, sessionId, directory);
 	const sendStatus = createCtxStatusSender(pi, ctx);
 	if (getOrCreateSessionMeta(deps.db, sessionId).isSubagent) {
 		return "## Magic Wrapup — Skipped\n\n/ctx-wrapup is only available in primary sessions.";
@@ -472,7 +475,8 @@ export async function runPiWrapup(
 					await runHistorian({
 						db: deps.db,
 						sessionId,
-						directory: ctx.cwd,
+						directory,
+						historianContextFiles,
 						provider,
 						runner: deps.runner,
 						signal: deps.shutdownSignal,

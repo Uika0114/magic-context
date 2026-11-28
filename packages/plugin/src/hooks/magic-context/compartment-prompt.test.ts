@@ -32,6 +32,18 @@ Your only task is to produce the required historian XML compartments.`;
         expect(prompt.indexOf(expectedGuard)).toBeGreaterThan(prompt.indexOf("</new_messages>"));
     });
 
+    it("places optional reference data before the unmodified baseline only during extraction", () => {
+        const inputs = { seedExamples: "seed", sessionReferences: "history", projectMemory: "panel", inputSource: "source" };
+        const baseline = buildCompartmentAgentPrompt(inputs);
+        expect(buildCompartmentAgentPrompt({ ...inputs, historianReferences: "" })).toBe(baseline);
+        expect(buildCompartmentAgentPrompt({ ...inputs, historianReferences: "data" })).toBe(`data\n\n${baseline}`);
+        for (const toggle of [{ extractionFree: true }, { memoryEnabled: false }]) {
+            expect(buildCompartmentAgentPrompt({ ...inputs, ...toggle, historianReferences: "data" })).toBe(
+                buildCompartmentAgentPrompt({ ...inputs, ...toggle }),
+            );
+        }
+    });
+
     it("puts memory and seed examples before changing references and source", () => {
         const projectMemory = "<project-memory>memory</project-memory>";
         const seedExamples =

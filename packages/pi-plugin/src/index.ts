@@ -152,6 +152,7 @@ import { registerCtxExportCommand } from "./commands/ctx-export";
 import { registerCtxFlushCommand } from "./commands/ctx-flush";
 import { registerCtxRecompCommand } from "./commands/ctx-recomp";
 import { registerCtxStatusCommand } from "./commands/ctx-status";
+import { clearHistorianContextFiles, rememberHistorianContextFiles } from "./historian-context-files";
 import { registerCtxWrapupCommand } from "./commands/ctx-wrapup";
 import {
 	registerCtxStatusEntryRenderer,
@@ -2479,6 +2480,11 @@ async function startPiMagicContextRuntime(
 	// `experimental.chat.system.transform` handler in
 	// `system-prompt-hash.ts`.
 	pi.on("before_agent_start", async (event, ctx) => {
+		const sm = ctx.sessionManager;
+		const sessionId = sm ? resolveSessionId(ctx) : undefined;
+		if (sessionId) {
+			rememberHistorianContextFiles(pi, sessionId, ctx.cwd, event.systemPromptOptions?.contextFiles);
+		}
 		// Match OpenCode's first-prompt lazy-load boundary so synchronous token
 		// estimates below never depend on a virtual bundled-module resolution base.
 		await preloadTokenizer();
@@ -2559,23 +2565,6 @@ async function startPiMagicContextRuntime(
 					);
 			} catch (err) {
 				warn("before_agent_start: dreamer registration sync threw:", err);
-			}
-			// Pi exposes `sessionManager.getSessionId()` once a session is
-			// active. We resolve it here defensively because before_agent_start
-			// fires once per agent turn.
-			const sm = ctx.sessionManager;
-			let sessionId: string | undefined;
-			if (sm !== undefined) {
-				const getId = (sm as { getSessionId?: () => string | undefined })
-					.getSessionId;
-				if (typeof getId === "function") {
-					try {
-						const id = getId.call(sm);
-						if (typeof id === "string" && id.length > 0) sessionId = id;
-					} catch {
-						// Fail open — sessionId stays undefined.
-					}
-				}
 			}
 			if (sessionId) {
 				recordPiSpawnedSession(db, sessionId, ctx);
@@ -3263,6 +3252,7 @@ async function startPiMagicContextRuntime(
 	// Other sessions and /reload share the SQLite handle. The process exit
 	// hook closes it after every extension has finished shutdown.
 	pi.on("session_shutdown", async (_event, ctx) => {
+		clearHistorianContextFiles(pi);
 		setEmbeddingSessionBusy(ctx.sessionManager.getSessionId(), false);
 		sessionShuttingDown = true;
 		commandLifecycleController.abort();
@@ -3417,6 +3407,7 @@ async function startPiMagicContextRuntime(
 				return;
 			clearPiSystemPromptSession(outgoingSessionId);
 			promptSurfaceGuidanceEpochs.clear(outgoingSessionId);
+			clearHistorianContextFiles(pi, outgoingSessionId);
 			clearContextHandlerSession(outgoingSessionId);
 		} catch {
 			// best-effort cleanup

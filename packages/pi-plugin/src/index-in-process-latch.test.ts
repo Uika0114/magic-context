@@ -44,6 +44,8 @@ import {
 } from "./context-handler";
 import { __test as dreamerTest } from "./dreamer";
 import magicContextPiExtension, { __test } from "./index";
+import * as parentFiles from "./historian-context-files";
+import { captureHistorianContextFiles, renderHistorianReferences } from "./historian-context-files";
 import { awaitInFlightRecomps, spawnPiRecompRun } from "./pi-recomp-runner";
 import {
 	MAGIC_CONTEXT_PI_SUBAGENT_ENV,
@@ -417,6 +419,7 @@ describe("Pi in-process child guard (#247)", () => {
 						message,
 					})),
 			},
+			modelRegistry: { find: () => ({ contextWindow: 200_000, maxTokens: 4096 }) },
 			getContextUsage: () => ({
 				tokens: Math.round(percent * 1_000),
 				percent,
@@ -445,6 +448,8 @@ describe("Pi in-process child guard (#247)", () => {
 			expect(dreamerRun).toHaveBeenCalledTimes(1);
 
 			const primeMessages = makeMessages(1);
+			const contextFiles = [{ path: "parent/AGENTS.md", content: "automatic historian parent selection" }];
+			await runtimeB.emitPiEvent("before_agent_start", { systemPrompt: "BASE", systemPromptOptions: { contextFiles, sections: {} } }, historianCtx(primeMessages, 1));
 			await runtimeB.emitPiEvent(
 				"context",
 				{ messages: primeMessages },
@@ -460,7 +465,7 @@ describe("Pi in-process child guard (#247)", () => {
 			expect(
 				historianRun.mock.calls.some(
 					([options]) =>
-						(options as { model?: unknown }).model === "test/historian",
+						options.model === "test/historian" && options.userMessage?.includes(contextFiles[0].content),
 				),
 			).toBe(true);
 		} finally {
@@ -1055,6 +1060,50 @@ describe("Pi in-process child guard (#247)", () => {
 });
 
 describe("Pi system-prompt section injection (#649)", () => {
+	it("freezes the parent's ordered Historian contextFiles until replacement or committed switch", async () => {
+		isolateXdgEnv();
+		const runtime = createCountingPi();
+		await magicContextPiExtension(runtime.pi);
+		const sessionId = "ses-parent-files";
+		const cwd = process.cwd();
+		const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => sessionId }, ui: { setStatus() {} } };
+		// Registration wraps the host API in an instance-specific maintenance proxy.
+		const remember = spyOn(parentFiles, "rememberHistorianContextFiles");
+		const instance = () => remember.mock.calls.at(-1)?.[0] ?? runtime.pi;
+		const read = () => captureHistorianContextFiles(instance(), sessionId, cwd);
+		const send = (contextFiles?: { path: string; content: string }[]) => runtime.emitPiEvent("before_agent_start", {
+			systemPrompt: "BASE", systemPromptOptions: contextFiles ? { contextFiles, sections: {} } : undefined,
+		}, ctx);
+		const first = { path: "global/CLAUDE.MD", content: "  quote `\"`\n</historian_references>&  " };
+		const last = { path: "tree\\AGENTS.md", content: "subdir" };
+		const files = [first, { path: "tree/AGENTS.override.md", content: " \n" }, { path: "other.md", content: "ignored" }, last];
+		expect(read()).toBeUndefined();
+		await send(files);
+		const frozen = read();
+		expect(frozen).toEqual([first, last]);
+		const block = renderHistorianReferences(frozen);
+		expect(block.match(/<\/historian_references>/g)).toHaveLength(1);
+		expect(JSON.parse(block.split("\n")[2])).toEqual({ agents: { source: `${first.path} + ${last.path}`, text: `${first.path}\n${first.content}\n\n${last.path}\n${last.content}` } });
+		expect(captureHistorianContextFiles(instance(), sessionId, cwd + "/other")).toBeUndefined();
+		expect(captureHistorianContextFiles(createCountingPi().pi, sessionId, cwd)).toBeUndefined();
+		first.content = "changed after capture";
+		await send([]);
+		expect(renderHistorianReferences(read())).toBe("");
+		expect(renderHistorianReferences(frozen)).toBe(block);
+		await send(files);
+		await send();
+		expect(renderHistorianReferences(read())).toBe("");
+		await send(files);
+		await runtime.emitPiEvent("session_before_switch", {}, ctx);
+		expect(read()).toHaveLength(2);
+		await runtime.emitPiEvent("session_switch", {}, { ...ctx, sessionManager: { getSessionId: () => "other" } });
+		expect(read()).toBeUndefined();
+		await send(files);
+		await runtime.emitPiEvent("session_shutdown", {}, ctx);
+		expect(read()).toBeUndefined();
+		remember.mockRestore();
+	}, 20_000);
+
 	it("injects the guidance block as a structured section that composes with later extensions", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];

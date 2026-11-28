@@ -435,6 +435,7 @@ import {
 	reservePiUpperEstimateReclaim,
 	shouldReclaimPiUpperEstimate,
 } from "./pi-fit-reclaim";
+import { captureHistorianContextFiles } from "./historian-context-files";
 import {
 	getPiHistorianRetryDelayMs,
 	type PiHistorianDeps,
@@ -8481,6 +8482,8 @@ function spawnPiHistorianRun(args: {
 		fallbackModelId,
 	} = args;
 	args.startGuard?.();
+	const directory = ctx.cwd;
+	const historianContextFiles = captureHistorianContextFiles(pi, sessionId, directory);
 	const holderId = crypto.randomUUID();
 	const controller = new AbortController();
 	historianAbortControllers.set(sessionId, controller);
@@ -8522,7 +8525,8 @@ function spawnPiHistorianRun(args: {
 				await runPiHistorian({
 					db,
 					sessionId,
-					directory: ctx.cwd,
+					directory,
+					historianContextFiles,
 					provider,
 					appendCompaction: resolvePiAppendCompaction(ctx),
 					readBranchEntries: resolvePiReadBranchEntries(ctx),

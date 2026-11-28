@@ -137,7 +137,7 @@ export function capabilityTagProblem(tag: string): string | null {
     return null;
 }
 
-const REPO_ROOT = join(dirname(new URL(import.meta.url).pathname), "..", "..", "..");
+const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
 const ASSETS = join(REPO_ROOT, "crates/mc-module/assets");
 
 /** One tool as the shared definition declares it. */

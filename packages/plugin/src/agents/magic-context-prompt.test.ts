@@ -135,8 +135,8 @@ describe("buildMagicContextSection: memory gating", () => {
             true,
         );
         expect(memOn).toBe(legacy);
-        expect(memOn).toContain("`<project-memory>` is the pinboard");
-        expect(memOn).toContain("`ctx_memory` pins a new one");
+        expect(memOn).toContain("`<project-memory>` shows selected");
+        expect(memOn).toContain("verified project knowledge missing from standing instructions and skills");
     });
 
     it("memory OFF drops ALL ctx_memory guidance but keeps ctx_search", () => {
@@ -152,7 +152,7 @@ describe("buildMagicContextSection: memory gating", () => {
             false,
         );
         expect(off).not.toContain("ctx_memory");
-        expect(off).not.toContain("pinboard");
+        expect(off).not.toContain("maintain known entries");
         expect(off).toContain("`ctx_search` searches the archive");
     });
 

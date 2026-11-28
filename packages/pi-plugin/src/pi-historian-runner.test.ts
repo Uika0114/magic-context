@@ -23,6 +23,7 @@ import {
 	reserveProtectedTailDrainTokens,
 } from "@magic-context/core/features/magic-context/storage";
 import { getUserMemoryCandidates } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
+import { buildHistorianEditorPrompt } from "@magic-context/core/hooks/magic-context/compartment-prompt";
 import { producerPromptFailureReason } from "@magic-context/core/hooks/magic-context/producer-window-guard";
 import type { ProtectedTailBoundarySnapshot } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
@@ -264,6 +265,7 @@ async function runHistorianWith(args: {
 	historianChunkTokens?: number;
 	historianContextLimit?: number;
 	producerContextLimits?: ReadonlyMap<string, number>;
+	historianContextFiles?: Parameters<typeof runPiHistorian>[0]["historianContextFiles"];
 	resolveHostContextLimit?: (model: string) => number | undefined;
 	resolveHostOutputLimit?: (model: string) => number | undefined;
 	maxOutputTokens?: number;
@@ -305,6 +307,7 @@ async function runHistorianWith(args: {
 					? [[args.fallbackModelId, 200_000] as [string, number]]
 					: []),
 			]),
+		historianContextFiles: args.historianContextFiles,
 		resolveHostContextLimit: args.resolveHostContextLimit,
 		resolveHostOutputLimit: args.resolveHostOutputLimit,
 		maxOutputTokens: args.maxOutputTokens,
@@ -949,6 +952,27 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it("sends the original atomic tool arc unchanged when optional parent data exceeds the window", async () => {
+		const messages = completedArcMessages().slice(1).map((msg, i) => ({ ...msg, ordinal: i + 1, id: `m${i + 1}` }));
+		const output = "atomic tool evidence ".repeat(1200) + "final atomic marker";
+		// The assistant's verdict closes the tool arc and survives compact tool rendering.
+		messages[2].parts = [{ type: "text", text: output }];
+		const base = {
+			providerMessages: messages,
+			boundarySnapshot: makeBoundarySnapshot({ eligibleEndOrdinal: 4, protectedTailStart: 4 }),
+			historianChunkTokens: 1000,
+			historianContextLimit: 100_000,
+			outputs: [successXml()],
+		};
+		const sent = async (files?: Parameters<typeof runPiHistorian>[0]["historianContextFiles"]) => {
+			const { runner, db } = await runHistorianWith({ ...base, historianContextFiles: files });
+			try { return attemptedUserMessages(runner)[0]; } finally { closeQuietly(db); }
+		};
+		const baseline = await sent();
+		expect(baseline).toContain("final atomic marker");
+		expect(await sent([{ path: "AGENTS.md", content: "long reference ".repeat(100_000) }])).toBe(baseline);
+	});
+
 	it("records historian failure when first pass and repair output are invalid", async () => {
 		const { db, runner } = await runHistorianWith({
 			outputs: ["not xml", "still not xml"],
@@ -966,6 +990,7 @@ describe("runPiHistorian", () => {
 
 	it("passes repair feedback to fallback models after repair validation fails", async () => {
 		const { db, runner } = await runHistorianWith({
+			historianContextFiles: [{ path: "parent/AGENTS.md", content: "unique frozen rule" }],
 			outputs: [
 				"not xml",
 				"still not xml",
@@ -981,6 +1006,8 @@ describe("runPiHistorian", () => {
 			]);
 			const userMessages = attemptedUserMessages(runner);
 			expect(userMessages).toHaveLength(3);
+			expect(userMessages[0]).toContain("unique frozen rule");
+			expect(userMessages[1]).toContain(userMessages[0]);
 			expect(userMessages[1]).toContain("Validation error:");
 			expect(userMessages[1]).toContain("Previous invalid XML:\nnot xml");
 			expect(userMessages[2]).toBe(userMessages[1]);
@@ -1756,6 +1783,7 @@ describe("runPiHistorian", () => {
 			const editedXml = successXml("Edited fact replaced the draft.");
 			const { db, runner } = await runHistorianWith({
 				outputs: [draftXml, editedXml],
+				historianContextFiles: [{ path: "parent/AGENTS.md", content: "unique frozen rule" }],
 				twoPass: true,
 			});
 			try {
@@ -1765,6 +1793,10 @@ describe("runPiHistorian", () => {
 					2,
 					expect.not.objectContaining({ fallbackModels: expect.anything() }),
 				);
+				const [draft, editor] = attemptedUserMessages(runner);
+				expect(draft).toContain("unique frozen rule");
+				expect(editor).toBe(buildHistorianEditorPrompt(draftXml));
+				expect(editor).not.toContain("unique frozen rule");
 				// Editor output won — the promoted fact is from the editor.
 				const projectPath = resolveProjectIdentity(process.cwd());
 				expect(

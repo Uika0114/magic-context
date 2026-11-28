@@ -106,6 +106,8 @@ export interface CompartmentPromptInputs {
     sessionReferences: string;
     /** `<project-memory>` block for fact dedup, or "" when memory disabled/empty. */
     projectMemory: string;
+    /** Optional frozen reference data, not transcript evidence. */
+    historianReferences?: string;
     /** Raw chunk to compartmentalize, pre-formatted `Messages X-Y:\n\n...`. */
     inputSource: string;
     /** When false, instruct the historian to SKIP fact extraction entirely.
@@ -138,6 +140,9 @@ const USER_OBSERVATIONS_DISABLED_TOGGLE =
  */
 export function buildCompartmentAgentPrompt(inputs: CompartmentPromptInputs): string {
     const parts: string[] = [];
+    if (!inputs.extractionFree && inputs.memoryEnabled !== false && inputs.historianReferences) {
+        parts.push(inputs.historianReferences);
+    }
     parts.push(
         ...readEnabledProjectMemories(inputs.memoryEnabled, () =>
             inputs.projectMemory ? [inputs.projectMemory] : [],

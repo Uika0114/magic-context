@@ -296,8 +296,8 @@
       "source": {
         "file": "packages/plugin/src/agents/magic-context-prompt.ts",
         "symbol": "MEMORY_GUIDANCE",
-        "lines": "49-60",
-        "evidence": "pins a new one when you learn something"
+        "lines": "40",
+        "evidence": "verified project knowledge missing from standing instructions and skills"
       },
       "sharedAcrossPresets": true,
       "composedIn": [
@@ -597,8 +597,8 @@
       "source": {
         "file": "packages/plugin/src/tools/ctx-memory/constants.ts",
         "symbol": "CTX_MEMORY_DESCRIPTION",
-        "lines": "2-13",
-        "evidence": "Durable facts about this project"
+        "lines": "4-9",
+        "evidence": "Save one verified, lasting fact"
       },
       "sharedAcrossPresets": false,
       "composedIn": [
@@ -904,21 +904,21 @@
       "sourceFragment": "guidance-memory",
       "scope": "primary sessions with memory enabled",
       "polarity": "contract",
-      "operativeCondition": "A fact must be available to future sessions.",
-      "mechanism": "Use ctx_memory for durable project knowledge and update, archive, or merge memories when facts drift.",
+      "operativeCondition": "A verified project fact is not covered by standing instructions or skills.",
+      "mechanism": "Save uncovered, lasting project knowledge, not global instructions.",
       "consequence": "Future sessions start with maintained project knowledge.",
-      "evidence": "pins a new one when you learn something"
+      "evidence": "verified project knowledge missing from standing instructions and skills"
     },
     {
       "id": "G-020",
-      "title": "Durable facts belong on the pinboard",
+      "title": "Foreground maintenance is scoped to the task",
       "sourceFragment": "guidance-memory",
       "scope": "primary sessions with memory enabled",
       "polarity": "mechanism",
-      "operativeCondition": "A durable project fact should remain available across sessions.",
-      "mechanism": "Pin the standalone fact with ctx_memory; update and archive existing pins when they change.",
+      "operativeCondition": "A writable task encounters a known entry.",
+      "mechanism": "Maintain encountered entries only; do not sweep for them.",
       "consequence": "Future sessions can reuse current project knowledge.",
-      "evidence": "pins a new one when you learn something"
+      "evidence": "verified project knowledge missing from standing instructions and skills"
     },
     {
       "id": "G-021",
@@ -973,7 +973,7 @@
       "operativeCondition": "The memory block is enabled and project-memory is injected.",
       "mechanism": "Compose the memory instructions only when memory is enabled; omit them when disabled.",
       "consequence": "The prompt does not advertise a memory surface that is unavailable.",
-      "evidence": "pins a new one when you learn something"
+      "evidence": "verified project knowledge missing from standing instructions and skills"
     },
     {
       "id": "G-026",
@@ -1224,10 +1224,10 @@
       "sourceFragment": "tool-ctx-memory",
       "scope": "ctx_memory tool users",
       "polarity": "contract",
-      "operativeCondition": "A fact must survive this session.",
+      "operativeCondition": "A verified, lasting project fact is missing from standing sources.",
       "mechanism": "Write one standalone fact that makes sense without session context, with a category and content.",
       "consequence": "Future sessions can use the memory without reconstructing this conversation.",
-      "evidence": "Durable facts about this project"
+      "evidence": "Save one verified, lasting fact"
     },
     {
       "id": "T-014",
@@ -1236,9 +1236,9 @@
       "scope": "ctx_memory tool users",
       "polarity": "contract",
       "operativeCondition": "A memory must be changed or fetched.",
-      "mechanism": "Use write, update, archive, merge, or get; list remains dreamer-only.",
+      "mechanism": "Maintain only known, owned IDs on writable tasks: update changed facts, archive obsolete or fully covered entries, and merge true same-category duplicates.",
       "consequence": "Primary agents cannot assume the dreamer-only list action is available.",
-      "evidence": "Durable facts about this project"
+      "evidence": "Save one verified, lasting fact"
     },
     {
       "id": "T-015",
@@ -1260,7 +1260,7 @@
       "operativeCondition": "A known memory ID must be retrieved or a list operation is considered.",
       "mechanism": "Use get with numeric IDs; fetched memories are readable in every status, while list remains dreamer-only.",
       "consequence": "Primary agents use the supported retrieval path and do not assume dreamer browsing privileges.",
-      "evidence": "Durable facts about this project"
+      "evidence": "Save one verified, lasting fact"
     },
     {
       "id": "T-017",

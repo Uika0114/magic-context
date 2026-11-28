@@ -6,6 +6,12 @@ crates/mc-module/testdata/*.json text eol=lf
 crates/mc-module/testdata/codec/*.json text eol=lf
 crates/mc-module/testdata/codec/*.ts text eol=lf
 crates/mc-module/testdata/broca/*.json text eol=lf
+crates/mc-module/testdata/historian-system-prompt.txt text eol=lf
+crates/mc-module/assets/*.txt text eol=lf
+crates/mc-module/src/tests/fixtures/tool-catalog/*.json text eol=lf
+packages/plugin/src/hooks/magic-context/historian-prompt.source.md text eol=lf
+packages/plugin/src/hooks/magic-context/historian-prompt.generated.ts text eol=lf
+packages/plugin/src/shared/prompt-surface-a1-golden.md text eol=lf
 
 # The replay gate pins these committed bytes; Windows checkouts must not recode them.
 packages/pi-plugin/src/fixtures/issue-485-pre-fix-served-arrays.json text eol=lf

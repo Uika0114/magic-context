@@ -10,6 +10,7 @@ import {
 	spyOn,
 } from "bun:test";
 import { join } from "node:path";
+import { rememberHistorianContextFiles } from "../historian-context-files";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import {
 	acquireCompartmentLease,
@@ -391,8 +392,13 @@ describe("Pi /ctx-wrapup", () => {
 		try {
 			const sessionId = "pi-wrapup-multi-promotion";
 			const project = resolveProjectIdentity("/tmp/pi-wrapup");
+			const api = pi().api;
+			const parentFiles = [{ path: "/parent/AGENTS.md", content: "at acceptance" }];
+			rememberHistorianContextFiles(api, sessionId, "/tmp/pi-wrapup", parentFiles);
 			const forceKeepFlags: boolean[] = [];
 			const runPiHistorianForWrapup = mock(async (args) => {
+				expect(args.historianContextFiles).toEqual(parentFiles);
+				rememberHistorianContextFiles(api, sessionId, "/tmp/pi-wrapup", []);
 				const finalWindow = args.forceKeepLastCompartment === true;
 				forceKeepFlags.push(finalWindow);
 				const chunkNumber = forceKeepFlags.length;
@@ -421,7 +427,7 @@ describe("Pi /ctx-wrapup", () => {
 				},
 			}));
 			const result = await runPiWrapup(
-				pi().api,
+				api,
 				deps(db, { runPiHistorianForWrapup }),
 				ctx(sessionId, longBranch),
 				sessionId,

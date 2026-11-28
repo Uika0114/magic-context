@@ -83,7 +83,6 @@ import { insertPrimerCandidates } from "@magic-context/core/features/magic-conte
 import { getLatestHistorianInvocationId } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
 import { insertUserMemoryCandidates } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
 import {
-	buildCompartmentAgentPrompt,
 	buildHistorianEditorPrompt,
 	COMPARTMENT_AGENT_SYSTEM_PROMPT,
 	HISTORIAN_EDITOR_SYSTEM_PROMPT,
@@ -118,6 +117,7 @@ import {
 	recordHistorianNoProgress,
 	shouldWaitForNewHistorianHistory,
 } from "@magic-context/core/hooks/magic-context/historian-history-wait";
+import { type HistorianContextFiles, renderHistorianReferences } from "./historian-context-files";
 import {
 	describeHistorianPromptTrim,
 	fitHistorianPrompt,
@@ -435,6 +435,7 @@ export function clearPiHistorianAlertState(sessionId: string): void {
 }
 
 export interface PiHistorianDeps {
+	historianContextFiles?: HistorianContextFiles;
 	/** SQLite handle for the shared cortexkit DB. */
 	db: Database;
 	/** Pi-resolved sessionId (from `pi.sessionManager.getSessionId()`). */
@@ -906,7 +907,11 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 						),
 					};
 				});
+			const historianReferences = memoryEnabled !== false
+				? renderHistorianReferences(deps.historianContextFiles)
+				: "";
 			const promptFit = fitHistorianPrompt({
+				historianReferences,
 				window: {
 					modelKey: fitModelKey || undefined,
 					contextLimitTokens: fitContext,
@@ -1126,14 +1131,12 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					`historian recovery fire: admittedBy=${deps.recoveryTriggerReason} trueRawTokens=${boundarySnapshot.trueRawEligibleTokens} formattedChunkTokens=${chunk.tokenEstimate}`,
 				);
 			}
-			const prompt = buildCompartmentAgentPrompt({
-				seedExamples: promptFit.seedExamples,
-				sessionReferences: promptFit.sessionReferences,
-				projectMemory: promptFit.projectMemory,
-				inputSource: `Messages ${chunk.startIndex}-${chunk.endIndex}:\n\n${chunkText}`,
-				memoryEnabled: memoryEnabled !== false,
-				userObservationsRequested,
-			});
+			const { prompt, omittedReason } = promptFit.finishDraft(
+				`Messages ${chunk.startIndex}-${chunk.endIndex}:\n\n${chunkText}`,
+			);
+			if (omittedReason) {
+				sessionLog(sessionId, `historian references omitted: ${omittedReason} chars=${historianReferences.length}`);
+			}
 
 			// Defensive: use MAX(sequence) + 1 over .length to survive any old
 			// recomp gaps. Same logic as OpenCode runner.

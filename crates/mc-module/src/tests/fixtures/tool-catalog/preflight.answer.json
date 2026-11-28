@@ -1,6 +1,6 @@
 {
-  "generation": "55deea7eb0374bdfdd52ca19c2fb73977cb8da5379da76ac0085769de0747882",
-  "catalog_digest": "55deea7eb0374bdfdd52ca19c2fb73977cb8da5379da76ac0085769de0747882",
+  "generation": "be8ac5abc630c2a32b909e488aa70d06738498af9201fa32a7fda4f6f2a6d985",
+  "catalog_digest": "be8ac5abc630c2a32b909e488aa70d06738498af9201fa32a7fda4f6f2a6d985",
   "tools": [
     {
       "name": "ctx_note",
@@ -87,7 +87,7 @@
       "capabilities": [
         "magic-context:memory.write/v1"
       ],
-      "description": "Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.\n\nYour active memories are already in <project-memory> as `#id: fact` lines. Write one when you learn something that must not have to be found again — a project rule, an architectural fact, a hard-won constraint, a config value, a naming convention — and especially when it cost you turns to find. One standalone fact per memory, phrased to make sense on its own. A pending intention with its evidence (\"do X later, here is what we know\") is ctx_note, not memory.\n\nActions:\n- write: new memory (content + category).\n- update: rewrite one memory whose fact changed (ids: [one], content; category optional to recategorize).\n- archive: retire wrong or obsolete memories (ids: [one or more], optional reason).\n- merge: collapse duplicates into one (ids: [two or more], content).\n- get: fetch by id (ids: 1–20), readable in every status.\nExamples: category=\"CONFIG_VALUES\", content=\"OpenCode source is at ~/Work/OSS/opencode\" · category=\"CONSTRAINTS\", content=\"Dashboard Tauri build needs RGBA PNGs, not grayscale\"",
+      "description": "Save one verified, lasting fact about this project that standing instructions and skills do not cover. A mechanism, constraint or convention can qualify; PROJECT_RULES is for undocumented practices specific to a project workflow. Never repeat material covered by system prompts, AGENTS.md, CLAUDE.md, profiles, channel context or skills. Rules needed every turn belong in standing files, not here. Skip snapshots, completion receipts, guesses and unrelated repository details. Follow-ups go in ctx_note.\n\nFor a writable foreground task, maintain only this project's known ids encountered in the work. Update changed facts in place; archive only if obsolete or fully covered by a standing source in the same scope. Merge true same-category duplicates without losing details. Leave uncertain or partly covered entries alone. Do not change pinned entries or safety boundaries unasked. No cleanup searches, reads or file edits.\n\nwrite: one fact, category, ids=[]. update: one id and new content. archive: one or more ids, optional reason. merge: two or more distinct ids and combined content. get: 1–20 visible ids, any status. <project-memory> shows selected #id: fact lines, not the whole store.\nExample: {\"action\":\"write\",\"content\":\"Retrying the legacy importer requires the original manifest order because it assigns ids by position.\",\"category\":\"CONSTRAINTS\",\"ids\":[]}",
       "input_schema": {
         "type": "object",
         "properties": {

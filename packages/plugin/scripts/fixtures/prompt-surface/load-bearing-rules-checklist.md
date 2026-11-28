@@ -466,10 +466,10 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Source fragment:** `guidance-memory`
 - **Scope:** primary sessions with memory enabled
 - **Polarity:** contract
-- **Operative condition:** A fact must be available to future sessions.
-- **Mechanism:** Use ctx_memory for durable project knowledge and update, archive, or merge memories when facts drift.
+- **Operative condition:** A verified project fact is not covered by standing instructions or skills.
+- **Mechanism:** Save uncovered, lasting project knowledge, not global instructions.
 - **Consequence:** Future sessions start with maintained project knowledge.
-- **Source evidence:** `pins a new one when you learn something`
+- **Source evidence:** `verified project knowledge missing from standing instructions and skills`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -485,15 +485,15 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 | `tool-all-active` | **not-present** |
 | `tool-memory-disabled` | **not-present** |
 
-### G-020 — Durable facts belong on the pinboard
+### G-020 — Foreground maintenance is scoped to the task
 
 - **Source fragment:** `guidance-memory`
 - **Scope:** primary sessions with memory enabled
 - **Polarity:** mechanism
-- **Operative condition:** A durable project fact should remain available across sessions.
-- **Mechanism:** Pin the standalone fact with ctx_memory; update and archive existing pins when they change.
+- **Operative condition:** A writable task encounters a known entry.
+- **Mechanism:** Maintain encountered entries only; do not sweep for them.
 - **Consequence:** Future sessions can reuse current project knowledge.
-- **Source evidence:** `pins a new one when you learn something`
+- **Source evidence:** `verified project knowledge missing from standing instructions and skills`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -613,7 +613,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** The memory block is enabled and project-memory is injected.
 - **Mechanism:** Compose the memory instructions only when memory is enabled; omit them when disabled.
 - **Consequence:** The prompt does not advertise a memory surface that is unavailable.
-- **Source evidence:** `pins a new one when you learn something`
+- **Source evidence:** `verified project knowledge missing from standing instructions and skills`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -1167,10 +1167,10 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Source fragment:** `tool-ctx-memory`
 - **Scope:** ctx_memory tool users
 - **Polarity:** contract
-- **Operative condition:** A fact must survive this session.
+- **Operative condition:** A verified, lasting project fact is missing from standing sources.
 - **Mechanism:** Write one standalone fact that makes sense without session context, with a category and content.
 - **Consequence:** Future sessions can use the memory without reconstructing this conversation.
-- **Source evidence:** `Durable facts about this project`
+- **Source evidence:** `Save one verified, lasting fact`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -1192,9 +1192,9 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Scope:** ctx_memory tool users
 - **Polarity:** contract
 - **Operative condition:** A memory must be changed or fetched.
-- **Mechanism:** Use write, update, archive, merge, or get; list remains dreamer-only.
+- **Mechanism:** Maintain only known, owned IDs on writable tasks: update changed facts, archive obsolete or fully covered entries, and merge true same-category duplicates.
 - **Consequence:** Primary agents cannot assume the dreamer-only list action is available.
-- **Source evidence:** `Durable facts about this project`
+- **Source evidence:** `Save one verified, lasting fact`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -1242,7 +1242,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** A known memory ID must be retrieved or a list operation is considered.
 - **Mechanism:** Use get with numeric IDs; fetched memories are readable in every status, while list remains dreamer-only.
 - **Consequence:** Primary agents use the supported retrieval path and do not assume dreamer browsing privileges.
-- **Source evidence:** `Durable facts about this project`
+- **Source evidence:** `Save one verified, lasting fact`
 
 | Variant | Applicability status |
 | --- | --- |
