@@ -62,6 +62,13 @@ import {
     curateCategoryForMemoryCategory,
     curateTaskStateAfterSuccess,
 } from "./curate-category-rotation";
+import { estimateTokens } from "../../../hooks/magic-context/read-session-formatting";
+import {
+    buildCurateStandingSnapshot,
+    curateSha256,
+    type CurateStandingSourceInput,
+    type CurateExecutionManifest,
+} from "./curate-standing";
 import { takeCurateSafetyRefusalCount } from "./curate-memory-safety";
 import {
     docsBaseHashes,
@@ -116,6 +123,7 @@ import {
     buildFrictionGatePrompt,
     buildRetrospectivePrompt,
     CURATE_SYSTEM_PROMPT,
+    CURATE_MANIFEST_SYSTEM_PROMPT,
     type CuratePromptMemory,
     chunkCurateMemories,
     FRICTION_GATE_SYSTEM_PROMPT,
@@ -140,6 +148,13 @@ import { DreamTokenBudgetExceeded } from "./token-budget";
 import { runVerify, VERIFY_RUN_TOKEN_BUDGET } from "./verify";
 
 export interface DreamTaskExecutorDeps {
+    curateManifestEnforced?: boolean;
+    curateStandingSources?: () =>
+        | readonly CurateStandingSourceInput[]
+        | null
+        | Promise<readonly CurateStandingSourceInput[] | null>;
+    resolveCurateModelContextWindow?: (providerID: string, modelID: string) => number | null | undefined;
+    resolveCurateInputWindowTokens?: (models: readonly ModelInput[]) => number | null | undefined;
     client?: PluginContext["client"];
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
     /** Existing user session used by a completion-only host. */
@@ -337,7 +352,7 @@ function loadActiveMemoryPromptMemories(
     db: Database,
     projectIdentity: string,
 ): CuratePromptMemory[] {
-    const memories = getMemoriesByProject(db, projectIdentity);
+    const memories = getMemoriesByProject(db, projectIdentity, ["active"]);
     const verificationById = getMemoryVerifications(
         db,
         memories.map((memory) => memory.id),
@@ -365,6 +380,11 @@ function validateCurateAssistantText(text: string): string {
 interface CurateMemoryOperationSummary {
     totalCalls: number;
     completedActions: string[];
+    refusedCount: number;
+    noopCount: number;
+    erroredCount: number;
+    unresolvedCount: number;
+    refusalReasons: string[];
 }
 
 interface CurateValidatedOutput {
@@ -373,7 +393,15 @@ interface CurateValidatedOutput {
 }
 
 export function inspectCurateMemoryOperations(messages: unknown): CurateMemoryOperationSummary {
-    const summary: CurateMemoryOperationSummary = { totalCalls: 0, completedActions: [] };
+    const summary: CurateMemoryOperationSummary = {
+        totalCalls: 0,
+        completedActions: [],
+        refusedCount: 0,
+        noopCount: 0,
+        erroredCount: 0,
+        unresolvedCount: 0,
+        refusalReasons: [],
+    };
     if (!Array.isArray(messages)) return summary;
 
     for (const message of messages) {
@@ -386,22 +414,90 @@ export function inspectCurateMemoryOperations(messages: unknown): CurateMemoryOp
             const toolName = part.tool ?? part.name;
             if (toolName !== "ctx_memory") continue;
             summary.totalCalls += 1;
-            if (!isRecord(part.state) || part.state.status !== "completed") continue;
+            if (!isRecord(part.state) || part.state.status !== "completed") {
+                if (isRecord(part.state) && part.state.status === "error") summary.erroredCount++;
+                else summary.unresolvedCount++;
+                continue;
+            }
             const input = isRecord(part.state.input) ? part.state.input : null;
             const action = input?.action;
             const output = typeof part.state.output === "string" ? part.state.output : "";
+            const receipt = part.state.curateReceipt;
+            if (isRecord(receipt) && receipt.action === action) {
+                if (receipt.outcome === "refused") {
+                    summary.refusedCount++;
+                    if (typeof receipt.reasonCode === "string")
+                        summary.refusalReasons.push(receipt.reasonCode);
+                    continue;
+                }
+                if (receipt.outcome === "noop") {
+                    summary.noopCount++;
+                    continue;
+                }
+                if (
+                    receipt.outcome === "applied" &&
+                    (action === "archive" || action === "merge" || action === "update")
+                ) {
+                    summary.completedActions.push(action);
+                    continue;
+                }
+            }
             if (
-                (output === "completed" &&
-                    (action === "merge" || action === "archive" || action === "update")) ||
                 (action === "merge" && output.startsWith("Merged memories")) ||
                 (action === "archive" && output.startsWith("Archived memor")) ||
                 (action === "update" && output.startsWith("Updated memory"))
             )
                 summary.completedActions.push(action);
+            else summary.unresolvedCount++;
         }
     }
 
     return summary;
+}
+
+function validateCurateOutput(
+    text: string | null,
+    messages: unknown,
+    manifestMode = false,
+): CurateValidatedOutput {
+    if (text) validateCurateAssistantText(text);
+    const memoryOperations = inspectCurateMemoryOperations(messages);
+    const accounted =
+        memoryOperations.completedActions.length +
+        memoryOperations.refusedCount +
+        memoryOperations.noopCount;
+    if (!text && !accounted) throw new Error("Dreamer returned no assistant output.");
+    if (
+        (manifestMode || !accounted) &&
+        (memoryOperations.erroredCount || memoryOperations.unresolvedCount)
+    )
+        throw new Error("Curate returned no completed ctx_memory tool result.");
+    return { text, memoryOperations };
+}
+
+function resolveCurateWindow(
+    config: DreamTaskRuntimeConfig,
+    deps: DreamTaskExecutorDeps,
+): number | null {
+    if (!config.model) return null;
+    const models = [config.model, ...(config.fallbackModels ?? [])];
+    if (deps.resolveCurateInputWindowTokens) {
+        const value = deps.resolveCurateInputWindowTokens(models);
+        return typeof value === "number" && Number.isFinite(value) && value > 0
+            ? Math.floor(value)
+            : null;
+    }
+    let smallest = Infinity;
+    for (const model of models) {
+        const entry = toModelEntry(model),
+            parsed = entry && parseProviderModel(entry.model);
+        if (!parsed) return null;
+        const tokens = deps.resolveCurateModelContextWindow?.(parsed.providerID, parsed.modelID)
+            ?? getSdkContextLimit(parsed.providerID, parsed.modelID);
+        if (!tokens || tokens <= 0 || !Number.isFinite(tokens)) return null;
+        smallest = Math.min(smallest, tokens);
+    }
+    return smallest;
 }
 
 function formatExpiredArchiveProgress(count: number): string {
@@ -2120,36 +2216,85 @@ async function runAgenticTask(
             output: [],
             validated: "",
         };
+        const manifestMode =
+            task === "curate" &&
+            deps.curateManifestEnforced === true &&
+            !deps.hiddenCompletionExecutor &&
+            !helpers.moduleRoute;
+        const snapshot = buildCurateStandingSnapshot(
+            manifestMode ? ((await deps.curateStandingSources?.()) ?? []) : [],
+        );
+        const window = snapshot.text ? resolveCurateWindow(config, deps) : null;
+        const system = withContentLanguageDirective(
+            manifestMode ? CURATE_MANIFEST_SYSTEM_PROMPT : CURATE_SYSTEM_PROMPT,
+            config.language ?? deps.language,
+        );
+        const totals = inspectCurateMemoryOperations([]);
         for (const batch of batches) {
-            const taskPrompt = buildDreamTaskPrompt(task, {
-                projectPath: projectIdentity,
-                lastDreamAt: lastRunAt ? String(lastRunAt) : null,
-                existingDocs,
-                docsChangeSet: changes?.text,
-                docsContents:
-                    task === "maintain-docs"
-                        ? {
-                              architecture: existingDocs?.architecture
-                                  ? readFileSync(`${docsDir}/ARCHITECTURE.md`, "utf8")
-                                  : "(missing)",
-                              structure: existingDocs?.structure
-                                  ? readFileSync(`${docsDir}/STRUCTURE.md`, "utf8")
-                                  : "(missing)",
-                          }
-                        : undefined,
-                docsBudget: config.docsMaxTokens ?? 12000,
-                docsCurrentTokens: maintainDocsSnapshot
-                    ? Math.ceil([...maintainDocsSnapshot.values()].join("").length / 3.5)
-                    : 0,
-                curate:
-                    curateMemories && curateCategory
-                        ? {
-                              category: curateCategory,
-                              memories: batch.memories,
-                              crossChunkCandidates: batch.crossChunkCandidates,
-                          }
-                        : undefined,
-            });
+            const prompt = (standingInstructions?: string) =>
+                buildDreamTaskPrompt(task, {
+                    projectPath: projectIdentity,
+                    lastDreamAt: lastRunAt ? String(lastRunAt) : null,
+                    existingDocs,
+                    docsChangeSet: changes?.text,
+                    docsContents:
+                        task === "maintain-docs"
+                            ? {
+                                  architecture: existingDocs?.architecture
+                                      ? readFileSync(`${docsDir}/ARCHITECTURE.md`, "utf8")
+                                      : "(missing)",
+                                  structure: existingDocs?.structure
+                                      ? readFileSync(`${docsDir}/STRUCTURE.md`, "utf8")
+                                      : "(missing)",
+                              }
+                            : undefined,
+                    docsBudget: config.docsMaxTokens ?? 12000,
+                    docsCurrentTokens: maintainDocsSnapshot
+                        ? Math.ceil([...maintainDocsSnapshot.values()].join("").length / 3.5)
+                        : 0,
+                    curate:
+                        curateMemories && curateCategory
+                            ? {
+                                  category: curateCategory,
+                                  memories: batch.memories,
+                                  manifestMode,
+                                  standingInstructions,
+                                  crossChunkCandidates: batch.crossChunkCandidates,
+                              }
+                            : undefined,
+                });
+            let taskPrompt = prompt();
+            let admitted = false;
+            if (snapshot.text) {
+                const candidate = prompt(snapshot.text);
+                const measured = estimateTokens(system) + estimateTokens(candidate) + 2000;
+                admitted =
+                    !!window && measured + Math.max(8192, Math.floor(window * 0.25)) <= window;
+                if (admitted) taskPrompt = candidate;
+                else
+                    log(
+                        `[dreamer] curate standing omitted: window=${window ?? "unknown"} tokens=${measured}`,
+                    );
+            }
+            const curateManifest: CurateExecutionManifest | undefined =
+                manifestMode && curateCategory
+                    ? {
+                          task: "curate",
+                          version: 1,
+                          projectIdentity,
+                          category: curateCategory,
+                          leaseKey,
+                          leaseGeneration: helpers.leaseAcquisition.generation,
+                          leaseHolderId: holderId,
+                          allowedMemories: Object.fromEntries(
+                              batch.memories.map((m) => [
+                                  String(m.id),
+                                  { contentSha256: curateSha256(m.content) },
+                              ]),
+                          ),
+                          standingClauses: admitted ? snapshot.standingClauses : {},
+                      }
+                    : undefined;
             if (deps.hiddenCompletionExecutor) {
                 const hidden = await runHiddenSingleShotPrompt({
                     executor: deps.hiddenCompletionExecutor,
@@ -2179,16 +2324,7 @@ async function runAgenticTask(
                     parse: (text, completion): string | CurateValidatedOutput => {
                         if (task === "maintain-docs") parseDocsProposalOutput(text);
                         if (task !== "curate") return text;
-                        const memoryOperations = inspectCurateMemoryOperations(completion.messages);
-                        if (text) validateCurateAssistantText(text);
-                        if (
-                            memoryOperations.totalCalls > 0 &&
-                            memoryOperations.completedActions.length === 0
-                        )
-                            throw new Error("Curate returned no completed ctx_memory tool result.");
-                        if (!text && memoryOperations.completedActions.length === 0)
-                            throw new Error("Dreamer returned no assistant output.");
-                        return { text: text || null, memoryOperations };
+                        return validateCurateOutput(text || null, completion.messages);
                     },
                 });
                 childSessionId = hidden.childSessionId;
@@ -2220,19 +2356,14 @@ async function runAgenticTask(
                     {
                         path: { id: sessionId },
                         query: { directory: docsDir },
+                        ...(curateManifest ? { curateManifest } : {}),
                         body: {
                             // Each agentic task gets its OWN scoped agent + system prompt so
                             // it never sees another task's tools/rules: curate runs on the
                             // base `dreamer` (ctx_memory only, no codebase tools);
                             // maintain-docs uses a locked read-only agent; the host validates final text.
                             agent: task === "maintain-docs" ? DREAMER_DOCS_AGENT : DREAMER_AGENT,
-                            system:
-                                task === "maintain-docs"
-                                    ? MAINTAIN_DOCS_SYSTEM_PROMPT
-                                    : withContentLanguageDirective(
-                                          CURATE_SYSTEM_PROMPT,
-                                          config.language ?? deps.language,
-                                      ),
+                            system: task === "maintain-docs" ? MAINTAIN_DOCS_SYSTEM_PROMPT : system,
                             ...modelBodyField(config.model),
                             parts: [{ type: "text", text: taskPrompt, synthetic: true }],
                         },
@@ -2271,18 +2402,7 @@ async function runAgenticTask(
                                 return text;
                             }
 
-                            const memoryOperations = inspectCurateMemoryOperations(messages);
-                            if (text) validateCurateAssistantText(text);
-                            if (memoryOperations.completedActions.length > 0) {
-                                return { text, memoryOperations };
-                            }
-                            if (!text) throw new Error("Dreamer returned no assistant output.");
-                            if (memoryOperations.totalCalls > 0) {
-                                throw new Error(
-                                    "Curate returned no completed ctx_memory tool result.",
-                                );
-                            }
-                            return { text, memoryOperations };
+                            return validateCurateOutput(text, messages, manifestMode);
                         },
                     },
                 );
@@ -2292,7 +2412,16 @@ async function runAgenticTask(
                 completedActions.push(
                     ...(run.validated as CurateValidatedOutput).memoryOperations.completedActions,
                 );
-                curateRefused += takeCurateSafetyRefusalCount(childSessionId ?? "");
+                const summary = (run.validated as CurateValidatedOutput).memoryOperations;
+                totals.totalCalls += summary.totalCalls;
+                totals.noopCount += summary.noopCount;
+                totals.refusalReasons.push(...summary.refusalReasons);
+                curateRefused += manifestMode
+                    ? summary.refusedCount
+                    : Math.max(
+                          summary.refusedCount,
+                          takeCurateSafetyRefusalCount(childSessionId ?? ""),
+                      );
             }
             if (childSessionId && !deps.hiddenCompletionExecutor) {
                 await teardownChildSession({
@@ -2310,7 +2439,7 @@ async function runAgenticTask(
         if (task === "curate")
             run.validated = {
                 text: null,
-                memoryOperations: { totalCalls: completedActions.length, completedActions },
+                memoryOperations: { ...totals, refusedCount: curateRefused, completedActions },
             };
 
         if (leaseLost) throw new Error("Dream lease lost during task");
@@ -2360,6 +2489,9 @@ async function runAgenticTask(
             expiredArchived > 0 ? formatExpiredArchiveProgress(expiredArchived) : null,
             curateOutput && curateOutput.memoryOperations.completedActions.length > 0
                 ? formatCurateMemoryOperations(curateOutput.memoryOperations.completedActions)
+                : null,
+            manifestMode && !completedActions.length && curateRefused > 0
+                ? "curate: 0 applied"
                 : null,
             curateRefused > 0 ? `curate: refused ${curateRefused} unsafe mutation(s)` : null,
         ]

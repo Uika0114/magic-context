@@ -135,6 +135,145 @@ arguments:
 {"action":"archive","reason":"与全局用户画像重复","ids":[6]}`;
 
 describe("createDreamTaskExecutor — curate", () => {
+    for (const [window, expected] of [
+        [null, false],
+        [4000, false],
+        [64000, true],
+    ] as const)
+        test(`freezes displayed standing clauses and accepts a refused batch without retry: ${window}`, async () => {
+            db = freshDb();
+            const project = "dir:manifest-executor";
+            insertMemory(db, {
+                projectPath: project,
+                category: "ARCHITECTURE",
+                content: "snapshot",
+            });
+            const requests: any[] = [];
+            const messages = [
+                {
+                    info: { role: "assistant", time: { created: Date.now() }, finish: "stop" },
+                    parts: [
+                        {
+                            type: "tool",
+                            tool: "ctx_memory",
+                            state: {
+                                status: "completed",
+                                input: { action: "archive" },
+                                curateReceipt: {
+                                    action: "archive",
+                                    outcome: "refused",
+                                    reasonCode: "standing-ref-invalid",
+                                },
+                            },
+                        },
+                    ],
+                },
+            ];
+            const client = {
+                session: {
+                    list: async () => ({ data: [{ id: "parent", title: "ordinary" }] }),
+                    create: async () => ({ data: { id: "child" } }),
+                    prompt: async (q: unknown) => {
+                        requests.push(q);
+                        return {};
+                    },
+                    messages: async () => ({ data: messages }),
+                    delete: async () => ({}),
+                },
+            };
+            const executor = createDreamTaskExecutor({
+                client: client as never,
+                sessionDirectory: project,
+                openOpenCodeDb: () => null,
+                curateManifestEnforced: true,
+                curateStandingSources: () => [
+                    {
+                        scope: "pool",
+                        content: "SOURCE_MARKER",
+                        sourceLabel: "SOUL.md",
+                        sourceId: "soul",
+                    },
+                ],
+                resolveCurateInputWindowTokens: () => window,
+            });
+            const result = await executor(
+                {
+                    task: "curate",
+                    schedule: "0 4 * * 0",
+                    timeoutMinutes: 20,
+                    model: { model: "mock/a" },
+                    fallbackModels: [{ model: "mock/b" }],
+                },
+                { db, projectIdentity: project, holderId: "h", leaseKey: "memory:p" },
+            );
+            expect(result.status).toBe("completed");
+            expect(requests).toHaveLength(1);
+            expect(requests[0].body.parts[0].text.includes("SOURCE_MARKER")).toBe(expected);
+            expect(Object.keys(requests[0].curateManifest.standingClauses)).toHaveLength(
+                expected ? 1 : 0,
+            );
+            expect(requests[0].body).not.toHaveProperty("curateManifest");
+            expect(result.detail).toContain("refused 1");
+            expect(result.detail).not.toContain("operation applied");
+            expect(JSON.stringify(db.prepare("SELECT * FROM dream_runs").all())).not.toContain(
+                "SOURCE_MARKER",
+            );
+        });
+    for (const bad of ["error", "pending", "empty"])
+        test(`does not accept a refused batch with an additional ${bad} memory result`, async () => {
+            db = freshDb();
+            const project = "dir:receipt-errors";
+            insertMemory(db, { projectPath: project, category: "NAMING", content: "Known name." });
+            const part = (status: string, receipt?: object) => ({
+                type: "tool",
+                tool: "ctx_memory",
+                state: { status, input: { action: "archive" }, output: "", curateReceipt: receipt },
+            });
+            const messages = [
+                {
+                    info: { role: "assistant", time: { created: Date.now() }, finish: "stop" },
+                    parts: [
+                        part("completed", {
+                            action: "archive",
+                            outcome: "refused",
+                            reasonCode: "standing-ref-invalid",
+                        }),
+                        part(bad === "empty" ? "completed" : bad),
+                    ],
+                },
+            ];
+            let attempts = 0;
+            const client = {
+                session: {
+                    list: async () => ({ data: [{ id: "parent", title: "ordinary" }] }),
+                    create: async () => ({ data: { id: "child" } }),
+                    prompt: async () => {
+                        attempts++;
+                        return {};
+                    },
+                    messages: async () => ({ data: messages }),
+                    delete: async () => ({}),
+                },
+            };
+            const executor = createDreamTaskExecutor({
+                client: client as never,
+                sessionDirectory: project,
+                openOpenCodeDb: () => null,
+                curateManifestEnforced: true,
+            });
+            const result = await executor(
+                {
+                    task: "curate",
+                    schedule: "0 4 * * 0",
+                    timeoutMinutes: 20,
+                    model: { model: "mock/a" },
+                    fallbackModels: [{ model: "mock/b" }],
+                },
+                { db, projectIdentity: project, holderId: "h", leaseKey: "memory:p" },
+            );
+            expect(result.status).toBe("failed");
+            expect(attempts).toBe(2);
+        });
     test("drives separate children for category snapshot chunks", async () => {
         db = freshDb();
         const project = "/repo/chunked-curate";

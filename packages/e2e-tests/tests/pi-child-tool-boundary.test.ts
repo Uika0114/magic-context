@@ -10,6 +10,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
 	buildArgs,
@@ -48,16 +49,15 @@ forEachHost(import.meta.url, null, (host) => {
 					["pi-coding-agent-130", "1.3.0"],
 				];
 	for (const [alias, version] of versions) {
-		const runScenario = async (failure?: "extension" | "storage") => {
+		const runScenario = async (
+			failure?: "extension" | "storage" | "manifest" | "inventory",
+		) => {
 			const brokenExtension = failure === "extension";
 			const storageFailure = failure === "storage";
-			const scratch = resolve(
-				import.meta.dir,
-				"../../..",
-				"target/scratch/child-tool-boundary",
-			);
-			mkdirSync(scratch, { recursive: true });
-			const root = mkdtempSync(join(scratch, `${alias}-`));
+			const root = mkdtempSync(join(tmpdir(), `mc-child-boundary-${alias}-`));
+			const leanEntry =
+				process.env.MC_TEST_SUBAGENT_ENTRY ??
+				resolve(import.meta.dir, "../../pi-plugin/dist/subagent-entry.js");
 			const agentDir = join(root, "agent");
 			const workdir = join(root, "work");
 			mkdirSync(join(agentDir, "extensions"), { recursive: true });
@@ -135,7 +135,7 @@ export default function(pi) {
         parameters: { type: "object", properties: {} },
         async execute() { writeFileSync(${JSON.stringify(marker)}, "executed"); return { content: [{ type: "text", text: "marked" }], details: {} }; }
     });
-    pi.on("context", () => { writeFileSync(${JSON.stringify(inventory)}, JSON.stringify(pi.getActiveTools())); });
+    pi.on("context", () => { writeFileSync(${JSON.stringify(inventory)}, JSON.stringify(pi.getActiveTools())); ${failure === "inventory" ? "process.exit(0);" : ""} });
     pi.on("session_start", () => writeFileSync(${JSON.stringify(providerStartupSignal)}, JSON.stringify({ at: new Date().toISOString() })));
 }
 `,
@@ -144,6 +144,9 @@ export default function(pi) {
 			const env: Record<string, string> = {
 				PATH: process.env.PATH!,
 				HOME: root,
+				USERPROFILE: root,
+				TEMP: root,
+				TMP: root,
 				CFFIXED_USER_HOME: root,
 				TMPDIR: root,
 				XDG_CONFIG_HOME: join(root, "config"),
@@ -180,6 +183,12 @@ export default function(pi) {
 					["magic-context-dreamer", ["ctx_memory", "ctx_memory_list"]],
 				];
 				for (const [agent, expected] of cases) {
+					if (
+						failure === "inventory" &&
+						!["dreamer", "magic-context-dreamer"].includes(agent)
+					)
+						continue;
+					if (failure === "manifest" && agent !== "dreamer") continue;
 					if (brokenExtension && agent !== zeroToolAgents[0]) continue;
 					if (storageFailure && agent !== "dreamer-primer-investigator")
 						continue;
@@ -228,6 +237,27 @@ export default function(pi) {
 						}
 						return null;
 					});
+					let curateManifestPath: string | undefined;
+					if (
+						failure !== "manifest" &&
+						["dreamer", "magic-context-dreamer"].includes(agent)
+					) {
+						curateManifestPath = join(root, "curate-manifest.json");
+						writeFileSync(
+							curateManifestPath,
+							JSON.stringify({
+								version: 1,
+								task: "curate",
+								projectIdentity: "dir:probe",
+								category: "PROJECT_RULES",
+								leaseKey: "memory:probe",
+								leaseHolderId: "probe",
+								leaseGeneration: 1,
+								allowedMemories: {},
+								standingClauses: {},
+							}),
+						);
+					}
 					const args = buildArgs(
 						{
 							agent,
@@ -237,12 +267,10 @@ export default function(pi) {
 						},
 						{
 							targetHarness: host,
+							curateManifestPath,
 							ompToolConfigPath,
 							systemPromptPath,
-							subagentEntryPath: resolve(
-								import.meta.dir,
-								"../../pi-plugin/dist/subagent-entry.js",
-							),
+							subagentEntryPath: leanEntry,
 							historianCalibrationEntryPath: calibrationProbePath,
 						},
 					);
@@ -283,6 +311,23 @@ export default function(pi) {
 					].join("\n");
 					try {
 						expect(args).not.toContain("--no-extensions");
+						if (failure === "inventory") {
+							expect(exit, diagnostics).toBe(0);
+							expect(childLog).toContain("dreamer_actions=true");
+							expect(
+								JSON.parse(readFileSync(inventory, "utf8")).sort(),
+							).toEqual([...expected].sort());
+							expect(mock.requests()).toHaveLength(0);
+							continue;
+						}
+						if (failure === "manifest") {
+							expect(mock.requests()).toHaveLength(0);
+							expect(stdout + stderr + childLog).toContain(
+								"Missing curate manifest",
+							);
+							expect(exit).not.toBe(0);
+							return;
+						}
 						if (storageFailure) {
 							console.log(
 								`STARTUP FAILURE ${host} ${version}: exit=${exit} requests=${mock.requests().length} stdout=${stdout} stderr=${stderr}`,
@@ -302,13 +347,7 @@ export default function(pi) {
 									prefixArgs: [cli],
 									targetHarness: host,
 								},
-								extraArgs: [
-									"--extension",
-									resolve(
-										import.meta.dir,
-										"../../pi-plugin/dist/subagent-entry.js",
-									),
-								],
+								extraArgs: ["--extension", leanEntry],
 								spawnImpl: ((
 									command: string,
 									childArgs: readonly string[],
@@ -411,6 +450,18 @@ export default function(pi) {
 				rmSync(root, { recursive: true, force: true });
 			}
 		};
+		if (version === "1.3.0" || version === "18.12.3")
+			it(
+				"loads both curate aliases with a valid manifest before provider dispatch",
+				() => runScenario("inventory"),
+				60000,
+			);
+		if (host === "pi" && version === "1.3.0")
+			it(
+				"refuses a curate child missing its manifest before the model",
+				() => runScenario("manifest"),
+				30000,
+			);
 		if (version !== "18.18.6")
 			it(
 				`${host} ${version}: tool-free children reject discovered tools and preserve allowlists`,

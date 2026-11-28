@@ -14,6 +14,265 @@ import { Value } from "typebox/value";
 import { createTestDb, fakeContext } from "../test-utils.test";
 import { createCtxMemoryListTool, createCtxMemoryTool } from "./ctx-memory";
 
+import { acquireLeaseWithAcquisition } from "@magic-context/core/features/magic-context/dreamer/lease";
+import {
+	buildCurateStandingSnapshot,
+	curateSha256,
+	type CurateExecutionManifest,
+} from "@magic-context/core/features/magic-context/dreamer/curate-standing";
+
+describe("manifest curate", () => {
+    it("rejects an invalid manifest at direct registration, and primary never borrows standing authority", async()=>{
+        const f=manifestFixture("A project fact.");
+        try {
+            const args={action:"archive",ids:[f.id],standing_ref:f.ref,relation:"covered"};
+            const invalid=await f.call(args,{...f.m,version:2} as never);
+            expect(invalid.details.curateReceipt.reasonCode).toBe("invalid-manifest");
+            const primary=createCtxMemoryTool({db:f.db,resolveProjectIdentity:()=>f.project});
+            const response=await primary.execute("call",args as never,new AbortController().signal,undefined,fakeContext("primary") as never);
+            expect(response.isError).toBe(true);expect(getMemoryById(f.db,f.id)!.status).toBe("active");
+        } finally {closeQuietly(f.db);}
+    });
+    it("reuses only an active in-batch canonical and preserves the merge lineage",async()=>{
+        const f=manifestFixture("Primary fact.");
+        try {
+            const m=insertMemory(f.db,{projectPath:f.project,category:"ARCHITECTURE",content:"Another phrasing."});
+            f.m.allowedMemories[String(m.id)]={contentSha256:curateSha256(m.content)};
+            const result=await f.call({action:"merge",ids:[f.id,m.id],content:"PRIMARY FACT."});
+            expect(result.details.curateReceipt.outcome).toBe("applied");
+            expect(getMemoryById(f.db,f.id)!.content).toBe("PRIMARY FACT.");
+            expect(JSON.parse(getMemoryById(f.db,f.id)!.mergedFrom!)).toEqual([f.id,m.id]);
+            expect(getMemoryById(f.db,m.id)!.supersededByMemoryId).toBe(f.id);
+        }finally{closeQuietly(f.db)}
+    });
+    it("refuses to split directive-shaped rules in legacy workflow categories",async()=>{
+        const f=manifestFixture("Never edit this file; Always ask first.","WORKFLOW_RULES");
+        try {
+            f.m.category="PROJECT_RULES";
+            const r=await f.call({action:"update",content:"Never edit this file",split_off:"Always ask first."});
+            expect(r.details.curateReceipt.reasonCode).toBe("directive-shaped-project-rule");
+        }finally{closeQuietly(f.db)}
+    });
+	for (const relation of ["covered", "replaced"] as const)
+		it(`archives a protected rule by ${relation} without a successor`, async () => {
+			const f = manifestFixture(
+				"Always use the approved gateway.",
+				"PROJECT_RULES",
+			);
+			try {
+				const r = await f.call({
+					action: "archive",
+					standing_ref: f.ref,
+					relation,
+				});
+				expect(r.details.curateReceipt.outcome).toBe("applied");
+				const m = getMemoryById(f.db, f.id)!;
+				expect(m.status).toBe("archived");
+				expect(m.supersededByMemoryId).toBeNull();
+				expect(m.metadataJson).toContain(`[standing:${relation}`);
+				expect(
+					f.db.prepare("SELECT mutation_type FROM memory_mutation_log").all(),
+				).toEqual([{ mutation_type: "archive" }]);
+			} finally {
+				closeQuietly(f.db);
+			}
+		});
+	it("requires one valid key and allows an out-of-batch surviving successor", async () => {
+		const f = manifestFixture("Use the default path.");
+		try {
+			const successor = insertMemory(f.db, {
+				projectPath: f.project,
+				category: "ARCHITECTURE",
+				content: "The canonical path is the default.",
+			});
+			for (const extra of [
+				{},
+				{ standing_ref: "toString", relation: "covered" },
+				{ standing_ref: "k1:R000000:P1", relation: "covered" },
+				{
+					standing_ref: f.ref,
+					relation: "covered",
+					superseded_by: successor.id,
+				},
+				{ standing_ref: f.ref, relation: "covered", ids: [f.id, successor.id] },
+			]) {
+				expect(
+					(await f.call({ action: "archive", ...extra })).details.curateReceipt
+						.outcome,
+				).toBe("refused");
+			}
+			expect(getMemoryById(f.db, f.id)!.status).toBe("active");
+			expect(
+				(await f.call({ action: "archive", superseded_by: successor.id }))
+					.details.curateReceipt.outcome,
+			).toBe("applied");
+			expect(getMemoryById(f.db, f.id)!.supersededByMemoryId).toBe(
+				successor.id,
+			);
+		} finally {
+			closeQuietly(f.db);
+		}
+	});
+	it("checks owner, lease, raw hash, status, and category again at mutation time", async () => {
+		const f = manifestFixture("Path D:/Foo is significant.");
+		try {
+			const second = insertMemory(f.db, {
+				projectPath: f.project,
+				category: "ARCHITECTURE",
+				content: "Another path.",
+			});
+			f.m.allowedMemories[String(second.id)] = {
+				contentSha256: curateSha256(second.content),
+			};
+			for (const patch of [
+				{ leaseHolderId: "other" },
+				{ leaseGeneration: 2 },
+				{ projectIdentity: "other" },
+				{ category: "NAMING" },
+			]) {
+				expect(
+					(
+						await f.call(
+							{ action: "update", content: "Path D:/foo is significant." },
+							{ ...f.m, ...patch },
+						)
+					).details.curateReceipt.outcome,
+				).toBe("refused");
+			}
+			expect(
+				(await f.call({ action: "write", content: "Minted" })).details
+					.curateReceipt.reasonCode,
+			).toBe("curate-write-disabled");
+			for (const [field, value] of [
+				["status", "permanent"],
+				["status", "archived"],
+				["project_path", "other"],
+				["content", "Path D:/foo is significant."],
+				["category", "NAMING"],
+			]) {
+				f.db
+					.prepare(`UPDATE memories SET ${field}=? WHERE id=?`)
+					.run(value, f.id);
+				for (const args of [
+					{ action: "archive", standing_ref: f.ref, relation: "covered" },
+					{ action: "merge", ids: [f.id, second.id], content: "Merged paths." },
+					{ action: "update", content: "Edited path." },
+				])
+					expect((await f.call(args)).details.curateReceipt.outcome).toBe(
+						"refused",
+					);
+				f.db
+					.prepare(
+						"UPDATE memories SET status='active', project_path=?,content=?,category='ARCHITECTURE' WHERE id=?",
+					)
+					.run(f.project, "Path D:/Foo is significant.", f.id);
+			}
+			expect(
+				f.db.prepare("SELECT COUNT(*) AS n FROM memory_mutation_log").get(),
+			).toEqual({ n: 0 });
+		} finally {
+			closeQuietly(f.db);
+		}
+	});
+	for (const [original, first, second] of [
+		["A is fixed; B is independent.", "A is fixed.", "B is independent."],
+		["文件名固定，以及目录名独立。", "文件名固定。", "目录名独立。"],
+	])
+		it(`splits ordered slices atomically: ${original}`, async () => {
+			const f = manifestFixture(original, "ENVIRONMENT");
+			try {
+				const r = await f.call({
+					action: "update",
+					content: first,
+					split_off: second,
+				});
+				expect(r.details.curateReceipt.outcome).toBe("applied");
+				const [id, newId] = r.details.curateReceipt.memoryIds;
+				const a = getMemoryById(f.db, id)!,
+					b = getMemoryById(f.db, newId)!;
+				expect(a.content).toBe(first);
+				expect(b.content).toBe(second);
+				expect(b.expiresAt).toBe(a.expiresAt);
+				expect(b.category).toBe("ENVIRONMENT");
+			} finally {
+				closeQuietly(f.db);
+			}
+		});
+	it("does not half-update on duplicate halves or an insert failure", async () => {
+		const original = "First sentence; Second sentence";
+		const f = manifestFixture(original);
+		try {
+			const args = {
+				action: "update",
+				content: "First sentence",
+				split_off: "Second sentence",
+			};
+			const dupe = insertMemory(f.db, {
+				projectPath: f.project,
+				category: "ARCHITECTURE",
+				content: args.split_off,
+			});
+			expect((await f.call(args)).details.curateReceipt.reasonCode).toBe(
+				"duplicate-content",
+			);
+			f.db.prepare("DELETE FROM memories WHERE id=?").run(dupe.id);
+			f.db.exec(
+				"CREATE TRIGGER fail_split BEFORE INSERT ON memories BEGIN SELECT RAISE(ABORT, 'injected split failure'); END",
+			);
+			await expect(f.call(args)).rejects.toThrow("injected split failure");
+			expect(getMemoryById(f.db, f.id)!.content).toBe(original);
+			expect(
+				f.db.prepare("SELECT COUNT(*) AS n FROM memory_mutation_log").get(),
+			).toEqual({ n: 0 });
+		} finally {
+			closeQuietly(f.db);
+		}
+	});
+});
+function manifestFixture(content: string, category = "ARCHITECTURE") {
+	const db = createTestDb(),
+		project = "dir:manifest-test",
+		ctx = fakeContext("curate-writer");
+	const a = acquireLeaseWithAcquisition(db, "owner", "memory:test")!;
+	const { id } = insertMemory(db, {
+		projectPath: project,
+		category: category as never,
+		content,
+		expiresAt: Date.now() + 3600000,
+	});
+	const { standingClauses } = buildCurateStandingSnapshot([
+		{ sourceId: "soul", sourceLabel: "SOUL.md", content, scope: "pool" },
+	]);
+	const ref = Object.keys(standingClauses)[0];
+	const m: CurateExecutionManifest = {
+		version: 1,
+		task: "curate",
+		projectIdentity: project,
+		category: (category === "ENVIRONMENT"
+			? "CONFIG_VALUES"
+			: category) as never,
+		leaseGeneration: a.generation,
+		leaseHolderId: "owner",
+		leaseKey: "memory:test",
+		allowedMemories: { [id]: { contentSha256: curateSha256(content) } },
+		standingClauses,
+	};
+	const call = (args: Record<string, unknown>, manifest = m) =>
+		createCtxMemoryTool({
+			db,
+			allowDreamerActions: true,
+			resolveProjectIdentity: () => project,
+			curateManifest: manifest,
+		}).execute(
+			"t",
+			{ ids: [id], ...args } as never,
+			new AbortController().signal,
+			undefined,
+			ctx as never,
+		);
+	return { db, m, project, id, call, ref };
+}
+
 describe("createCtxMemoryTool", () => {
 	it("names the invalid embedding field when an untrusted first load disables memory", async () => {
 		const db = createTestDb();

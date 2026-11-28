@@ -83,6 +83,9 @@ export interface RegisterToolsOptions {
 	/** When true, register the separate ctx_memory_list tool and enable Curate-only
 	 *  execution fields. Set only by the lean dreamer subagent extension. */
 	allowDreamerActions?: boolean;
+	curateManifest?:
+		| import("@magic-context/core/features/magic-context/dreamer/curate-standing").CurateExecutionManifest
+		| null;
 	/** Number of recent tags that ctx_reduce should treat as protected
 	 *  (deferred drops instead of immediate). Should match `magic_context.protected_tags`. */
 	protectedTags?: number;
@@ -203,6 +206,7 @@ export function registerMagicContextTools(
 			memoryEnabled: opts.memoryEnabled,
 			embeddingEnabled: opts.embeddingEnabled,
 			allowDreamerActions: opts.allowDreamerActions ?? false,
+			curateManifest: opts.curateManifest,
 			resolveProjectIdentity,
 		};
 		pi.registerTool(surfaceTool(createCtxMemoryTool(memoryDeps)));

@@ -38,6 +38,20 @@ afterEach(() => {
     db = null;
 });
 
+test("curate gates ignore a permanent-only pool without pruning the identity", () => {
+    db = freshDb();
+    const project = "dir:pinned";
+    const pinned = insertMemory(db, {
+        projectPath: project,
+        category: "ARCHITECTURE",
+        content: "pinned",
+    });
+    db.prepare("UPDATE memories SET status='permanent' WHERE id=?").run(pinned.id);
+    expect(taskHasSchedulableInput("curate", db, project, Date.now())).toBe(false);
+    expect(getDreamTaskBacklog(db, project, "curate")).toEqual({ pending: 0, total: 0 });
+    expect(identityHasProjectInput(db, project, Date.now())).toBe(true);
+});
+
 function freshDb(): Database {
     const database = new Database(":memory:");
     initializeDatabase(database);

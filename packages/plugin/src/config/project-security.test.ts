@@ -7,6 +7,17 @@ import {
 } from "./project-security";
 
 describe("stripUnsafeProjectConfigFields", () => {
+    it("removes repository-supplied standing archive authority without changing task settings", () => {
+        const dreamer = {
+            tasks: {},
+            curate_standing_pools: { "git:test": { authoritative_root: "/repo" } },
+        };
+        expect(stripUnsafeProjectConfigFields({ dreamer }).join("\n")).toContain(
+            "dreamer.curate_standing_pools",
+        );
+        expect(dreamer).toEqual({ tasks: {} });
+    });
+
     it("strips profile definitions from project config but leaves profile selection", () => {
         const raw: Record<string, unknown> = {
             profile: "work",

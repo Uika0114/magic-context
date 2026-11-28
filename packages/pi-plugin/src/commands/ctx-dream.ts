@@ -12,6 +12,10 @@ import {
 	renderUserFacingFailure,
 	userFacingFailureCode,
 } from "@magic-context/core/shared/user-facing-codes";
+import {
+	hasCurateSelection,
+	rememberCurateFiles,
+} from "../curate-standing-files";
 import { runPiDreamForProject } from "../dreamer";
 import { createCtxStatusSender } from "./pi-command-utils";
 
@@ -121,6 +125,16 @@ export function registerCtxDreamCommand(
 			// Dreamer v2: run due/forced tasks now via the per-task scheduler.
 			const run = async () => {
 				try {
+					if (
+						(!task || task === "curate") &&
+						!hasCurateSelection(pi, project.projectIdentity, project.projectDir)
+					)
+						rememberCurateFiles(
+							pi,
+							project.projectIdentity,
+							project.projectDir,
+							ctx.getSystemPromptOptions?.()?.contextFiles,
+						);
 					await deps.ensureRegistered?.(ctx);
 					const result = await runPiDreamForProject(
 						project.projectIdentity,

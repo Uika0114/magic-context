@@ -152,7 +152,16 @@ import { registerCtxExportCommand } from "./commands/ctx-export";
 import { registerCtxFlushCommand } from "./commands/ctx-flush";
 import { registerCtxRecompCommand } from "./commands/ctx-recomp";
 import { registerCtxStatusCommand } from "./commands/ctx-status";
-import { clearHistorianContextFiles, rememberHistorianContextFiles } from "./historian-context-files";
+import {
+	clearCurateFiles,
+	collectCurateFiles,
+	rememberCurateFiles,
+} from "./curate-standing-files";
+import { resolvePiCodingAgentModule } from "./dreamer/pi-session-api";
+import {
+	clearHistorianContextFiles,
+	rememberHistorianContextFiles,
+} from "./historian-context-files";
 import { registerCtxWrapupCommand } from "./commands/ctx-wrapup";
 import {
 	registerCtxStatusEntryRenderer,
@@ -2000,6 +2009,19 @@ async function startPiMagicContextRuntime(
 			projectIdentity: current.projectIdentity,
 			registrationOwner: dreamerRegistrationOwner,
 			config: timerConfig,
+			getCurateStandingSources: () =>
+				collectCurateFiles(
+					pi,
+					current.projectIdentity,
+					current.projectDir,
+					timerConfig.curate_standing_pools,
+					async () => {
+						const host = (await resolvePiCodingAgentModule()) as {
+							getAgentDir?: () => string;
+						};
+						return host.getAgentDir?.();
+					},
+				),
 			modelRegistry,
 			sessionDir: PI_HARNESS_KIND === "pi" ? sessionDir : undefined,
 			sampleDreamRun: () => {
@@ -2482,6 +2504,12 @@ async function startPiMagicContextRuntime(
 	pi.on("before_agent_start", async (event, ctx) => {
 		const sm = ctx.sessionManager;
 		const sessionId = sm ? resolveSessionId(ctx) : undefined;
+		rememberCurateFiles(
+			pi,
+			resolveCurrentProjectDeps(ctx).projectIdentity,
+			ctx.cwd,
+			event.systemPromptOptions?.contextFiles,
+		);
 		if (sessionId) {
 			rememberHistorianContextFiles(pi, sessionId, ctx.cwd, event.systemPromptOptions?.contextFiles);
 		}
@@ -3252,6 +3280,7 @@ async function startPiMagicContextRuntime(
 	// Other sessions and /reload share the SQLite handle. The process exit
 	// hook closes it after every extension has finished shutdown.
 	pi.on("session_shutdown", async (_event, ctx) => {
+		clearCurateFiles(pi);
 		clearHistorianContextFiles(pi);
 		setEmbeddingSessionBusy(ctx.sessionManager.getSessionId(), false);
 		sessionShuttingDown = true;
@@ -3407,6 +3436,7 @@ async function startPiMagicContextRuntime(
 				return;
 			clearPiSystemPromptSession(outgoingSessionId);
 			promptSurfaceGuidanceEpochs.clear(outgoingSessionId);
+			clearCurateFiles(pi);
 			clearHistorianContextFiles(pi, outgoingSessionId);
 			clearContextHandlerSession(outgoingSessionId);
 		} catch {

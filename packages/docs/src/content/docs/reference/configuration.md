@@ -225,6 +225,7 @@ Off-hours maintenance through Dreamer.
 | `dreamer.permission.doom_loop` | `"ask"` \| `"allow"` \| `"deny"` | — |  |
 | `dreamer.permission.external_directory` | `"ask"` \| `"allow"` \| `"deny"` | — |  |
 | `dreamer.maxTokens` **Live** | number | — | Maximum output tokens |
+| `dreamer.curate_standing_pools` | map<string, object> | — | User-level only. Authorize pool-wide standing instructions for Pi curate by project identity. Set authoritative_root to the absolute physical checkout or directory (~/ is supported); include_global also authorizes the selected global agent instructions. Unlisted pools curate internally only. |
 | `dreamer.runner` | `"broca"` \| `"host"` | — | Which side runs the dreamer completions the Rust module routes (classify-memories) in Rust transform mode: "host" runs them on this process's carrier, "broca" routes them to the Broca module. When unset, historian.runner applies, and when that is unset too the harness decides the same way it does for the historian. User-level config only. |
 | `dreamer.opencode` | object | — | Strict OpenCode dreamer model-resolution block. It accepts no Pi vocabulary. |
 | `dreamer.opencode.model` **Live** | string \| object | — | Primary OpenCode model entry. |

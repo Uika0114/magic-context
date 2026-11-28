@@ -46,6 +46,7 @@ import { createPiPrimerRawProviderFactory } from "./primer-raw-provider-pi";
 import { PiRetrospectiveRawProvider } from "./retrospective-raw-provider-pi";
 
 export interface PiDreamerOptions {
+	getCurateStandingSources?: import("@magic-context/core/features/magic-context/dreamer/task-executor").DreamTaskExecutorDeps["curateStandingSources"];
 	db: ContextDatabase;
 	projectDir: string;
 	projectIdentity: string;
@@ -113,6 +114,7 @@ interface SessionMessagesArgs {
 }
 
 interface SessionPromptArgs extends SessionMessagesArgs {
+	curateManifest?: import("@magic-context/core/features/magic-context/dreamer/curate-standing").CurateExecutionManifest;
 	tokenBudget?: number;
 	body?: unknown;
 	signal?: AbortSignal | null;
@@ -149,6 +151,16 @@ type PiSubagentRunnerFactory = () => PiSubagentRunner;
 
 const warnedUnknownModels = new Set<string>();
 const modelAvailability = new WeakMap<object, Map<string, boolean>>();
+
+function curateWindowResolver(registry: PiDreamerOptions["modelRegistry"]) {
+	if (!registry) return undefined;
+	return (providerID: string, modelID: string) => {
+		const model = registry.find(providerID, modelID);
+		if (!model || typeof model !== "object" || !("contextWindow" in model)) return undefined;
+		const tokens = model.contextWindow;
+		return typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
+	};
+}
 
 export function validatePiDreamerModels(
 	tasks: DreamTaskRuntimeConfig[],
@@ -328,6 +340,9 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 			harness: opts.harness,
 			client,
 			dreamerConfig: opts.config,
+			curateManifestEnforced: true,
+			curateStandingSources: opts.getCurateStandingSources,
+			resolveCurateModelContextWindow: curateWindowResolver(modelRegistry),
 			validateTaskModels: modelRegistry
 				? (tasks) => validatePiDreamerModels(tasks, modelRegistry, opts.harness)
 				: undefined,
@@ -430,6 +445,9 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 					),
 			executor: createDreamTaskExecutor({
 				client: manualClient as never,
+				curateManifestEnforced: true,
+				curateStandingSources: manualOpts.getCurateStandingSources,
+				resolveCurateModelContextWindow: curateWindowResolver(manualOpts.modelRegistry),
 				sessionDirectory: manualOpts.projectDir,
 				openOpenCodeDb,
 				retrospectiveRawProvider: new PiRetrospectiveRawProvider({
@@ -667,6 +685,7 @@ function createPiDreamerClient(
 							noteModelOutputReceived(args.signal ?? undefined);
 					},
 					agent: requestedAgent,
+					curateManifest: args.curateManifest,
 					systemPrompt,
 					userMessage,
 					model: perTaskModel,
@@ -958,7 +977,8 @@ type SyntheticPart =
 			callID?: string;
 			tool: string;
 			state: {
-				status?: "completed";
+				status?: "completed" | "error" | "pending";
+				curateReceipt?: CompletedSubagentToolCall["curateReceipt"];
 				input: Record<string, unknown>;
 				output?: string;
 			};
@@ -979,9 +999,14 @@ function syntheticToolParts(
 		callID: `pi-completed-tool-${index}`,
 		tool: call.name,
 		state: {
-			status: "completed" as const,
+			status: call.isError
+				? ("error" as const)
+				: call.unresolved
+					? ("pending" as const)
+					: ("completed" as const),
 			input: call.arguments,
-			output: "completed",
+			output: call.output ?? "",
+			curateReceipt: call.curateReceipt,
 		},
 	}));
 	const remaining = Array.from({ length: safe - completed.length }, () => ({

@@ -38,6 +38,7 @@ export type PromptBody = {
 };
 
 export type PromptArgs = {
+    curateManifest?: import("../features/magic-context/dreamer/curate-standing").CurateExecutionManifest;
     path: { id: string };
     body: PromptBody;
     /** Controls hidden historian message-block cache markers; never serialized in the prompt body. */

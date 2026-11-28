@@ -1394,7 +1394,9 @@ export class PiSubagentRunner implements SubagentRunner {
 			budgetToolGuardAvailable;
 		const deliverViaStdin =
 			!rpcBudget &&
-			(promptBytes > PROMPT_ARGV_MAX_BYTES || this.platform === "win32");
+			(promptBytes > PROMPT_ARGV_MAX_BYTES ||
+				this.platform === "win32" ||
+				Object.keys(options.curateManifest?.standingClauses ?? {}).length > 0);
 		let systemPromptTempDir: string | undefined;
 		let systemPromptPath: string | undefined;
 		let ompToolConfigPath: string | undefined;
@@ -1464,7 +1466,27 @@ export class PiSubagentRunner implements SubagentRunner {
 				);
 			}
 		}
+		let curateManifestPath: string | undefined;
+		if (options.curateManifest) {
+			try {
+				if (!systemPromptTempDir)
+					throw new Error("missing curate prompt directory");
+				curateManifestPath = join(systemPromptTempDir, "curate-manifest.json");
+				writeFileSync(
+					curateManifestPath,
+					JSON.stringify(options.curateManifest),
+					{ mode: 0o600, flag: "wx" },
+				);
+			} catch {
+				cleanupSystemPromptFile();
+				return failBeforeSpawn(
+					"spawn_failed",
+					"failed to prepare curate manifest",
+				);
+			}
+		}
 		const args = buildArgs(options, {
+			curateManifestPath,
 			targetHarness: this.invocation.targetHarness,
 			disableDiscoveredExtensions: runMode.disableDiscoveredExtensions,
 			subagentExtensions: this.subagentExtensions,
@@ -1475,6 +1497,17 @@ export class PiSubagentRunner implements SubagentRunner {
 			modelRef: modelRefOverride,
 			rpc: rpcBudget,
 		});
+
+		if (
+			options.curateManifest &&
+			!args.includes("--magic-context-curate-manifest")
+		) {
+			cleanupSystemPromptFile();
+			return failBeforeSpawn(
+				"spawn_failed",
+				"curate requires the lean subagent extension",
+			);
+		}
 
 		// The model spec is `provider/model` — Pi accepts that directly via
 		// `--model provider/id` (no separate `--provider` flag needed). When a
@@ -2395,7 +2428,9 @@ export class PiSubagentRunner implements SubagentRunner {
 				): boolean => {
 					if (
 						!DREAMER_ACTION_AGENTS.has(options.agent) ||
-						completedMemoryCalls.length === 0
+						!completedMemoryCalls.some(
+							(call) => !call.isError && !call.unresolved,
+						)
 					) {
 						return false;
 					}
@@ -2753,6 +2788,7 @@ export function buildArgs(
 		omitPositionalMessage?: boolean;
 		subagentEntryPath?: string;
 		systemPromptPath?: string;
+		curateManifestPath?: string;
 		modelRef?: string;
 		rpc?: boolean;
 		historianCalibrationEntryPath?: string | null;
@@ -2840,19 +2876,26 @@ export function buildArgs(
 	// subagents. They do not use ctx_* tools, and loading the entry would add
 	// startup cost and an avoidable tool-registration surface. Tool-using agents
 	// Dreamer tool users still receive the lean entry.
-	const subagentEntryPath = opts?.subagentEntryPath ?? SUBAGENT_ENTRY_PATH;
+	const explicitLeanEntry = opts?.subagentExtensions?.find(
+		(path) => basename(path) === "subagent-entry.js",
+	);
+	const subagentEntryPath =
+		opts?.subagentEntryPath ?? SUBAGENT_ENTRY_PATH ?? explicitLeanEntry;
 	const shouldLoadSubagentExtension =
 		subagentEntryPath &&
 		(opts?.rpc ||
 			SEARCH_ONLY_SUBAGENT_TOOL_AGENTS.has(options.agent) ||
 			DREAMER_ACTION_AGENTS.has(options.agent));
 	if (shouldLoadSubagentExtension) {
-		args.push("--extension", subagentEntryPath);
+		if (explicitLeanEntry !== subagentEntryPath)
+			args.push("--extension", subagentEntryPath);
 
 		// Only dreamer subagents get ctx_memory in the child extension. The flag is
 		// read inside the subagent extension via `pi.getFlag(...)`.
 		if (DREAMER_ACTION_AGENTS.has(options.agent)) {
 			args.push("--magic-context-dreamer-actions");
+			if (opts?.curateManifestPath)
+				args.push("--magic-context-curate-manifest", opts.curateManifestPath);
 		}
 	}
 
@@ -3080,11 +3123,16 @@ export function extractCompletedToolCalls(
 			toolCallId?: unknown;
 			toolName?: unknown;
 			isError?: unknown;
+			content?: Array<{ type?: string; text?: string }>;
+			details?: {
+				curateReceipt?: Partial<
+					NonNullable<CompletedSubagentToolCall["curateReceipt"]>
+				>;
+			};
 		};
 		if (
 			result.role !== "toolResult" ||
 			typeof result.toolCallId !== "string" ||
-			result.isError !== false ||
 			seen.has(result.toolCallId)
 		) {
 			continue;
@@ -3096,9 +3144,51 @@ export function extractCompletedToolCalls(
 			result.toolName !== invocation.name
 		)
 			continue;
+		if (result.isError !== false && invocation.name !== "ctx_memory") continue;
 		seen.add(result.toolCallId);
-		completed.push(invocation);
+		const call: CompletedSubagentToolCall = { ...invocation };
+		if (call.name === "ctx_memory") {
+			if (result.isError !== false) call.isError = true;
+			else {
+				const receipt = result.details?.curateReceipt;
+				if (
+					receipt?.action &&
+					receipt.action === invocation.arguments.action &&
+					(receipt.outcome === "applied" ||
+						receipt.outcome === "refused" ||
+						receipt.outcome === "noop")
+				) {
+					call.curateReceipt = {
+						action: receipt.action,
+						outcome: receipt.outcome,
+					};
+					if (
+						typeof receipt.reasonCode === "string" &&
+						/^[a-z][a-z-]{0,63}$/.test(receipt.reasonCode)
+					)
+						call.curateReceipt.reasonCode = receipt.reasonCode;
+					if (
+						Array.isArray(receipt.memoryIds) &&
+						receipt.memoryIds.every(Number.isSafeInteger)
+					)
+						call.curateReceipt.memoryIds = receipt.memoryIds;
+				}
+				const text = Array.isArray(result.content)
+					? result.content.find((p) => p?.type === "text")?.text
+					: undefined;
+				const status =
+					typeof text === "string" &&
+					/^(Merged memories|Archived memor(?:y|ies)|Updated memory)\b/.exec(
+						text,
+					);
+				if (status) call.output = status[0];
+			}
+		}
+		completed.push(call);
 	}
+	for (const [id, call] of invocations)
+		if (!seen.has(id) && call.name === "ctx_memory")
+			completed.push({ ...call, unresolved: true });
 	return completed;
 }
 

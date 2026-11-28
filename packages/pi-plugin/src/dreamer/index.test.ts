@@ -1055,6 +1055,37 @@ describe("Pi dreamer wiring", () => {
 		);
 	});
 
+	for (const knownFallback of [true, false]) {
+		test(`curate uses registry windows for standing instructions: fallback known=${knownFallback}`, async () => {
+			db = createDb();
+			const projectIdentity = "dir:pi-private-windows";
+			const prompts: string[] = [];
+			__test.setStartDreamScheduleTimerFactory(async (reg) => {
+				expect(reg.resolveCurateModelContextWindow?.("private", "custom")).toBe(64000);
+				return mock(() => {});
+			});
+			__test.setPiSubagentRunnerFactory(() => ({ run: async (args: { userMessage: string }) => {
+				prompts.push(args.userMessage);
+				return { ok: true, assistantText: "curation complete" };
+			} }) as never);
+			insertMemory(db, {projectPath: projectIdentity, category: "ARCHITECTURE", content: "fixture"});
+			const opts = dreamerOptions({database: db, projectIdentity, projectDir: process.cwd(),
+				config: DreamerConfigSchema.parse({
+					pi: { model: "private/custom", fallback_models: ["private/backup"] },
+					tasks: { curate: { schedule: "0 4 * * *" } },
+				}),
+			});
+			registerPiDreamerProject({ ...opts,
+				modelRegistry: { find: (provider, id) => provider === "private" ? {contextWindow: id === "custom" || knownFallback ? 64000 : undefined} : undefined },
+				getCurateStandingSources: () => [{scope: "pool", sourceId: "fixture", sourceLabel: "AGENTS.md", content: "Private standing fixture."}],
+			});
+			const result = await runPiDreamForProject(projectIdentity, "curate", opts.registrationOwner);
+			expect(result.failed).toEqual([]);
+			expect(prompts).toHaveLength(1);
+			expect(prompts[0].includes("<standing_instructions>")).toBe(knownFallback);
+		});
+	}
+
 	test("rotates the shared curate category scope in Pi prompts", async () => {
 		db = createDb();
 		const projectIdentity = "git:pi-curate-rotation";
@@ -1113,10 +1144,10 @@ describe("Pi dreamer wiring", () => {
 		);
 
 		expect(prompts).toHaveLength(2);
-		expect(prompts[0]).toContain("whole of the `PROJECT_RULES` category");
+		expect(prompts[0]).toContain("Category: PROJECT_RULES");
 		expect(prompts[0]).toContain(`[${projectRule.id}] PROJECT_RULES`);
 		expect(prompts[0]).not.toContain(`[${architecture.id}] ARCHITECTURE`);
-		expect(prompts[1]).toContain("whole of the `ARCHITECTURE` category");
+		expect(prompts[1]).toContain("Category: ARCHITECTURE");
 		expect(prompts[1]).toContain(`[${architecture.id}] ARCHITECTURE`);
 		expect(prompts[1]).not.toContain(`[${projectRule.id}] PROJECT_RULES`);
 	});
@@ -1230,6 +1261,7 @@ describe("Pi dreamer wiring", () => {
 							{
 								name: "ctx_memory",
 								arguments: { action: "archive" },
+								curateReceipt: { action: "archive", outcome: "applied" },
 							},
 						],
 					})),

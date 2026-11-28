@@ -23,6 +23,61 @@ export interface CurateSafetyRefusal {
 
 const refusalCountsBySession = new Map<string, number>();
 
+export function verifyLosslessOrderedSplit(
+    original: string,
+    first: string,
+    second: string,
+): boolean {
+    const source = original.trim();
+    const variants = (text: string) =>
+        [text.trim(), text.trim().replace(/[.;。；]$/, "")].filter(Boolean);
+    for (const left of variants(first)) {
+        if (!source.startsWith(left) || !balanced(left)) continue;
+        for (const right of variants(second)) {
+            const end = source.endsWith(right)
+                ? source.length
+                : /[.;。；]$/.test(source) && source.slice(0, -1).endsWith(right)
+                  ? source.length - 1
+                  : -1;
+            if (end - right.length <= left.length) continue;
+            const gap = source.slice(left.length, end - right.length);
+            if (
+                /^\s*(?:[;；。|·—–]|\r?\n)\s*$/.test(gap) ||
+                /^(?:\s*[,;]\s*|\s+)(?:and(?:\s+also)?|also|plus)\s+$/i.test(gap) ||
+                /^\s*(?:[，,；;。]\s*)?(?:以及|并且|同时|另外|此外|还有)\s*$/.test(gap) ||
+                /^\s*[，,；;]\s*(?:且|并)\s*$/.test(gap)
+            )
+                return true;
+        }
+    }
+    return false;
+}
+
+function balanced(text: string): boolean {
+    const closing: Record<string, string> = {
+        "(": ")",
+        "[": "]",
+        "{": "}",
+        "（": "）",
+        "【": "】",
+        "「": "」",
+        "『": "』",
+    };
+    const stack: string[] = [];
+    let quote = "";
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quote) {
+            if (ch === quote) quote = "";
+            continue;
+        }
+        if (ch === "`" || ch === '"' || (ch === "'" && (i === 0 || !/[A-Za-z0-9]/.test(text[i - 1])))) quote = ch;
+        else if (Object.hasOwn(closing, ch)) stack.push(closing[ch]);
+        else if (Object.values(closing).includes(ch) && stack.pop() !== ch) return false;
+    }
+    return !quote && stack.length === 0;
+}
+
 function isSurvivingConsolidationTarget(
     memory: Memory,
     successor: Memory | null,

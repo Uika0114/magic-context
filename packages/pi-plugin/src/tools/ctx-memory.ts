@@ -39,6 +39,15 @@ import {
 	getCurateCategoryScopeRefusal,
 } from "@magic-context/core/features/magic-context/dreamer/curate-category-rotation";
 import {
+	curateSha256,
+	isCurateManifest,
+	type CurateExecutionManifest,
+	type CurateToolReceipt,
+} from "@magic-context/core/features/magic-context/dreamer/curate-standing";
+import { leaseOwnershipMatches } from "@magic-context/core/features/magic-context/dreamer/lease";
+import { isDirectiveShapedProjectRule } from "@magic-context/core/features/magic-context/dreamer/memory-claim-safety";
+import {
+	verifyLosslessOrderedSplit,
 	assessCurateMutationSafety,
 	recordCurateSafetyRefusal,
 } from "@magic-context/core/features/magic-context/dreamer/curate-memory-safety";
@@ -172,6 +181,24 @@ const DreamerParamsSchema = Type.Object(
 				description: "Max results for list (default 10).",
 			}),
 		),
+		standing_ref: Type.Optional(
+			Type.String({
+				description:
+					"Curate-only standing instruction clause ref justifying an archive.",
+			}),
+		),
+		relation: Type.Optional(
+			Type.Union([Type.Literal("covered"), Type.Literal("replaced")], {
+				description:
+					"How the standing clause covers or replaces the archived memory.",
+			}),
+		),
+		split_off: Type.Optional(
+			Type.String({
+				description:
+					"Curate-only lossless second half of a compound memory during update.",
+			}),
+		),
 		superseded_by: Type.Optional(
 			Type.Number({
 				description:
@@ -188,6 +215,23 @@ type CtxMemoryParams = Static<typeof DreamerParamsSchema>;
 function rejectInvalidMemoryArguments(args: unknown): void {
 	if (args === null || typeof args !== "object") return;
 	const record = args as Record<string, unknown>;
+	for (const key of ["split_off", "standing_ref"])
+		if (record[key] !== undefined && typeof record[key] !== "string")
+			throw new Error(`Error: '${key}' must be a string.`);
+	if (
+		record.relation !== undefined &&
+		record.relation !== "covered" &&
+		record.relation !== "replaced"
+	)
+		throw new Error("Error: invalid standing relation.");
+	if (
+		(record.action === "archive" || record.action === "update") &&
+		record.superseded_by !== undefined &&
+		(typeof record.superseded_by !== "number" ||
+			!Number.isSafeInteger(record.superseded_by) ||
+			record.superseded_by < 1)
+	)
+		throw new Error("Error: 'superseded_by' must be a positive memory ID.");
 	if (record.content !== undefined && typeof record.content !== "string") {
 		throw new Error("Error: 'content' must be a string.");
 	}
@@ -205,8 +249,11 @@ function rejectInvalidMemoryArguments(args: unknown): void {
 	}
 }
 
-function ok(text: string) {
-	return { content: [{ type: "text" as const, text }], details: undefined };
+function ok(text: string, curateReceipt?: CurateToolReceipt) {
+	return {
+		content: [{ type: "text" as const, text }],
+		details: curateReceipt ? { curateReceipt } : undefined,
+	};
 }
 
 function err(text: string) {
@@ -397,12 +444,266 @@ export interface CtxMemoryToolDeps {
 	/** When true, Curate-only execution fields and guards are enabled. The separate
 	 *  ctx_memory_list registration uses this mode to reuse the list handler. */
 	allowDreamerActions?: boolean;
+	curateManifest?: CurateExecutionManifest | null;
+}
+
+function mergedLineage(memories: Memory[]): string {
+	const ids = new Set<number>();
+	for (const m of memories) {
+		ids.add(m.id);
+		if (!m.mergedFrom) continue;
+		try {
+			const previous: unknown = JSON.parse(m.mergedFrom);
+			if (Array.isArray(previous))
+				for (const id of previous) if (typeof id === "number") ids.add(id);
+		} catch {
+			/* Legacy malformed lineage does not erase the source id. */
+		}
+	}
+	return JSON.stringify([...ids].sort((a, b) => a - b));
+}
+
+function mutateCurateSnapshot(
+	deps: CtxMemoryToolDeps,
+	params: CtxMemoryParams,
+	project: string,
+	sessionId: string,
+) {
+	const { db, curateManifest: manifest } = deps;
+	const {
+		action,
+		ids = [],
+		superseded_by: successorId,
+		standing_ref: ref,
+		relation,
+		split_off: split,
+	} = params;
+	const refused = (reasonCode: string) =>
+		ok(`Skipped ${action}: curate safety refusal (${reasonCode}).`, {
+			action,
+			outcome: "refused",
+			reasonCode,
+		});
+	const embeddings: Array<{ memoryId: number; content: string }> = [];
+	const result = runImmediateTransaction(db, () => {
+		if (!manifest || project !== manifest.projectIdentity)
+			return refused("invalid-manifest");
+		if (
+			!leaseOwnershipMatches(
+				db,
+				manifest.leaseHolderId,
+				manifest.leaseGeneration,
+				manifest.leaseKey,
+			)
+		)
+			return refused("lease-lost");
+		if (action === "write") return refused("curate-write-disabled");
+		if (
+			!ids.length ||
+			!ids.every((id) => Number.isSafeInteger(id) && id > 0) ||
+			new Set(ids).size !== ids.length ||
+			(action === "update" && ids.length !== 1) ||
+			(action === "merge" && ids.length < 2)
+		)
+			return refused("invalid-ids");
+		const now = Date.now();
+		const targets: Memory[] = [];
+		for (const id of ids) {
+			if (!Object.hasOwn(manifest.allowedMemories, String(id)))
+				return refused("outside-snapshot");
+			const m = getMemoryById(db, id);
+			if (
+				!m ||
+				m.projectPath !== project ||
+				curateCategoryForMemoryCategory(m.category) !== manifest.category
+			)
+				return refused("outside-scope");
+			if (m.status === "permanent") return refused("permanent-protected");
+			if (
+				m.status !== "active" ||
+				m.supersededByMemoryId !== null ||
+				(m.expiresAt !== null && m.expiresAt <= now)
+			)
+				return refused("inactive-target");
+			if (
+				curateSha256(m.content) !==
+				manifest.allowedMemories[String(id)].contentSha256
+			)
+				return refused("content-changed");
+			targets.push(m);
+		}
+		const first = targets[0],
+			category = first.category;
+		const applied = (text: string, memoryIds = ids) =>
+			ok(text, { action, outcome: "applied", memoryIds });
+		const external = ref !== undefined || relation !== undefined;
+		if (external && (action !== "archive" || successorId !== undefined))
+			return refused("conflicting-archive-evidence");
+		if (
+			split !== undefined &&
+			(action !== "update" || successorId !== undefined)
+		)
+			return refused("invalid-split-evidence");
+		if (
+			successorId !== undefined &&
+			(!Number.isSafeInteger(successorId) ||
+				successorId < 1 ||
+				ids.includes(successorId))
+		)
+			return refused("invalid-successor");
+		const successor =
+			successorId === undefined ? null : getMemoryById(db, successorId);
+		if (
+			successorId !== undefined &&
+			(!successor ||
+				successor.projectPath !== project ||
+				successor.status !== "active" ||
+				successor.supersededByMemoryId !== null ||
+				(successor.expiresAt !== null && successor.expiresAt <= now) ||
+				targets.some((m) => m.category !== successor.category))
+		)
+			return refused("missing-active-same-category-successor");
+		let reason = params.reason?.trim();
+		if (external) {
+			if (ids.length !== 1) return refused("standing-archive-single-id-only");
+			if (
+				!ref ||
+				!Object.hasOwn(manifest.standingClauses, ref) ||
+				(relation !== "covered" && relation !== "replaced")
+			)
+				return refused("standing-ref-invalid");
+			const clause = manifest.standingClauses[ref];
+			reason = `[standing:${relation} ref=${ref} source=${clause.sourceLabel} sha=${clause.sourceSha256.slice(0, 8)}]${reason ? ` ${reason}` : ""}`;
+		} else if (action === "archive" || action === "update") {
+			if (action === "archive" && !successor)
+				return refused("missing-archive-evidence");
+			for (const m of targets) {
+				if (isDirectiveShapedProjectRule(manifest.category, m.content))
+					return refused("directive-shaped-project-rule");
+				if (split !== undefined) continue;
+				const refusal = assessCurateMutationSafety({
+					memory: { ...m, category: manifest.category },
+					successor: successor && { ...successor, category: manifest.category },
+					verdict: action,
+					replacementContent: params.content,
+					reason,
+					projectIdentity: (row) => row.projectPath,
+				});
+				if (refusal) return refused(refusal.reason);
+			}
+		}
+		if (action === "archive") {
+			for (const id of ids) {
+				archiveMemory(db, id, reason);
+				if (successor) supersededMemory(db, id, successor.id);
+				queueMemoryMutation(db, {
+					projectPath: project,
+					mutationType: successor ? "superseded" : "archive",
+					targetMemoryId: id,
+					supersededById: successor?.id,
+				});
+			}
+			return applied(`Archived memories [${ids.join(", ")}].`);
+		}
+		const content = params.content?.trim();
+		if (!content || targets.some((m) => m.category !== category))
+			return refused("invalid-content-or-category");
+		const hash = computeNormalizedHash(content),
+			existing = getMemoryByHash(db, project, category, hash);
+		const update = (m: Memory) => {
+			updateMemoryContentInCurrentTransaction(db, m, content, hash, category);
+			queueMemoryMutation(db, {
+				projectPath: project,
+				mutationType: "update",
+				targetMemoryId: m.id,
+				category,
+				newContent: content,
+			});
+		};
+		if (action === "update") {
+			if (existing && existing.id !== first.id)
+				return refused("duplicate-content");
+			const second = split?.trim();
+			if (split !== undefined) {
+				if (
+					!second ||
+					!verifyLosslessOrderedSplit(first.content, content, second)
+				)
+					return refused("lossless-split-failed");
+				const h2 = computeNormalizedHash(second);
+				if (h2 === hash || getMemoryByHash(db, project, category, h2))
+					return refused("duplicate-content");
+			} else if (content === first.content)
+				return ok("Skipped update: content unchanged.", {
+					action,
+					outcome: "noop",
+				});
+			update(first);
+			embeddings.push({ memoryId: first.id, content });
+			if (second) {
+				const added = insertMemory(db, {
+					projectPath: project,
+					category,
+					content: second,
+					sourceType: "dreamer",
+					sourceSessionId: sessionId,
+					expiresAt: first.expiresAt,
+				});
+				embeddings.push({ memoryId: added.id, content: second });
+			}
+			return applied(
+				`Updated memory [ID: ${first.id}].`,
+				embeddings.map((e) => e.memoryId),
+			);
+		}
+		if (action !== "merge") return refused("unknown-action");
+		if (existing && !ids.includes(existing.id))
+			return refused("duplicate-content");
+		const canonical =
+			existing ??
+			insertMemory(db, {
+				projectPath: project,
+				category,
+				content,
+				sourceType: "dreamer",
+				sourceSessionId: sessionId,
+			});
+		if (existing && content !== existing.content) update(existing);
+		for (const m of targets) {
+			if (m.id === canonical.id) continue;
+			supersededMemory(db, m.id, canonical.id);
+			queueMemoryMutation(db, {
+				projectPath: project,
+				mutationType: "superseded",
+				targetMemoryId: m.id,
+				supersededById: canonical.id,
+			});
+		}
+		mergeMemoryStats(
+			db,
+			canonical.id,
+			targets.reduce((n, m) => n + m.seenCount, 0),
+			targets.reduce((n, m) => n + m.retrievalCount, 0),
+			mergedLineage(targets),
+			"active",
+		);
+		embeddings.push({ memoryId: canonical.id, content });
+		return applied(
+			`Merged memories [${ids.join(", ")}] into canonical memory [ID: ${canonical.id}].`,
+		);
+	});
+	for (const item of embeddings)
+		queueEmbedding({ deps, projectIdentity: project, ...item });
+	return result;
 }
 
 export function createCtxMemoryTool(
 	deps: CtxMemoryToolDeps,
 ): ToolDefinition<typeof PrimaryParamsSchema | typeof DreamerParamsSchema> {
 	const dreamerAllowed = deps.allowDreamerActions === true;
+	if (dreamerAllowed && deps.curateManifest !== undefined && !isCurateManifest(deps.curateManifest)) {
+		deps = { ...deps, curateManifest: null };
+	}
 	const resolveProject =
 		deps.resolveProjectIdentity ?? resolveProjectIdentityForSession;
 	return {
@@ -431,6 +732,9 @@ export function createCtxMemoryTool(
 				limit: "number",
 				reason: "string",
 				superseded_by: "number",
+				standing_ref: "string",
+				relation: { type: "enum", values: ["covered", "replaced"] },
+				split_off: "string",
 			});
 			if (params.action === undefined) {
 				return err("Error: Action 'undefined' is not allowed in this context.");
@@ -450,9 +754,11 @@ export function createCtxMemoryTool(
 				);
 			}
 			await deps.ensureProjectRegistered?.(ctx.cwd, deps.db);
-			const activeCurateCategory = dreamerAllowed
-				? getActiveCurateCategory(deps.db, projectIdentity)
-				: null;
+			const manifestMode = dreamerAllowed && deps.curateManifest !== undefined;
+			const activeCurateCategory =
+				dreamerAllowed && !manifestMode
+					? getActiveCurateCategory(deps.db, projectIdentity)
+					: null;
 			if (activeCurateCategory) {
 				const usesCategory = ["write", "update", "merge", "list"].includes(
 					params.action,
@@ -551,6 +857,16 @@ export function createCtxMemoryTool(
 				);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
+			if (manifestMode && params.action !== "get" && params.action !== "list") {
+				return mutateCurateSnapshot(deps, params, projectIdentity, sessionId);
+			}
+			if (
+				!dreamerAllowed &&
+				(params.standing_ref !== undefined ||
+					params.split_off !== undefined ||
+					params.relation !== undefined)
+			)
+				return err("Error: Curate evidence is not a foreground action.");
 			let curateSuccessor: Memory | null = null;
 			if (
 				dreamerAllowed &&
@@ -661,7 +977,10 @@ export function createCtxMemoryTool(
 					: category
 						? filtered.filter((memory) => memory.category === category)
 						: filtered;
-				return ok(formatMemoryList(filtered2.slice(0, limit)));
+				return ok(
+					formatMemoryList(filtered2.slice(0, limit)),
+					manifestMode ? { action: "list", outcome: "noop" } : undefined,
+				);
 			}
 
 			if (params.action === "get") {
@@ -690,6 +1009,7 @@ export function createCtxMemoryTool(
 						requestedIds: uniqueIds,
 						memoriesById,
 					}),
+					manifestMode ? { action: "get", outcome: "noop" } : undefined,
 				);
 			}
 
@@ -874,25 +1194,7 @@ export function createCtxMemoryTool(
 				// merge chains so the lineage stays accurate when merging
 				// already-merged memories. Mirrors OpenCode's parity construction
 				// at packages/plugin/src/tools/ctx-memory/tools.ts:381-405.
-				const mergedFromIds = Array.from(
-					new Set(
-						sourceMemories.flatMap((memory) => {
-							let parsed: unknown[] = [];
-							try {
-								parsed = memory.mergedFrom ? JSON.parse(memory.mergedFrom) : [];
-							} catch {
-								parsed = [];
-							}
-							const priorIds = Array.isArray(parsed)
-								? parsed.filter(
-										(value): value is number => typeof value === "number",
-									)
-								: [];
-							return [memory.id, ...priorIds];
-						}),
-					),
-				).sort((left, right) => left - right);
-				const mergedFrom = JSON.stringify(mergedFromIds);
+				const mergedFrom = mergedLineage(sourceMemories);
 				const mergedStatus: "active" | "permanent" = sourceMemories.some(
 					(memory) => memory.status === "permanent",
 				)

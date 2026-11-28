@@ -1806,6 +1806,11 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(toolLoopMessages({} as never, [row]))).toEqual({
             totalCalls: 1,
             completedActions: status === "completed" ? ["archive"] : [],
+            refusedCount: 0,
+            noopCount: 0,
+            erroredCount: status === "error" ? 1 : 0,
+            unresolvedCount: 0,
+            refusalReasons: [],
         });
     });
 
@@ -1826,6 +1831,11 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(messages)).toEqual({
             totalCalls: 1,
             completedActions: ["archive"],
+            refusedCount: 0,
+            noopCount: 0,
+            erroredCount: 0,
+            unresolvedCount: 0,
+            refusalReasons: [],
         });
     });
 
@@ -1881,6 +1891,11 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(messages)).toEqual({
             totalCalls: 2,
             completedActions: [],
+            refusedCount: 0,
+            noopCount: 0,
+            erroredCount: 1,
+            unresolvedCount: 1,
+            refusalReasons: [],
         });
         const [refused] = messages as { parts: { state: { status: string } }[] }[];
         expect(refused?.parts[0]?.state.status).toBe("error");

@@ -651,6 +651,18 @@ const AgentMetadataSchema = AgentOverrideConfigSchema.pick({
 
 /** Combined dreamer metadata plus independent strict execution blocks. */
 export const DreamerConfigSchema = AgentMetadataSchema.extend({
+    curate_standing_pools: z
+        .record(
+            z.string().min(1),
+            z.object({
+                authoritative_root: z.string().trim().min(1),
+                include_global: z.boolean().default(false),
+            }),
+        )
+        .optional()
+        .describe(
+            "User-level only. Authorize pool-wide standing instructions for Pi curate by project identity. Set authoritative_root to the absolute physical checkout or directory (~/ is supported); include_global also authorizes the selected global agent instructions. Unlisted pools curate internally only.",
+        ),
     // Its own node rather than the one shared with the historian through
     // AgentMetadataSchema: `dreamer.disable` is a live-reload key and the
     // historian's is not, and the live marker is set on the schema node.
@@ -738,7 +750,7 @@ export type HistorianConfig = NonNullable<z.infer<typeof HistorianConfigSchema>>
 
 const EmbeddingFallbackProviderSchema = z.enum(["local", "openai-compatible", "off"]);
 
-function expandConfigPath(value: string): string {
+export function expandConfigPath(value: string): string {
     const trimmed = value.trim();
     if (trimmed === "~") return homedir();
     if (trimmed.startsWith("~/")) return `${homedir()}/${trimmed.slice(2)}`;

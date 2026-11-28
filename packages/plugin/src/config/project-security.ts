@@ -609,6 +609,12 @@ export function stripUnsafeProjectConfigFields(projectRaw: Record<string, unknow
     // module-routed dreamer completions, for the same reason `historian.runner`
     // is user-level only.
     const dreamer = projectRaw.dreamer;
+    if (isPlainObject(dreamer) && Object.hasOwn(dreamer, "curate_standing_pools")) {
+        delete dreamer.curate_standing_pools;
+        warnings.push(
+            "Ignoring dreamer.curate_standing_pools from project config (pool authorization is user-level only).",
+        );
+    }
     if (isPlainObject(dreamer) && "runner" in dreamer) {
         delete dreamer.runner;
         warnings.push(

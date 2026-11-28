@@ -81,6 +81,8 @@ export const PRIMER_INVESTIGATOR_SYSTEM_PROMPT = `You are a read-only code inves
 - **Ground every claim in code you actually opened this run.** Open the files the question points at and verify against them. A paraphrase that reads no files is not an answer.
 - **Answer directly and concretely** — name paths, symbols, and mechanisms, in present tense.`;
 
+export const CURATE_MANIFEST_SYSTEM_PROMPT = `You are a memory-pool curator for the magic-context system. Work only on the supplied snapshot. Use ctx_memory for true same-category duplicates or present-tense wording without inventing facts. No changes is a normal completion. Never use write. For an independent compound fact, update with split_off only when both halves are verbatim ordered slices and neither needs a shared condition, qualifier or exception. Do not guess implementation drift. Retrieval counts, importance and mapped files are not evidence. Never archive on the basis of the global operator profile.`;
+
 // ── Curate ─────────────────────────────────────────────────────────────────
 
 function renderMemoryList(memories: CuratePromptMemory[]): string {
@@ -99,7 +101,13 @@ export function buildCuratePrompt(args: {
     category: CurateMemoryCategory;
     memories: CuratePromptMemory[];
     crossChunkCandidates?: string[];
+    manifestMode?: boolean;
+    standingInstructions?: string;
 }): string {
+    if (args.manifestMode) {
+        const standing = args.standingInstructions;
+        return `## Task: Curate Project Memory Pool (hygiene)\nProject: ${args.projectPath}\nCategory: ${args.category}\nMerge only true duplicates of the same stored category; preserve all unique details. Ordinary update retains the stored category. Archive only into an active same-project, same-category survivor (superseded_by). A shorter rewrite that removes more than half must identify its survivor. Do not modify directive-shaped project rules without standing evidence.\n${standing ? `${standing}\nFor a single archive, standing_ref plus relation is an alternative to superseded_by. Never combine them. Use covered only when the clause covers every condition, exception, reason and unique detail; replaced only when the same subject and conditions explicitly have a new rule with no unique old knowledge left. Similar topics or a preference are insufficient. Normative instructions do not disprove implementation facts.\n` : ""}\n### Category snapshot\n${renderMemoryList(args.memories)}\nCross-chunk survivor candidates: ${args.crossChunkCandidates?.join(", ") || "(none)"}`;
+    }
     // adapted from validated shadow-trial prompt; further tuning happens in the harness
     return `## Task: Curate Project Memory Pool (hygiene)
 
@@ -292,6 +300,8 @@ export function buildDreamTaskPrompt(
             category: CurateMemoryCategory;
             memories: CuratePromptMemory[];
             crossChunkCandidates?: string[];
+            manifestMode?: boolean;
+            standingInstructions?: string;
         };
     },
 ): string {
@@ -302,6 +312,8 @@ export function buildDreamTaskPrompt(
                 category: args.curate?.category ?? "PROJECT_RULES",
                 memories: args.curate?.memories ?? [],
                 crossChunkCandidates: args.curate?.crossChunkCandidates,
+                manifestMode: args.curate?.manifestMode,
+                standingInstructions: args.curate?.standingInstructions,
             });
         case "maintain-docs":
             return buildMaintainDocsPrompt(

@@ -52,6 +52,7 @@
 
 import { readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { parseCurateManifest } from "@magic-context/core/features/magic-context/dreamer/curate-standing";
 import { TOKEN_BUDGET_TOOL_REFUSAL } from "@magic-context/core/features/magic-context/dreamer/token-budget";
 import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
@@ -95,6 +96,10 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 	// Pi-compatible host, even though hidden children normally avoid those writes.
 	setHarness(resolvePiHarnessKind());
 
+	pi.registerFlag("magic-context-curate-manifest", {
+		type: "string",
+		description: "Runner-owned curate execution manifest.",
+	});
 	pi.registerFlag(SUBAGENT_DREAMER_ACTIONS_FLAG, {
 		description:
 			"Register ctx_memory with dreamer actions for Magic Context subagents.",
@@ -120,6 +125,17 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 		try {
 			// Load shared config before opening storage so a trusted-group deployment
 			// never has its externally managed permissions re-tightened by a child.
+			const dreamerActionsEnabled =
+				pi.getFlag(SUBAGENT_DREAMER_ACTIONS_FLAG) === true;
+			const manifestPath = pi.getFlag("magic-context-curate-manifest");
+			if (
+				dreamerActionsEnabled &&
+				(typeof manifestPath !== "string" || !manifestPath)
+			)
+				throw new Error("Missing curate manifest");
+			const curateManifest = dreamerActionsEnabled
+				? parseCurateManifest(readFileSync(manifestPath as string, "utf8"))
+				: undefined;
 			const directory = process.cwd();
 			const { config: cfg, registrationPromptSurface } = loadPiConfig({
 				cwd: directory,
@@ -135,8 +151,6 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 			}
 			openedDb = db;
 			await ensureProjectRegisteredFromPiDirectory(directory, db);
-			const dreamerActionsEnabled =
-				pi.getFlag(SUBAGENT_DREAMER_ACTIONS_FLAG) === true;
 
 			registerMagicContextTools(pi, {
 				rerankConnectionFile: cfg.subc?.connection_file,
@@ -147,6 +161,7 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 					resolveProjectIdentityForSession(ctx.cwd, cfg.allow_home_project),
 				memoryToolEnabled: dreamerActionsEnabled,
 				allowDreamerActions: dreamerActionsEnabled,
+				curateManifest,
 				// `--no-session` children resolve getSessionId() to the ephemeral
 				// child session, so session-scoped ctx_note/ctx_expand would write
 				// orphaned notes / expand an empty transcript. Drop them; keep ctx_search.

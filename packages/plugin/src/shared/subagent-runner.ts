@@ -29,6 +29,10 @@
  * the runner contract is purely additive on the OpenCode side.
  */
 
+import type {
+    CurateExecutionManifest,
+    CurateToolReceipt,
+} from "../features/magic-context/dreamer/curate-standing";
 import type { ModelInput } from "./model-resolution";
 
 /**
@@ -61,6 +65,7 @@ import type { ModelInput } from "./model-resolution";
  *   (used by dreamer's lease-renewal-aborts-on-loss path).
  */
 export interface SubagentRunOptions {
+    curateManifest?: CurateExecutionManifest;
     agent: string;
     systemPrompt: string;
     userMessage: string;
@@ -188,6 +193,10 @@ export type SubagentProgressEvent =
  *   correlation when Step 5b lands.
  */
 export interface CompletedSubagentToolCall {
+    output?: string;
+    curateReceipt?: CurateToolReceipt;
+    isError?: boolean;
+    unresolved?: boolean;
     name: string;
     arguments: Record<string, unknown>;
 }

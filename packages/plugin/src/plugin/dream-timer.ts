@@ -96,6 +96,9 @@ const BOOT_PROJECT_JITTER_SLOT_MS = 1_000;
  * its dream schedule checked, and its config respected.
  */
 interface ProjectRegistration {
+    curateManifestEnforced?: boolean;
+    resolveCurateModelContextWindow?: import("../features/magic-context/dreamer/task-executor").DreamTaskExecutorDeps["resolveCurateModelContextWindow"];
+    curateStandingSources?: import("../features/magic-context/dreamer/task-executor").DreamTaskExecutorDeps["curateStandingSources"];
     smartNotesEnabled?: boolean;
     directory: string;
     projectIdentity: string;
@@ -684,6 +687,9 @@ async function sweepProject(
         // worktree the shared git:<sha> identity might resolve to).
         const runTask = createDreamTaskExecutor({
             client: reg.client,
+            curateManifestEnforced: reg.curateManifestEnforced,
+            curateStandingSources: reg.curateStandingSources,
+            resolveCurateModelContextWindow: reg.resolveCurateModelContextWindow,
             hiddenCompletionExecutor: reg.hiddenCompletionExecutor,
             findParentSessionId: reg.findParentSessionId,
             sessionDirectory: reg.directory,

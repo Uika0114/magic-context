@@ -46,7 +46,7 @@ export interface TaskGateContext {
 export function countActiveMemories(db: Database, projectPath: string): number {
     const row = db
         .prepare<[string], { cnt: number }>(
-            "SELECT COUNT(*) AS cnt FROM memories WHERE project_path = ? AND status IN ('active','permanent')",
+            "SELECT COUNT(*) AS cnt FROM memories WHERE project_path = ? AND status = 'active'",
         )
         .get(projectPath);
     return row?.cnt ?? 0;
@@ -341,12 +341,13 @@ export function taskHasSchedulableInput(
         case "map-memories":
         case "verify":
         case "verify-broad":
-        case "curate":
         case "compress-cues":
         case "classify-memories":
             // Raw status, not expiry: curate must still see an expired-only pool
             // once to transition it.
             return hasActiveMemories(db, projectPath);
+        case "curate":
+            return countActiveMemories(db, projectPath) > 0;
         case "retrospective":
             return hasRecentProjectSession(db, projectPath, now - SCHEDULE_ACTIVITY_WINDOW_MS);
         case "maintain-docs":
@@ -433,7 +434,7 @@ export function getDreamTaskBacklog(
                 .prepare<[string, number], { category: string }>(
                     `SELECT category FROM memories
                       WHERE project_path = ?
-                        AND status IN ('active','permanent')
+                        AND status = 'active'
                         AND (expires_at IS NULL OR expires_at > ?)`,
                 )
                 .all(projectPath, Date.now());

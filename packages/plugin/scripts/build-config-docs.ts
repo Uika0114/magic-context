@@ -337,12 +337,13 @@ export function buildGitHubLiveKeys(current: string): string {
     if (before < 0 || after < 0) throw new Error("GitHub live-key block is missing");
     const existing = current.slice(before + start.length, after);
     // Keep explanatory rows that are not bare live-key bullets alongside generated keys.
-    const annotated = existing.split("\n").filter((line) => /^- `[^`]+` \S/.test(line));
+    const eol = existing.startsWith("\r\n") ? "\r\n" : "\n";
+    const annotated = existing.split(/\r?\n/).filter((line) => /^- `[^`]+` \S/.test(line));
     return (
         current.slice(0, before + start.length) +
-        "\n" +
-        [...lines, ...annotated].sort().join("\n") +
-        "\n" +
+        eol +
+        [...lines, ...annotated].sort().join(eol) +
+        eol +
         current.slice(after)
     );
 }
@@ -362,7 +363,9 @@ async function main() {
     await Bun.write(outputPath, buildConfigDocs());
     console.log(`✓ Config reference generated: ${outputPath}`);
     const githubPath = path.join(rootDir, "CONFIGURATION.md");
-    await Bun.write(githubPath, buildGitHubLiveKeys(await Bun.file(githubPath).text()));
+    const github = await Bun.file(githubPath).text();
+    const nextGitHub = buildGitHubLiveKeys(github);
+    if (github !== nextGitHub) await Bun.write(githubPath, nextGitHub);
     console.log(`✓ GitHub live keys generated: ${githubPath}`);
 }
 

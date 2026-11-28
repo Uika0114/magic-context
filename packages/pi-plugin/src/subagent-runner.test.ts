@@ -45,6 +45,7 @@ import {
 import {
 	__test,
 	configurePiSubagentHostTools,
+	extractCompletedToolCalls,
 	HIDDEN_CHILD_OUTPUT_CEILING,
 	PiSubagentRunner,
 } from "./subagent-runner";
@@ -2269,7 +2270,11 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			assistantText: "",
 			toolCallCount: 1,
 			completedToolCalls: [
-				{ name: "ctx_memory", arguments: { action: "archive" } },
+				{
+					name: "ctx_memory",
+					arguments: { action: "archive" },
+					output: "Archived memory",
+				},
 			],
 			durationMs: expect.any(Number),
 			meta: { stderr: undefined },
@@ -2839,6 +2844,96 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			error: "ENOENT pi",
 			durationMs: expect.any(Number),
 		});
+	});
+
+	it("transfers the curate manifest with the system prompt and never puts standing text in argv", async () => {
+		const child = createMockChild();
+		let file = "";
+		const manifest = {
+			version: 1,
+			task: "curate",
+			category: "ARCHITECTURE",
+			projectIdentity: "project",
+			leaseHolderId: "h",
+			leaseKey: "memory:p",
+			leaseGeneration: 1,
+			allowedMemories: {},
+			standingClauses: {
+				"k1:Rabcdef:P1": {
+					sourceId: "soul",
+					sourceLabel: "SOUL.md",
+					sourceSha256: "ab".repeat(32),
+					clauseSha256: "01".repeat(32),
+				},
+			},
+		} as const;
+		const spawnImpl = mock((_cmd: string, args: string[]) => {
+			file = args[args.indexOf("--magic-context-curate-manifest") + 1];
+			expect(dirname(file)).toBe(
+				dirname(args[args.indexOf("--system-prompt") + 1]),
+			);
+			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(manifest);
+			expect(args.join(" ")).not.toContain("PRIVATE_STANDING_TEXT");
+			return child as never;
+		});
+		const runner = new PiSubagentRunner({
+			platform: "linux",
+			piBinary: "pi-test",
+			subagentExtensions: [
+				resolve(import.meta.dir, "../dist/subagent-entry.js"),
+			],
+			spawnImpl: spawnImpl as never,
+		});
+		const pending = runner.run({
+			...baseOptions,
+			agent: "dreamer",
+			userMessage: "PRIVATE_STANDING_TEXT",
+			curateManifest: manifest,
+		});
+		child.writeStdoutLine(
+			agentEnd([
+				{ role: "assistant", content: [{ type: "text", text: "done" }] },
+			]),
+		);
+		child.emitClose(0);
+		expect((await pending).ok).toBe(true);
+		expect(file).not.toBe("");
+		expect(existsSync(file)).toBe(false);
+	});
+
+	it("retains refused, errored and pending curate calls instead of promoting them to completed", () => {
+		const calls = ["r", "e", "p"].map((id) => ({
+			type: "toolCall",
+			id,
+			name: "ctx_memory",
+			arguments: { action: "archive" },
+		}));
+		const messages = [
+			{ role: "assistant", content: calls },
+			{
+				role: "toolResult",
+				toolCallId: "r",
+				isError: false,
+				details: {
+					curateReceipt: {
+						action: "archive",
+						outcome: "refused",
+						reasonCode: "lease-lost",
+					},
+				},
+				content: [{ type: "text", text: "private result" }],
+			},
+			{ role: "toolResult", toolCallId: "e", isError: true },
+		];
+		const parsed = extractCompletedToolCalls(messages);
+		expect(
+			parsed.map((c) => [c.curateReceipt?.outcome, c.isError, c.unresolved]),
+		).toEqual([
+			["refused", undefined, undefined],
+			[undefined, true, undefined],
+			[undefined, undefined, true],
+		]);
+		expect(JSON.stringify(parsed)).not.toContain("private result");
 	});
 
 	it("writes the system prompt to a temp file path and removes it after success", async () => {
