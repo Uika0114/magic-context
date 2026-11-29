@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -31,7 +31,7 @@ function files(directory: string, extension: string): string[] {
     return readdirSync(directory, { withFileTypes: true })
         .flatMap((entry) => {
             if (/^(?:tests|__tests__|fixtures|__fixtures__)$/.test(entry.name)) return [];
-            const path = join(directory, entry.name);
+            const path = join(directory, entry.name).split(sep).join("/");
             if (entry.isDirectory()) return files(path, extension);
             return path.endsWith(extension) && !/\.(?:test|fixture|spec)\./.test(path)
                 ? [path]
@@ -351,7 +351,7 @@ export function generateIssueLogTemplates(root = ROOT): string {
         const argument = index === undefined ? undefined : call.arguments[index];
         if (!argument) continue;
         const source = call.getSourceFile();
-        sourceFiles.add(relative(root, source.fileName));
+        sourceFiles.add(relative(root, source.fileName).split(sep).join("/"));
         const wrapper = wrappers.get(name);
         const bindings = new Map<ts.Node, ts.Expression>();
         if (wrapper)
@@ -375,7 +375,7 @@ export function generateIssueLogTemplates(root = ROOT): string {
     for (const path of files(join(root, "crates/mc-module/src"), ".rs")) {
         const source = readFileSync(path, "utf8");
         for (const message of rustMessages(source)) {
-            sourceFiles.add(relative(root, path));
+            sourceFiles.add(relative(root, path).split(sep).join("/"));
             const text = message.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
             const parts: string[] = [];
             const slots: string[] = [];

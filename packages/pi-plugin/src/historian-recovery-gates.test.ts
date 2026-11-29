@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { captureHistorianContextFiles } from "./historian-context-files";
 import { resolvePiWindowGeometry } from "./pi-context-limit";
 import { getPiHistorianRetryDelayMs } from "./pi-historian-runner";
 import { inPiHistorianRootContext } from "./pi-historian-turn-wait";
@@ -78,6 +79,7 @@ function fixture() {
 		crypto,
 		Error,
 		setTimeout,
+		captureHistorianContextFiles,
 		inPiHistorianRootContext,
 		inFlightHistorianProgress: new Map(),
 		isPiOrdinalAlignmentUnanchored,

@@ -15,3 +15,6 @@ packages/plugin/src/shared/prompt-surface-a1-golden.md text eol=lf
 
 # The replay gate pins these committed bytes; Windows checkouts must not recode them.
 packages/pi-plugin/src/fixtures/issue-485-pre-fix-served-arrays.json text eol=lf
+
+# The issue-log freshness check compares the generated module byte for byte.
+packages/cli/src/lib/issue-log-templates.generated.ts text eol=lf
