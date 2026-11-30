@@ -297,7 +297,7 @@
         "file": "packages/plugin/src/agents/magic-context-prompt.ts",
         "symbol": "MEMORY_GUIDANCE",
         "lines": "40",
-        "evidence": "verified project knowledge missing from standing instructions and skills"
+        "evidence": "high-signal pitfall radar, not a backup of project code or docs"
       },
       "sharedAcrossPresets": true,
       "composedIn": [
@@ -907,7 +907,7 @@
       "operativeCondition": "A verified project fact is not covered by standing instructions or skills.",
       "mechanism": "Save uncovered, lasting project knowledge, not global instructions.",
       "consequence": "Future sessions start with maintained project knowledge.",
-      "evidence": "verified project knowledge missing from standing instructions and skills"
+      "evidence": "high-signal pitfall radar, not a backup of project code or docs"
     },
     {
       "id": "G-020",
@@ -918,7 +918,7 @@
       "operativeCondition": "A writable task encounters a known entry.",
       "mechanism": "Maintain encountered entries only; do not sweep for them.",
       "consequence": "Future sessions can reuse current project knowledge.",
-      "evidence": "verified project knowledge missing from standing instructions and skills"
+      "evidence": "high-signal pitfall radar, not a backup of project code or docs"
     },
     {
       "id": "G-021",
@@ -973,7 +973,7 @@
       "operativeCondition": "The memory block is enabled and project-memory is injected.",
       "mechanism": "Compose the memory instructions only when memory is enabled; omit them when disabled.",
       "consequence": "The prompt does not advertise a memory surface that is unavailable.",
-      "evidence": "verified project knowledge missing from standing instructions and skills"
+      "evidence": "high-signal pitfall radar, not a backup of project code or docs"
     },
     {
       "id": "G-026",

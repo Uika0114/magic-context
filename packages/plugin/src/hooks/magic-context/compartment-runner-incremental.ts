@@ -791,7 +791,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                         : (deps.memoryProjectPath ?? undefined),
             },
             memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
-            memoryEnabled: deps.memoryEnabled !== false,
+            memoryEnabled: deps.memoryEnabled !== false && deps.autoPromote !== false,
             userObservationsRequested: deps.userObservationsRequested,
         });
         if (!promptFit.ok) {
@@ -1008,7 +1008,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             sessionReferences: promptFit.sessionReferences,
             projectMemory: promptFit.projectMemory,
             inputSource: `Messages ${chunk.startIndex}-${chunk.endIndex}:\n\n${chunkText}`,
-            memoryEnabled: deps.memoryEnabled !== false,
+            memoryEnabled: deps.memoryEnabled !== false && deps.autoPromote !== false,
             userObservationsRequested: deps.userObservationsRequested,
         });
 

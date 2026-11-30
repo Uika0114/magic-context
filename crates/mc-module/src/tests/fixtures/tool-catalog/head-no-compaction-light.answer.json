@@ -1,6 +1,6 @@
 {
-  "generation": "073227045e7241cff49bb8d430512b91821747def50bb1f7313b49787aa4d8f6",
-  "catalog_digest": "073227045e7241cff49bb8d430512b91821747def50bb1f7313b49787aa4d8f6",
+  "generation": "a5f8f0be264343a954e433ad2f9221e685aa2cd462c956d25ce83aa63218fb6b",
+  "catalog_digest": "a5f8f0be264343a954e433ad2f9221e685aa2cd462c956d25ce83aa63218fb6b",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "tools": [
     {
@@ -88,7 +88,7 @@
       "capabilities": [
         "magic-context:memory.write/v1"
       ],
-      "description": "Write one verified lasting project fact missing from AGENTS.md, other standing prompts and skills. No global rules, snapshots, receipts, guesses or unrelated repo details; follow-ups go to ctx_note. On writable tasks maintain only known own ids encountered: update a changed fact; archive only if obsolete or fully covered by a standing source in the same scope; merge true same-category duplicates, keeping distinct details. Leave uncertain or pinned entries alone. No cleanup searches, reads or file edits. get 1–20 visible ids, any status.",
+      "description": "Default to no write. Save one verified lasting fact only if future sessions would trip after reading code, docs, AGENTS.md, or skills (gotchas, rejected paths, accepted risks, topology, pointers). Skip code/doc mirrors, global rules, one-off bounds, drafts, snapshots, receipts, guesses, other repos; follow-ups go to ctx_note. On writable tasks maintain encountered own ids: update changed; archive obsolete or standing-covered; merge same-category duplicates keeping details. Leave uncertain/pinned alone. No cleanup searches/reads/edits. get 1–20 visible ids.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -197,7 +197,7 @@
   "system_text": {
     "text": "## Magic Context\n\n`ctx_search` searches this project's archive — what earlier sessions said and decided, commits and notes; ask it before asking the user anything that may already be recorded, phrased as a question with the exact names in it. `ctx_memory` pins facts that stay true for the months this work lasts, for you and every agent on the project: what must not have to be found again, especially what cost you turns. They are not shown to you automatically; recall them with `ctx_search`. `ctx_note` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note; \"take a note\" from the user always goes there.",
     "item_digest": "7ab356879bd31a5af7b0899ff5c41c2d85ea663f35ec05f032a94db23e934726",
-    "preflight_digest": "e7f7be11798677bd4458273d5074454ef3e7ebd8a47460a880c936ccfcd1e5db",
+    "preflight_digest": "bbac2bb2658e8c6efb51551129f636bd124fe977f36cff9a2a8342b1096a741f",
     "tool_names": [
       "ctx_memory",
       "ctx_note",

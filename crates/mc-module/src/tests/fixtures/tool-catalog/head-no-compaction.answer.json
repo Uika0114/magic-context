@@ -1,6 +1,6 @@
 {
-  "generation": "746746249097708277d2a43c27deabbe5d29be4a8b5cf83cfc53299f2ba52c3b",
-  "catalog_digest": "746746249097708277d2a43c27deabbe5d29be4a8b5cf83cfc53299f2ba52c3b",
+  "generation": "ba8c1a34077aab4aa6f3dabe96488cd1ba670fb68981dedda138ed9ef277891c",
+  "catalog_digest": "ba8c1a34077aab4aa6f3dabe96488cd1ba670fb68981dedda138ed9ef277891c",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "tools": [
     {
@@ -88,7 +88,7 @@
       "capabilities": [
         "magic-context:memory.write/v1"
       ],
-      "description": "Save one verified, lasting fact about this project that standing instructions and skills do not cover. A mechanism, constraint or convention can qualify; PROJECT_RULES is for undocumented practices specific to a project workflow. Never repeat material covered by system prompts, AGENTS.md, CLAUDE.md, profiles, channel context or skills. Rules needed every turn belong in standing files, not here. Skip snapshots, completion receipts, guesses and unrelated repository details. Follow-ups go in ctx_note.\n\nFor a writable foreground task, maintain only this project's known ids encountered in the work. Update changed facts in place; archive only if obsolete or fully covered by a standing source in the same scope. Merge true same-category duplicates without losing details. Leave uncertain or partly covered entries alone. Do not change pinned entries or safety boundaries unasked. No cleanup searches, reads or file edits.\n\nwrite: one fact, category, ids=[]. update: one id and new content. archive: one or more ids, optional reason. merge: two or more distinct ids and combined content. get: 1–20 visible ids, any status. <project-memory> shows selected #id: fact lines, not the whole store.\nExample: {\"action\":\"write\",\"content\":\"Retrying the legacy importer requires the original manifest order because it assigns ids by position.\",\"category\":\"CONSTRAINTS\",\"ids\":[]}",
+      "description": "Default to not writing: most tasks should end with zero ctx_memory writes. Save one verified, lasting fact only when a future session would still trip over it after reading the project's source files, docs, standing instructions, and skills — such as non-obvious gotchas or proven root causes, rejected approaches and why, accepted residual risks, local runtime/environment topology, or short pointers to hard-to-find authoritative docs/records. Do not mirror or summarize designs, schemas, configs, or specs that already live in code or project docs. Never repeat system prompts, AGENTS.md, CLAUDE.md, profiles, channel context, or skills; rules needed every turn belong in standing files. Skip task-local boundaries, one-off authorizations, unimplemented/pending drafts, snapshots, completion receipts, guesses, and facts belonging to another project/repository. Follow-ups go in ctx_note.\n\nFor a writable foreground task, maintain only this project's known ids encountered in the work. Update changed facts in place; archive only if obsolete or fully covered by a standing source in the same scope. Merge true same-category duplicates without losing details. Leave uncertain or partly covered entries alone. Do not change pinned entries or safety boundaries unasked. No cleanup searches, reads or file edits.\n\nwrite: one fact, category, ids=[]. update: one id and new content. archive: one or more ids, optional reason. merge: two or more distinct ids and combined content. get: 1–20 visible ids, any status. <project-memory> shows selected #id: fact lines, not the whole store.\nExample: {\"action\":\"write\",\"content\":\"Retrying the legacy importer requires the original manifest order because it assigns ids by position.\",\"category\":\"CONSTRAINTS\",\"ids\":[]}",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -197,7 +197,7 @@
   "system_text": {
     "text": "## Magic Context\n\n`ctx_search` searches this project's archive: what earlier sessions said and decided, commits and notes. Ask it before you ask the user something that may already be recorded here, and whenever something feels familiar but is not in view.\n\n`ctx_memory` pins facts about this project that stay true for the months this work lasts, for you and for every other agent working on this project. Pin one when you learn something that must not have to be found again, and especially when it cost you several turns to find. Pinned facts are not shown to you automatically: `ctx_search` recalls them.\n\n`ctx_note` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note. When the user says \"take a note\", it always goes in the tray.",
     "item_digest": "73c679706bf3e65cc5f7a3de7e7d52600e8e9d071e8b5bdc074ee66cc316bec0",
-    "preflight_digest": "0ef4f5bcb0de4f8417bd72872ac25bde33d967c851ad41a09cb9ca7826b6e46b",
+    "preflight_digest": "77df3ad14bc7a2cabf404b086f4d273a6017225401033b39c13f4f49cdc02a0c",
     "tool_names": [
       "ctx_memory",
       "ctx_note",

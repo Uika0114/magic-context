@@ -1762,6 +1762,39 @@ describe("runPiHistorian", () => {
 		} finally {
 			closeQuietly(blocked.db);
 		}
+		const autoPromoteOff = await runHistorianWith({
+			outputs: [successXml("Do not promote when autoPromote is false.")],
+			memoryEnabled: true,
+			autoPromote: false,
+			historianContextFiles: [
+				{ path: "parent/AGENTS.md", content: "unique frozen rule" },
+			],
+			beforeRun: (database) => {
+				insertMemory(database, {
+					projectPath,
+					category: "CONSTRAINTS",
+					content: "Existing memory kept out of disabled fact-extraction prompt.",
+				});
+			},
+		});
+		try {
+			expect(
+				getMemoriesByProject(autoPromoteOff.db, projectPath).map(
+					(memory) => memory.content,
+				),
+			).toEqual(["Existing memory kept out of disabled fact-extraction prompt."]);
+			const userMessage =
+				(
+					autoPromoteOff.runner.run as unknown as {
+						mock: { calls: Array<[Parameters<SubagentRunner["run"]>[0]]> };
+					}
+				).mock.calls[0]?.[0]?.userMessage ?? "";
+			expect(userMessage).toContain("<fact_extraction>disabled</fact_extraction>");
+			expect(userMessage).not.toContain("<project-memory>");
+			expect(userMessage).not.toContain("<historian_references>");
+		} finally {
+			closeQuietly(autoPromoteOff.db);
+		}
 	});
 
 	describe("historian.two_pass", () => {

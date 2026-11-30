@@ -136,7 +136,9 @@ describe("buildMagicContextSection: memory gating", () => {
         );
         expect(memOn).toBe(legacy);
         expect(memOn).toContain("`<project-memory>` shows selected");
-        expect(memOn).toContain("verified project knowledge missing from standing instructions and skills");
+        expect(memOn).toContain(
+            "Default to not calling `ctx_memory(write)`; write only verified, lasting facts",
+        );
     });
 
     it("memory OFF drops ALL ctx_memory guidance but keeps ctx_search", () => {

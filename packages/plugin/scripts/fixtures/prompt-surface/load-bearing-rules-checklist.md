@@ -469,7 +469,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** A verified project fact is not covered by standing instructions or skills.
 - **Mechanism:** Save uncovered, lasting project knowledge, not global instructions.
 - **Consequence:** Future sessions start with maintained project knowledge.
-- **Source evidence:** `verified project knowledge missing from standing instructions and skills`
+- **Source evidence:** `high-signal pitfall radar, not a backup of project code or docs`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -493,7 +493,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** A writable task encounters a known entry.
 - **Mechanism:** Maintain encountered entries only; do not sweep for them.
 - **Consequence:** Future sessions can reuse current project knowledge.
-- **Source evidence:** `verified project knowledge missing from standing instructions and skills`
+- **Source evidence:** `high-signal pitfall radar, not a backup of project code or docs`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -613,7 +613,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** The memory block is enabled and project-memory is injected.
 - **Mechanism:** Compose the memory instructions only when memory is enabled; omit them when disabled.
 - **Consequence:** The prompt does not advertise a memory surface that is unavailable.
-- **Source evidence:** `verified project knowledge missing from standing instructions and skills`
+- **Source evidence:** `high-signal pitfall radar, not a backup of project code or docs`
 
 | Variant | Applicability status |
 | --- | --- |

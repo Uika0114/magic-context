@@ -37,7 +37,7 @@ const PARTNER_FRAME_CLOSER_NO_REDUCE_LIGHT = `\nWhen ctx_reduce is unavailable, 
 
 const CTX_NOTE_GUIDANCE = `\`ctx_note\` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note. When the user says "take a note", it always goes in the tray.`;
 
-const MEMORY_GUIDANCE = `\`<project-memory>\` shows selected \`#id: fact\` lines shared across sessions. Use \`ctx_memory\` for verified project knowledge missing from standing instructions and skills, not rules that must apply every turn. On writable tasks maintain known entries as encountered; do not sweep for them.`;
+const MEMORY_GUIDANCE = `\`<project-memory>\` shows selected \`#id: fact\` lines shared across sessions — a high-signal pitfall radar, not a backup of project code or docs. Default to not calling \`ctx_memory(write)\`; write only verified, lasting facts a future session would trip over even after reading source files, docs, standing instructions, and skills (non-obvious gotchas, rejected paths, accepted risks, local topology, or short pointers). On writable tasks maintain known entries as encountered; do not sweep for them.`;
 
 export const MEMORY_MURAL_GUIDANCE =
     "The memory mural image lists project memories that did not fit `<project-memory>`, as compressed cues under category banners. A red cue is a prohibition (`⊘thing (reason)`), `→` means leads to. Run `ctx_search` with a cue's identifiers to recall the full memory.";
@@ -97,7 +97,7 @@ Some things on the desk are Magic Context's own markings, not conversation. \`<s
 
 const CTX_NOTE_GUIDANCE_LIGHT = `\`ctx_note\` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note; "take a note" from the user always goes there`;
 
-const MEMORY_GUIDANCE_LIGHT = `\`<project-memory>\` shows selected \`#id: fact\` lines. \`ctx_memory\` is for verified facts missing from standing instructions or skills. Maintain known ids only as authorized; never sweep.`;
+const MEMORY_GUIDANCE_LIGHT = `\`<project-memory>\` shows selected \`#id: fact\` lines (pitfall radar, not code/docs backup). Default to no \`ctx_memory(write)\`; save only verified facts absent from code, docs, or standing sources. Maintain known ids as authorized; never sweep.`;
 
 const TOOL_HISTORY_GUIDANCE_LIGHT = `Older work is filed off the desk into \`<session-history>\` — one \`## start-end · date · title\` heading per stretch, a summary under each, \`ctx_expand(start, end)\` to open the stretch in full. So your earlier messages may mention actions whose tool call is gone; that is normal and never a reason to fabricate: no tool result on the desk, no action, and never inline an invented call, output, search result or diff.`;
 

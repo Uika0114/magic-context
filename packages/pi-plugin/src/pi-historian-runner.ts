@@ -907,7 +907,9 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 						),
 					};
 				});
-			const historianReferences = memoryEnabled !== false
+			const factExtractionEnabled =
+				memoryEnabled !== false && autoPromote !== false;
+			const historianReferences = factExtractionEnabled
 				? renderHistorianReferences(deps.historianContextFiles)
 				: "";
 			const promptFit = fitHistorianPrompt({
@@ -930,7 +932,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				sessionCompartments: priorCompartments,
 				memoryProject: { db, projectPath: projectPath ?? undefined },
 				memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
-				memoryEnabled: memoryEnabled !== false,
+				memoryEnabled: factExtractionEnabled,
 				userObservationsRequested,
 			});
 			if (!promptFit.ok) {
