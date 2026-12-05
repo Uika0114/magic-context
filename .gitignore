@@ -41,6 +41,8 @@ packages/plugin/README.md
 packages/plugin/docs/animation[0-9]*/
 
 .pi/
+/.pi/skills/hermes-architecture/
+/.pi/skills/hermes-operations/
 
 # Only public release notes and shareable agent skills/rules belong in Git.
 # Internal documents and tool state stay on disk and are backed up by Engram.
