@@ -43,7 +43,7 @@ CHANNEL_REMINDER_PATTERN = re.compile(
     # previous openers and the current ones (including bodies that open on the output summary)
     # must be recognised.
     r"(?P<body>(?:Housekeeping(?::| backlog:)|Reminder:|Routine housekeeping:"
-    r"|Still unstamped:|Your next step:|(?:\d+ )?spent tool outputs? \(~\d+k tokens\) are )[^\n]*"
+    r"|Still unstamped:|Your next step:|Include ctx_reduce alongside your next tool call|(?:\d+ )?spent tool outputs? \(~\d+k tokens\) are )[^\n]*"
     r"(?:\noldest reclaimable: [^\n]*)?)"
     r"\n</system-reminder>)$"
 )

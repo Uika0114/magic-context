@@ -22,7 +22,7 @@ const GUIDANCE_LIGHT_NO_REDUCE: Option<&str> =
 const TOOL_LIGHT_DESCRIPTIONS: Option<&[(&str, &str)]> = Some(&[
     (
         "ctx_reduce",
-        r#"Stamp an item as no longer needed for the work ahead. Not a delete: stamping QUEUES it, the item stays readable until Magic Context clears stamped items in one sweep, newest tags are protected, and a cleared item goes to the archive (recent: a [dropped §N§] placeholder; older: removed) recoverable via ctx_expand(tag=N). The question is "does this need to stay on my desk for what comes next?" — a file you keep editing stays, the grep that found it goes. Stamp used reads/searches/outputs, acted-on build/test output, redundant dumps, extracted pasted payloads; keep user messages, your own text, unresolved errors, raw evidence, exact wording that may matter. Look at each tag; never blanket-stamp "1-50". Grammar: "3-5", "1,2,9", "1-5,8,12-15"."#,
+        r#"Stamp an item on your desk as no longer needed ahead. Not a delete: stamping QUEUES it, items stay readable until cleared in one sweep, newest tags are protected, and cleared items go to the archive (recent: [dropped §N§]; older: removed) via ctx_expand(tag=N). Ask "does this need to stay for what comes next?" — a file you keep editing stays, the grep goes. Batch only alongside another tool call; if ready to reply with no other tool call, reply directly (never call alone or on a final reply). Stamp used reads/searches/outputs, acted-on build/test logs, redundant dumps, extracted pastes; keep user messages, your text, unresolved errors, raw evidence, exact wording. Check each tag; never blanket-stamp "1-50". Syntax: "3-5", "1,2,9", "1-5,8,12-15"."#,
     ),
     (
         "ctx_memory",
@@ -30,7 +30,7 @@ const TOOL_LIGHT_DESCRIPTIONS: Option<&[(&str, &str)]> = Some(&[
     ),
     (
         "ctx_search",
-        r#"Search the archive — everything that ever happened here that is not on your desk: memories not in <project-memory>, compacted conversation, commits, notes. Phrase query as a natural-language question carrying the exact terms you expect ("where is the opencode source code path?", "why did we choose SQLite over postgres?", "how does the dreamer lease work?") — a keyword stack finds less. Sources (omit for all): memory (rules, conventions), message (compacted conversation; hits carry ordinals for ctx_expand), git_commit (when did this change), primer (reusable project Q&A the dreamer distils from recurring questions), note (parked follow-ups). Memory ids alone (`#7234`) resolve directly. from/to restrict every source to an inclusive UTC date range."#,
+        r#"Search the archive — hidden project history not on your desk: memories outside <project-memory>, compacted conversation, commits, notes. Phrase query as a natural-language question carrying exact expected terms ("where is the opencode source code path?", "why did we choose SQLite over postgres?") — a keyword stack finds less. Sources (omit for all): memory (rules, conventions), message (compacted text/summaries, not tool args/outputs — use ctx_expand(verbose=true) for tool calls; hits carry ranges/ordinals), git_commit (when it changed), primer (distilled project Q&A), note (parked follow-ups). Bare memory ids (`#7234`) resolve directly. from/to set an inclusive UTC date range."#,
     ),
     (
         "ctx_expand",
@@ -47,7 +47,7 @@ const CTX_REDUCE_DESCRIPTION: &str = r#"Stamp an item on your desk as no longer 
 Stamp: file reads, search results and tool outputs the work ahead no longer needs; build/test output after you acted on it; repeated or redundant dumps; data written to disk; status/log output that only confirmed what you expected; a large block pasted inside a user message once you have used it.
 Keep: user messages (never stamp one for its directive), your own conversation text, unresolved errors, raw evidence you haven't extracted yet, and outputs whose exact wording may still matter.
 
-Look at each tag before stamping it; never blanket-stamp a range like "1-50". Many small targeted stamps beat one sweep. `drop` accepts "3-5", "1,2,9", "1-5,8,12-15"."#;
+Always batch `ctx_reduce` alongside another tool call in the same turn (including left-over tags from earlier turns); if you have no other tool to call and are ready to reply, reply directly — never spend a standalone turn on `ctx_reduce` or attach it to a final text reply. Look at each tag before stamping it; never blanket-stamp a range like "1-50". Many small targeted stamps beat one sweep. `drop` accepts "3-5", "1,2,9", "1-5,8,12-15"."#;
 
 fn schema_with_preset_descriptions(
     tool_id: &str,

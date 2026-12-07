@@ -170,6 +170,23 @@ describe("createCtxSearchTool", () => {
 			closeQuietly(db);
 		}
 	});
+	it("declares sources items as a string enum so Gemini schemas preserve the allowed source values", () => {
+		const db = createTestDb();
+		try {
+			const tool = createCtxSearchTool({ db });
+			const items = (
+				tool.parameters.properties.sources as {
+					items?: Record<string, unknown>;
+				}
+			).items;
+			expect(items).toEqual({
+				type: "string",
+				enum: ["memory", "message", "git_commit", "primer", "note"],
+			});
+		} finally {
+			closeQuietly(db);
+		}
+	});
 
 	it("prints ctx_expand ranges and footer for message search hits", async () => {
 		const db = createTestDb();

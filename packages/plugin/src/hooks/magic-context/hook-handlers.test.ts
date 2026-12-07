@@ -1027,7 +1027,7 @@ describe("createToolExecuteAfterHook Channel-1 dampening", () => {
         try {
             const first = { output: "first output" };
             await hook({ tool: "bash", sessionID: sessionId }, first);
-            expect(first.output).toContain("Make a ctx_reduce pass now");
+            expect(first.output).toContain("Include ctx_reduce alongside your next tool call");
             expect(first.output).not.toContain("Still unstamped:");
 
             await hook({ tool: "ctx_reduce", sessionID: sessionId }, { output: "queued drops" });
@@ -1057,7 +1057,7 @@ describe("createToolExecuteAfterHook Channel-1 dampening", () => {
             const regrown = { output: "regrown" };
             await hook({ tool: "bash", sessionID: sessionId }, regrown);
             expect(regrown.output).toContain("Still unstamped:");
-            expect(regrown.output).not.toContain("before your next tool call");
+            expect(regrown.output).not.toContain("in the same turn as your next tool call");
             const evaluations = sessionLog.mock.calls
                 .filter(
                     (call) =>
@@ -1130,7 +1130,7 @@ describe("createToolExecuteAfterHook Channel-1 dampening", () => {
             const first = { output: "first output" };
             await hook({ tool: "bash", sessionID: sessionId }, first);
             expect(first.output).toContain(
-                "spent tool outputs (~50k tokens) are reclaimable. Make a ctx_reduce pass now",
+                "spent tool outputs (~50k tokens) are reclaimable. Include ctx_reduce alongside your next tool call",
             );
             const frozenFirst = first.output;
             await hook({ tool: "bash", sessionID: sessionId }, first);
@@ -1160,15 +1160,15 @@ describe("createToolExecuteAfterHook Channel-1 dampening", () => {
             const sticky = { output: "five turns later" };
             await hook({ tool: "bash", sessionID: sessionId }, sticky);
             expect(sticky.output).toContain(
-                "Still unstamped: spent tool outputs (~110k tokens). Stamp the ones you've used",
+                "Still unstamped: spent tool outputs (~110k tokens). Include ctx_reduce alongside your next tool call",
             );
-            expect(sticky.output).not.toContain("before your next tool call");
+            expect(sticky.output).not.toContain("in the same turn as your next tool call");
 
             channel1StateBySession.set(sessionId, state(120_000, 180_000, 6));
             const escalation = { output: "fourth output" };
             await hook({ tool: "bash", sessionID: sessionId }, escalation);
             expect(escalation.output).toContain(
-                "spent tool outputs (~120k tokens) are still unstamped. Call ctx_reduce now, before your next tool call",
+                "spent tool outputs (~120k tokens) are still unstamped. Include ctx_reduce in the same turn as your next tool call",
             );
             expect(escalation.output).not.toContain("Still unstamped: spent tool outputs");
         } finally {
@@ -1208,7 +1208,7 @@ describe("createToolExecuteAfterHook Channel-1 dampening", () => {
             const output = { output: "legacy output" };
             await hook({ tool: "bash", sessionID: sessionId }, output);
             expect(output.output).toContain(
-                "Still unstamped: spent tool outputs (~80k tokens). Stamp the ones you've used",
+                "Still unstamped: spent tool outputs (~80k tokens). Include ctx_reduce alongside your next tool call",
             );
             expect(
                 db

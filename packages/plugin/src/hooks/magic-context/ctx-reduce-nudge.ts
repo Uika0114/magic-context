@@ -455,7 +455,7 @@ export function buildChannel2Reminder(
     const hintText = formatOldestReclaimableHint(hint);
     return (
         `<system-reminder>\n` +
-        `Your next step: call ctx_reduce on the outputs you've already used (${summary}). Then continue your task.${hintText}\n` +
+        `Include ctx_reduce alongside your next tool call for the outputs you've already used (${summary}); if replying with no more tool calls, reply directly without ctx_reduce.${hintText}\n` +
         `</system-reminder>`
     );
 }
@@ -483,19 +483,19 @@ export function buildChannel1Reminder(
     const summary = formatReclaimableOutputSummary(reclaimableToolOutputs, undroppedTokens);
     const hintText = formatOldestReclaimableHint(hint);
     if (sticky) {
-        return `\n\n<system-reminder>\nStill unstamped: ${summary}. Stamp the ones you've used with ctx_reduce now.${hintText}\n</system-reminder>`;
+        return `\n\n<system-reminder>\nStill unstamped: ${summary}. Include ctx_reduce alongside your next tool call for the ones you've used.${hintText}\n</system-reminder>`;
     }
 
     let body: string;
     switch (level) {
         case "gentle":
-            body = `Housekeeping: ${summary} are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.`;
+            body = `Housekeeping: ${summary} are reclaimable. Include ctx_reduce alongside your next tool call for outputs you've already used; never call it alone or on a final reply.`;
             break;
         case "firm":
-            body = `${summary} are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.`;
+            body = `${summary} are reclaimable. Include ctx_reduce alongside your next tool call for the outputs you've already used.`;
             break;
         case "urgent":
-            body = `${summary} are still unstamped. Call ctx_reduce now, before your next tool call, on every output you've already used.`;
+            body = `${summary} are still unstamped. Include ctx_reduce in the same turn as your next tool call for every output you've already used — never as a standalone turn or on a final reply.`;
             break;
     }
     return `\n\n<system-reminder>\n${body}${hintText}\n</system-reminder>`;

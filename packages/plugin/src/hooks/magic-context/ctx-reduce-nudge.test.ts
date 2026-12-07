@@ -432,12 +432,12 @@ describe("reminder rendering", () => {
 
         const sticky = buildChannel1Reminder("firm", 70_000, 16, undefined, true);
         expect(sticky).toContain(
-            "Still unstamped: 16 spent tool outputs (~70k tokens). Stamp the ones you've used",
+            "Still unstamped: 16 spent tool outputs (~70k tokens). Include ctx_reduce alongside your next tool call",
         );
         const escalation = buildChannel1Reminder("urgent", 80_000, 16, undefined, false);
         expect(escalation).toContain("16 spent tool outputs (~80k tokens) are still unstamped.");
-        expect(escalation).toContain("before your next tool call");
-        expect(sticky).not.toContain("before your next tool call");
+        expect(escalation).toContain("in the same turn as your next tool call");
+        expect(sticky).not.toContain("in the same turn as your next tool call");
     });
 });
 

@@ -9403,7 +9403,7 @@ describe("Pi Channel 1 reminder copy changes", () => {
 				content: [{ type: "text", text: "next file" }],
 			});
 			expect(fresh?.text).toContain(
-				"spent tool outputs (~80k tokens) are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.",
+				"spent tool outputs (~80k tokens) are reclaimable. Include ctx_reduce alongside your next tool call for the outputs you've already used.",
 			);
 			expect(fresh?.text).not.toContain("natural stopping point");
 		} finally {

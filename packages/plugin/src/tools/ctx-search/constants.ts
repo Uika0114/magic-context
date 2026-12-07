@@ -11,7 +11,7 @@ Results only contain what you CANNOT currently see — memories already in <proj
 
 Sources (omit for all):
 - memory — rules, constraints, conventions; "what's our convention for X"
-- message — the raw conversation behind compacted history; "did we discuss this"; hits carry ordinals for ctx_expand(start=N-10, end=N+5)
+- message — conversation text and summaries behind compacted history (excludes tool-call inputs/outputs; inspect tool calls via ctx_expand(start, end, verbose=true) on <session-history> ranges); hits carry ranges or ordinals for ctx_expand
 - git_commit — commit history; "when did this change" (pair with message for regression hunts)
 - primer — reusable project Q&A the dreamer distils from recurring questions; "have we answered this before"
 - note — parked follow-ups with their recorded text; "did we leave a follow-up"

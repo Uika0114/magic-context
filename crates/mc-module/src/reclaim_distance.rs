@@ -122,11 +122,15 @@ fn strip_mc_text(text: &str) -> String {
             .trim_start_matches("<system-reminder>")
             .trim_start();
         if body.starts_with("Your next step: call ctx_reduce on the outputs you've already used")
+            || body.starts_with("Include ctx_reduce alongside your next tool call for the outputs you've already used")
             || body.starts_with("Still unstamped:")
             || (body.starts_with("Housekeeping:")
-                && body.contains(" are reclaimable. Stamp each output with ctx_reduce"))
+                && (body.contains(" are reclaimable. Stamp each output with ctx_reduce")
+                    || body.contains(" are reclaimable. Include ctx_reduce alongside your next tool call")))
             || body.contains(" are reclaimable. Make a ctx_reduce pass now")
+            || body.contains(" are reclaimable. Include ctx_reduce alongside your next tool call")
             || body.contains(" are still unstamped. Call ctx_reduce now")
+            || body.contains(" are still unstamped. Include ctx_reduce in the same turn as your next tool call")
         {
             String::new()
         } else {

@@ -37,7 +37,7 @@ export function stripReclaimMcText(text: string): string {
     return text
         .replace(/^§\d+§\s*/, "")
         .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, (reminder) =>
-            /^(?:Your next step: call ctx_reduce on the outputs you've already used|Still unstamped:|Housekeeping: .* are reclaimable\. Stamp each output with ctx_reduce|.* are reclaimable\. Make a ctx_reduce pass now|.* are still unstamped\. Call ctx_reduce now)/.test(
+            /^(?:Your next step: call ctx_reduce on the outputs you've already used|Include ctx_reduce alongside your next tool call for the outputs you've already used|Still unstamped:|Housekeeping: .* are reclaimable\. (?:Stamp each output with ctx_reduce|Include ctx_reduce alongside your next tool call)|.* are reclaimable\. (?:Make a ctx_reduce pass now|Include ctx_reduce alongside your next tool call)|.* are still unstamped\. (?:Call ctx_reduce now|Include ctx_reduce in the same turn as your next tool call))/.test(
                 reminder.slice("<system-reminder>".length).trimStart(),
             )
                 ? ""

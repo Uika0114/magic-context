@@ -69,13 +69,10 @@ const ParamsSchema = Type.Object(
 		),
 		sources: Type.Optional(
 			Type.Array(
-				Type.Union([
-					Type.Literal("memory"),
-					Type.Literal("message"),
-					Type.Literal("git_commit"),
-					Type.Literal("primer"),
-					Type.Literal("note"),
-				]),
+				Type.Unsafe<"memory" | "message" | "git_commit" | "primer" | "note">({
+					type: "string",
+					enum: ["memory", "message", "git_commit", "primer", "note"],
+				}),
 				{
 					description:
 						"Restrict to these sources; omitting it or passing [] searches every source.",

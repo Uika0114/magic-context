@@ -5208,7 +5208,7 @@ describe("Channel 1 reminder copy changes", () => {
         const fresh = { output: "next file" };
         await hook({ tool: "read", sessionID: sessionId }, fresh);
         expect(fresh.output).toContain(
-            "spent tool outputs (~80k tokens) are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.",
+            "spent tool outputs (~80k tokens) are reclaimable. Include ctx_reduce alongside your next tool call for the outputs you've already used.",
         );
         expect(fresh.output).not.toContain("natural stopping point");
     });

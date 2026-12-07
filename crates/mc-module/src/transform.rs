@@ -13399,7 +13399,7 @@ fn build_channel2_reminder_text(
     let summary = format_reclaimable_output_summary(reclaimable_tool_outputs, reclaimable_tokens);
     let hint_text = format_reclaimable_hint(hint);
     format!(
-        "Your next step: call ctx_reduce on the outputs you've already used ({summary}). Then continue your task.{hint_text}"
+        "Include ctx_reduce alongside your next tool call for the outputs you've already used ({summary}); if replying with no more tool calls, reply directly without ctx_reduce.{hint_text}"
     )
 }
 
@@ -13866,11 +13866,11 @@ mod nudge_formula_tests {
         ));
         let sticky = build_channel1_reminder(Channel1Level::Firm, 70_000, 16, &[], true);
         assert!(
-            sticky.contains("Still unstamped: 16 spent tool outputs (~70k tokens). Stamp the ones")
+            sticky.contains("Still unstamped: 16 spent tool outputs (~70k tokens). Include ctx_reduce alongside your next tool call")
         );
         let escalation = build_channel1_reminder(Channel1Level::Urgent, 80_000, 16, &[], false);
         assert!(escalation
-            .contains("are still unstamped. Call ctx_reduce now, before your next tool call"));
+            .contains("are still unstamped. Include ctx_reduce in the same turn as your next tool call"));
     }
 
     #[test]
@@ -14081,19 +14081,19 @@ fn build_channel1_reminder(
     let hint_text = format_reclaimable_hint(hint);
     if sticky {
         return format!(
-            "\n\n<system-reminder>\nStill unstamped: {summary}. Stamp the ones you've used with ctx_reduce now.{hint_text}\n</system-reminder>"
+            "\n\n<system-reminder>\nStill unstamped: {summary}. Include ctx_reduce alongside your next tool call for the ones you've used.{hint_text}\n</system-reminder>"
         );
     }
 
     let body = match level {
         Channel1Level::Gentle => format!(
-            "Housekeeping: {summary} are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish."
+            "Housekeeping: {summary} are reclaimable. Include ctx_reduce alongside your next tool call for outputs you've already used; never call it alone or on a final reply."
         ),
         Channel1Level::Firm => format!(
-            "{summary} are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue."
+            "{summary} are reclaimable. Include ctx_reduce alongside your next tool call for the outputs you've already used."
         ),
         Channel1Level::Urgent => format!(
-            "{summary} are still unstamped. Call ctx_reduce now, before your next tool call, on every output you've already used."
+            "{summary} are still unstamped. Include ctx_reduce in the same turn as your next tool call for every output you've already used — never as a standalone turn or on a final reply."
         ),
     };
     format!("\n\n<system-reminder>\n{body}{hint_text}\n</system-reminder>")
@@ -40064,7 +40064,7 @@ pub(crate) mod tests {
             // A re-fire after the band was recorded as firm is a genuine crossing back
             // into urgent, so it renders the full copy rather than the calm same-band one,
             // and it lands on the newest tool result.
-            assert!(refired_result.contains("are still unstamped. Call ctx_reduce now"));
+            assert!(refired_result.contains("are still unstamped. Include ctx_reduce in the same turn"));
             assert!(!refired_result.contains("Still unstamped: "));
             assert_eq!(
                 frozen_channel1_units(&s, "nudge")
@@ -40188,7 +40188,7 @@ pub(crate) mod tests {
             );
             let fresh = tail_bytes(&refired, "result6");
             assert!(fresh.contains(
-                "are still unstamped. Call ctx_reduce now, before your next tool call, on every output you've already used."
+                "are still unstamped. Include ctx_reduce in the same turn as your next tool call for every output you've already used — never as a standalone turn or on a final reply."
             ));
             assert!(!fresh.contains("natural stopping point"));
         });

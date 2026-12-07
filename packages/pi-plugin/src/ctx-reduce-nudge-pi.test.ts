@@ -229,7 +229,7 @@ describe("maybeChannel1ReminderForToolResult", () => {
 		expect(block?.type).toBe("text");
 		expect(block?.text).toContain("<system-reminder>");
 		expect(block?.text).toContain(
-			"spent tool outputs (~90k tokens) are still unstamped. Call ctx_reduce now, before your next tool call",
+			"spent tool outputs (~90k tokens) are still unstamped. Include ctx_reduce in the same turn as your next tool call",
 		);
 		clearPiChannel1State(SESSION);
 	});
@@ -372,7 +372,9 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			toolName: "bash",
 			content: [{ type: "text", text: "first output" }],
 		});
-		expect(first?.text).toContain("Make a ctx_reduce pass now");
+		expect(first?.text).toContain(
+			"Include ctx_reduce alongside your next tool call",
+		);
 		expect(first?.text).not.toContain("Still unstamped:");
 
 		expect(
@@ -410,7 +412,9 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "regrown" }],
 		});
 		expect(regrown?.text).toContain("Still unstamped:");
-		expect(regrown?.text).not.toContain("before your next tool call");
+		expect(regrown?.text).not.toContain(
+			"in the same turn as your next tool call",
+		);
 		clearPiChannel1State(SESSION);
 	});
 
@@ -520,7 +524,7 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "first output" }],
 		});
 		expect(first?.text).toContain(
-			"spent tool outputs (~50k tokens) are reclaimable. Make a ctx_reduce pass now",
+			"spent tool outputs (~50k tokens) are reclaimable. Include ctx_reduce alongside your next tool call",
 		);
 		expect(
 			db
@@ -568,9 +572,11 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "five turns later" }],
 		});
 		expect(sticky?.text).toContain(
-			"Still unstamped: spent tool outputs (~110k tokens). Stamp the ones you've used",
+			"Still unstamped: spent tool outputs (~110k tokens). Include ctx_reduce alongside your next tool call",
 		);
-		expect(sticky?.text).not.toContain("before your next tool call");
+		expect(sticky?.text).not.toContain(
+			"in the same turn as your next tool call",
+		);
 
 		setPiChannel1Baseline(SESSION, baseline(120_000, 180_000, 6));
 		const escalation = maybeChannel1ReminderForToolResult({
@@ -580,7 +586,7 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "fourth output" }],
 		});
 		expect(escalation?.text).toContain(
-			"spent tool outputs (~120k tokens) are still unstamped. Call ctx_reduce now, before your next tool call",
+			"spent tool outputs (~120k tokens) are still unstamped. Include ctx_reduce in the same turn as your next tool call",
 		);
 		expect(escalation?.text).not.toContain(
 			"Still unstamped: spent tool outputs",
@@ -619,7 +625,7 @@ describe("maybeChannel1ReminderForToolResult", () => {
 			content: [{ type: "text", text: "legacy output" }],
 		});
 		expect(block?.text).toContain(
-			"Still unstamped: spent tool outputs (~80k tokens). Stamp the ones you've used",
+			"Still unstamped: spent tool outputs (~80k tokens). Include ctx_reduce alongside your next tool call",
 		);
 		expect(
 			db
@@ -800,7 +806,7 @@ describe("maybeDeliverChannel2Pi", () => {
 		expect(capturedCustomType).toBe("magic-context:ceiling-nudge");
 		expect(capturedContent).toContain("<system-reminder>");
 		expect(capturedContent).toContain(
-			"Your next step: call ctx_reduce on the outputs you've already used (spent tool outputs (~75k tokens)). Then continue your task.",
+			"Include ctx_reduce alongside your next tool call for the outputs you've already used (spent tool outputs (~75k tokens)); if replying with no more tool calls, reply directly without ctx_reduce.",
 		);
 		expect(capturedContent).toContain("oldest reclaimable");
 		expect(getChannel2NudgeState(db, SESSION)).toBe("delivered");
