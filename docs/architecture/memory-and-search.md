@@ -64,7 +64,7 @@ Results the agent can already see are hidden: memories already rendered in `<ses
 
 ## The raw-message index
 
-`message-index.ts` keeps an FTS5 index of raw message text, maintained outside the search path: live `message.updated` events write incrementally, and an asynchronous reconciler fills gaps. A failed incremental write lowers a per-session dirty floor (`dirty_floor_ordinal`) so the reconciler rewinds and covers it. A session missing from the local OpenCode store is not evidence of deletion: other OpenCode instances can share the Magic Context store. Its data is retained unless explicitly deleted.
+`message-index.ts` keeps an FTS5 index of raw message text, maintained outside the search path: live `message.updated` events write incrementally, and an asynchronous reconciler fills gaps. A failed incremental write lowers a per-session dirty floor (`dirty_floor_ordinal`) so the reconciler rewinds and covers it. Under the Pi harness, when a real user message follows a terminal tool call and takes over the same raw ordinal previously occupied by a folded `synth-user-*` synthetic tool-result tail slot, `message-index.ts` removes the stale `synth-user-*` row in `message_history_source` at that ordinal, while `message-index-async.ts` keeps sessions ending on a `synth-user-*` tail out of `reconciledSessions`, re-checks and re-indexes the slot at the same watermark during warm/cold reconciliation, and catches up that prior slot if the next assistant's incremental `message_end` arrives first. A session missing from the local OpenCode store is not evidence of deletion: other OpenCode instances can share the Magic Context store. Its data is retained unless explicitly deleted.
 
 ## The git-commit index
 
