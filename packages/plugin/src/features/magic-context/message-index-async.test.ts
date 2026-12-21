@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
 import { BOOT_QUIET_MS, setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
 import * as logger from "../../shared/logger";
+import { _resetHarnessForTesting, getHarness, setHarness } from "../../shared/harness";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
@@ -134,6 +135,29 @@ describe("message-index-async", () => {
         setBootQuietPeriodForTests(null);
         closeQuietly(db);
         __resetMessageIndexAsyncForTests();
+    });
+
+    it("replaces a synthetic Pi tail at the same watermark on warm and cold reconciliation", async () => {
+        const previous = getHarness();
+        _resetHarnessForTesting();
+        setHarness("pi");
+        try {
+            for (const sid of ["warm", "cold"]) {
+                const messages = [message("a", 1, "first"), message("synth-user-call", 2, "")];
+                const reader = pagedReader(messages);
+                scheduleReconciliation(db, sid, reader);
+                await waitForCondition(() => getLastIndexedOrdinal(db, sid) === 2);
+                if (sid === "cold") clearSessionTracking(sid);
+                messages[1] = message("u", 2, "needle");
+                scheduleReconciliation(db, sid, reader);
+                await waitForCondition(() => isSessionReconciled(sid));
+                expect(countMessageRows(db, sid, "u")).toBe(1);
+                expect(db.prepare("SELECT message_id FROM message_history_source WHERE session_id=? AND message_ordinal=2").all(sid)).toEqual([{message_id: "u"}]);
+            }
+        } finally {
+            _resetHarnessForTesting();
+            setHarness(previous);
+        }
     });
 
     it("dedupes concurrent reconciliation schedules for one session", async () => {

@@ -1,4 +1,5 @@
 import { runSessionWarmupWorker } from "../../hooks/magic-context/raw-ordinal-warmup";
+import { readRawSessionMessagePage } from "../../hooks/magic-context/read-session-chunk";
 import type {
     RawMessage,
     RawMessageOrdinalAnchor,
@@ -263,6 +264,13 @@ function logReconciliationStall(sessionId: string, reason: string): void {
     sessionLog(sessionId, `message FTS reconciliation stalled: ${reason}; will retry`);
 }
 
+function hasSyntheticPiTail(db: Database, sessionId: string, ordinal: number): boolean {
+    return getHarness() === "pi" && ordinal > 0 && Boolean(db.prepare(
+        `SELECT 1 FROM message_history_source WHERE session_id = ? AND message_ordinal = ?
+         AND message_id GLOB 'synth-user-*'`,
+    ).get(sessionId, ordinal));
+}
+
 async function reconcileSessionIndex(
     db: Database,
     sessionId: string,
@@ -300,6 +308,15 @@ async function reconcileSessionIndex(
                         ? readMessages.getCount(sessionId)
                         : (fallbackSnapshot = fullReader?.(sessionId) ?? []).length;
             let cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
+            // A user following a terminal tool takes the *same* raw ordinal.
+            if (cursor <= finalWatermark && hasSyntheticPiTail(db, sessionId, cursor)) {
+                const tail = readMessages.readPage
+                    ? readMessages.readPage(sessionId, cursor - 1, 1, finalWatermark)[0]
+                    : fallbackSnapshot?.find((m) => m.ordinal === cursor);
+                if (tail?.ordinal === cursor && !tail.id.startsWith("synth-user-")) {
+                    withSqliteBackgroundWriter(() => indexSingleMessage(db, sessionId, tail));
+                }
+            }
             let after = cursor === previous?.count ? previous.after : undefined;
 
             while (cursor < finalWatermark) {
@@ -344,7 +361,9 @@ async function reconcileSessionIndex(
 
             if (getMessageIndexEpoch(sessionId) !== epoch) return;
             if (isMessageIndexReconciledThrough(db, sessionId, finalWatermark)) {
-                heapHolder.reconciledSessions.add(sessionId);
+                if (!hasSyntheticPiTail(db, sessionId, finalWatermark)) {
+                    heapHolder.reconciledSessions.add(sessionId);
+                }
                 rebuildingSessions.delete(sessionId);
                 if (revision !== undefined) {
                     // A rebase may already cover the entire store. Capture its last
@@ -499,6 +518,15 @@ export function scheduleIncrementalIndex(
                         }
 
                         const wasReconciled = heapHolder.reconciledSessions.delete(sessionId);
+                        // message_end can beat the context catch-up following a terminal call.
+                        if (!wasReconciled && message.role === "assistant" &&
+                            message.ordinal === currentWatermark + 1 &&
+                            hasSyntheticPiTail(db, sessionId, currentWatermark)) {
+                            const prior = readRawSessionMessagePage(sessionId, currentWatermark - 1, 1, currentWatermark)[0];
+                            if (prior?.ordinal === currentWatermark && !prior.id.startsWith("synth-user-")) {
+                                await indexSingleMessageOffThread(db, sessionId, prior);
+                            }
+                        }
                         await indexSingleMessageOffThread(db, sessionId, message);
                         if (
                             (sessionEpochs.get(sessionId) ?? 0) !== epoch ||

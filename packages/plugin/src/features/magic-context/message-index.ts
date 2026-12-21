@@ -598,6 +598,14 @@ function indexSingleMessageInTransaction(
 
         // A covered ordinal is a same-ID edit/redaction. Replace that one FTS
         // document without moving the contiguous watermark.
+        if (message.role === "user" && getHarness() === "pi" && !message.id.startsWith("synth-user-")) {
+            // A folded tool-only slot has no FTS row. Its source key must not
+            // survive alongside the real user that just took over the ordinal.
+            db.prepare(
+                `DELETE FROM message_history_source WHERE session_id = ? AND message_ordinal = ?
+                 AND message_id GLOB 'synth-user-*'`,
+            ).run(sessionId, message.ordinal);
+        }
         getDeleteMessageFtsStatement(db).run(sessionId, message.id);
         getDeleteMessageFtsMapStatement(db).run(sessionId, sessionId, message.id);
         const content = writeMessageSource(db, sessionId, source, now);
