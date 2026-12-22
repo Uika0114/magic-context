@@ -218,6 +218,13 @@ describe("controlled host", () => {
 				}).lastCompartmentEndOrdinal,
 			).toBe(1);
 			expect(convertEntriesToRawMessages(branch, 1).at(-1).ordinal).toBe(2);
+			const beforeFirst = createCtxExpandTool({ db, lineage: true });
+			const crossing = await invoke(beforeFirst, { start: 1, end: 2 });
+			expect(crossing).toContain("landmark old");
+			expect(crossing).not.toContain("landmark new");
+			expect(await invoke(beforeFirst, { start: 2, end: 2 })).toContain(
+				"live tail",
+			);
 			archive("now", 2, "landmark new");
 			archive("foreign", 1, "landmark unauthorized");
 			recordSessionLineage(db, "reset", [segment("reset", 0, "another")]);
@@ -258,6 +265,14 @@ describe("controlled host", () => {
 				},
 			});
 			expect(await invoke(external, { message: 1 })).toContain("original");
+
+			const next = { ...segment("next", 2), host: "hermes" as const };
+			recordSessionLineage(db, "next", [...segments, next]);
+			expect(() => recordSessionLineage(db, "now", segments)).toThrow(
+				"Lineage ownership conflict",
+			);
+			expect(readSessionLineage(db, "now")).toEqual(segments);
+			expect(readSessionLineage(db, "next")).toEqual([...segments, next]);
 		} finally {
 			db.close();
 		}

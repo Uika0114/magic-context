@@ -18,11 +18,6 @@
  */
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import {
-	readSessionLineage,
-	expandArchive,
-	type ArchiveReader,
-} from "../session-lineage";
 import { getLastCompartmentEndMessage } from "@magic-context/core/features/magic-context/compartment-storage";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
@@ -49,6 +44,11 @@ import {
 	resolvePiOrdinalAlignmentForContext,
 } from "../pi-ordinal-alignment";
 import { readPiSessionMessages } from "../read-session-pi";
+import {
+	type ArchiveReader,
+	expandArchive,
+	readSessionLineage,
+} from "../session-lineage";
 import { piRecoveryAttachments } from "./expand-attachments";
 
 const ParamsSchema = Type.Object(
@@ -168,7 +168,7 @@ export function createCtxExpandTool(
 					);
 				}
 				let previous = "";
-				let firstCurrent = 1;
+				let firstCurrent = 0; // No sealed prefix on standalone Pi.
 				let remaining: number = CTX_EXPAND_TOKEN_BUDGET;
 				if (deps.lineage) {
 					const segments = readSessionLineage(deps.db, sessionId);
@@ -191,6 +191,28 @@ export function createCtxExpandTool(
 					}
 				}
 
+				let requestedStart: number;
+				let effectiveEnd: number;
+				if (mode.kind === "message") {
+					requestedStart = mode.message;
+					effectiveEnd = mode.message;
+				} else {
+					requestedStart = Math.max(mode.start, firstCurrent);
+					// A cutover seals the previous volume even before the first Pi
+					// compartment. Standalone Pi keeps -1 (no clamp) until compaction.
+					const boundary = getLastCompartmentEndMessage(deps.db, sessionId);
+					const lastCompartmentEnd = Math.max(boundary, firstCurrent - 1);
+					if (lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd) {
+						return ok(
+							`${previous}Range ${requestedStart}-${mode.end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
+						);
+					}
+					effectiveEnd =
+						lastCompartmentEnd >= 0
+							? Math.min(mode.end, lastCompartmentEnd)
+							: mode.end;
+				}
+
 				// Stored ordinals must be aligned before reading branch messages, or
 				// the same number could show a different message. Archived text keeps
 				// its stored coordinates and can be recovered without branch alignment.
@@ -203,10 +225,8 @@ export function createCtxExpandTool(
 					const archived = renderSearchArchive(
 						deps.db,
 						sessionId,
-						mode.kind === "message"
-							? mode.message
-							: Math.max(mode.start, firstCurrent),
-						mode.kind === "message" ? mode.message : mode.end,
+						requestedStart,
+						effectiveEnd,
 						remaining,
 						true,
 					);
@@ -238,21 +258,6 @@ export function createCtxExpandTool(
 					);
 				}
 				const { end, verbose } = mode;
-				const requestedStart = Math.max(mode.start, firstCurrent);
-
-				// Clamp to the last compartment boundary (parity with OpenCode +
-				// ctx_search): messages after it are the live tail already visible
-				// to the agent, so re-expanding them wastes output tokens. -1 = no
-				// compartments yet → nothing compacted, so don't clamp.
-				const boundary = getLastCompartmentEndMessage(deps.db, sessionId);
-				const lastCompartmentEnd = boundary < firstCurrent ? -1 : boundary;
-				if (lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd) {
-					return ok(
-						`${previous}Range ${requestedStart}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
-					);
-				}
-				const effectiveEnd =
-					lastCompartmentEnd >= 0 ? Math.min(end, lastCompartmentEnd) : end;
 				const archived = renderSearchArchive(
 					deps.db,
 					sessionId,

@@ -61,7 +61,7 @@ export function recordSessionLineage(
 				global_ordinal_offset,
 			);
 		}
-		const saved = readSessionLineage(db, current);
+		const saved = readRootLineage(db, current);
 		if (
 			saved.length !== segments.length ||
 			saved.some(
@@ -77,17 +77,26 @@ export function recordSessionLineage(
 	enableSessionLineage(db);
 }
 
+function readRootLineage(db: Database, current: string): SessionSegment[] {
+	const rows = db
+		.prepare(`SELECT s.logical_root,s.physical_session,s.host,s.global_ordinal_offset
+		FROM mc_session_lineage s JOIN mc_session_lineage a ON a.logical_root=s.logical_root
+		WHERE a.physical_session=? ORDER BY s.generation`)
+		.all(current) as SessionSegment[];
+	if (!rows.length) throw new Error("No authorized session lineage");
+	return rows;
+}
+
+// Writers must match the latest tip; readers never gain access to successors.
 export function readSessionLineage(
 	db: Database,
 	current: string,
 ): SessionSegment[] {
-	const rows = db
-		.prepare(`SELECT s.logical_root,s.physical_session,s.host,s.global_ordinal_offset
-		FROM mc_session_lineage s JOIN mc_session_lineage a ON a.logical_root=s.logical_root
-		WHERE a.physical_session=? AND s.generation<=a.generation ORDER BY s.generation`)
-		.all(current) as SessionSegment[];
-	if (!rows.length) throw new Error("No authorized session lineage");
-	return rows;
+	const rows = readRootLineage(db, current);
+	return rows.slice(
+		0,
+		rows.findIndex((s) => s.physical_session === current) + 1,
+	);
 }
 
 /** Never install a predecessor in Pi's live RawMessageProvider slot. */
