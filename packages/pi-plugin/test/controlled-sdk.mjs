@@ -11,8 +11,6 @@ process.chdir(cwd);
 for (const name of [
 	"TEMP",
 	"TMP",
-	"HOME",
-	"USERPROFILE",
 	"XDG_DATA_HOME",
 	"XDG_CONFIG_HOME",
 	"MAGIC_CONTEXT_TEST_DATA_DIR",
@@ -20,6 +18,7 @@ for (const name of [
 	"PI_CODING_AGENT_DIR",
 ])
 	process.env[name] = cwd;
+process.env.HOME = process.env.USERPROFILE = mkdtempSync(join(cwd, "home-"));
 globalThis.fetch = () => {
 	throw Error("unexpected network");
 };
@@ -188,6 +187,7 @@ requests.length = 0;
 const [a] = await ask(session);
 assert.equal(a[0].sections.frozen, "<frozen>\nA\n</frozen>");
 assert.equal(snapshots().length, 1);
+assert.equal(snapshots()[0].data.systemSha256, evidence[0].systemSha256);
 assert.equal(refreshes, 1);
 assert.equal(evidence[0].reserveTurnTokens, 0);
 const tools = session.getAllTools().map((t) => t.name);
@@ -276,33 +276,35 @@ const restored = SessionManager.open(file);
 const cold = await open(restored);
 const [reopened] = await ask(cold);
 check(reopened, "B");
-revision = "C";
-force();
-await ask(cold, "error");
-assert.equal(
-	restored.getBranch().filter((e) => e.customType === "mc.frozen-sections.v1")
-		.length,
-	2,
-);
-revision = "D";
-force();
-await ask(cold, "aborted");
-assert.equal(
-	restored.getBranch().filter((e) => e.customType === "mc.frozen-sections.v1")
-		.length,
-	2,
-);
-revision = "A";
+for (const [candidate, reason] of [["C", "error"], ["D", "aborted"]]) {
+	revision = candidate;
+	const before = refreshes;
+	force();
+	const [failed] = await ask(cold, reason);
+	assert.equal(failed[0].sections.frozen, `<frozen>\n${candidate}\n</frozen>`);
+	assert.equal(refreshes, before + 1);
+	const [ordinary] = await ask(cold);
+	check(ordinary, "B");
+	assert.equal(refreshes, before + 1);
+	assert.equal(
+		restored.getBranch().filter((e) => e.customType === "mc.frozen-sections.v1").length,
+		2,
+	);
+}
+const beforeNavigation = refreshes;
 assert.equal((await cold.navigateTree(snapshots()[0].id)).cancelled, false);
 restored.appendCustomEntry("branch-anchor", {});
 const [old] = await ask(cold);
 check(old, "A");
+assert.equal(refreshes, beforeNavigation);
 const state = () => db.prepare("select count(*) n from session_meta").get().n;
 physical = { ...model, id: "backup", contextWindow: 81400 };
 const [fallback] = await ask(cold);
 assert.equal(evidence.at(-1).model, "offline/backup");
 assert.equal(evidence.at(-1).contextWindow, 81400);
-check(fallback, "A");
+// A real model change still materializes the latest revision.
+check(fallback, "D");
+assert.equal(refreshes, beforeNavigation + 1);
 const n = state();
 await ask(incognito);
 assert.equal(state(), n);
@@ -326,7 +328,45 @@ assert.deepEqual(errors, []);
 assert.equal(state(), n + 1);
 await home.dispose();
 await cold.dispose();
+// No binding during installation, no before_agent_start to seed reference files.
+let active = false;
+const summaries = [];
+const reopenedForWrapup = await open(SessionManager.open(file), {
+	...options,
+	binding() {
+		assert(active, "binding requested before session activation");
+		return {
+			model,
+			historian: {
+				model: "playground/historian",
+				contextWindow: 128000,
+				fallbackModels: ["playground/backup"],
+				contextWindows: { "playground/backup": 100000 },
+				async complete(request) {
+					summaries.push(request);
+					const [, start, end] = [
+						...request.userMessage.matchAll(/Messages (\d+)-(\d+):/g),
+					].at(-1);
+					return {
+						ok: true,
+						assistantText: `<compartment start="${start}" end="${end}" title="cold"><p1>Offline wrapup.</p1></compartment>`,
+						durationMs: 1,
+					};
+				},
+			},
+		};
+	},
+	references: () => ({ session_context: "fresh-cold-reference" }),
+});
+active = true;
+await reopenedForWrapup.prompt("/ctx-wrapup 1");
+assert.deepEqual(errors, []);
+assert.ok(summaries.length > 0);
+assert.equal(summaries[0].model, "playground/historian");
+assert.match(summaries[0].userMessage, /fresh-cold-reference/);
+assert.equal(reopenedForWrapup.sessionManager.getBranch().at(-1).data.level, "success");
+await reopenedForWrapup.dispose();
 db.close();
 console.log(
-	"G1/MC OK: A -> B materialization, tool hop, next turn, cold resume, failed response",
+	"G1/MC OK: A -> B, tool hop, error/abort recovery, old branch, model switch, cold wrapup",
 );

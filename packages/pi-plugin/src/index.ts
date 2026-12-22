@@ -146,6 +146,7 @@ import {
 import {
 	auxiliaryRunner,
 	bindPiHost,
+	historianWindowResolver,
 	type BoundPiHost,
 	type PiHostOptions,
 } from "./controlled-host";
@@ -182,6 +183,7 @@ import {
 import { resolvePiCodingAgentModule } from "./dreamer/pi-session-api";
 import {
 	clearHistorianContextFiles,
+	type HistorianContextFiles,
 	rememberHistorianContextFiles,
 } from "./historian-context-files";
 import { registerCtxWrapupCommand } from "./commands/ctx-wrapup";
@@ -1236,6 +1238,7 @@ export function resolveHistorianFromConfig(
 	return {
 		runner: binding ? auxiliaryRunner(binding) : new PiSubagentRunner(),
 		controlled: !!host,
+		resolveHostContextLimit: binding ? historianWindowResolver(binding) : undefined,
 		rpMode: host?.rp_mode,
 		model,
 		modelConfigKey: resolved.primary?.sourceConfigKey,
@@ -1801,12 +1804,8 @@ async function startPiMagicContextRuntime(
 			hasDeprecatedProtectedTags?: boolean;
 		},
 	): ResolvedPiProjectDeps {
-		const hist = resolveHistorianFromConfig(
-			cfg,
-			PI_HARNESS_KIND,
-			undefined,
-			host,
-		);
+		// A controlled binding exists only during a live context pass or command.
+		const hist = host ? undefined : resolveHistorianFromConfig(cfg);
 		liveReaderFor(dir, cfg);
 		if (hist) {
 			hist.onStatusChange = (ctx) => {
@@ -2305,7 +2304,7 @@ async function startPiMagicContextRuntime(
 	// context, so the chain the historian will actually use is logged by
 	// reportPiModelChains at session start. Logging the configured model here
 	// would name a model that registry validation may still drop.
-	if (!bootProjectDeps.historianConfig) {
+	if (!host && !bootProjectDeps.historianConfig) {
 		info(
 			"registered historian trigger: DISABLED (configure the active harness's historian model in magic-context.jsonc)",
 		);
@@ -2329,7 +2328,7 @@ async function startPiMagicContextRuntime(
 	// command-surface parity with the OpenCode plugin. Their user-facing output
 	// uses model-invisible custom entries when the runtime can render them.
 	const recompRunner = host
-		? auxiliaryRunner(host.binding().historian)
+		? auxiliaryRunner(() => host.binding().historian)
 		: new PiSubagentRunner();
 	const wrapupRunner = host ? recompRunner : new PiSubagentRunner();
 	registerCtxStatusCommand(pi, {
@@ -2466,6 +2465,25 @@ async function startPiMagicContextRuntime(
 	});
 	info("registered /ctx-recomp");
 
+	function rememberReferences(
+		sessionId: string,
+		cwd: string,
+		files?: HistorianContextFiles,
+	) {
+		rememberHistorianContextFiles(
+			pi,
+			sessionId,
+			cwd,
+			files,
+			host
+				? {
+						references: host.references?.(host.owner_reference_allowed) ?? {},
+						ownerAllowed: host.owner_reference_allowed,
+					}
+				: undefined,
+		);
+	}
+
 	registerCtxWrapupCommand(pi, {
 		shutdownSignal: commandLifecycleController.signal,
 		db,
@@ -2490,7 +2508,8 @@ async function startPiMagicContextRuntime(
 		executeThresholdPercentage:
 			bootProjectDeps.config.execute_threshold_percentage,
 		executeThresholdTokens: bootProjectDeps.config.execute_threshold_tokens,
-		resolveRuntimeDeps: (ctx) => {
+		resolveRuntimeDeps: (ctx, sessionId) => {
+			if (host) rememberReferences(sessionId, ctx.cwd);
 			const current = resolveCurrentProjectDeps(ctx);
 			const fresh = historianRunConfig(
 				current.config,
@@ -2609,17 +2628,10 @@ async function startPiMagicContextRuntime(
 			event.systemPromptOptions?.contextFiles,
 		);
 		if (sessionId) {
-			rememberHistorianContextFiles(
-				pi,
+			rememberReferences(
 				sessionId,
 				ctx.cwd,
 				event.systemPromptOptions?.contextFiles,
-				host
-					? {
-							references: host.references?.(host.owner_reference_allowed) ?? {},
-							ownerAllowed: host.owner_reference_allowed,
-						}
-					: undefined,
 			);
 		}
 		// Match OpenCode's first-prompt lazy-load boundary so synchronous token

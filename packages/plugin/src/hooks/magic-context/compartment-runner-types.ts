@@ -171,6 +171,7 @@ export interface CompartmentRunnerDeps<
     model?: ModelInput;
     /** Known context limit for the same resolved historian model. Unknown means no producer guard. */
     historianContextLimit?: number;
+    resolveHostContextLimit?: (model: string) => number | undefined;
     /** Output reservation configured on the historian agent request. */
     historianMaxOutputTokens?: number;
     /** Resolved fallback chain for historian-family calls (historian + compressor). */

@@ -436,6 +436,7 @@ import {
 	shouldReclaimPiUpperEstimate,
 } from "./pi-fit-reclaim";
 import { registerHostRequests } from "./host-request";
+import { systemPromptFingerprint } from "@magic-context/core/shared/prompt-surface-runtime";
 import { processSystemPromptForCache } from "./system-prompt";
 import { captureHistorianContextFiles } from "./historian-context-files";
 import {
@@ -1760,6 +1761,7 @@ export interface PiHistorianOptions {
 	fallbackModels?: readonly ModelInput[];
 	/** Historian chunk budget derived from its context window. */
 	historianChunkTokens: number;
+	resolveHostContextLimit?: (model: string) => number | undefined;
 	/** Known context limit for the resolved historian model. */
 	historianContextLimit?: number;
 	/** Optional per-call timeout (default 600s). */
@@ -4963,14 +4965,33 @@ export function registerPiContextHandler(
 				if (hydration) await guardAwait(hydration);
 			}
 			if (hostRequest) {
-				const prompt = processSystemPromptForCache({
-					db: options.db,
-					sessionId,
-					systemPrompt: ctx.getSystemPrompt(),
-					isCacheBusting: false,
-				});
-				if (prompt.hashChanged)
-					signalPiSystemHashChange(sessionId, prompt.currentHash);
+				const systemPrompt = ctx.getSystemPrompt();
+				if (
+					systemHashForPass &&
+					systemHashForPass === hostRequest.confirmedSystemSha256
+				) {
+					// The session slot may still describe another branch or an unconfirmed
+					// request. Preserve independent M0 invalidations on the same baseline.
+					const hash = systemPromptFingerprint(systemPrompt);
+					const meta = getOrCreateSessionMeta(options.db, sessionId);
+					if (meta.systemPromptHash !== hash) {
+						updateSessionMeta(options.db, sessionId, {
+							systemPromptHash: hash,
+							cachedM0SystemHash: hash,
+							systemPromptTokens: estimateTokens(systemPrompt),
+						});
+					}
+					recordServedSystemHash();
+				} else {
+					const prompt = processSystemPromptForCache({
+						db: options.db,
+						sessionId,
+						systemPrompt,
+						isCacheBusting: false,
+					});
+					if (prompt.hashChanged)
+						signalPiSystemHashChange(sessionId, prompt.currentHash);
+				}
 			}
 			const deliveryModelKey = resolvePiContextModelKey(ctx);
 			if (!budget.sideTurn && deliveryModelKey) {
@@ -8611,7 +8632,7 @@ function spawnPiHistorianRun(args: {
 					historianModel: historian.model,
 					modelConfigKey: historian.modelConfigKey,
 					fallbackModels: historian.fallbackModels,
-					fallbackModelId,
+					fallbackModelId: historian.controlled ? undefined : fallbackModelId,
 					historianChunkTokens: historian.historianChunkTokens,
 					historianContextLimit: historian.historianContextLimit,
 					resolveHostOutputLimit: (model) => {
@@ -8623,6 +8644,8 @@ function spawnPiHistorianRun(args: {
 						)?.maxTokens;
 					},
 					resolveHostContextLimit: (model) => {
+						const bound = historian.resolveHostContextLimit?.(model);
+						if (bound !== undefined) return bound;
 						const slash = model.indexOf("/");
 						if (slash < 1) return undefined;
 						const window = ctx.modelRegistry?.find(

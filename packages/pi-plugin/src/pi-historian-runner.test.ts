@@ -993,17 +993,26 @@ describe("runPiHistorian", () => {
 	});
 
 	it("controlled in-process RP historian runs draft, repair, fallback and editor without project writes", async () => {
-		const { auxiliaryRunner } = await import("./controlled-host");
+		const { auxiliaryRunner, historianWindowResolver } =
+			await import("./controlled-host");
 		const calls = [];
 		const outputs = ["bad", "still bad", successXml(), successXml()];
-		const runner = auxiliaryRunner({
+		const binding: import("./controlled-host").HistorianBinding = {
+			fallbackModels: ["playground/backup"],
+			contextWindows: { "playground/backup": 128000 },
 			model: "test/model",
 			contextWindow: 200000,
 			complete: async (request) => {
 				calls.push(request);
 				return okRun(outputs.shift()!);
 			},
-		});
+		};
+		const runner = auxiliaryRunner(binding);
+		for (const model of ["chat/main", undefined]) {
+			expect(() => runner.run({ model, agent: "historian", systemPrompt: "", userMessage: "" }))
+				.toThrow("not authorized");
+		}
+		expect(calls).toHaveLength(0);
 		const { db } = await runHistorianWith({
 			runner,
 			controlled: true,
@@ -1017,13 +1026,15 @@ describe("runPiHistorian", () => {
 				eligibleEndMessageId: "m2",
 			}),
 			historianContextFiles: [{ path: "CSC", content: "authorized reference" }],
-			fallbackModels: ["fallback/model"],
+			fallbackModels: binding.fallbackModels,
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: historianWindowResolver(binding),
 		});
 		try {
 			expect(calls.map((c) => c.model)).toEqual([
 				"test/model",
 				"test/model",
-				"fallback/model",
+				"playground/backup",
 				"test/model",
 			]);
 			expect(
@@ -1033,6 +1044,7 @@ describe("runPiHistorian", () => {
 			).toBeTrue();
 			expect(calls[0].systemPrompt).toContain("RP 版");
 			expect(calls[0].userMessage).toContain("authorized reference");
+			expect(calls[2].userMessage).toContain("authorized reference");
 			expect(calls[2].userMessage).toBe(calls[1].userMessage);
 			expect(calls[3].systemPrompt).not.toBe(calls[0].systemPrompt);
 			expect(

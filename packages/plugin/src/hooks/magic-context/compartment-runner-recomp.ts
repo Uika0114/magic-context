@@ -403,6 +403,9 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             // the reference blocks below come from the same fit.
             const promptFit = fitRecompHistorianPrompt({
                 model: deps.model,
+                resolveHostContextLimit: deps.resolveHostContextLimit,
+                fallbackModels: deps.fallbackModels,
+                maxOutputTokens: deps.historianMaxOutputTokens,
                 fallbackModelId: deps.fallbackModelId,
                 language: deps.language,
                 requestedChunkTokens: currentTokenBudget,

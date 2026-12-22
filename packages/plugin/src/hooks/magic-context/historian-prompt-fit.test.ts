@@ -9,7 +9,11 @@ import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { Database } from "../../shared/sqlite";
 import { buildCompartmentAgentPrompt, COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
 import { calibrationForModelKey, providerMass } from "./decision-calibration";
-import { fitHistorianPrompt, type HistorianPromptFitArgs } from "./historian-prompt-fit";
+import {
+    fitHistorianPrompt,
+    fitRecompHistorianPrompt,
+    type HistorianPromptFitArgs,
+} from "./historian-prompt-fit";
 import { materializeM0 } from "./inject-compartments";
 import {
     PRODUCER_WINDOW_REFUSAL_MARGIN,
@@ -21,6 +25,24 @@ import { estimateTokens } from "./read-session-formatting";
 import { buildReferenceBlocks, type ReferenceCompartment } from "./reference-retrieval";
 
 const MODEL = "test/unknown-historian";
+
+test("recomp sizes the shared draft for the smaller host fallback window", () => {
+    const fit = fitRecompHistorianPrompt({
+        model: "playground/main",
+        fallbackModels: ["playground/backup"],
+        resolveHostContextLimit: (key) => key === "playground/main" ? 200_000 : 64_000,
+        maxOutputTokens: 4096,
+        requestedChunkTokens: 80_000,
+        sessionId: "recomp-host",
+        chunkStart: 1,
+        lastOrdinal: 50,
+        sessionCompartments: [],
+    });
+    if (!fit.ok) throw new Error(fit.reason);
+    expect(fit.guarded).toBe(true);
+    expect(fit.chunkTokens).toBeLessThan(32_000);
+    expect(fit.chunkTokens).toBeGreaterThan(0);
+});
 
 function memory(index: number, words = 40): Memory {
     return {

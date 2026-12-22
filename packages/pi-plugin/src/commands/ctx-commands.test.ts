@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as compartments from "@magic-context/core/hooks/magic-context/compartment-runner";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import { replaceAllCompartmentState } from "@magic-context/core/features/magic-context/compartment-storage";
 import { writeTaskScheduleState } from "@magic-context/core/features/magic-context/dreamer/storage-task-schedule";
@@ -616,6 +617,39 @@ describe("Pi Magic Context commands", () => {
 			expect(JSON.stringify(sent[0]).includes("evaluate-smart-notes")).toBe(
 				enabled,
 			);
+		}
+	});
+
+	it("keeps the chat model out of a controlled recomp", async () => {
+		const db = createDb();
+		const { pi, handlers } = createMockPi();
+		const execute = spyOn(compartments, "executeContextRecompWithResult")
+			.mockResolvedValue({ published: false, message: "offline" });
+		try {
+			const resolveHostContextLimit = () => 128000;
+			registerCtxRecompCommand(pi as never, {
+				db,
+				controlled: true,
+				runner: {} as never,
+				historianModel: "playground/historian",
+				resolveHostContextLimit,
+				historianChunkTokens: 32000,
+				memoryEnabled: false,
+				autoPromote: false,
+			});
+			const ctx = createCtx("controlled-recomp");
+			ctx.model = { provider: "chat", id: "main" };
+			const invoke = handlers.get("ctx-recomp")!;
+			await invoke("", ctx);
+			await invoke("", ctx);
+			await awaitInFlightRecomps();
+			expect(execute.mock.calls[0][0]).toMatchObject({
+				fallbackModelId: undefined,
+				resolveHostContextLimit,
+			});
+		} finally {
+			execute.mockRestore();
+			db.close();
 		}
 	});
 

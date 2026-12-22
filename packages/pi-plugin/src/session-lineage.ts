@@ -100,6 +100,10 @@ export async function expandArchive(
 	read?: ArchiveReader,
 ) {
 	const lines: string[] = [];
+	const missing: number[] = [];
+	const missingNotice = () => missing.length
+		? `Missing archive ordinals: ${missing.join(", ")}; no live messages substituted.\n`
+		: "";
 	for (let i = 0; i + 1 < segments.length; i++) {
 		const segment = segments[i];
 		const from = Math.max(start, segment.global_ordinal_offset + 1);
@@ -129,19 +133,22 @@ export async function expandArchive(
 		}
 		for (let ordinal = from; ordinal <= to; ordinal++) {
 			const row = indexed.get(ordinal);
-			if (!row?.text)
-				return {
-					error: `Missing archive message at ordinal ${ordinal}; no live message substituted.`,
-				};
+			if (row === undefined || row.text === null) {
+				missing.push(ordinal);
+				continue;
+			}
 			const line = `[${ordinal}] ${row.role}: ${row.text}\n`;
 			budget -= estimateTokens(line);
 			if (budget < 0 && lines.length)
 				return {
-					text: `${lines.join("")}Truncated; resume at ${ordinal}.`,
+					text: `${missingNotice()}${lines.join("")}Truncated; resume at ${ordinal}.`,
 					truncated: true,
 				};
 			lines.push(line);
 		}
 	}
-	return { text: lines.join(""), budget };
+	const notice = missingNotice();
+	if (!lines.length && notice && end <= segments.at(-1)!.global_ordinal_offset)
+		return { error: notice.trimEnd() };
+	return { text: notice + lines.join(""), budget: budget - estimateTokens(notice) };
 }

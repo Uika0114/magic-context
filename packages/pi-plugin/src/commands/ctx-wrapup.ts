@@ -60,6 +60,7 @@ export interface RegisterCtxWrapupDeps {
 	db: ContextDatabase;
 	runner: SubagentRunner;
 	controlled?: boolean;
+	resolveHostContextLimit?: (model: string) => number | undefined;
 	rpMode?: boolean;
 	historianContextLimit?: number;
 	historianModel: string | undefined;
@@ -85,7 +86,7 @@ export interface RegisterCtxWrapupDeps {
 	};
 	runPiHistorianForWrapup?: typeof runPiHistorian;
 	wrapupLeaseWaitTimeoutMs?: number;
-	resolveRuntimeDeps?: (ctx: { cwd: string }) => CtxWrapupRuntimeDeps;
+	resolveRuntimeDeps?: (ctx: { cwd: string }, sessionId: string) => CtxWrapupRuntimeDeps;
 	compactionOff?: boolean;
 	shutdownSignal?: AbortSignal;
 }
@@ -152,7 +153,7 @@ export function registerCtxWrapupCommand(
 				return;
 			}
 			const currentDeps = {
-				...(deps.resolveRuntimeDeps?.(ctx) ?? deps),
+				...(deps.resolveRuntimeDeps?.(ctx, sessionId) ?? deps),
 				shutdownSignal: deps.shutdownSignal,
 			};
 			if (currentDeps.compactionOff) {
@@ -488,7 +489,8 @@ export async function runPiWrapup(
 						signal: deps.shutdownSignal,
 						historianModel: deps.historianModel as string,
 						fallbackModels: deps.historianFallbacks,
-						fallbackModelId: modelKey,
+						fallbackModelId: deps.controlled ? undefined : modelKey,
+						resolveHostContextLimit: deps.resolveHostContextLimit,
 						historianChunkTokens: deps.historianChunkTokens,
 						boundarySnapshot: plan.snapshot,
 						refreshBoundarySnapshot: () =>

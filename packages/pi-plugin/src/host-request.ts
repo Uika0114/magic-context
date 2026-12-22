@@ -55,6 +55,10 @@ export interface FrozenSections {
 	refresh(): SectionPatch;
 }
 export const FROZEN_SNAPSHOT = "mc.frozen-sections.v1";
+interface FrozenSnapshot {
+	sections: SectionPatch;
+	systemSha256: string;
+}
 export interface ContextEvidence {
 	sessionId: string;
 	inputLeaf: string | null;
@@ -121,7 +125,8 @@ export function registerHostRequests(
 ) {
 	let current: SectionPatch | undefined;
 	let initial = false;
-	let pending: { leaf: string | null; sections: SectionPatch } | undefined;
+	let confirmedSystemSha256: string | undefined;
+	let pending: { leaf: string | null; snapshot: FrozenSnapshot } | undefined;
 	const indexed = new Map<string, string>();
 	function reconcileReceipts(ctx: ExtensionContext) {
 		const branch = ctx.sessionManager.getBranch();
@@ -174,8 +179,16 @@ export function registerHostRequests(
 			.reverse()
 			.find((e) => e.type === "custom" && e.customType === FROZEN_SNAPSHOT);
 		initial = !saved;
+		confirmedSystemSha256 = undefined;
 		if (saved?.type === "custom") {
-			current = saved.data as SectionPatch;
+			// Earlier v1 entries persisted just the patch, with no confirmed fingerprint.
+			const data = saved.data as FrozenSnapshot | SectionPatch;
+			if (data.sections && typeof data.sections === "object") {
+				current = data.sections;
+				confirmedSystemSha256 = data.systemSha256 ?? undefined;
+			} else {
+				current = data as SectionPatch;
+			}
 			(
 				event as typeof event & {
 					restoreSystemPromptSections(patch: SectionPatch): void;
@@ -205,13 +218,14 @@ export function registerHostRequests(
 		)
 			return;
 		initial = false;
+		confirmedSystemSha256 = candidate.snapshot.systemSha256;
 		return {
 			entries: [
 				...event.entries,
 				{
 					type: "custom",
 					customType: FROZEN_SNAPSHOT,
-					data: candidate.sections,
+					data: candidate.snapshot,
 				},
 			],
 		};
@@ -244,6 +258,7 @@ export function registerHostRequests(
 		};
 		return {
 			reserved,
+			confirmedSystemSha256,
 			refresh() {
 				if (!host.frozen) return;
 				const patch = host.frozen.refresh();
@@ -326,7 +341,7 @@ export function registerHostRequests(
 					),
 				});
 				if (current && eligible && (initial || refreshed))
-					pending = { leaf, sections: current };
+					pending = { leaf, snapshot: { sections: current, systemSha256 } };
 			},
 		};
 	};

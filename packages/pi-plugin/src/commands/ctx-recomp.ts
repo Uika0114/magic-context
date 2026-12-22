@@ -54,6 +54,8 @@ export interface CtxRecompRuntimeDeps {
 	db: ContextDatabase;
 	runner: SubagentRunner;
 	rpMode?: boolean;
+	controlled?: boolean;
+	resolveHostContextLimit?: (model: string) => number | undefined;
 	historianModel: string | undefined;
 	historianChunkTokens: number;
 	historianFallbacks?: readonly ModelInput[];
@@ -199,7 +201,7 @@ export function registerCtxRecompCommand(
 			});
 
 			const cwd = ctx.cwd;
-			const fallbackModelId = ctx.model
+			const fallbackModelId = !currentDeps.controlled && ctx.model
 				? `${ctx.model.provider}/${ctx.model.id}`
 				: undefined;
 			const snapshot = readPiSessionSnapshot(
@@ -269,6 +271,8 @@ export function registerCtxRecompCommand(
 							fallbackModels: currentDeps.historianFallbacks,
 							language: currentDeps.language,
 							fallbackModelId,
+							resolveHostContextLimit: currentDeps.resolveHostContextLimit,
+							historianMaxOutputTokens: currentDeps.historianMaxOutputTokens,
 						},
 						parsed.kind === "partial" ? { range: parsed.range } : {},
 					);

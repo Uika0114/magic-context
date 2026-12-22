@@ -32,11 +32,11 @@ describe("private Pi candidate metadata", () => {
 
 	it("pins the complete development SDK and keeps old compatibility fixtures", () => {
 		for (const name of sdkNames) {
-			expect(manifest.devDependencies[`@earendil-works/${name}`]).toBe("1.0.0");
+			expect(manifest.devDependencies[`@earendil-works/${name}`]).toBe("1.8.0");
 		}
-		for (const name of ["pi-coding-agent", "pi-tui"]) {
+		for (const name of ["pi-coding-agent", "pi-tui", "pi-ai"]) {
 			expect(manifest.peerDependencies[`@earendil-works/${name}`]).toBe(
-				"1.0.0",
+				">=1.8.0",
 			);
 			expect(
 				manifest.peerDependenciesMeta[`@earendil-works/${name}`].optional,

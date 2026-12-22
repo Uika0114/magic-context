@@ -239,6 +239,20 @@ function deps(
 }
 
 describe("Pi /ctx-wrapup", () => {
+	it("does not offer the chat model to a controlled wrapup", async () => {
+		const db = createDb();
+		try {
+			const session = "controlled-wrapup";
+			const options = deps(db, { controlled: true });
+			await runPiWrapup(pi().api, options, ctx(session), session, 2);
+			expect(options.runPiHistorianForWrapup).toHaveBeenCalledWith(
+				expect.objectContaining({ fallbackModelId: undefined }),
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("parses optional positive messages_to_keep", () => {
 		expect(parseWrapupArgs("")).toEqual({ ok: true, messagesToKeep: 20 });
 		expect(parseWrapupArgs(" 7 ")).toEqual({ ok: true, messagesToKeep: 7 });

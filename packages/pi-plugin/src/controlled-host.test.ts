@@ -2,7 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
-import { indexSingleMessage } from "@magic-context/core/features/magic-context/message-index";
+import {
+	indexSingleMessage,
+	MESSAGE_INDEX_MAX_FTS_BYTES,
+} from "@magic-context/core/features/magic-context/message-index";
 import { renderCompartmentAtTier } from "@magic-context/core/hooks/magic-context/decay-render";
 import { resolveBoundaryContext } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
 import { __test as internals } from "./context-handler";
@@ -242,6 +245,9 @@ describe("controlled host", () => {
 			const missing = await invoke(expand, { message: 1 });
 			expect(missing).toContain("Missing archive");
 			expect(missing).not.toContain("landmark new");
+			const mixed = await invoke(expand, { start: 1, end: 2 });
+			expect(mixed).toMatch(/^Missing archive ordinals: 1;/);
+			expect(mixed).toContain("landmark new");
 			const external = createCtxExpandTool({
 				db,
 				lineage: true,
@@ -252,6 +258,53 @@ describe("controlled host", () => {
 				},
 			});
 			expect(await invoke(external, { message: 1 })).toContain("original");
+		} finally {
+			db.close();
+		}
+	});
+	it("keeps empty archive bodies and surrounding hits when oversized text is unavailable", async () => {
+		const db = createTestDb();
+		try {
+			const bodies = ["before", "x".repeat(MESSAGE_INDEX_MAX_FTS_BYTES + 1), "", "after"];
+			for (const [i, text] of bodies.entries()) {
+				indexSingleMessage(db, "old", {
+					id: `old-${i + 1}`,
+					role: "user",
+					ordinal: i + 1,
+					parts: [{ type: "text", text }],
+				});
+			}
+			appendCompartments(db, "old", [
+				{
+					sequence: 1,
+					startMessage: 1,
+					endMessage: 5,
+					startMessageId: "old-1",
+					endMessageId: "old-5",
+					title: "old",
+					content: "summary",
+					p1: "summary",
+				},
+			]);
+			recordSessionLineage(db, "now", [segment("old", 0), segment("now", 5)]);
+			const expand = createCtxExpandTool({
+				db,
+				lineage: true,
+				readArchive: async (_, range) => {
+					expect(range.archiveOnly).toBe(true);
+					return [{ ordinal: 3, id: "old-3", role: "user", text: "" }];
+				},
+			});
+			const result = await invoke(expand, { start: 1, end: 5 });
+			expect(result).toMatch(/^Missing archive ordinals: 2, 5;/);
+			expect(result).toContain("[1] user: before\n[3] user: \n[4] user: after");
+			expect(result).not.toContain("landmark new");
+			expect(await invoke(expand, { message: 3 })).toContain("[3] user:");
+			const missing = await invoke(createCtxExpandTool({ db, lineage: true }), {
+				start: 2,
+				end: 3,
+			});
+			expect(missing).toMatch(/^Missing archive ordinals: 2, 3;/);
 		} finally {
 			db.close();
 		}

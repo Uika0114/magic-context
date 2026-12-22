@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import type {
 	SubagentRunner,
 	SubagentRunOptions,
@@ -24,6 +25,8 @@ export interface HistorianBinding {
 	model: string;
 	contextWindow: number;
 	fallbackModels?: string[];
+	/** Context windows keyed by the fallback provider/model route, not the chat model. */
+	contextWindows?: Readonly<Record<string, number>>;
 	complete(
 		request: Pick<
 			SubagentRunOptions,
@@ -71,8 +74,20 @@ export function bindPiHost(options: PiHostOptions) {
 }
 export type BoundPiHost = ReturnType<typeof bindPiHost>;
 
+export function historianWindowResolver(binding: HistorianBinding) {
+	const windows = new Map<string, number>();
+	for (const model of binding.fallbackModels ?? []) {
+		const window = binding.contextWindows?.[model];
+		if (window !== undefined) windows.set(piModelRefToCanonical(model), window);
+	}
+	windows.set(piModelRefToCanonical(binding.model), binding.contextWindow);
+	return (model: string) => windows.get(piModelRefToCanonical(model));
+}
+
 /** No session, resource loader, CLI, or executable tool budget. One binding per run. */
-export function auxiliaryRunner(binding: HistorianBinding): SubagentRunner {
+export function auxiliaryRunner(
+	source: HistorianBinding | (() => HistorianBinding),
+): SubagentRunner {
 	return {
 		harness: "pi",
 		run({
@@ -85,10 +100,14 @@ export function auxiliaryRunner(binding: HistorianBinding): SubagentRunner {
 			timeoutMs,
 			thinkingLevel,
 		}) {
+			const binding = typeof source === "function" ? source() : source;
+			if (!model || (model !== binding.model && !binding.fallbackModels?.includes(model))) {
+				throw new Error(`Model ${model} is not authorized for auxiliary.mc_historian`);
+			}
 			return binding.complete({
 				slot: "auxiliary.mc_historian",
 				tools: [],
-				model: model ?? binding.model,
+				model,
 				systemPrompt,
 				userMessage,
 				temperature,

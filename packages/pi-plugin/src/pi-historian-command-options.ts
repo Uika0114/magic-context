@@ -14,6 +14,7 @@ export function buildPiHistorianCommandOptions(
 		historianModel: historian?.model,
 		rpMode: historian?.rpMode,
 		controlled: historian?.controlled,
+		resolveHostContextLimit: historian?.resolveHostContextLimit,
 		historianContextLimit: historian?.historianContextLimit,
 		historianChunkTokens:
 			historian?.historianChunkTokens ??

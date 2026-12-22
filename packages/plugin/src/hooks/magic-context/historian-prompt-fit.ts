@@ -186,13 +186,16 @@ export type HistorianPromptFit =
 
 /**
  * Fit a recomp prompt (rebuilds compartments only: no memory block, no fact
- * extraction) to the window of the model the recomp's first attempt runs on.
+ * extraction) to the first model and any additional host-supplied windows.
  * It is measured against the main historian system prompt, which is what the
  * pre-send window check counts for recomp prompts too.
  */
 export function fitRecompHistorianPrompt(args: {
     model?: ModelInput;
     fallbackModelId?: string;
+    fallbackModels?: readonly ModelInput[];
+    resolveHostContextLimit?: (model: string) => number | undefined;
+    maxOutputTokens?: number;
     language?: string;
     requestedChunkTokens: number;
     sessionId: string;
@@ -201,8 +204,20 @@ export function fitRecompHistorianPrompt(args: {
     sessionCompartments: ReferenceCompartment[];
 }): HistorianPromptFit {
     const modelKey = toModelEntry(args.model)?.model ?? args.fallbackModelId;
+    const windowFor = (key?: string): HistorianProducerWindow => {
+        const context = key && args.resolveHostContextLimit?.(key);
+        if (!context) return resolveHistorianProducerWindow(key, undefined);
+        return {
+            modelKey: key,
+            contextLimitTokens: context,
+            maxOutputTokens: historianProducerReserve(context, args.maxOutputTokens, undefined),
+        };
+    };
     return fitHistorianPrompt({
-        window: resolveHistorianProducerWindow(modelKey, undefined),
+        window: windowFor(modelKey),
+        fallbackWindows: args.resolveHostContextLimit
+            ? args.fallbackModels?.map((model) => windowFor(toModelEntry(model)?.model))
+            : undefined,
         systemPrompt: withContentLanguageDirective(COMPARTMENT_AGENT_SYSTEM_PROMPT, args.language),
         requestedChunkTokens: args.requestedChunkTokens,
         sessionId: args.sessionId,
