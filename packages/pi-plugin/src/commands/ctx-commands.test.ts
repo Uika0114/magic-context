@@ -623,8 +623,10 @@ describe("Pi Magic Context commands", () => {
 	it("keeps the chat model out of a controlled recomp", async () => {
 		const db = createDb();
 		const { pi, handlers } = createMockPi();
-		const execute = spyOn(compartments, "executeContextRecompWithResult")
-			.mockResolvedValue({ published: false, message: "offline" });
+		const execute = spyOn(
+			compartments,
+			"executeContextRecompWithResult",
+		).mockResolvedValue({ published: false, message: "offline" });
 		try {
 			const resolveHostContextLimit = () => 128000;
 			registerCtxRecompCommand(pi as never, {

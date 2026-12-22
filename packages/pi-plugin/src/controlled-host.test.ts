@@ -265,7 +265,12 @@ describe("controlled host", () => {
 	it("keeps empty archive bodies and surrounding hits when oversized text is unavailable", async () => {
 		const db = createTestDb();
 		try {
-			const bodies = ["before", "x".repeat(MESSAGE_INDEX_MAX_FTS_BYTES + 1), "", "after"];
+			const bodies = [
+				"before",
+				"x".repeat(MESSAGE_INDEX_MAX_FTS_BYTES + 1),
+				"",
+				"after",
+			];
 			for (const [i, text] of bodies.entries()) {
 				indexSingleMessage(db, "old", {
 					id: `old-${i + 1}`,

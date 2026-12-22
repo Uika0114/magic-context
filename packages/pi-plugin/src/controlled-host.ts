@@ -101,8 +101,13 @@ export function auxiliaryRunner(
 			thinkingLevel,
 		}) {
 			const binding = typeof source === "function" ? source() : source;
-			if (!model || (model !== binding.model && !binding.fallbackModels?.includes(model))) {
-				throw new Error(`Model ${model} is not authorized for auxiliary.mc_historian`);
+			if (
+				!model ||
+				(model !== binding.model && !binding.fallbackModels?.includes(model))
+			) {
+				throw new Error(
+					`Model ${model} is not authorized for auxiliary.mc_historian`,
+				);
 			}
 			return binding.complete({
 				slot: "auxiliary.mc_historian",

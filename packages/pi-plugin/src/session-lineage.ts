@@ -101,9 +101,10 @@ export async function expandArchive(
 ) {
 	const lines: string[] = [];
 	const missing: number[] = [];
-	const missingNotice = () => missing.length
-		? `Missing archive ordinals: ${missing.join(", ")}; no live messages substituted.\n`
-		: "";
+	const missingNotice = () =>
+		missing.length
+			? `Missing archive ordinals: ${missing.join(", ")}; no live messages substituted.\n`
+			: "";
 	for (let i = 0; i + 1 < segments.length; i++) {
 		const segment = segments[i];
 		const from = Math.max(start, segment.global_ordinal_offset + 1);
@@ -150,5 +151,8 @@ export async function expandArchive(
 	const notice = missingNotice();
 	if (!lines.length && notice && end <= segments.at(-1)!.global_ordinal_offset)
 		return { error: notice.trimEnd() };
-	return { text: notice + lines.join(""), budget: budget - estimateTokens(notice) };
+	return {
+		text: notice + lines.join(""),
+		budget: budget - estimateTokens(notice),
+	};
 }
