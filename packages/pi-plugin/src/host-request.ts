@@ -1,0 +1,333 @@
+import { createHash } from "node:crypto";
+import type {
+	ContextEvent,
+	ExtensionAPI,
+	ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { getCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
+import {
+	getMessageIndexReconciliationStartOrdinal,
+	indexMessagesAfterOrdinal,
+	indexSingleMessage,
+} from "@magic-context/core/features/magic-context/message-index";
+import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
+import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage-meta";
+import { renderCompartmentAtTier } from "@magic-context/core/hooks/magic-context/decay-render";
+import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
+import { systemPromptFingerprint } from "@magic-context/core/shared/prompt-surface-runtime";
+import type { BoundPiHost } from "./controlled-host";
+import {
+	isPiOrdinalAlignmentUnanchored,
+	resolvePiOrdinalAlignment,
+} from "./pi-ordinal-alignment";
+import {
+	type ContextBlock,
+	convertEntriesToRawMessagePage,
+	locatePiRawOrdinals,
+	readConfirmedBlocks,
+	renderContextBlocks,
+} from "./read-session-pi";
+import {
+	appendRequestText,
+	applySessionSync,
+	physicalUserOrigin,
+} from "./session-sync";
+import {
+	acknowledgePiPendingSystemPromptResponses,
+	rebindPiSystemPromptRequest,
+} from "./system-prompt-delivery-pi";
+
+export interface TurnModule {
+	enabled: boolean;
+	hasCandidates: boolean;
+	reserveTurnTokens: number;
+}
+export function reserveTurnTokens(modules: readonly TurnModule[]) {
+	return modules.reduce(
+		(total, m) =>
+			total + (m.enabled && m.hasCandidates ? m.reserveTurnTokens : 0),
+		0,
+	);
+}
+export type SectionPatch = Record<string, string | null>;
+export interface FrozenSections {
+	initial(): SectionPatch;
+	refresh(): SectionPatch;
+}
+export const FROZEN_SNAPSHOT = "mc.frozen-sections.v1";
+export interface ContextEvidence {
+	sessionId: string;
+	inputLeaf: string | null;
+	model: string;
+	contextWindow: number;
+	reserveTurnTokens: number;
+	systemSha256: string;
+	raw: {
+		entryId: string;
+		ordinal: number;
+		slot: number;
+		blocks: readonly ContextBlock[];
+	}[];
+	summaries: { start: number; end: number; tier: "P1" | "P2" | "P3" | "P4" }[];
+}
+type Messages = ContextEvent["messages"];
+type RefreshEvent = { updateSystemPromptSections(patch: SectionPatch): void };
+
+// Match the exact rendered body, not the current decay curve: M0 may replay a
+// different budget and M1 may include a more detailed delta than M0.
+export function servedSummaries(
+	head: Messages,
+	rows: ReturnType<typeof getCompartments>,
+) {
+	const result: ContextEvidence["summaries"] = [];
+	const text = head
+		.flatMap((m) =>
+			m.role === "user" && Array.isArray(m.content)
+				? m.content.flatMap((p) => (p.type === "text" ? [p.text] : []))
+				: [],
+		)
+		.join("\n");
+	const bodies = new Set(
+		text.split(/(?=^## \d+-\d+)|\n<\//m).map((s) => s.trim()),
+	);
+	for (const row of rows) {
+		for (const tier of [1, 2, 3, 4] as const) {
+			const rendered = renderCompartmentAtTier(row, tier);
+			if (rendered && bodies.has(rendered)) {
+				result.push({
+					start: row.startMessage,
+					end: row.endMessage,
+					tier: `P${tier}`,
+				});
+				break;
+			}
+		}
+	}
+	return result;
+}
+
+function personaDigest(blocks?: readonly ContextBlock[]) {
+	return blocks
+		?.filter((b) => b.block_type === "persona-memory")
+		.map((b) => b.content_sha256)
+		.join(":");
+}
+
+/** Each registered runtime owns one live run. Nothing is published on an abandoned fit pass. */
+export function registerHostRequests(
+	pi: ExtensionAPI,
+	db: ContextDatabase,
+	host: BoundPiHost,
+) {
+	let current: SectionPatch | undefined;
+	let initial = false;
+	let pending: { leaf: string | null; sections: SectionPatch } | undefined;
+	const indexed = new Map<string, string>();
+	function reconcileReceipts(ctx: ExtensionContext) {
+		const branch = ctx.sessionManager.getBranch();
+		const id = ctx.sessionManager.getSessionId();
+		const receipts = readConfirmedBlocks(branch);
+		const changed = new Set<string>();
+		for (const [key, blocks] of receipts) {
+			const digest = personaDigest(blocks);
+			if (digest && indexed.get(key) !== digest) changed.add(key);
+		}
+		for (const key of indexed.keys())
+			if (!receipts.get(key)?.some((b) => b.block_type === "persona-memory"))
+				changed.add(key);
+		if (changed.size) {
+			const alignment = resolvePiOrdinalAlignment(db, id, branch);
+			if (isPiOrdinalAlignmentUnanchored(alignment)) return receipts;
+			// SDK 1.8 persists protocol entries too. Do not jump over their ordinal when a
+			// receipt beats the background indexer's first page.
+			const rows = convertEntriesToRawMessagePage(
+				branch,
+				alignment.offset,
+				Number.MAX_SAFE_INTEGER,
+				Number.MAX_SAFE_INTEGER,
+				alignment.offset,
+			);
+			const watermark = getMessageIndexReconciliationStartOrdinal(db, id);
+			if (rows.length && watermark < rows[rows.length - 1].ordinal) {
+				indexMessagesAfterOrdinal(
+					db,
+					id,
+					rows.filter((row) => row.ordinal > watermark),
+					watermark,
+					rows[rows.length - 1].ordinal,
+				);
+			}
+			for (const message of rows) {
+				if (!changed.has(message.id)) continue;
+				indexSingleMessage(db, id, message);
+				const digest = personaDigest(receipts.get(message.id));
+				if (digest) indexed.set(message.id, digest);
+				else indexed.delete(message.id);
+			}
+		}
+		return receipts;
+	}
+	pi.on("before_agent_start", (event, ctx) => {
+		pending = undefined;
+		if (!host.frozen) return;
+		const saved = [...ctx.sessionManager.getBranch()]
+			.reverse()
+			.find((e) => e.type === "custom" && e.customType === FROZEN_SNAPSHOT);
+		initial = !saved;
+		if (saved?.type === "custom") {
+			current = saved.data as SectionPatch;
+			(
+				event as typeof event & {
+					restoreSystemPromptSections(patch: SectionPatch): void;
+				}
+			).restoreSystemPromptSections(current);
+		} else {
+			current = host.frozen.initial();
+			Object.assign(event.systemPromptOptions.sections, current);
+		}
+	});
+	pi.on("turn_end", (event, ctx) => {
+		const candidate = pending;
+		pending = undefined;
+		if (!candidate || event.outcome !== "completed" || ctx.signal?.aborted)
+			return;
+		const entry = ctx.sessionManager.getEntry(event.messageEntryId);
+		if (
+			entry?.type !== "message" ||
+			entry.message.role !== "assistant" ||
+			entry.parentId !== candidate.leaf
+		)
+			return;
+		if (
+			acknowledgePiPendingSystemPromptResponses(
+				ctx.sessionManager.getSessionId(),
+			) !== entry.id
+		)
+			return;
+		initial = false;
+		return {
+			entries: [
+				...event.entries,
+				{
+					type: "custom",
+					customType: FROZEN_SNAPSHOT,
+					data: candidate.sections,
+				},
+			],
+		};
+	});
+	pi.on("agent_end", (_event, ctx) => {
+		pending = undefined;
+		reconcileReceipts(ctx);
+	});
+	return (event: ContextEvent, ctx: ExtensionContext) => {
+		pending = undefined;
+		const sm = ctx.sessionManager;
+		const sessionId = sm.getSessionId();
+		const leaf = sm.getLeafId();
+		const baseline = current;
+		let refreshed = false;
+		const reserved = reserveTurnTokens(host.modules?.() ?? []);
+		const apply = (sections: SectionPatch) => {
+			(event as ContextEvent & RefreshEvent).updateSystemPromptSections(
+				sections,
+			);
+			const text = ctx.getSystemPrompt();
+			const hash = systemPromptFingerprint(text);
+			updateSessionMeta(db, sessionId, {
+				systemPromptHash: hash,
+				cachedM0SystemHash: hash,
+				systemPromptTokens: estimateTokens(text),
+			});
+			rebindPiSystemPromptRequest(db, sessionId, hash);
+			return { hash, sha: createHash("sha256").update(text).digest("hex") };
+		};
+		return {
+			reserved,
+			refresh() {
+				if (!host.frozen) return;
+				const patch = host.frozen.refresh();
+				const next = { ...baseline, ...patch };
+				// A discarded candidate may have introduced a key absent from both the baseline and the retry.
+				for (const key of Object.keys(current ?? {}))
+					if (!(key in next)) next[key] = null;
+				current = next;
+				refreshed = true;
+				return apply(current);
+			},
+			rollback() {
+				if (!refreshed || !baseline || !current) return;
+				const patch = { ...baseline };
+				for (const key of Object.keys(current))
+					if (!(key in patch)) patch[key] = null;
+				current = baseline;
+				refreshed = false;
+				return apply(patch);
+			},
+			finish(
+				messages: Messages,
+				ids: readonly (string | null | undefined)[],
+				leading: number,
+				eligible: boolean,
+				systemSha256: string,
+			) {
+				const receipts = reconcileReceipts(ctx);
+				const raw: ContextEvidence["raw"] = [];
+				const branch = sm.getBranch();
+				const alignment = resolvePiOrdinalAlignment(db, sessionId, branch);
+				const ordinals = locatePiRawOrdinals(
+					branch,
+					new Set(ids.filter((id): id is string => !!id)),
+				);
+				for (const [slot, message] of messages.entries()) {
+					const entryId = ids[slot];
+					if (!entryId || slot < leading) continue;
+					const blocks = receipts.get(entryId) ?? [];
+					const local = ordinals.get(entryId);
+					if (local && !isPiOrdinalAlignmentUnanchored(alignment))
+						raw.push({
+							slot,
+							entryId,
+							ordinal: alignment.offset + local,
+							blocks,
+						});
+					if (blocks.length)
+						messages[slot] = appendRequestText(
+							message,
+							renderContextBlocks(blocks),
+						);
+				}
+				const tail = ids.at(-1);
+				if (
+					host.sync &&
+					tail &&
+					!receipts.get(tail)?.some((b) => b.block_type === "session-sync")
+				) {
+					applySessionSync(
+						messages,
+						tail,
+						physicalUserOrigin(sessionId, sm.getEntries(), tail),
+						host.sync,
+					);
+				}
+				const model = ctx.model;
+				if (!model) throw new Error("Controlled request has no physical model");
+				host.evidence?.({
+					sessionId,
+					inputLeaf: leaf,
+					model: `${model.provider}/${model.id}`,
+					contextWindow: model.contextWindow,
+					reserveTurnTokens: reserved,
+					systemSha256,
+					raw,
+					summaries: servedSummaries(
+						messages.slice(0, leading),
+						getCompartments(db, sessionId),
+					),
+				});
+				if (current && eligible && (initial || refreshed))
+					pending = { leaf, sections: current };
+			},
+		};
+	};
+}

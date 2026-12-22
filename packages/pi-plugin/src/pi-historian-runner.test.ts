@@ -241,6 +241,8 @@ function attemptedUserMessages(
 }
 
 async function runHistorianWith(args: {
+	controlled?: boolean;
+	rpMode?: boolean;
 	outputs?: string[];
 	runner?: SubagentRunner;
 	historianModel?: string;
@@ -308,6 +310,8 @@ async function runHistorianWith(args: {
 					: []),
 			]),
 		historianContextFiles: args.historianContextFiles,
+		controlled: args.controlled,
+		rpMode: args.rpMode,
 		resolveHostContextLimit: args.resolveHostContextLimit,
 		resolveHostOutputLimit: args.resolveHostOutputLimit,
 		maxOutputTokens: args.maxOutputTokens,
@@ -988,6 +992,56 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it("controlled in-process RP historian runs draft, repair, fallback and editor without project writes", async () => {
+		const { auxiliaryRunner } = await import("./controlled-host");
+		const calls = [];
+		const outputs = ["bad", "still bad", successXml(), successXml()];
+		const runner = auxiliaryRunner({
+			model: "test/model",
+			contextWindow: 200000,
+			complete: async (request) => {
+				calls.push(request);
+				return okRun(outputs.shift()!);
+			},
+		});
+		const { db } = await runHistorianWith({
+			runner,
+			controlled: true,
+			rpMode: true,
+			memoryEnabled: false,
+			twoPass: true,
+			boundarySnapshot: makeBoundarySnapshot({
+				protectedTailStart: 3,
+				protectedTailStartMessageId: "m3",
+				eligibleEndOrdinal: 3,
+				eligibleEndMessageId: "m2",
+			}),
+			historianContextFiles: [{ path: "CSC", content: "authorized reference" }],
+			fallbackModels: ["fallback/model"],
+		});
+		try {
+			expect(calls.map((c) => c.model)).toEqual([
+				"test/model",
+				"test/model",
+				"fallback/model",
+				"test/model",
+			]);
+			expect(
+				calls.every(
+					(c) => c.slot === "auxiliary.mc_historian" && !c.tools.length,
+				),
+			).toBeTrue();
+			expect(calls[0].systemPrompt).toContain("RP 版");
+			expect(calls[0].userMessage).toContain("authorized reference");
+			expect(calls[2].userMessage).toBe(calls[1].userMessage);
+			expect(calls[3].systemPrompt).not.toBe(calls[0].systemPrompt);
+			expect(
+				getMemoriesByProject(db, resolveProjectIdentity(process.cwd())),
+			).toHaveLength(0);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 	it("passes repair feedback to fallback models after repair validation fails", async () => {
 		const { db, runner } = await runHistorianWith({
 			historianContextFiles: [{ path: "parent/AGENTS.md", content: "unique frozen rule" }],

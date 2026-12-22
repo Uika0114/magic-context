@@ -5,6 +5,7 @@ import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment
 import {
     clearRecompStaging,
     getCompartments,
+    globalOrdinalOffset,
     getRecompStaging,
     saveRecompStagingPass,
 } from "../../features/magic-context/compartment-storage";
@@ -242,7 +243,8 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         let candidateCompartments: CandidateCompartment[] = existingStaging?.compartments ?? [];
         let candidateFacts: Array<{ category: string; content: string }> =
             existingStaging?.facts ?? [];
-        let offset = existingStaging ? existingStaging.lastEndMessage + 1 : 1;
+        const baseOrdinal = globalOrdinalOffset(db, sessionId);
+        let offset = existingStaging ? existingStaging.lastEndMessage + 1 : baseOrdinal + 1;
         let passCount = existingStaging?.passCount ?? 0;
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
@@ -252,7 +254,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             await sendStatusNotification(
                 client,
                 sessionId,
-                `## Magic Recomp — Resumed\n\nFound ${existingStaging.compartments.length} staged compartment(s) from ${existingStaging.passCount} previous pass(es), covering messages 1-${existingStaging.lastEndMessage}. Resuming from message ${offset}.`,
+                `## Magic Recomp — Resumed\n\nFound ${existingStaging.compartments.length} staged compartment(s) from ${existingStaging.passCount} previous pass(es), covering messages ${baseOrdinal + 1}-${existingStaging.lastEndMessage}. Resuming from message ${offset}.`,
                 notifParams(),
             );
         }
@@ -289,7 +291,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         async function promoteAndFinalize(reason: string): Promise<string | null> {
             if (passCount === 0 || candidateCompartments.length === 0) return null;
 
-            const mergedError = validateStoredCompartments(candidateCompartments);
+            const mergedError = validateStoredCompartments(candidateCompartments, [], baseOrdinal);
             if (mergedError) return null;
 
             // Ensure latest candidates are saved to staging before promoting
@@ -659,7 +661,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             emitProgress();
         }
 
-        const mergedValidationError = validateStoredCompartments(candidateCompartments);
+        const mergedValidationError = validateStoredCompartments(candidateCompartments, [], baseOrdinal);
         if (mergedValidationError) {
             // Clean up staging on final validation failure
             clearRecompStaging(db, sessionId);
@@ -764,7 +766,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             "",
             ...(resumed ? ["Resumed from previous interrupted run."] : []),
             `Rebuilt ${finalCompartments.length} compartment${finalCompartments.length === 1 ? "" : "s"} across ${passCount} historian pass${passCount === 1 ? "" : "es"}.`,
-            `Covered raw history 1-${lastCompartmentEnd} out of ${rawMessageCount} total messages, stopping before protected tail at ${protectedTailStart}.`,
+            `Covered raw history ${baseOrdinal + 1}-${lastCompartmentEnd} out of ${rawMessageCount} total messages, stopping before protected tail at ${protectedTailStart}.`,
         ].join("\n");
     } catch (error: unknown) {
         // Recomp replaces durable state atomically, so unexpected failures must leave state untouched.

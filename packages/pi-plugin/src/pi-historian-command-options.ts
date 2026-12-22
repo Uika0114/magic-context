@@ -12,6 +12,9 @@ export function buildPiHistorianCommandOptions(
 ) {
 	return {
 		historianModel: historian?.model,
+		rpMode: historian?.rpMode,
+		controlled: historian?.controlled,
+		historianContextLimit: historian?.historianContextLimit,
 		historianChunkTokens:
 			historian?.historianChunkTokens ??
 			deriveHistorianChunkTokens(

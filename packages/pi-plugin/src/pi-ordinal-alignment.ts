@@ -44,6 +44,7 @@
  */
 
 import { sessionLog } from "@magic-context/core/shared/logger";
+import { globalOrdinalOffset } from "@magic-context/core/features/magic-context/compartment-storage";
 import type { Database } from "@magic-context/core/shared/sqlite";
 import { locatePiRawOrdinals } from "./read-session-pi";
 
@@ -57,7 +58,7 @@ interface AnchorRow {
 
 export type PiOrdinalAlignment =
 	/** No compartments, or the branch numbers the anchor where it was stored. */
-	| { kind: "aligned"; offset: 0 }
+	| { kind: "aligned"; offset: number }
 	/** The branch walk lost `offset` ordinals in front of the stored anchor. */
 	| {
 			kind: "shifted";
@@ -259,22 +260,28 @@ export function resolvePiOrdinalAlignment(
 		report(sessionId, unresolved);
 		return unresolved;
 	}
-	const key = JSON.stringify(
-		rows.map((row) => [
-			row.sequence,
-			row.start_message,
-			row.end_message,
-			row.start_message_id,
-			row.end_message_id,
-		]),
-	);
+	const base = globalOrdinalOffset(db, sessionId);
+	const key =
+		base +
+		JSON.stringify(
+			rows.map((row) => [
+				row.sequence,
+				row.start_message,
+				row.end_message,
+				row.start_message_id,
+				row.end_message_id,
+			]),
+		);
 	let bySession = resolvedByEntries.get(entries);
 	const cached = bySession?.get(sessionId);
 	if (cached && cached.key === key) return cached.alignment;
 	let prefixComplete = false;
-	const alignment = deriveAlignment(rows, entries, () => {
-		prefixComplete = true;
-	});
+	const alignment: PiOrdinalAlignment =
+		!rows.length && base
+			? { kind: "aligned", offset: base }
+			: deriveAlignment(rows, entries, () => {
+					prefixComplete = true;
+				});
 	if (!bySession) {
 		bySession = new Map();
 		resolvedByEntries.set(entries, bySession);

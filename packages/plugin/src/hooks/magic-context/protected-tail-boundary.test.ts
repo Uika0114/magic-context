@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, it } from "bun:test";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { closeReadOnlySessionDb } from "./read-session-db";
 import { deriveProtectedTailTokenTarget } from "./protected-tail-boundary";
 import { buildTrueRawTokenIndexFromTokenCountsForTest } from "./read-session-true-raw-tokens";
 
@@ -74,6 +75,8 @@ const boundaryTempDirs: string[] = [];
 const originalBoundaryXdg = process.env.XDG_DATA_HOME;
 
 afterEach(() => {
+    // The boundary reader also holds a cached connection to this fixture on Windows.
+    closeReadOnlySessionDb();
     if (originalBoundaryXdg === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = originalBoundaryXdg;
     for (const dir of boundaryTempDirs) rmSync(dir, { recursive: true, force: true });
@@ -828,7 +831,7 @@ describe("wrapup protected-tail boundary", () => {
     it("counts raw messages of any role and keeps the newest N raw", () => {
         useBoundaryTempDataHome("wrapup-boundary-meaningful-");
         const sessionId = "ses-wrapup-meaningful";
-        createBoundaryOpenCodeDb(sessionId, [
+        const seed = createBoundaryOpenCodeDb(sessionId, [
             { id: "m1", role: "user", parts: [{ type: "text", text: "one" }] },
             { id: "m2", role: "assistant", parts: [{ type: "text", text: "a" }] },
             { id: "m3", role: "user", parts: [{ type: "text", text: "ignored", ignored: true }] },
@@ -838,6 +841,7 @@ describe("wrapup protected-tail boundary", () => {
             { id: "m7", role: "assistant", parts: [{ type: "text", text: "c" }] },
             { id: "m8", role: "user", parts: [{ type: "text", text: "four" }] },
         ]);
+        closeQuietly(seed);
         const db = createContextDb();
         const plan = resolveWrapupProtectedTailBoundary({
             db,
@@ -863,7 +867,7 @@ describe("wrapup protected-tail boundary", () => {
     it("snaps outward so a closed tool arc is not split at the keep watermark", () => {
         useBoundaryTempDataHome("wrapup-boundary-arc-");
         const sessionId = "ses-wrapup-arc";
-        createBoundaryOpenCodeDb(sessionId, [
+        const seed = createBoundaryOpenCodeDb(sessionId, [
             { id: "m1", role: "user", parts: [{ type: "text", text: "one" }] },
             {
                 id: "m2",
@@ -878,6 +882,7 @@ describe("wrapup protected-tail boundary", () => {
             },
             { id: "m5", role: "user", parts: [{ type: "text", text: "three" }] },
         ]);
+        closeQuietly(seed);
         const db = createContextDb();
         const plan = resolveWrapupProtectedTailBoundary({
             db,
@@ -898,7 +903,7 @@ describe("wrapup protected-tail boundary", () => {
     it("re-fences after user snap when the snapped user is inside an earlier tool arc", () => {
         useBoundaryTempDataHome("wrapup-boundary-refence-");
         const sessionId = "ses-wrapup-refence";
-        createBoundaryOpenCodeDb(sessionId, [
+        const seed = createBoundaryOpenCodeDb(sessionId, [
             { id: "m1", role: "user", parts: [{ type: "text", text: "one" }] },
             {
                 id: "m2",
@@ -925,6 +930,7 @@ describe("wrapup protected-tail boundary", () => {
             },
             { id: "m9", role: "user", parts: [{ type: "text", text: "newest kept" }] },
         ]);
+        closeQuietly(seed);
         const db = createContextDb();
         const plan = resolveWrapupProtectedTailBoundary({
             db,

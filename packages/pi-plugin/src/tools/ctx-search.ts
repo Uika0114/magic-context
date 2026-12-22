@@ -15,6 +15,7 @@
  */
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { readSessionLineage } from "../session-lineage";
 import { getLastCompartmentEndMessage } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	embedTextForProject,
@@ -99,6 +100,8 @@ function normalizeSources(
 }
 
 export interface CtxSearchToolDeps {
+	projectAccess?: boolean;
+	lineage?: boolean;
 	db: ContextDatabase;
 	ensureProjectRegistered?: (
 		directory: string,
@@ -163,6 +166,57 @@ export function createCtxSearchTool(
 			}
 
 			const sessionId = ctx.sessionManager.getSessionId();
+			const limit = normalizeLimit(params.limit);
+			const requested = normalizeSources(params.sources);
+			const messages = !requested || requested.includes("message");
+			const segments = deps.lineage
+				? readSessionLineage(deps.db, sessionId)
+				: [];
+			type Hits = Awaited<ReturnType<typeof unifiedSearch>>;
+			const archived: Hits = [];
+			const merge = (current: Hits, older: Hits) =>
+				older.length
+					? current
+							.concat(older)
+							.sort((a, b) => b.score - a.score)
+							.slice(0, limit)
+					: current;
+			// No embedding snapshot, project lookup, numeric shortcut or reranker on private lanes.
+			if (messages) {
+				const volumes = segments.length
+					? segments.map((s) => s.physical_session)
+					: [sessionId];
+				for (const [index, volume] of volumes.entries()) {
+					if (volume === sessionId && deps.projectAccess !== false) continue;
+					const cutoff =
+						segments[index + 1]?.global_ordinal_offset ??
+						getLastCompartmentEndMessage(deps.db, volume);
+					if (cutoff <= (segments[index]?.global_ordinal_offset ?? 0)) continue;
+					const hits = await unifiedSearch(deps.db, volume, "", query, {
+						limit,
+						memoryEnabled: false,
+						embeddingEnabled: false,
+						gitCommitsEnabled: false,
+						sources: ["message"],
+						maxMessageOrdinal: cutoff,
+						explicitSearch: true,
+						rerank: false,
+						signal,
+						...dateRange,
+					});
+					archived.push(...hits);
+				}
+			}
+			if (deps.projectAccess === false)
+				return {
+					content: [
+						{
+							type: "text",
+							text: formatSearchResults(query, merge([], archived), sessionId),
+						},
+					],
+					details: undefined,
+				};
 			const projectIdentity = resolveProject(ctx.cwd);
 			if (!projectIdentity) {
 				return {
@@ -295,8 +349,12 @@ export function createCtxSearchTool(
 					{
 						type: "text",
 						text:
-							formatSearchResults(query, results, sessionId, diagnostics) +
-							(rerankSkipped ? `\n${rerankSkipped}` : ""),
+							formatSearchResults(
+								query,
+								merge(results, archived),
+								sessionId,
+								diagnostics,
+							) + (rerankSkipped ? `\n${rerankSkipped}` : ""),
 					},
 				],
 				details: undefined,

@@ -230,6 +230,92 @@ export function piContentFallbackIds(
 	});
 }
 
+export const PI_CONTEXT_BLOCKS = "mc.context-blocks.v1";
+export interface ContextBlock {
+	block_type: "persona-memory" | "worldbook" | "session-sync";
+	content: string;
+	content_sha256: string;
+	logical_key?: string;
+}
+export interface ContextReceipt {
+	confirmed: true;
+	entryId: string;
+	blocks: ContextBlock[];
+}
+
+/** Read only this branch's host custom entries. Literal XML in user text is never a receipt. */
+export function readConfirmedBlocks(entries: readonly unknown[]) {
+	const receipts = new Map<string, ContextBlock[]>();
+	for (const item of entries) {
+		const entry = item as {
+			type: string;
+			customType?: string;
+			data?: ContextReceipt;
+		};
+		if (
+			entry?.type !== "custom" ||
+			entry.customType !== PI_CONTEXT_BLOCKS ||
+			entry.data?.confirmed !== true
+		)
+			continue;
+		const { entryId, blocks } = entry.data;
+		const saved = receipts.get(entryId) ?? [];
+		for (const block of blocks) {
+			if (
+				!block.content.trim() ||
+				createHash("sha256").update(block.content.trim()).digest("hex") !==
+					block.content_sha256
+			)
+				continue;
+			if (
+				!saved.some(
+					(b) =>
+						b.block_type === block.block_type &&
+						b.content_sha256 === block.content_sha256,
+				)
+			)
+				saved.push(block);
+		}
+		if (saved.length) receipts.set(entryId, saved);
+	}
+	return receipts;
+}
+
+export function renderContextBlocks(blocks: readonly ContextBlock[]) {
+	return blocks
+		.map(
+			({ block_type, content }) =>
+				`\n<${block_type}>${content}</${block_type}>`,
+		)
+		.join("");
+}
+
+function projectPiHistory(entries: readonly unknown[]) {
+	const receipts = readConfirmedBlocks(entries);
+	if (!receipts.size) return entries;
+	return entries.map((entry) => {
+		if (!isMessageEntry(entry)) return entry;
+		const blocks = receipts
+			.get(entry.id)
+			?.filter((b) => b.block_type === "persona-memory");
+		const message = entry.message as {
+			role: string;
+			content: string | unknown[];
+		};
+		if (message.role !== "user" || !blocks?.length) return entry;
+		const suffix = renderContextBlocks(blocks);
+		const content =
+			typeof message.content === "string"
+				? message.content + suffix
+				: [...message.content, { type: "text", text: suffix }];
+		return {
+			...entry,
+			updatedAt: `${rawEntryVersion(entry)}:${blocks.map((b) => b.content_sha256).join(":")}`,
+			message: { ...message, content },
+		};
+	});
+}
+
 /**
  * Read the active Pi session branch and synthesize an OpenCode-shape
  * RawMessage[]. Returns an empty array if no branch is available.
@@ -495,7 +581,9 @@ export function* iterateEntriesToRawMessageRange(
 	finalWatermark: number,
 	ordinalOffset = 0,
 ): Generator<RawMessage> {
-	const input = entries[Symbol.iterator]();
+	const input = (Array.isArray(entries) ? projectPiHistory(entries) : entries)[
+		Symbol.iterator
+	]();
 	const converter = convertEntryStream(
 		afterOrdinal,
 		limit,

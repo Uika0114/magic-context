@@ -68,6 +68,9 @@ export function syncCtxMemoryToolEnabled(
 }
 
 export interface RegisterToolsOptions {
+	projectAccess?: boolean;
+	lineage?: boolean;
+	readArchive?: import("../session-lineage").ArchiveReader;
 	db: ContextDatabase;
 	ensureProjectRegistered?: (
 		directory: string,
@@ -187,6 +190,8 @@ export function registerMagicContextTools(
 	pi.registerTool(
 		surfaceTool(
 			createCtxSearchTool({
+				projectAccess: opts.projectAccess,
+				lineage: opts.lineage,
 				db: opts.db,
 				ensureProjectRegistered: opts.ensureProjectRegistered,
 				memoryEnabled: opts.memoryEnabled,
@@ -199,7 +204,7 @@ export function registerMagicContextTools(
 		),
 	);
 
-	if (opts.memoryToolEnabled !== false) {
+	if (opts.projectAccess !== false && opts.memoryToolEnabled !== false) {
 		const memoryDeps = {
 			db: opts.db,
 			ensureProjectRegistered: opts.ensureProjectRegistered,
@@ -224,7 +229,7 @@ export function registerMagicContextTools(
 	// ephemeral child session, so a note would be orphaned and an expand would
 	// target the child's empty transcript. Omit them for those children; ctx_search
 	// stays available and ctx_memory is controlled above.
-	if (!opts.sessionScopedToolsDisabled) {
+	if (!opts.sessionScopedToolsDisabled && opts.projectAccess !== false) {
 		pi.registerTool(
 			surfaceTool(
 				createCtxNoteTool({
@@ -236,10 +241,16 @@ export function registerMagicContextTools(
 				}),
 			),
 		);
-
+	}
+	if (!opts.sessionScopedToolsDisabled) {
 		pi.registerTool(
 			surfaceTool(
-				createCtxExpandTool({ db: opts.db, expandTools: opts.expandTools }),
+				createCtxExpandTool({
+					db: opts.db,
+					expandTools: opts.expandTools,
+					lineage: opts.lineage,
+					readArchive: opts.readArchive,
+				}),
 			),
 		);
 	}

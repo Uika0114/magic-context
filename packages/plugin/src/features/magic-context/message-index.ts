@@ -1,3 +1,4 @@
+import { globalOrdinalOffset } from "./compartment-storage";
 import { createHash } from "node:crypto";
 import {
     cleanUserText,
@@ -433,7 +434,7 @@ function writeMessageSource(
 
 export function getLastIndexedOrdinal(db: Database, sessionId: string): number {
     const row = getLastIndexedStatement(db).get(sessionId) as MessageHistoryIndexRow | null;
-    return typeof row?.last_indexed_ordinal === "number" ? row.last_indexed_ordinal : 0;
+    return typeof row?.last_indexed_ordinal === "number" ? row.last_indexed_ordinal : globalOrdinalOffset(db, sessionId);
 }
 
 /**

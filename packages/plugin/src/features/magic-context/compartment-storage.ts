@@ -12,6 +12,17 @@ import { getTableColumnNames } from "./storage-schema-helpers";
 
 export { CACHED_TRIM_PARTIAL_SQL } from "./storage-meta-shared";
 
+const attached = new WeakSet<Database>();
+export function enableSessionLineage(db: Database): void {
+    attached.add(db);
+}
+
+export function globalOrdinalOffset(db: Database, session: string): number {
+    if (!attached.has(db)) return 0;
+    const row = db.prepare("SELECT global_ordinal_offset FROM mc_session_lineage WHERE physical_session=?").get(session) as {global_ordinal_offset:number} | undefined;
+    return row?.global_ordinal_offset ?? 0;
+}
+
 const insertCompartmentStatements = new WeakMap<Database, PreparedStatement>();
 const insertFactStatements = new WeakMap<Database, PreparedStatement>();
 
@@ -333,7 +344,7 @@ export function getLastCompartmentEndMessage(db: Database, sessionId: string): n
             "SELECT MAX(end_message) as max_end FROM compartments WHERE session_id = ? AND rebase_status != 'unresolved'",
         )
         .get(sessionId) as { max_end: number | null } | null;
-    return row?.max_end ?? -1;
+    return row?.max_end ?? (globalOrdinalOffset(db, sessionId) || -1);
 }
 
 /**

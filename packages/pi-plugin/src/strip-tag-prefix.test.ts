@@ -286,13 +286,20 @@ describe("Oh My Pi assistant_message strip", () => {
 			},
 			content[2],
 		]);
-		// Same rule and result as the in-place message_end strip used on stock Pi.
+		// OMP owns signature invalidation. Stock Pi must drop it on the changed block.
 		const viaMessageEnd = {
 			role: "assistant",
 			content: structuredClone(content),
 		};
 		stripTagPrefixFromAssistantMessage(viaMessageEnd);
-		expect(result?.content).toEqual(viaMessageEnd.content);
+		expect(viaMessageEnd.content).toEqual([
+			content[0],
+			{
+				type: "text",
+				text: stripPersistedAssistantText(content[1].text as string),
+			},
+			content[2],
+		]);
 		// The event's message is left as it was.
 		expect(content[1].text).toBe("§42§ The pattern §40827§ appeared.");
 	});

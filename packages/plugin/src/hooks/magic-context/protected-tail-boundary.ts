@@ -1,4 +1,4 @@
-import { getLastCompartmentEndMessage } from "../../features/magic-context/compartment-storage";
+import { getLastCompartmentEndMessage, globalOrdinalOffset } from "../../features/magic-context/compartment-storage";
 import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     loadProtectedTailMeta,
@@ -884,7 +884,9 @@ function readLastCompartmentBoundary(
         | undefined;
     const endMessageId = row?.end_message_id;
     return {
-        endOrdinal: typeof row?.max_end === "number" ? row.max_end : -1,
+        endOrdinal: typeof row?.max_end === "number" && row.max_end >= 0
+            ? row.max_end
+            : (globalOrdinalOffset(db, sessionId) || -1),
         endMessageId:
             typeof endMessageId === "string" && endMessageId.length > 0 ? endMessageId : null,
     };

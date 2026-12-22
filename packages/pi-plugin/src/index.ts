@@ -143,6 +143,28 @@ import {
 	type PiCloneTransitionRegistrar,
 	registerPiCloneSessionTransitions,
 } from "./clone-inheritance";
+import {
+	auxiliaryRunner,
+	bindPiHost,
+	type BoundPiHost,
+	type PiHostOptions,
+} from "./controlled-host";
+export type {
+	ContextEvidence,
+	FrozenSections,
+	TurnModule,
+} from "./host-request";
+import { recordSessionLineage } from "./session-lineage";
+export { recordSessionLineage, readSessionLineage } from "./session-lineage";
+import { registerSessionSync } from "./session-sync";
+export type { PiHostOptions, HistorianBinding } from "./controlled-host";
+export { physicalUserOrigin, applySessionSync } from "./session-sync";
+export type { ContextBlock, ContextReceipt } from "./read-session-pi";
+export type { SessionSegment, ArchiveReader } from "./session-lineage";
+export type { SessionSync, PhysicalOrigin } from "./session-sync";
+export { PI_CONTEXT_BLOCKS, readConfirmedBlocks } from "./read-session-pi";
+export { isBareTagResponse } from "./strip-tag-prefix";
+export { awaitInFlightHistorians, awaitInFlightRecomps };
 import { registerCtxDreamCommand } from "./commands/ctx-dream";
 import {
 	maybeAutoEmbedPiSession,
@@ -1166,15 +1188,17 @@ export function resolveHistorianFromConfig(
 	config: MagicContextConfig,
 	harness: PiHarnessKind = PI_HARNESS_KIND,
 	modelRegistry?: { find(provider: string, modelId: string): unknown },
+	host?: BoundPiHost,
 ): PiHistorianOptions | undefined {
 	// Defensive: schema declares `historian` required with default {}, but the
 	// runtime config can come from a malformed JSONC merge that drops the
 	// field. Fall back to undefined-safe access so plugin load never crashes.
 	const historian = config.historian as HistorianConfig | undefined;
 	if (historian?.disable === true) return undefined;
+	const binding = host?.binding().historian;
 	const resolved = resolveHistorianModel(config, harness);
 	const validated =
-		modelRegistry && resolved.primary
+		!binding && modelRegistry && resolved.primary
 			? validatePiDreamerModels(
 					[
 						{
@@ -1194,14 +1218,15 @@ export function resolveHistorianFromConfig(
 			? { model: validated.model }
 			: validated.model
 		: resolved.primary;
-	const model = primary?.model;
+	const model = binding?.model ?? primary?.model;
 	if (!model) return undefined;
 
 	// The historian chunk budget is anchored to the HISTORIAN model because
 	// it bounds one summarizer call. The trigger budget is intentionally NOT
 	// derived at startup: Pi resolves it per context pass from the live main
 	// session model + effective execute threshold to match OpenCode.
-	const historianContextLimit = resolveHistorianContextLimit(model);
+	const historianContextLimit =
+		binding?.contextWindow ?? resolveHistorianContextLimit(model);
 	const historianChunkTokens = deriveHistorianChunkTokens(
 		historianContextLimit,
 	);
@@ -1209,12 +1234,15 @@ export function resolveHistorianFromConfig(
 	const fallbackModels = validated?.fallbackModels ?? resolved.fallbacks;
 
 	return {
-		runner: new PiSubagentRunner(),
+		runner: binding ? auxiliaryRunner(binding) : new PiSubagentRunner(),
+		controlled: !!host,
+		rpMode: host?.rp_mode,
 		model,
 		modelConfigKey: resolved.primary?.sourceConfigKey,
-		fallbackModels,
+		fallbackModels: binding ? binding.fallbackModels : fallbackModels,
 		historianChunkTokens,
-		historianContextLimit: resolveKnownHistorianContextLimit(model),
+		historianContextLimit:
+			binding?.contextWindow ?? resolveKnownHistorianContextLimit(model),
 		timeoutMs: config.historian_timeout_ms,
 		temperature: historian?.temperature,
 		maxOutputTokens: historian?.maxTokens,
@@ -1273,6 +1301,22 @@ export function resolveDreamerFromConfig(
  * All driven by the user's `magic-context.jsonc` (Pi convention paths).
  */
 export default async function (pi: ExtensionAPI): Promise<void> {
+	return initializePiRuntime(pi);
+}
+
+/** One authenticated audience per loader. Each invocation gets its own request and branch state. */
+export function createPiMagicContext(
+	options: PiHostOptions | { incognito: true },
+) {
+	if (options.incognito) return (_pi: ExtensionAPI) => {};
+	const policy = bindPiHost(options);
+	return (pi: ExtensionAPI) => initializePiRuntime(pi, policy);
+}
+
+async function initializePiRuntime(
+	pi: ExtensionAPI,
+	host?: BoundPiHost,
+): Promise<void> {
 	if (process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV] === "1") {
 		log(
 			`${PREFIX} subagent child detected (${MAGIC_CONTEXT_PI_SUBAGENT_ENV}=1); skipping full extension registration`,
@@ -1293,7 +1337,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	}
 	pi = withPiMaintenance(pi);
 	startHostStallProfilerSwitch();
-	registerPiSubagentHostTools(pi, PI_HARNESS_KIND);
+	if (!host) registerPiSubagentHostTools(pi, PI_HARNESS_KIND);
 	const unregisterPiSubagentInitContext = registerPiSubagentInitContext(pi);
 	registerPiSubagentInitContextCleanup(pi, unregisterPiSubagentInitContext);
 
@@ -1360,7 +1404,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	>({
 		deadlineMs: PI_BOOT_DEADLINE_MS,
 		openStorage,
-		startRuntime: (db) => startPiMagicContextRuntime(pi, db, dbPath),
+		startRuntime: (db) => startPiMagicContextRuntime(pi, db, dbPath, host),
 		unavailableReason,
 		deadlineReason: {
 			kind: "storage_failure",
@@ -1415,14 +1459,42 @@ async function startPiMagicContextRuntime(
 	pi: ExtensionAPI,
 	database: ContextDatabase,
 	dbPath: string,
+	host?: BoundPiHost,
 ): Promise<void> {
 	const db = database;
+	const projectAccess = host?.projectAccess ?? true;
+	const applyPolicy = (config: MagicContextConfig): MagicContextConfig => {
+		if (projectAccess) return config;
+		return {
+			...config,
+			memory: {
+				...config.memory,
+				enabled: false,
+				auto_promote: false,
+				auto_search: { ...config.memory.auto_search, enabled: false },
+			},
+			dreamer: host?.maintenance
+				? config.dreamer
+				: config.dreamer && {
+						...config.dreamer,
+						disable: true,
+						inject_docs: false,
+					},
+			mural: { ...config.mural, enabled: false },
+			smart_notes: { ...config.smart_notes, enabled: false },
+			todowrite: { ...config.todowrite, enabled: false },
+		};
+	};
 
 	// v22 deferred legacy-memory identity backfill. openDatabase() has already
 	// run migrations; the runner is fire-and-forget and logs failures without
 	// blocking Pi startup. Multiple independent AgentSessions share one process, so
 	// only the first full runtime schedules process-wide startup maintenance.
-	if (!isPiMaintenancePaused() && claimPiStartupMaintenance()) {
+	if (
+		(!host || host.maintenance) &&
+		!isPiMaintenancePaused() &&
+		claimPiStartupMaintenance()
+	) {
 		void withPiMaintenanceWork(
 			"startup_maintenance",
 			() =>
@@ -1534,7 +1606,7 @@ async function startPiMagicContextRuntime(
 	// gracefully degrades to defaults.
 	ensureConfigLocationsMigrated(projectDir);
 	const {
-		config,
+		config: loadedConfig,
 		warnings,
 		loadedFromPaths,
 		registrationPromptSurface,
@@ -1544,6 +1616,7 @@ async function startPiMagicContextRuntime(
 	} = loadPiConfig({
 		cwd: projectDir,
 	});
+	const config = applyPolicy(loadedConfig);
 	const promptSurfaceRuntime = createPromptSurfaceRuntime({
 		harness: PI_HARNESS_KIND,
 		directory: projectDir,
@@ -1600,10 +1673,11 @@ async function startPiMagicContextRuntime(
 		return;
 	}
 
-	await ensureProjectRegisteredFromPiDirectory(projectDir, db);
-	if (isUsableProjectIdentity(projectIdentity)) {
+	if (projectAccess)
+		await ensureProjectRegisteredFromPiDirectory(projectDir, db);
+	if (projectAccess && isUsableProjectIdentity(projectIdentity)) {
 		info(`registered embedding config for project ${projectIdentity}`);
-	} else {
+	} else if (projectAccess) {
 		logNoProjectIdentityOnce(projectDir);
 	}
 
@@ -1646,7 +1720,7 @@ async function startPiMagicContextRuntime(
 							`invalid configuration: ${loaded.warnings.join("; ")}`,
 						);
 					}
-					return loaded.config;
+					return applyPolicy(loaded.config);
 				},
 				warn,
 				changedLiveKeys,
@@ -1663,6 +1737,7 @@ async function startPiMagicContextRuntime(
 		auto: PiAutoSearchHandlerOptions,
 	): PiContextHandlerOptions => ({
 		db: database,
+		host,
 		cacheTtlConfig: cfg.cache_ttl,
 		cacheTtlConfigured: cfg.cacheTtlConfigured,
 		protectedTools: cfg.protected_tools,
@@ -1682,7 +1757,7 @@ async function startPiMagicContextRuntime(
 		},
 		injection: {
 			memoryEnabled: cfg.memory.enabled,
-			injectDocs: cfg.dreamer?.inject_docs !== false,
+			injectDocs: projectAccess && cfg.dreamer?.inject_docs !== false,
 			injectionBudgetTokens: cfg.memory.injection_budget_tokens,
 			temporalAwareness: cfg.temporal_awareness === true,
 			muralEnabled: cfg.mural.enabled === true,
@@ -1700,18 +1775,20 @@ async function startPiMagicContextRuntime(
 		allowHomeProject: cfg.allow_home_project,
 		// Automatic history embedding: silent (no timeline messages) and not
 		// gated on `memory.enabled`; only the embedding provider decides.
-		maybeAutoEmbedSession: (sessionId, dir, identity) => {
-			maybeAutoEmbedPiSession(
-				{
-					db: database,
-					projectDir: dir,
-					projectIdentity: identity,
+		maybeAutoEmbedSession: !projectAccess
+			? undefined
+			: (sessionId, dir, identity) => {
+					maybeAutoEmbedPiSession(
+						{
+							db: database,
+							projectDir: dir,
+							projectIdentity: identity,
+						},
+						sessionId,
+						dir,
+						identity,
+					);
 				},
-				sessionId,
-				dir,
-				identity,
-			);
-		},
 	});
 
 	function buildProjectDeps(
@@ -1724,7 +1801,12 @@ async function startPiMagicContextRuntime(
 			hasDeprecatedProtectedTags?: boolean;
 		},
 	): ResolvedPiProjectDeps {
-		const hist = resolveHistorianFromConfig(cfg);
+		const hist = resolveHistorianFromConfig(
+			cfg,
+			PI_HARNESS_KIND,
+			undefined,
+			host,
+		);
 		liveReaderFor(dir, cfg);
 		if (hist) {
 			hist.onStatusChange = (ctx) => {
@@ -1767,7 +1849,7 @@ async function startPiMagicContextRuntime(
 			warnings: switchedLoad.warnings,
 			dedupe: true,
 		});
-		const switchedConfig = switchedLoad.config;
+		const switchedConfig = applyPolicy(switchedLoad.config);
 		// A new cwd or session may reload config, but registered tool text belongs to this process's startup.
 		switchedConfig.smart_notes.enabled = config.smart_notes.enabled;
 		const switchedIdentity =
@@ -1836,7 +1918,7 @@ async function startPiMagicContextRuntime(
 		project: ResolvedPiProjectDeps,
 	): void {
 		const registry = ctx.modelRegistry;
-		if (!registry) return;
+		if (!registry || host) return;
 		try {
 			const live = liveReaderFor(project.projectDir, project.config).poll();
 			modelChainsCheckedGeneration.set(project.projectDir, live.generation);
@@ -1960,6 +2042,7 @@ async function startPiMagicContextRuntime(
 			sampled,
 			PI_HARNESS_KIND,
 			activeModelRegistry,
+			host,
 		);
 		return {
 			...project.contextOptions,
@@ -2050,7 +2133,8 @@ async function startPiMagicContextRuntime(
 		});
 	}
 	registerPiDroppedInputGuard(pi);
-	const todowriteEnabled = bootProjectDeps.config.todowrite.enabled;
+	const todowriteEnabled =
+		projectAccess && bootProjectDeps.config.todowrite.enabled;
 	const todowriteOverlayEnabled =
 		todowriteEnabled && bootProjectDeps.config.todowrite.overlay;
 
@@ -2079,7 +2163,10 @@ async function startPiMagicContextRuntime(
 		// active tool set when the resolved project disables memory. (The subagent
 		// entry still uses memoryToolEnabled to keep ctx_memory off read-only
 		// Dreamer tasks, a separate security concern.)
-		memoryToolEnabled: true,
+		projectAccess,
+		lineage: !!host?.lineage,
+		readArchive: host?.readArchive,
+		memoryToolEnabled: projectAccess,
 		protectedTags: config.protected_tags ?? 20,
 		protectedTools: config.protected_tools,
 		resolveProtectedTools: (ctx) =>
@@ -2100,15 +2187,11 @@ async function startPiMagicContextRuntime(
 		promptSurface: registrationPromptSurface,
 		promptSurfaceRuntime,
 	});
-	info(
-		compactionOff
-			? todowriteEnabled
-				? "registered tools: ctx_search, ctx_memory, ctx_note, ctx_expand, todowrite; registered /todos (ctx_reduce unavailable in compaction-off mode)"
-				: "registered tools: ctx_search, ctx_memory, ctx_note, ctx_expand (ctx_reduce unavailable in compaction-off mode; todowrite disabled)"
-			: todowriteEnabled
-				? "registered tools: ctx_search, ctx_memory, ctx_note, ctx_expand, todowrite, ctx_reduce; registered /todos"
-				: "registered tools: ctx_search, ctx_memory, ctx_note, ctx_expand, ctx_reduce (todowrite disabled)",
-	);
+	const registeredTools = ["ctx_search", "ctx_expand"];
+	if (projectAccess) registeredTools.push("ctx_memory", "ctx_note");
+	if (todowriteEnabled) registeredTools.push("todowrite");
+	if (!compactionOff) registeredTools.push("ctx_reduce");
+	info(`registered tools: ${registeredTools.join(", ")}`);
 
 	// Stock Pi's types omit OMP's completed-copy events. OMP reuses the extension
 	// instance when copying sessions, so finish copying durable tag state before
@@ -2125,6 +2208,10 @@ async function startPiMagicContextRuntime(
 		},
 	);
 	pi.on("session_start", async (event, ctx) => {
+		if (host?.lineage) {
+			const id = ctx.sessionManager.getSessionId();
+			recordSessionLineage(db, id, host.lineage(id));
+		}
 		bindStaleBuildNotice(ctx, import.meta.url);
 		// Pi emits session_start for new, resumed, and reloaded sessions. Re-read
 		// this cwd's config before setting the active tools so a memory.enabled
@@ -2134,13 +2221,14 @@ async function startPiMagicContextRuntime(
 		activeModelRegistry = ctx.modelRegistry;
 		activeModelChainContext = ctx;
 		reportPiModelChains(ctx, current);
-		if (ctx.hasUI)
+		if (host ? host.maintenance : ctx.hasUI)
 			syncDreamerProjectRegistration(
 				current,
 				ctx.modelRegistry,
 				ctx.sessionManager?.getSessionDir?.(),
 			);
-		syncCtxMemoryToolEnabled(pi, current.config.memory.enabled);
+		if (projectAccess)
+			syncCtxMemoryToolEnabled(pi, current.config.memory.enabled);
 
 		const failuresToShow = claimConfigParseFailuresOnce(
 			"pi",
@@ -2159,14 +2247,15 @@ async function startPiMagicContextRuntime(
 
 		// Inherit before saving cache-TTL preferences creates the child's metadata
 		// row: the clone guard uses that row to distinguish first open from resume.
-		await handlePiCloneSessionStart(event, ctx, {
-			db,
-			signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
-			onInherited: (sessionId) => {
-				invalidatePiOrdinaryRecovery(sessionId);
-				prewarmPiTagSnapshot(db, sessionId, "pass");
-			},
-		});
+		if (!host)
+			await handlePiCloneSessionStart(event, ctx, {
+				db,
+				signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
+				onInherited: (sessionId) => {
+					invalidatePiOrdinaryRecovery(sessionId);
+					prewarmPiTagSnapshot(db, sessionId, "pass");
+				},
+			});
 		const sessionId = resolveSessionId(ctx);
 		// After clone inheritance, which may write the session's metadata row
 		// first: a spawned Oh My Pi session is recorded as a subagent before its
@@ -2211,6 +2300,7 @@ async function startPiMagicContextRuntime(
 	// parts via the shared Tagger and applies queued drops from
 	// `pending_ops` so /ctx-flush and ctx_reduce work against Pi sessions.
 	registerPiContextHandler(pi, bootProjectDeps.contextOptions);
+	if (host?.sync?.mode === "single") registerSessionSync(pi, host.sync);
 	// Pi's model registry reaches the extension only with the first session
 	// context, so the chain the historian will actually use is logged by
 	// reportPiModelChains at session start. Logging the configured model here
@@ -2238,8 +2328,10 @@ async function startPiMagicContextRuntime(
 	// Step 5c: register the diagnostic/admin slash commands so Pi reaches
 	// command-surface parity with the OpenCode plugin. Their user-facing output
 	// uses model-invisible custom entries when the runtime can render them.
-	const recompRunner = new PiSubagentRunner();
-	const wrapupRunner = new PiSubagentRunner();
+	const recompRunner = host
+		? auxiliaryRunner(host.binding().historian)
+		: new PiSubagentRunner();
+	const wrapupRunner = host ? recompRunner : new PiSubagentRunner();
 	registerCtxStatusCommand(pi, {
 		smartNotesEnabled: config.smart_notes.enabled,
 		db,
@@ -2359,10 +2451,11 @@ async function startPiMagicContextRuntime(
 				fresh,
 				PI_HARNESS_KIND,
 				activeModelRegistry,
+				host,
 			);
 			return {
 				db,
-				runner: recompRunner,
+				runner: host && historian ? historian.runner : recompRunner,
 				...buildPiHistorianCommandOptions(historian, current.config),
 				language: current.config.language,
 				memoryEnabled: current.config.memory.enabled,
@@ -2407,10 +2500,11 @@ async function startPiMagicContextRuntime(
 				fresh,
 				PI_HARNESS_KIND,
 				activeModelRegistry,
+				host,
 			);
 			return {
 				db,
-				runner: wrapupRunner,
+				runner: host && historian ? historian.runner : wrapupRunner,
 				...buildPiHistorianCommandOptions(historian, current.config),
 				historianTwoPass: historian?.twoPass,
 				language: current.config.language,
@@ -2432,47 +2526,51 @@ async function startPiMagicContextRuntime(
 	});
 	info("registered /ctx-wrapup");
 
-	registerCtxDreamCommand(pi, {
-		db,
-		projectDir,
-		projectIdentity,
-		resolveProject: (ctx) => {
-			const current = resolveCurrentProjectDeps(ctx);
-			return {
-				projectDir: current.projectDir,
-				projectIdentity: current.projectIdentity,
-			};
-		},
-		dreamerEnabled: bootProjectDeps.dreamerEnabled,
-		smartNotesEnabled: config.smart_notes.enabled,
-		resolveDreamerEnabled: (ctx) =>
-			resolveCurrentProjectDeps(ctx).dreamerEnabled,
-		onProjectSeen: (identity) => seenDreamerProjectIdentities.add(identity),
-		ensureRegistered: (ctx) => {
-			if ((ctx as typeof ctx & { hasUI?: boolean }).hasUI)
-				syncDreamerProjectRegistration(
-					resolveCurrentProjectDeps(ctx),
-					ctx.modelRegistry,
-					ctx.sessionManager?.getSessionDir?.(),
-				);
-		},
-		registrationOwner: dreamerRegistrationOwner,
-	});
-	info("registered /ctx-dream");
+	if (!host || host.maintenance) {
+		registerCtxDreamCommand(pi, {
+			db,
+			projectDir,
+			projectIdentity,
+			resolveProject: (ctx) => {
+				const current = resolveCurrentProjectDeps(ctx);
+				return {
+					projectDir: current.projectDir,
+					projectIdentity: current.projectIdentity,
+				};
+			},
+			dreamerEnabled: bootProjectDeps.dreamerEnabled,
+			smartNotesEnabled: config.smart_notes.enabled,
+			resolveDreamerEnabled: (ctx) =>
+				resolveCurrentProjectDeps(ctx).dreamerEnabled,
+			onProjectSeen: (identity) => seenDreamerProjectIdentities.add(identity),
+			ensureRegistered: (ctx) => {
+				if ((ctx as typeof ctx & { hasUI?: boolean }).hasUI)
+					syncDreamerProjectRegistration(
+						resolveCurrentProjectDeps(ctx),
+						ctx.modelRegistry,
+						ctx.sessionManager?.getSessionDir?.(),
+					);
+			},
+			registrationOwner: dreamerRegistrationOwner,
+		});
+		info("registered /ctx-dream");
+	}
 
-	registerCtxEmbedCommand(pi, {
-		db,
-		projectDir,
-		projectIdentity,
-		resolveProject: (ctx) => {
-			const current = resolveCurrentProjectDeps(ctx);
-			return {
-				projectDir: current.projectDir,
-				projectIdentity: current.projectIdentity,
-			};
-		},
-	});
-	info("registered /ctx-embed");
+	if (projectAccess) {
+		registerCtxEmbedCommand(pi, {
+			db,
+			projectDir,
+			projectIdentity,
+			resolveProject: (ctx) => {
+				const current = resolveCurrentProjectDeps(ctx);
+				return {
+					projectDir: current.projectDir,
+					projectIdentity: current.projectIdentity,
+				};
+			},
+		});
+		info("registered /ctx-embed");
+	}
 
 	// Register Pi project with the singleton dreamer timer. When dreamer is
 	// disabled in config (default) this is a no-op. When enabled, the timer
@@ -2511,7 +2609,18 @@ async function startPiMagicContextRuntime(
 			event.systemPromptOptions?.contextFiles,
 		);
 		if (sessionId) {
-			rememberHistorianContextFiles(pi, sessionId, ctx.cwd, event.systemPromptOptions?.contextFiles);
+			rememberHistorianContextFiles(
+				pi,
+				sessionId,
+				ctx.cwd,
+				event.systemPromptOptions?.contextFiles,
+				host
+					? {
+							references: host.references?.(host.owner_reference_allowed) ?? {},
+							ownerAllowed: host.owner_reference_allowed,
+						}
+					: undefined,
+			);
 		}
 		// Match OpenCode's first-prompt lazy-load boundary so synchronous token
 		// estimates below never depend on a virtual bundled-module resolution base.
@@ -2585,7 +2694,7 @@ async function startPiMagicContextRuntime(
 			try {
 				activeModelRegistry = ctx.modelRegistry;
 				activeModelChainContext = ctx;
-				if (ctx.hasUI)
+				if (host ? host.maintenance : ctx.hasUI)
 					syncDreamerProjectRegistration(
 						effectiveProjectDeps,
 						ctx.modelRegistry,
@@ -2698,7 +2807,7 @@ async function startPiMagicContextRuntime(
 				cwd: currentProject.projectDir,
 				sessionId,
 				memoryEnabled: effectiveConfig.memory.enabled,
-				includeGuidance: true,
+				includeGuidance: projectAccess,
 				protectedTags: effectiveConfig.protected_tags,
 				// Read from the session's tool list every turn: another extension
 				// can remove ctx_reduce or put it back, and a spawned Oh My Pi
@@ -2769,6 +2878,7 @@ async function startPiMagicContextRuntime(
 				return;
 			}
 
+			if (host) return; // Controlled hosts fingerprint the final rendered sections in context.
 			const result = processSystemPromptForCache({
 				db,
 				sessionId,
@@ -3163,9 +3273,12 @@ async function startPiMagicContextRuntime(
 				piUsage &&
 				typeof piUsage.contextWindow === "number" &&
 				piUsage.contextWindow > 0;
-			const piContextWindow = hasObservedContextWindow
-				? piUsage.contextWindow
-				: (ctx.model?.contextWindow ?? 0);
+			const physical = host?.binding().model;
+			const piContextWindow =
+				physical?.contextWindow ??
+				(hasObservedContextWindow
+					? piUsage.contextWindow
+					: (ctx.model?.contextWindow ?? 0));
 			await persistPiPressureFromMessageEnd({
 				db,
 				sessionId,
@@ -3173,7 +3286,7 @@ async function startPiMagicContextRuntime(
 				piContextWindow,
 				// Both Pi hosts report the configured model window here, not a provider-observed limit.
 				piContextWindowSource: "catalog",
-				piModel: ctx.model,
+				piModel: physical ?? ctx.model,
 				readBranch: () => ctx.sessionManager.getBranch(),
 				piTokens:
 					piUsage && typeof piUsage.tokens === "number"

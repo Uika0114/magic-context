@@ -7,6 +7,7 @@ import type {
 import {
     clearRecompStaging,
     getCompartments,
+    globalOrdinalOffset,
     getRecompPartialRange,
     getRecompStaging,
     saveRecompStagingPass,
@@ -312,7 +313,7 @@ export async function executePartialRecompInternal(
                 ),
             ];
 
-            const mergedError = validateStoredCompartments(merged);
+            const mergedError = validateStoredCompartments(merged, [], globalOrdinalOffset(db, sessionId));
             if (mergedError) {
                 log(`[magic-context] partial recomp merged validation failed: ${mergedError}`);
                 return null;

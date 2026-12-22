@@ -14,6 +14,12 @@ import {
 	_resetHarnessForTesting,
 	setHarness,
 } from "@magic-context/core/shared/harness";
+import { createHash } from "node:crypto";
+import { bindPiHost } from "./controlled-host";
+import {
+	injectM0M1Pi,
+	PiMaterializeContentionError,
+} from "./inject-compartments-pi";
 import * as logger from "@magic-context/core/shared/logger";
 import {
 	__test,
@@ -51,7 +57,26 @@ afterEach(_resetHarnessForTesting);
 const sessionId = "overflow-without-input-count";
 const modelKey = "mock/mock";
 
-function fixture(long = false, compactionOff = false) {
+function fixture(long = false, compactionOff = false, controlled = false) {
+	const evidence = [];
+	const revisions = ["A", "B", "C"];
+	let system = "A";
+	const host = controlled
+		? bindPiHost({
+				audience: "restricted",
+				rp_mode: false,
+				owner_reference_allowed: false,
+				headlessMaintenance: false,
+				binding: () => ({
+					model: { provider: "mock", id: "mock", contextWindow: 100000 },
+				}),
+				frozen: {
+					initial: () => ({ frozen: "A" }),
+					refresh: () => ({ frozen: revisions.shift() }),
+				},
+				evidence: (value) => evidence.push(value),
+			})
+		: undefined;
 	const db = createTestDb();
 	updateSessionMeta(db, sessionId, { piStableIdScheme: 1 });
 	const fake = createFakePi();
@@ -66,6 +91,8 @@ function fixture(long = false, compactionOff = false) {
 		],
 	};
 	registerPiContextHandler(pi as never, {
+		host,
+		injection: host ? { memoryEnabled: false, injectDocs: false } : undefined,
 		compactionOff,
 		db,
 		protectedTags: 0,
@@ -103,6 +130,8 @@ function fixture(long = false, compactionOff = false) {
 	};
 	return {
 		db,
+		evidence,
+		revisions,
 		async run(tokens = 0, percent = 0, envelope = true) {
 			const messages = build();
 			const base = fakeContext(
@@ -130,12 +159,20 @@ function fixture(long = false, compactionOff = false) {
 				},
 				model: { provider: "mock", id: "mock", contextWindow: 100_000 },
 				getSystemPrompt: envelope
-					? () => "You are a helpful assistant."
+					? () => (controlled ? system : "You are a helpful assistant.")
 					: undefined,
 				getContextUsage: () => ({ tokens, percent, contextWindow: 100_000 }),
 			};
 			recordPiLiveModel(sessionId, modelKey);
-			return (await handler({ messages } as never, ctx as never)) as {
+			return (await handler(
+				{
+					messages,
+					updateSystemPromptSections: ({ frozen }) => {
+						system = frozen;
+					},
+				} as never,
+				ctx as never,
+			)) as {
 				messages: unknown[];
 			};
 		},
@@ -159,6 +196,69 @@ function fixture(long = false, compactionOff = false) {
 		},
 	};
 }
+
+it("controlled fold only publishes the final evidence on an actual overflow rerun", async () => {
+	const f = fixture(true, false, true);
+	const passes = [];
+	const restore = __test.setPipelineResultObserverForTests((_id, result) =>
+		passes.push(result),
+	);
+	try {
+		await f.run(1000, 1);
+		f.arm();
+		updateSessionMeta(f.db, sessionId, { cachedM0SystemHash: "old" });
+		signalPiPendingMaterialization(sessionId);
+		passes.length = 0;
+		await f.run();
+		expect(passes.length).toBe(2);
+		expect(f.evidence.length).toBe(2);
+		const meta = getOrCreateSessionMeta(f.db, sessionId);
+		const final = f.revisions.length === 0 ? "C" : "B";
+		expect(meta.systemPromptHash).toBe(
+			createHash("md5").update(final).digest("hex"),
+		);
+		expect(meta.cachedM0SystemHash).toBe(meta.systemPromptHash);
+		expect(f.evidence.at(-1).systemSha256).toBe(
+			createHash("sha256").update(final).digest("hex"),
+		);
+	} finally {
+		restore();
+		f.close();
+	}
+});
+
+it("controlled exhausted M0 lock retries replay the old sections without refreshing", async () => {
+	const f = fixture(false, false, true);
+	let locks = 0;
+	try {
+		await f.run(1000, 1);
+		const undo = __test.setInjectM0M1PiForTests((state, ...args) =>
+			injectM0M1Pi(
+				{
+					...state,
+					beforeCacheCommitForTest() {
+						locks++;
+						throw new PiMaterializeContentionError("locked");
+					},
+				},
+				...args,
+			),
+		);
+		try {
+			updateSessionMeta(f.db, sessionId, { cachedM0SystemHash: "stale" });
+			await f.run(1000, 1);
+			expect(locks).toBeGreaterThanOrEqual(3);
+			expect(f.revisions).toEqual(["B", "C"]);
+			expect(f.evidence.at(-1).systemSha256).toBe(
+				createHash("sha256").update("A").digest("hex"),
+			);
+		} finally {
+			undo();
+		}
+	} finally {
+		f.close();
+	}
+});
 
 it("drops two large image results on a rebuilding proven-overflow pass with zero usage", async () => {
 	const f = fixture(true);

@@ -117,6 +117,8 @@ import {
 	recordHistorianNoProgress,
 	shouldWaitForNewHistorianHistory,
 } from "@magic-context/core/hooks/magic-context/historian-history-wait";
+import { globalOrdinalOffset } from "@magic-context/core/features/magic-context/compartment-storage";
+import { rpTemplates } from "./rp/templates";
 import { type HistorianContextFiles, renderHistorianReferences } from "./historian-context-files";
 import {
 	describeHistorianPromptTrim,
@@ -435,6 +437,8 @@ export function clearPiHistorianAlertState(sessionId: string): void {
 }
 
 export interface PiHistorianDeps {
+	controlled?: boolean;
+	rpMode?: boolean;
 	historianContextFiles?: HistorianContextFiles;
 	/** SQLite handle for the shared cortexkit DB. */
 	db: Database;
@@ -597,7 +601,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					deps.resolveHostOutputLimit?.(primaryModelKey) ?? 32_000,
 				));
 	const historianSystemPrompt = withContentLanguageDirective(
-		COMPARTMENT_AGENT_SYSTEM_PROMPT,
+		deps.rpMode ? rpTemplates.historian : COMPARTMENT_AGENT_SYSTEM_PROMPT,
 		deps.language,
 		{ preserveUserQuotes: true },
 	);
@@ -739,11 +743,16 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 		// helpers, which consult our RawMessageProvider for this sessionId.
 		// The withRawMessageProvider scope ensures we unregister even on throw.
 		await withRawMessageProvider(sessionId, provider, async () => {
+			const projectWrites = !deps.controlled || memoryEnabled !== false;
 			const priorCompartments = getCompartments(db, sessionId);
 
 			// Sanity-check existing stored state before touching anything.
-			const existingValidationError =
-				validateStoredCompartments(priorCompartments);
+			const baseOrdinal = globalOrdinalOffset(db, sessionId);
+			const existingValidationError = validateStoredCompartments(
+				priorCompartments,
+				[],
+				baseOrdinal,
+			);
 			if (existingValidationError) {
 				telemetry.failureReason = existingValidationError;
 				sessionLog(
@@ -768,7 +777,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			const offset =
 				priorCompartments.length > 0
 					? priorCompartments[priorCompartments.length - 1].endMessage + 1
-					: 1;
+					: baseOrdinal + 1;
 
 			let boundarySnapshot =
 				providedBoundarySnapshot ??
@@ -891,7 +900,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				...(fallbackModels ?? []).map((entry) =>
 					typeof entry === "string" ? entry : entry.model,
 				),
-				fallbackModelId,
+				deps.controlled ? undefined : fallbackModelId,
 			]
 				.map((model) => (model ? piModelRefToCanonical(model) : ""))
 				.filter((key) => key.length > 0 && key !== fitModelKey)
@@ -909,11 +918,15 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				});
 			const factExtractionEnabled =
 				memoryEnabled !== false && autoPromote !== false;
-			const historianReferences = factExtractionEnabled
-				? renderHistorianReferences(deps.historianContextFiles)
-				: "";
+			const historianReferences =
+				deps.controlled || factExtractionEnabled
+					? renderHistorianReferences(deps.historianContextFiles)
+					: "";
 			const promptFit = fitHistorianPrompt({
-				historianReferences,
+				omitSeeds: deps.rpMode,
+				...(deps.controlled
+					? { hostReferences: historianReferences }
+					: { historianReferences }),
 				window: {
 					modelKey: fitModelKey || undefined,
 					contextLimitTokens: fitContext,
@@ -933,7 +946,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				memoryProject: { db, projectPath: projectPath ?? undefined },
 				memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
 				memoryEnabled: factExtractionEnabled,
-				userObservationsRequested,
+				userObservationsRequested: projectWrites && userObservationsRequested,
 			});
 			if (!promptFit.ok) {
 				telemetry.failureReason = promptFit.reason;
@@ -1222,7 +1235,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 
 			retainDrainReservationForRetryThrottle = true;
 			const historianEditorSystemPrompt = withContentLanguageDirective(
-				HISTORIAN_EDITOR_SYSTEM_PROMPT,
+				deps.rpMode ? rpTemplates.editor : HISTORIAN_EDITOR_SYSTEM_PROMPT,
 				deps.language,
 				{ preserveUserQuotes: true },
 			);
@@ -1788,6 +1801,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			// Gated on the user-memory feature so opted-out users never have
 			// behavioral candidates persisted (privacy parity with OpenCode).
 			if (
+				projectWrites &&
 				userMemoriesEnabled === true &&
 				!skipUnanchoredPromotion &&
 				validatedPass.userObservations?.length
@@ -1819,6 +1833,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			// never prompt injection. They use the same actual-final weak-lookahead
 			// gate as facts and observations.
 			if (
+				projectWrites &&
 				!skipUnanchoredPromotion &&
 				validatedPass.primerCandidates?.length &&
 				projectPath
@@ -1875,7 +1890,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			// Raw chunk embeddings: the ctx_search semantic substrate over session
 			// history. Fire-and-forget, best-effort, gated only by the embedding
 			// provider (`memory.enabled` does not affect it).
-			if (newCompartments.length > 0) {
+			if (projectWrites && newCompartments.length > 0) {
 				const chunksToEmbed = newCompartments
 					.map((c, i) => ({
 						id: persistedIds[i],

@@ -323,12 +323,13 @@ export function buildHistorianRepairPrompt(
 export function validateStoredCompartments(
     compartments: Array<{ startMessage: number; endMessage: number }>,
     nonNarrativeGapRanges: ReadonlyArray<{ start: number; end: number }> = [],
+    baseOrdinal = 0,
 ): string | null {
     if (compartments.length === 0) {
         return null;
     }
 
-    let expectedStart = 1;
+    let expectedStart = baseOrdinal + 1;
     for (const compartment of compartments) {
         if (compartment.startMessage !== expectedStart) {
             if (compartment.startMessage < expectedStart) {

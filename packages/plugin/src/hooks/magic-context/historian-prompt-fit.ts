@@ -127,6 +127,8 @@ export interface HistorianPromptFitArgs {
     fallbackWindows?: readonly HistorianProducerWindow[];
     systemPrompt: string;
     historianReferences?: string;
+    hostReferences?: string;
+    omitSeeds?: boolean;
     /** Chunk budget the caller would use without a window, in local tokens. */
     requestedChunkTokens: number;
     sessionId: string;
@@ -231,7 +233,7 @@ interface FitLimit {
 
 export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromptFit {
     const requested = Math.max(0, Math.floor(args.requestedChunkTokens));
-    const seeds = selectSeeds(args.sessionId, args.chunkStart);
+    const seeds = args.omitSeeds ? [] : selectSeeds(args.sessionId, args.chunkStart);
     const references = selectSessionReferences(
         args.sessionCompartments,
         seeds,
@@ -319,12 +321,12 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
                 userObservationsRequested: args.userObservationsRequested,
             };
             const historianReferences =
-                args.memoryEnabled && !args.extractionFree ? args.historianReferences : undefined;
+                !args.extractionFree && (args.hostReferences || (args.memoryEnabled && args.historianReferences));
             let omittedReason: "unknown_window" | "exceeds_window" | undefined;
             if (historianReferences) {
                 if (unknownRoute || !limits.length) omittedReason = "unknown_window";
                 else {
-                    const prompt = buildCompartmentAgentPrompt({ ...inputs, historianReferences });
+                    const prompt = `${historianReferences}\n\n${buildCompartmentAgentPrompt(inputs)}`;
                     const local = estimateTokens(prompt);
                     if (limits.every(({ mass, limit }) => mass(local) <= limit)) {
                         return { prompt, historianReferences };

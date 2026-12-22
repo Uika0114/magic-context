@@ -59,6 +59,9 @@ import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 export interface RegisterCtxWrapupDeps {
 	db: ContextDatabase;
 	runner: SubagentRunner;
+	controlled?: boolean;
+	rpMode?: boolean;
+	historianContextLimit?: number;
 	historianModel: string | undefined;
 	historianChunkTokens: number;
 	historianFallbacks?: readonly ModelInput[];
@@ -479,6 +482,9 @@ export async function runPiWrapup(
 						historianContextFiles,
 						provider,
 						runner: deps.runner,
+						controlled: deps.controlled,
+						rpMode: deps.rpMode,
+						historianContextLimit: deps.historianContextLimit,
 						signal: deps.shutdownSignal,
 						historianModel: deps.historianModel as string,
 						fallbackModels: deps.historianFallbacks,

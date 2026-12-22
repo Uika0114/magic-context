@@ -16,6 +16,7 @@ import type { RawMessageProvider } from "@magic-context/core/hooks/magic-context
 import { describeError } from "@magic-context/core/shared/error-message";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
+import { rpTemplates } from "../rp/templates";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
@@ -52,6 +53,7 @@ const RECOMP_USAGE = [
 export interface CtxRecompRuntimeDeps {
 	db: ContextDatabase;
 	runner: SubagentRunner;
+	rpMode?: boolean;
 	historianModel: string | undefined;
 	historianChunkTokens: number;
 	historianFallbacks?: readonly ModelInput[];
@@ -229,7 +231,9 @@ export function registerCtxRecompCommand(
 								runner: currentDeps.runner,
 								model: currentDeps.historianModel as string,
 								systemPrompt: withContentLanguageDirective(
-									COMPARTMENT_STRUCTURAL_SYSTEM_PROMPT,
+									currentDeps.rpMode
+										? rpTemplates.recomp
+										: COMPARTMENT_STRUCTURAL_SYSTEM_PROMPT,
 									currentDeps.language,
 									{ preserveUserQuotes: true },
 								),

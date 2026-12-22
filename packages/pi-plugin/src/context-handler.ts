@@ -435,6 +435,8 @@ import {
 	reservePiUpperEstimateReclaim,
 	shouldReclaimPiUpperEstimate,
 } from "./pi-fit-reclaim";
+import { registerHostRequests } from "./host-request";
+import { processSystemPromptForCache } from "./system-prompt";
 import { captureHistorianContextFiles } from "./historian-context-files";
 import {
 	getPiHistorianRetryDelayMs,
@@ -1746,6 +1748,8 @@ type PiAgentMessage = ContextEvent["messages"][number];
  * configured historian model.
  */
 export interface PiHistorianOptions {
+	controlled?: boolean;
+	rpMode?: boolean;
 	/** SubagentRunner instance (PiSubagentRunner). */
 	runner: SubagentRunner;
 	/** Historian provider/model id (e.g. `anthropic/claude-haiku-4-5`). */
@@ -1865,6 +1869,7 @@ export interface PiSchedulerOptions {
 }
 
 export interface PiContextHandlerOptions {
+	host?: import("./controlled-host").BoundPiHost;
 	cacheTtlConfig?: import("@magic-context/core/shared/model-cache-ttl").CacheTtlConfig;
 	cacheTtlConfigured?: boolean;
 	db: ContextDatabase;
@@ -4656,6 +4661,9 @@ export function registerPiContextHandler(
 	pi: ExtensionAPI,
 	baseOptions: PiContextHandlerOptions,
 ): void {
+	const prepareHost =
+		baseOptions.host &&
+		registerHostRequests(pi, baseOptions.db, baseOptions.host);
 	const tagger = createTagger();
 	pi.on("message_end", (event, ctx) => {
 		const sessionId = resolveSessionId(ctx);
@@ -4780,6 +4788,20 @@ export function registerPiContextHandler(
 		const passSessionId = ctx.sessionManager
 			? resolveSessionId(ctx)
 			: undefined;
+		if (baseOptions.host) {
+			const model = baseOptions.host.binding().model;
+			const original = ctx;
+			ctx = {
+				...ctx,
+				model,
+				getContextUsage: () => {
+					const usage = original.getContextUsage();
+					return usage && { ...usage, contextWindow: model.contextWindow };
+				},
+			};
+		}
+		const hostRequest = budget.sideTurn ? undefined : prepareHost?.(event, ctx);
+		const reserve = hostRequest?.reserved ?? 0;
 		const generation = Symbol();
 		const freshAutoSearchUser =
 			passSessionId && !budget.sideTurn
@@ -4939,6 +4961,16 @@ export function registerPiContextHandler(
 					"pass",
 				);
 				if (hydration) await guardAwait(hydration);
+			}
+			if (hostRequest) {
+				const prompt = processSystemPromptForCache({
+					db: options.db,
+					sessionId,
+					systemPrompt: ctx.getSystemPrompt(),
+					isCacheBusting: false,
+				});
+				if (prompt.hashChanged)
+					signalPiSystemHashChange(sessionId, prompt.currentHash);
 			}
 			const deliveryModelKey = resolvePiContextModelKey(ctx);
 			if (!budget.sideTurn && deliveryModelKey) {
@@ -5337,13 +5369,14 @@ export function registerPiContextHandler(
 			logTransformTiming(sessionId, "findLastUserMessageId", tLastUser);
 			const tMessageIndexScheduling = performance.now();
 			if (latestUser && indexOrdinalsPlaceable()) {
-				const located = branchEntries
-					? convertLocatedPiUserEntry(
-							branchEntries,
-							latestUser.messageId,
-							ordinalOffset(),
-						)
-					: null;
+				const located =
+					branchEntries && !hostRequest
+						? convertLocatedPiUserEntry(
+								branchEntries,
+								latestUser.messageId,
+								ordinalOffset(),
+							)
+						: null;
 				scheduleIncrementalIndex(
 					options.db,
 					sessionId,
@@ -5678,6 +5711,7 @@ export function registerPiContextHandler(
 				detectedContextLimit,
 			});
 			rawFallbackLimit = baseWindowGeometry?.usableHard ?? rawFallbackLimit;
+			if (rawFallbackLimit) rawFallbackLimit -= reserve;
 			const providerInputLimit = piPressureEvidenceLimit(baseWindowGeometry);
 			const provenInputTokens = resolvePiProvenInputFloor({
 				db: options.db,
@@ -5694,7 +5728,9 @@ export function registerPiContextHandler(
 				detectedContextLimit,
 				provenInputTokens: provenInputTokens || undefined,
 			});
-			usageContextLimit = windowGeometry?.usableSoft;
+			usageContextLimit = windowGeometry
+				? windowGeometry.usableSoft - reserve
+				: undefined;
 			const effectiveExecuteThresholdPercentage = resolveExecuteThreshold(
 				schedulerConfig.executeThresholdPercentage,
 				modelKey,
@@ -6110,25 +6146,27 @@ export function registerPiContextHandler(
 			const nativeFitPossible =
 				getHarness() === "pi" &&
 				!options.compactionOff &&
-				piFitOverflowPossible({
-					hasUI: ctx.hasUI,
-					inputTokens: usageInputTokens,
-					// Reuse the saved-request rebuild signal; do not scan the old prefix here.
-					recoveryArmed: emergencyRecoveryArmed || !!recovery.rebuildReason,
-					forceMaterialization,
-					imported:
-						looksLikeImportedSession ||
-						(usageInputTokens <= 0 &&
-							(isFirstContextPassForSession ||
-								lkgPassSnapshot?.replayFailure !== null)),
-					coldInjection: !!historyHead && !sessionMeta.cachedM0Bytes,
-					cacheBusting: isCacheBusting,
-					sessionId,
-					appendedMessages:
-						lkgPassSnapshot?.pristineTail ?? event.messages.slice(-1),
-					contextLimit: rawFallbackLimit,
-					forcePercentage: forceMaterializationPercentage,
-				});
+				(reserve > 0 ||
+					!!options.host?.frozen ||
+					piFitOverflowPossible({
+						hasUI: ctx.hasUI,
+						inputTokens: usageInputTokens,
+						// Reuse the saved-request rebuild signal; do not scan the old prefix here.
+						recoveryArmed: emergencyRecoveryArmed || !!recovery.rebuildReason,
+						forceMaterialization,
+						imported:
+							looksLikeImportedSession ||
+							(usageInputTokens <= 0 &&
+								(isFirstContextPassForSession ||
+									lkgPassSnapshot?.replayFailure !== null)),
+						coldInjection: !!historyHead && !sessionMeta.cachedM0Bytes,
+						cacheBusting: isCacheBusting,
+						sessionId,
+						appendedMessages:
+							lkgPassSnapshot?.pristineTail ?? event.messages.slice(-1),
+						contextLimit: rawFallbackLimit,
+						forcePercentage: forceMaterializationPercentage,
+					}));
 			// The fit inputs are copied just before the pipeline runs (below), once
 			// the signed-thinking hold is known. Nothing edits event.messages, its
 			// messages or their parts before then.
@@ -6200,6 +6238,13 @@ export function registerPiContextHandler(
 				projectDirectory,
 				sessionMeta,
 				effectiveSystemHash: systemHashForPass,
+				refreshSections: hostRequest
+					? () => {
+							const refreshed = hostRequest.refresh();
+							if (refreshed) systemHashForPass = refreshed.sha;
+							return refreshed;
+						}
+					: undefined,
 				messages: event.messages,
 				lkgEntryIds: event.messages.map((message) =>
 					lkgInputIdByRef.get(message),
@@ -6209,9 +6254,8 @@ export function registerPiContextHandler(
 				protectedTags: options.protectedTags ?? 20,
 				protectedTokens: options.protectedTokens,
 				protectedTokenTierOverrides: options.protectedTokenTierOverrides,
-				usableSoft: windowGeometry?.usableSoft ?? usageContextLimit ?? 200_000,
-				reclaimUsableWindow:
-					windowGeometry?.usableSoft ?? usageContextLimit ?? 0,
+				usableSoft: usageContextLimit ?? 200_000,
+				reclaimUsableWindow: usageContextLimit ?? 0,
 				heuristics: options.heuristics,
 				emergencyCeilingTokens,
 				injection: historyHead
@@ -6580,7 +6624,11 @@ export function registerPiContextHandler(
 			const tNoteNudges = performance.now();
 			try {
 				// Note nudges are primary-only (ARCHITECTURE.md, Session modes).
-				if (!options.compactionOff && !sessionMeta.isSubagent) {
+				if (
+					options.host?.projectAccess !== false &&
+					!options.compactionOff &&
+					!sessionMeta.isSubagent
+				) {
 					outputMessages = applyNoteNudges({
 						sessionId,
 						db: options.db,
@@ -6677,6 +6725,7 @@ export function registerPiContextHandler(
 			}
 			if (
 				options.autoSearch &&
+				options.host?.projectAccess !== false &&
 				!options.autoSearch.enabled &&
 				!options.compactionOff &&
 				result.prefixMutationAllowed
@@ -7118,13 +7167,15 @@ export function registerPiContextHandler(
 					extra: checkOutgoingFit ? "estimate" : "skip",
 				});
 			if (checkOutgoingFit) {
-				const envelope = readPiLkgFitEnvelope(
-					ctx,
-					pi,
-					resolvePiContextModelKey(ctx),
-					sessionDecisionCalibration(options.db, sessionId),
-					toolWireSchema,
-				);
+				const readEnvelope = () =>
+					readPiLkgFitEnvelope(
+						ctx,
+						pi,
+						resolvePiContextModelKey(ctx),
+						sessionDecisionCalibration(options.db, sessionId),
+						toolWireSchema,
+					);
+				let envelope = readEnvelope();
 				const measuredPrefix = lkgPassSnapshot
 					? lkgCoordinator.measureOutgoingPrefix(
 							lkgPassSnapshot,
@@ -7136,7 +7187,7 @@ export function registerPiContextHandler(
 				// reservation is not proof that the model's actual window is exceeded.
 				const outgoingFitLimit =
 					getHarness() === "pi" && baseWindowGeometry
-						? baseWindowGeometry.derivation.absoluteWall
+						? baseWindowGeometry.derivation.absoluteWall - reserve
 						: rawFallbackLimit;
 				// Reuse the counts this pass's token accounting just took for the
 				// same served messages; a message whose token-relevant fields differ
@@ -7195,6 +7246,7 @@ export function registerPiContextHandler(
 					// This input was consumed by the retry; it is no longer pristine.
 					inputForFitReclaim = undefined;
 					outputMessages = result.messages as PiAgentMessage[];
+					if (hostRequest) envelope = readEnvelope();
 					const retryIds = resolvePiLkgOutputEntryIds(
 						outputMessages,
 						result.syntheticLeadingCount,
@@ -7454,6 +7506,7 @@ export function registerPiContextHandler(
 								);
 								outputMessages = result.messages as PiAgentMessage[];
 								observePipelineResultForTests(sessionId, result);
+								if (hostRequest) envelope = readEnvelope();
 								unknownUsageRecovered = recoverUnknownUsage;
 								if (recoverUnknownUsage)
 									sessionLog(
@@ -7830,10 +7883,31 @@ export function registerPiContextHandler(
 						ctxReduceCallable,
 					),
 				);
+			if (hostRequest && systemHashForPass) {
+				const ids = resolvePiLkgOutputEntryIds(
+					outputMessages,
+					result.syntheticLeadingCount,
+					(message) =>
+						result.lkgEntryIdByRef.get(message) ??
+						result.postCommitEntryIdByRef.get(message) ??
+						bindingEntryIdByRef.get(message),
+				);
+				hostRequest.finish(
+					outputMessages,
+					ids,
+					result.syntheticLeadingCount,
+					!result.injectionResult?.contentionExhausted &&
+						!result.strictThinkingKept &&
+						!result.heldHeadReleasedForSystemChange,
+					systemHashForPass,
+				);
+			}
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
 			};
 		} catch (err) {
+			const reverted = hostRequest?.rollback();
+			if (reverted) systemHashForPass = reverted.sha;
 			// Cancellation must not enter recovery or queue a failed-turn diagnostic,
 			// including on hosts that report AbortError without exposing a signal.
 			if (budget.isCancelled(err)) throw err;
@@ -8531,6 +8605,8 @@ function spawnPiHistorianRun(args: {
 					appendCompaction: resolvePiAppendCompaction(ctx),
 					readBranchEntries: resolvePiReadBranchEntries(ctx),
 					runner: historian.runner,
+					controlled: historian.controlled,
+					rpMode: historian.rpMode,
 					signal: controller.signal,
 					historianModel: historian.model,
 					modelConfigKey: historian.modelConfigKey,
@@ -9259,6 +9335,7 @@ function maybeFireHistorian(args: {
 	}
 }
 interface RunPipelineArgs {
+	refreshSections?: () => { hash: string; sha: string } | undefined;
 	providerOverflowRecovery?: boolean;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
@@ -9769,6 +9846,8 @@ async function runCompactionOffPipeline(
 			false,
 			args.injectionPassSnapshot,
 		);
+		if (injectionResult?.m0Materialized && !injectionResult.contentionExhausted)
+			args.refreshSections?.();
 		if (servedBeforeFirstRender !== undefined) {
 			const headCount = injectionResult?.syntheticLeadingCount ?? 0;
 			const head = JSON.stringify(
@@ -10323,7 +10402,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			: args.stableIdSchemeCutover === true &&
 				args.readLastServedMessages?.() === null;
 	let foldExecutedThisPass = false;
-	const effectiveSystemChangedThisPass =
+	let effectiveSystemChangedThisPass =
 		args.effectiveSystemHash !== undefined &&
 		lastServedSystemHashBySession.has(args.sessionId) &&
 		lastServedSystemHashBySession.get(args.sessionId) !==
@@ -10466,6 +10545,25 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			args.sessionId,
 			`pi m[0] HARD fold decision: reason=${preFoldInjectionResult?.m0Reason ?? foldDueDecision.reason ?? "soft_refresh"}${mismatch} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
 		);
+	}
+	if (
+		preFoldInjectionResult?.m0Materialized &&
+		!prefixPreflightContended &&
+		piHardSignals
+	) {
+		const refreshed = args.refreshSections?.();
+		if (refreshed) {
+			piHardSignals.systemHash = refreshed.hash;
+			effectiveSystemChangedThisPass ||=
+				refreshed.sha !== args.effectiveSystemHash;
+			args.effectiveSystemHash = refreshed.sha;
+			injectionPassSnapshot = createPiM0M1PassSnapshot({
+				db: args.db,
+				sessionId: args.sessionId,
+				compactionOff: false,
+				compartments: injectionPassSnapshot?.compartments,
+			});
+		}
 	}
 	// A held signed turn whose system prompt changed (mid-turn, as Pi's
 	// setActiveTools rebuilds it) is invalid behind the new prompt, and the
@@ -12642,6 +12740,18 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 	}
 
+	if (
+		injectionResult?.m0Materialized &&
+		!preFoldInjectionResult?.m0Materialized &&
+		!injectionResult.contentionExhausted &&
+		!prefixPreflightContended
+	) {
+		const refreshed = args.refreshSections?.();
+		if (refreshed && refreshed.sha !== args.effectiveSystemHash) {
+			isCacheBustingPass = true;
+			stripForPrefixRewrite();
+		}
+	}
 	transcript.finalizeToolRemovals();
 	const tDroppedPlaceholders = performance.now();
 	stripPiDroppedPlaceholderMessages({

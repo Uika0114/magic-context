@@ -1,0 +1,469 @@
+import { describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
+import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
+import { insertMemory } from "@magic-context/core/features/magic-context/memory";
+import { indexSingleMessage } from "@magic-context/core/features/magic-context/message-index";
+import { renderCompartmentAtTier } from "@magic-context/core/hooks/magic-context/decay-render";
+import { resolveBoundaryContext } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
+import { __test as internals } from "./context-handler";
+import { bindPiHost } from "./controlled-host";
+import {
+	captureHistorianContextFiles,
+	rememberHistorianContextFiles,
+	renderHistorianReferences,
+} from "./historian-context-files";
+import {
+	registerHostRequests,
+	reserveTurnTokens,
+	servedSummaries,
+} from "./host-request";
+import {
+	awaitInFlightHistorians,
+	awaitInFlightRecomps,
+	createPiMagicContext,
+} from "./index";
+import { resolvePiRawOrdinalOffset } from "./pi-ordinal-alignment";
+import { spawnPiRecompRun } from "./pi-recomp-runner";
+import {
+	convertEntriesToRawMessages,
+	PI_CONTEXT_BLOCKS,
+} from "./read-session-pi";
+import { readSessionLineage, recordSessionLineage } from "./session-lineage";
+import {
+	applySessionSync,
+	physicalUserOrigin,
+	registerSessionSync,
+} from "./session-sync";
+import {
+	isBareTagResponse,
+	stripTagPrefixFromAssistantMessage,
+} from "./strip-tag-prefix";
+import {
+	createFakePi,
+	createTestDb,
+	fakeContext,
+	userMessage,
+} from "./test-utils.test";
+import { createCtxExpandTool } from "./tools/ctx-expand";
+import { createCtxSearchTool } from "./tools/ctx-search";
+
+const ctx = fakeContext(
+	"now",
+	process.cwd(),
+	["same"],
+	[userMessage("landmark new", 1)],
+);
+const branch = ctx.sessionManager.getBranch();
+const policy = {
+	audience: "restricted",
+	owner_reference_allowed: true,
+	headlessMaintenance: true,
+	rp_mode: false,
+	binding: () => {
+		throw Error("no model needed");
+	},
+} as const;
+const segment = (
+	physical_session: string,
+	global_ordinal_offset: number,
+	logical_root = "root",
+) => ({
+	physical_session,
+	global_ordinal_offset,
+	logical_root,
+	host: physical_session === "old" ? ("hermes" as const) : ("pi" as const),
+});
+const invoke = async (tool, params, context = ctx) =>
+	(await tool.execute("call", params, undefined, undefined, context)).content[0]
+		.text;
+
+describe("controlled host", () => {
+	it("never initializes incognito, leaves a concurrent writer and every table untouched", async () => {
+		const db = createTestDb();
+		try {
+			const changes = () => db.prepare("select total_changes() n").get().n;
+			const before = changes();
+			const pi = new Proxy(
+				{},
+				{
+					get() {
+						throw Error("unexpected registration");
+					},
+				},
+			);
+			await createPiMagicContext({ incognito: true })(pi as never);
+			expect(changes()).toBe(before);
+			db.exec(
+				"create table writer_probe(n);insert into writer_probe values(1)",
+			);
+			expect(changes()).toBe(before + 1);
+		} finally {
+			db.close();
+		}
+	});
+	it("binds independent reference, project and headless permissions", () => {
+		const rp = bindPiHost({
+			...policy,
+			audience: "verified_home",
+			rp_mode: true,
+		});
+		const group = bindPiHost(policy);
+		expect([
+			group.projectAccess,
+			group.maintenance,
+			group.owner_reference_allowed,
+		]).toEqual([false, false, false]);
+		expect([
+			rp.projectAccess,
+			rp.maintenance,
+			rp.owner_reference_allowed,
+		]).toEqual([false, true, true]);
+		const { pi } = createFakePi();
+		let reads = 0;
+		for (const host of [group, rp]) {
+			rememberHistorianContextFiles(pi as never, "now", "cwd", [], {
+				ownerAllowed: host.owner_reference_allowed,
+				references: {
+					files: [
+						{ path: "C:/USER.md", content: "private" },
+						{ path: "KNOWLEDGE.md", content: "public" },
+					],
+					user: () => {
+						reads++;
+						return "secret";
+					},
+					session_context: "csc",
+					session_sync: "news",
+				},
+			});
+			const data = renderHistorianReferences(
+				captureHistorianContextFiles(pi as never, "now", "cwd"),
+			);
+			expect(data).toContain("public");
+			expect(data).toContain("csc");
+			expect(data).toContain("news");
+			expect(data.includes("private")).toBe(host === rp);
+			expect(reads).toBe(host === rp ? 1 : 0);
+		}
+	});
+	it("restricts numeric shortcuts even alongside the same project's owner", async () => {
+		const db = createTestDb();
+		try {
+			const projectPath = "git:shared";
+			insertMemory(db, {
+				projectPath,
+				category: "ARCHITECTURE",
+				content: "owner-secret",
+			});
+			const deps = {
+				db,
+				resolveProjectIdentity: () => projectPath,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+			};
+			const group = createCtxSearchTool({ ...deps, projectAccess: false });
+			const home = createCtxSearchTool(deps);
+			const [a, b, c] = await Promise.all([
+				invoke(home, { query: "#1" }),
+				invoke(group, { query: "#1" }),
+				invoke(group, {
+					query: "owner-secret",
+					sources: ["memory", "primer", "git_commit", "note"],
+				}),
+			]);
+			expect(a).toContain("owner-secret");
+			expect(b).not.toContain("owner-secret");
+			expect(c).not.toContain("[memory]");
+		} finally {
+			db.close();
+		}
+	});
+	it("routes global ordinals through sealed volumes, never falling back on missing rows", async () => {
+		const db = createTestDb();
+		try {
+			const segments = [segment("old", 0), segment("now", 1)];
+			function archive(id: string, ordinal: number, text: string) {
+				indexSingleMessage(db, id, {
+					id: "same",
+					role: "user",
+					ordinal,
+					parts: [{ type: "text", text }],
+				});
+				appendCompartments(db, id, [
+					{
+						sequence: 1,
+						startMessage: ordinal,
+						endMessage: ordinal,
+						startMessageId: "same",
+						endMessageId: "same",
+						title: "title",
+						content: "summary",
+						p1: "summary",
+					},
+				]);
+			}
+			archive("old", 1, "landmark old");
+			recordSessionLineage(db, "now", segments);
+			expect(resolvePiRawOrdinalOffset(db, "now", branch)).toBe(1);
+			expect(
+				resolveBoundaryContext({
+					db,
+					sessionId: "now",
+					mode: "pi-trigger",
+					contextLimit: 100000,
+					executeThresholdPercentage: 65,
+				}).lastCompartmentEndOrdinal,
+			).toBe(1);
+			expect(convertEntriesToRawMessages(branch, 1).at(-1).ordinal).toBe(2);
+			archive("now", 2, "landmark new");
+			archive("foreign", 1, "landmark unauthorized");
+			recordSessionLineage(db, "reset", [segment("reset", 0, "another")]);
+			expect(readSessionLineage(db, "old")).toEqual([segments[0]]);
+			expect(() =>
+				recordSessionLineage(db, "now", [segment("now", 0, "hijack")]),
+			).toThrow();
+			const search = createCtxSearchTool({
+				db,
+				lineage: true,
+				projectAccess: false,
+			});
+			const hits = await invoke(search, { query: "landmark" });
+			expect(hits).toContain("landmark old");
+			expect(hits).toContain("landmark new");
+			expect(hits).not.toContain("unauthorized");
+			expect(
+				await invoke(search, { query: "landmark" }, fakeContext("reset")),
+			).not.toContain("landmark old");
+			const expand = createCtxExpandTool({ db, lineage: true });
+			const range = await invoke(expand, { start: 1, end: 2 });
+			expect(range).toContain("landmark old");
+			expect(range).toContain("landmark new");
+			db.exec("delete from message_history_fts where session_id='old'");
+			const missing = await invoke(expand, { message: 1 });
+			expect(missing).toContain("Missing archive");
+			expect(missing).not.toContain("landmark new");
+			const external = createCtxExpandTool({
+				db,
+				lineage: true,
+				readArchive: async (s, range) => {
+					expect(s.host).toBe("hermes");
+					expect(range).toEqual({ start: 1, end: 1, archiveOnly: true });
+					return [{ id: "same", role: "user", ordinal: 1, text: "original" }];
+				},
+			});
+			expect(await invoke(external, { message: 1 })).toContain("original");
+		} finally {
+			db.close();
+		}
+	});
+	it("projects verified receipt blocks and incrementally replaces the same indexed user", () => {
+		const db = createTestDb();
+		try {
+			const entries = [...branch];
+			const raw = () => convertEntriesToRawMessages(entries)[0];
+			indexSingleMessage(db, "now", raw());
+			const { pi, handlers } = createFakePi();
+			registerHostRequests(pi as never, db, bindPiHost(policy));
+			const reconcile = () =>
+				handlers.get("agent_end")(
+					{},
+					{
+						sessionManager: {
+							getBranch: () => entries,
+							getSessionId: () => "now",
+						},
+					},
+				);
+			const blocks = ["persona-memory", "worldbook", "session-sync"].map(
+				(block_type) => ({
+					block_type,
+					content: `unique-${block_type}`,
+					content_sha256: createHash("sha256")
+						.update(`unique-${block_type}`)
+						.digest("hex"),
+				}),
+			);
+			const receipt = {
+				confirmed: false,
+				entryId: "same",
+				blocks: [...blocks, { ...blocks[0], content: "forged" }],
+			};
+			entries.push({
+				type: "custom",
+				customType: PI_CONTEXT_BLOCKS,
+				data: receipt,
+			});
+			reconcile();
+			expect(JSON.stringify(raw())).not.toContain("unique-");
+			receipt.confirmed = true;
+			reconcile();
+			const rows = db
+				.prepare(
+					"select content from message_history_fts where session_id='now'",
+				)
+				.all();
+			expect(rows).toHaveLength(1);
+			expect(rows[0].content).toContain("unique-persona-memory");
+			expect(rows[0].content).not.toMatch(/worldbook|session-sync|forged/);
+			entries.pop();
+			reconcile();
+			expect(
+				db
+					.prepare(
+						"select content from message_history_fts where session_id='now'",
+					)
+					.get().content,
+			).not.toContain("unique-");
+		} finally {
+			db.close();
+		}
+	});
+	it("skips empty turn modules and publishes only actual rendered tiers", () => {
+		const modules = [
+			{ enabled: false, hasCandidates: true, reserveTurnTokens: 100 },
+			{ enabled: true, hasCandidates: false, reserveTurnTokens: 500 },
+		];
+		expect(reserveTurnTokens(modules)).toBe(0);
+		expect(
+			reserveTurnTokens([
+				...modules,
+				{ enabled: true, hasCandidates: true, reserveTurnTokens: 77 },
+			]),
+		).toBe(77);
+		const rows = [1, 2, 3, 4, 5].map((n) => ({
+			title: "memory",
+			startMessage: n,
+			endMessage: n,
+			legacy: 0,
+			p1: "one",
+			p2: "two",
+			p3: "three",
+			p4: "four",
+		}));
+		const text = rows
+			.map((row, i) => renderCompartmentAtTier(row, i + 1))
+			.join("\n\n");
+		expect(
+			servedSummaries(
+				[
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `<session-history>\n${text}</session-history>`,
+							},
+						],
+					},
+				],
+				rows,
+			).map((s) => s.tier),
+		).toEqual(["P1", "P2", "P3", "P4"]);
+	});
+	it("awaits both background owners until their publication finishes", async () => {
+		let release: () => void;
+		const pending = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const done = [];
+		const undo = internals.setInFlightHistorianForTests("cut", pending);
+		spawnPiRecompRun({
+			sessionId: "cut",
+			provider: { readMessages: () => [] },
+			onStatusChange: () => {},
+			work: () => pending,
+		});
+		try {
+			const wait = Promise.all([
+				awaitInFlightHistorians("cut").then(() => done.push("h")),
+				awaitInFlightRecomps("cut").then(() => done.push("r")),
+			]);
+			await new Promise((r) => setTimeout(r, 0));
+			expect(done).toEqual([]);
+			release();
+			await wait;
+			expect(done.sort()).toEqual(["h", "r"]);
+		} finally {
+			undo();
+		}
+	});
+	it("changes signatures per block and flags only bare replies", () => {
+		const text = (text: string) => ({
+			type: "text",
+			text,
+			textSignature: "signature",
+		});
+		const content = [text("  whitespace "), text("§3§ hi")];
+		stripTagPrefixFromAssistantMessage({ role: "assistant", content });
+		expect(content[0]).toEqual(text("  whitespace "));
+		expect(content[1].textSignature).toBeUndefined();
+		expect(
+			isBareTagResponse({ role: "assistant", content: [text("§12§")] }),
+		).toBeTrue();
+		expect(
+			isBareTagResponse({
+				role: "assistant",
+				content: [text("§12§"), { type: "toolCall" }],
+			}),
+		).toBeFalse();
+	});
+	it("binds retry rows and ends only after single-master commit", async () => {
+		const origin = physicalUserOrigin(
+			"now",
+			[{ type: "custom" }, ...branch],
+			"same",
+		);
+		expect(origin.origin_user_row_id).toBe(3);
+		const sync = {
+			mode: "single",
+			offer: () => ({ ...origin, suffix: "<session-sync>news</session-sync>" }),
+			turn: () => ({ ...origin, turn_id: "t" }),
+			skipAutomatic: (id) => skips.push(id),
+			publish: async (args) => {
+				expect(args.turn_id).toBe("t");
+				return results.shift();
+			},
+		};
+		const skips = [],
+			results = [
+				{ ok: false, error: "over_limit" },
+				undefined,
+				{ ok: true, created: false },
+			];
+		const messages = [userMessage("same", 1)];
+		applySessionSync(
+			messages,
+			"same",
+			{ ...origin, origin_user_row_id: 2 },
+			sync,
+		);
+		expect(JSON.stringify(messages)).not.toContain("news");
+		applySessionSync(messages, "same", origin, sync);
+		expect(JSON.stringify(messages)).toContain("news");
+		let tool: import("@earendil-works/pi-coding-agent").ToolDefinition;
+		registerSessionSync({ registerTool: (t) => (tool = t) }, sync);
+		expect(tool.executionMode).toBe("sequential");
+		const over = await tool.execute(
+			"sync",
+			{ items: Array(6).fill({ delta: "x" }) },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(over.details).toEqual({ ok: false, error: "over_limit" });
+		expect(over.terminate).toBeUndefined();
+		const call = () =>
+			tool.execute(
+				"sync",
+				{ items: [{ delta: "fact" }] },
+				undefined,
+				undefined,
+				ctx,
+			);
+		expect((await call()).terminate).toBeUndefined();
+		expect((await call()).terminate).toBeUndefined();
+		expect(skips).toEqual([]);
+		expect((await call()).terminate).toBeTrue();
+		expect(skips).toEqual(["t"]);
+	});
+});

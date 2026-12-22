@@ -20,7 +20,7 @@ interface PrimaryBranch {
 	readBranch: () => readonly unknown[] | undefined;
 }
 interface PreparedPiRequest {
-	request: LkgRequestIdentity;
+	request: Extract<LkgRequestIdentity, { kind: "v2" }>;
 	branch?: PrimaryBranch;
 	replies: object[];
 }
@@ -48,6 +48,15 @@ export function beginPiSystemPromptRequest(
 		getOrCreateSessionMeta(db, sessionId).systemPromptHash,
 		db,
 	);
+}
+
+export function rebindPiSystemPromptRequest(
+	db: ContextDatabase,
+	sessionId: string,
+	hash: string,
+): void {
+	const saved = requests.get(sessionId);
+	if (saved) recordSystemPromptForRequest(sessionId, saved.request, hash, db);
 }
 
 export function recordPiHeldSystemHead(
@@ -86,7 +95,7 @@ export function acknowledgePiSystemPromptResponse(
 
 export function acknowledgePiPendingSystemPromptResponses(
 	sessionId: string,
-): void {
+): string | undefined {
 	const saved = requests.get(sessionId);
 	if (!saved?.branch) return;
 	let entries: readonly unknown[] | undefined;
@@ -139,6 +148,12 @@ export function acknowledgePiPendingSystemPromptResponses(
 		bindSystemPromptResponse(sessionId, saved.request, response);
 		acknowledgeSystemPromptDelivery(response);
 		requests.delete(sessionId);
+		if (
+			isSuccessfulProviderCompletion(completion) &&
+			response.modelKey === saved.request.modelKey &&
+			reply.timestamp > saved.request.startedAt
+		)
+			return entry.id;
 		return;
 	}
 }

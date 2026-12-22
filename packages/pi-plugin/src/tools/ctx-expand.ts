@@ -18,6 +18,11 @@
  */
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import {
+	readSessionLineage,
+	expandArchive,
+	type ArchiveReader,
+} from "../session-lineage";
 import { getLastCompartmentEndMessage } from "@magic-context/core/features/magic-context/compartment-storage";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
@@ -97,6 +102,8 @@ function err(text: string) {
 }
 
 export interface CtxExpandToolDeps {
+	lineage?: boolean;
+	readArchive?: ArchiveReader;
 	db: ContextDatabase;
 	expandTools?: Record<string, string | false>;
 }
@@ -160,6 +167,30 @@ export function createCtxExpandTool(
 						renderItemByTag(deps.db, sessionId, mode.tag, "text", attachments),
 					);
 				}
+				let previous = "";
+				let firstCurrent = 1;
+				let remaining: number = CTX_EXPAND_TOKEN_BUDGET;
+				if (deps.lineage) {
+					const segments = readSessionLineage(deps.db, sessionId);
+					firstCurrent = segments.at(-1)!.global_ordinal_offset + 1;
+					const start = mode.kind === "message" ? mode.message : mode.start;
+					const end = mode.kind === "message" ? mode.message : mode.end;
+					if (start < firstCurrent) {
+						const archive = await expandArchive(
+							deps.db,
+							segments,
+							start,
+							end,
+							remaining,
+							deps.readArchive,
+						);
+						if (archive.error) return err(archive.error);
+						previous = archive.text!;
+						if (end < firstCurrent || archive.truncated) return ok(previous);
+						remaining = archive.budget!;
+					}
+				}
+
 				// Stored ordinals must be aligned before reading branch messages, or
 				// the same number could show a different message. Archived text keeps
 				// its stored coordinates and can be recovered without branch alignment.
@@ -172,12 +203,14 @@ export function createCtxExpandTool(
 					const archived = renderSearchArchive(
 						deps.db,
 						sessionId,
-						mode.kind === "message" ? mode.message : mode.start,
+						mode.kind === "message"
+							? mode.message
+							: Math.max(mode.start, firstCurrent),
 						mode.kind === "message" ? mode.message : mode.end,
-						CTX_EXPAND_TOKEN_BUDGET,
+						remaining,
 						true,
 					);
-					if (archived) return ok(archived);
+					if (archived) return ok(previous + archived);
 					return err(
 						"This session's history numbering can't be verified right now, so message ordinals can't be expanded. Tags (ctx_expand tag=N) still work.",
 					);
@@ -192,9 +225,9 @@ export function createCtxExpandTool(
 						sessionId,
 						mode.message,
 						mode.message,
-						CTX_EXPAND_TOKEN_BUDGET,
+						remaining,
 					);
-					if (archived) return ok(archived);
+					if (archived) return ok(previous + archived);
 					if (mode.message <= lostThrough) {
 						return ok(
 							`No message at ordinal ${mode.message}: it is no longer in this session's history, which now starts at message ${firstAvailable}.`,
@@ -205,19 +238,17 @@ export function createCtxExpandTool(
 					);
 				}
 				const { end, verbose } = mode;
-				const requestedStart = mode.start;
+				const requestedStart = Math.max(mode.start, firstCurrent);
 
 				// Clamp to the last compartment boundary (parity with OpenCode +
 				// ctx_search): messages after it are the live tail already visible
 				// to the agent, so re-expanding them wastes output tokens. -1 = no
 				// compartments yet → nothing compacted, so don't clamp.
-				const lastCompartmentEnd = getLastCompartmentEndMessage(
-					deps.db,
-					sessionId,
-				);
+				const boundary = getLastCompartmentEndMessage(deps.db, sessionId);
+				const lastCompartmentEnd = boundary < firstCurrent ? -1 : boundary;
 				if (lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd) {
 					return ok(
-						`Range ${requestedStart}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
+						`${previous}Range ${requestedStart}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
 					);
 				}
 				const effectiveEnd =
@@ -227,19 +258,20 @@ export function createCtxExpandTool(
 					sessionId,
 					requestedStart,
 					effectiveEnd,
-					CTX_EXPAND_TOKEN_BUDGET,
+					remaining,
 				);
-				if (archived) return ok(archived);
+				if (archived) return ok(previous + archived);
 				if (effectiveEnd <= lostThrough) {
 					return ok(
-						`No messages found in range ${requestedStart}-${effectiveEnd}: those messages are no longer in this session's history, which now starts at message ${firstAvailable}.`,
+						`${previous}No messages found in range ${requestedStart}-${effectiveEnd}: those messages are no longer in this session's history, which now starts at message ${firstAvailable}.`,
 					);
 				}
 				const start = Math.max(requestedStart, firstAvailable);
 				const lostNote =
-					start > requestedStart
+					previous +
+					(start > requestedStart
 						? `Messages ${requestedStart}-${lostThrough} are no longer in this session's history; showing from ${start}.\n\n`
-						: "";
+						: "");
 
 				// Verbose mode: each message separate, with ids + per-part previews.
 				if (verbose) {
@@ -247,13 +279,13 @@ export function createCtxExpandTool(
 						sessionId,
 						start,
 						effectiveEnd,
-						CTX_EXPAND_TOKEN_BUDGET,
+						remaining,
 						deps.expandTools,
 						attachments,
 					);
 					if (!v.text) {
 						return ok(
-							`No messages found in range ${start}-${effectiveEnd}. The range may be outside this session's history.`,
+							`${previous}No messages found in range ${start}-${effectiveEnd}. The range may be outside this session's history.`,
 						);
 					}
 					const out = [
@@ -264,7 +296,7 @@ export function createCtxExpandTool(
 					if (v.truncated) {
 						out.push(
 							"",
-							`Truncated at message ${v.lastOrdinal} (budget: ~${CTX_EXPAND_TOKEN_BUDGET} tokens). Call again with start=${v.lastOrdinal + 1} end=${effectiveEnd} verbose=true for more.`,
+							`Truncated at message ${v.lastOrdinal} (budget: ~${remaining} tokens). Call again with start=${v.lastOrdinal + 1} end=${effectiveEnd} verbose=true for more.`,
 						);
 					}
 					return ok(out.join("\n"));
@@ -272,7 +304,7 @@ export function createCtxExpandTool(
 
 				const chunk = readSessionChunk(
 					sessionId,
-					CTX_EXPAND_TOKEN_BUDGET,
+					remaining,
 					start,
 					effectiveEnd + 1, // readSessionChunk uses exclusive end
 					{ expand: false },
@@ -280,7 +312,7 @@ export function createCtxExpandTool(
 
 				if (!chunk.text || chunk.messageCount === 0) {
 					return ok(
-						`No messages found in range ${start}-${end}. The range may be outside this session's history.`,
+						`${previous}No messages found in range ${start}-${end}. The range may be outside this session's history.`,
 					);
 				}
 
@@ -294,7 +326,7 @@ export function createCtxExpandTool(
 				if (chunk.endIndex < effectiveEnd) {
 					lines.push("");
 					lines.push(
-						`Truncated at message ${chunk.endIndex} (budget: ~${CTX_EXPAND_TOKEN_BUDGET} tokens). Call again with start=${chunk.endIndex + 1} end=${effectiveEnd} for more.`,
+						`Truncated at message ${chunk.endIndex} (budget: ~${remaining} tokens). Call again with start=${chunk.endIndex + 1} end=${effectiveEnd} for more.`,
 					);
 				}
 

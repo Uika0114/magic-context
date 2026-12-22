@@ -14,12 +14,25 @@
 
 import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
 
-/**
- * Mutate the given assistant message's text parts in place to strip MC tag notation.
- *
- * Returns true if any text was modified. Production callers use `registerStripTagPrefix`.
- */
+/** Inspect the raw reply before message_end strips the tags. Tool calls are not empty replies. */
+export function isBareTagResponse(message: {
+	role: string;
+	content: unknown;
+}): boolean {
+	if (message.role !== "assistant" || !Array.isArray(message.content))
+		return false;
+	let sawTag = false;
+	for (const part of message.content) {
+		if (part.type === "thinking") continue;
+		if (part.type !== "text") return false;
+		if (!part.text.trim()) continue;
+		if (!/^(?:\s*§\d+§\s*)+$/u.test(part.text)) return false;
+		sawTag = true;
+	}
+	return sawTag;
+}
 
+/** Mutate only rewritten text blocks, invalidating their provider signatures. */
 export function stripTagPrefixFromAssistantMessage(message: {
 	role: string;
 	provider?: string;
@@ -41,9 +54,14 @@ export function stripTagPrefixFromAssistantMessage(message: {
 			continue;
 		}
 
-		const textPart = part as { type: "text"; text: unknown };
+		const textPart = part as {
+			type: "text";
+			text: unknown;
+			textSignature?: string;
+		};
 
-		if (typeof textPart.text !== "string") continue;
+		if (typeof textPart.text !== "string" || !textPart.text.includes("§"))
+			continue;
 
 		const stripped = stripPersistedAssistantText(
 			textPart.text,
@@ -52,6 +70,7 @@ export function stripTagPrefixFromAssistantMessage(message: {
 
 		if (stripped !== textPart.text) {
 			textPart.text = stripped;
+			delete textPart.textSignature;
 
 			mutated = true;
 		}
