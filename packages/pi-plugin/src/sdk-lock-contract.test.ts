@@ -8,6 +8,7 @@ const root = JSON.parse(readFileSync(new URL("package.json", rootUrl), "utf8"));
 const pkg = JSON.parse(
 	readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 );
+const sdkVersion = "1.8.0";
 const sdkNames = [
 	"chord",
 	"pi-agent-core",
@@ -27,9 +28,9 @@ const lock = parse(readFileSync(new URL("bun.lock", rootUrl), "utf8")) as {
 describe("private development SDK lock contract", () => {
 	test("uses only version-scoped rules, never a global SDK override", () => {
 		for (const name of sdk) {
-			expect(root.overrides[`${name}@1.0.0`]).toBe("1.0.0");
+			expect(root.overrides[`${name}@${sdkVersion}`]).toBe(sdkVersion);
 			expect(root.overrides[name]).toBeUndefined();
-			expect(pkg.devDependencies[name]).toBe("1.0.0");
+			expect(pkg.devDependencies[name]).toBe(sdkVersion);
 		}
 		expect(root.overrides["adm-zip"]).toBe("^0.6.1");
 		expect(Object.keys(root.overrides)).toHaveLength(9);
@@ -38,7 +39,7 @@ describe("private development SDK lock contract", () => {
 	test("uses the exact default host graph alongside upstream test aliases", () => {
 		expect(lock.lockfileVersion).toBe(3);
 		for (const name of sdk) {
-			expect(lock.packages[name]?.[0]).toBe(`${name}@1.0.0`);
+			expect(lock.packages[name]?.[0]).toBe(`${name}@${sdkVersion}`);
 		}
 		expect(lock.packages["pi-ai-130"]?.[0]).toBe("@earendil-works/pi-ai@1.3.0");
 		expect(lock.packages["pi-coding-agent-130"]?.[0]).toBe(

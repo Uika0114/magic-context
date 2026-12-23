@@ -1481,7 +1481,6 @@ async function startPiMagicContextRuntime(
 				: config.dreamer && {
 						...config.dreamer,
 						disable: true,
-						inject_docs: false,
 					},
 			mural: { ...config.mural, enabled: false },
 			smart_notes: { ...config.smart_notes, enabled: false },
@@ -1734,6 +1733,19 @@ async function startPiMagicContextRuntime(
 		return reader;
 	}
 
+	function resolveInjection(cfg: MagicContextConfig) {
+		const injection = {
+			memoryEnabled: cfg.memory.enabled,
+			injectDocs: cfg.dreamer?.inject_docs !== false,
+			injectionBudgetTokens: cfg.memory.injection_budget_tokens,
+			temporalAwareness: cfg.temporal_awareness === true,
+			muralEnabled: cfg.mural.enabled === true,
+		};
+		// Project access is independent of maintenance, even without a dreamer block.
+		if (!projectAccess) injection.injectDocs = false;
+		return injection;
+	}
+
 	const buildContextOptions = (
 		cfg: MagicContextConfig,
 		hist: PiHistorianOptions | undefined,
@@ -1758,13 +1770,7 @@ async function startPiMagicContextRuntime(
 				: undefined,
 			keepReasoningTokens: cfg.keep_reasoning_tokens,
 		},
-		injection: {
-			memoryEnabled: cfg.memory.enabled,
-			injectDocs: projectAccess && cfg.dreamer?.inject_docs !== false,
-			injectionBudgetTokens: cfg.memory.injection_budget_tokens,
-			temporalAwareness: cfg.temporal_awareness === true,
-			muralEnabled: cfg.mural.enabled === true,
-		},
+		injection: resolveInjection(cfg),
 		scheduler: {
 			executeThresholdPercentage: cfg.execute_threshold_percentage,
 			executeThresholdTokens: cfg.execute_threshold_tokens,

@@ -32,14 +32,14 @@
   },
   "overrides": {
     "adm-zip": "^0.6.1",
-    "@earendil-works/chord@1.0.0": "1.0.0",
-    "@earendil-works/pi-agent-core@1.0.0": "1.0.0",
-    "@earendil-works/pi-ai@1.0.0": "1.0.0",
-    "@earendil-works/pi-codemode@1.0.0": "1.0.0",
-    "@earendil-works/pi-coding-agent@1.0.0": "1.0.0",
-    "@earendil-works/pi-mcp@1.0.0": "1.0.0",
-    "@earendil-works/pi-telemetry@1.0.0": "1.0.0",
-    "@earendil-works/pi-tui@1.0.0": "1.0.0"
+    "@earendil-works/chord@1.8.0": "1.8.0",
+    "@earendil-works/pi-agent-core@1.8.0": "1.8.0",
+    "@earendil-works/pi-ai@1.8.0": "1.8.0",
+    "@earendil-works/pi-codemode@1.8.0": "1.8.0",
+    "@earendil-works/pi-coding-agent@1.8.0": "1.8.0",
+    "@earendil-works/pi-mcp@1.8.0": "1.8.0",
+    "@earendil-works/pi-telemetry@1.8.0": "1.8.0",
+    "@earendil-works/pi-tui@1.8.0": "1.8.0"
   },
   "trustedDependencies": [
     "@opencode/cli"

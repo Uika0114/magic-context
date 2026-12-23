@@ -17,26 +17,40 @@ function sourceAst() {
 
 function javascript(source: string): string {
 	return ts.transpileModule(source, {
-		compilerOptions: { target: ts.ScriptTarget.ES2022 },
+		compilerOptions: {
+			target: ts.ScriptTarget.ES2022,
+			module: ts.ModuleKind.CommonJS,
+		},
 	}).outputText;
 }
 
-async function factoryProbe(spawned = false, inProcess = false) {
+async function factoryProbe(
+	mode: "default" | "spawned" | "in-process" | "controlled" = "default",
+) {
 	const ast = sourceAst();
-	const factory = ast.statements.find(
-		(node) => ts.isFunctionDeclaration(node) && !node.name,
-	);
-	if (!factory) throw new Error("default factory missing");
+	const code = ast.statements
+		.filter(ts.isFunctionDeclaration)
+		.filter(
+			(node) =>
+				node.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ||
+				node.name?.text === "initializePiRuntime" ||
+				node.name?.text === "createPiMagicContext",
+		)
+		.map((node) => node.getText(ast))
+		.join("\n");
 	const calls: string[] = [];
 	const registered: unknown[] = [];
 	const raw = { role: "raw-loader-api" };
 	const facade = { role: "maintenance-facade" };
-	const code = factory
-		.getText(ast)
-		.replace(/^export default/, "const factory =");
-	const run = runInNewContext(`${javascript(code)}\nfactory;`, {
+	const entry =
+		mode === "controlled"
+			? "exports.createPiMagicContext({})"
+			: "exports.default";
+	const run = runInNewContext(`${javascript(code)}\n${entry};`, {
+		exports: {},
+		bindPiHost: () => ({ maintenance: false }),
 		process: {
-			env: { MAGIC_CHILD: spawned ? "1" : undefined },
+			env: { MAGIC_CHILD: mode === "spawned" ? "1" : undefined },
 			pid: 1,
 			cwd: () => "/synthetic-disabled-project",
 		},
@@ -44,7 +58,7 @@ async function factoryProbe(spawned = false, inProcess = false) {
 		PREFIX: "fixture",
 		log: () => {},
 		info: () => {},
-		isPiInProcessSubagentInit: () => inProcess,
+		isPiInProcessSubagentInit: () => mode === "in-process",
 		withPiMaintenance: (api: unknown) => {
 			expect(api).toBe(raw);
 			calls.push("facade");
@@ -75,7 +89,7 @@ async function factoryProbe(spawned = false, inProcess = false) {
 	return { calls, registered, facade };
 }
 
-function startupProbe() {
+function startupProbe(host?: { maintenance: boolean }) {
 	const ast = sourceAst();
 	const blocks: ts.IfStatement[] = [];
 	function visit(node: ts.Node): void {
@@ -98,6 +112,7 @@ function startupProbe() {
 	let claimed = false;
 	let claims = 0;
 	const context = {
+		host,
 		db: {},
 		database: {},
 		PI_HARNESS_KIND: "pi",
@@ -171,12 +186,25 @@ describe("Pi maintenance startup wiring", () => {
 		]);
 	});
 
+	it("keeps the facade but not host tools for a controlled loader", async () => {
+		const state = await factoryProbe("controlled");
+		expect(state.calls).toEqual(["facade", "init-context", "cleanup-hook"]);
+		expect(state.registered).toEqual([state.facade, state.facade]);
+	});
+
+	it("does not claim startup work without maintenance permission", () => {
+		const state = startupProbe({ maintenance: false });
+		state.run();
+		expect(state.claims()).toBe(0);
+		expect(state.jobs).toHaveLength(0);
+	});
+
 	it("preserves the spawned child no-op without registering a responder", async () => {
-		expect((await factoryProbe(true)).calls).toEqual([]);
+		expect((await factoryProbe("spawned")).calls).toEqual([]);
 	});
 
 	it("preserves the in-process child no-op without registering a responder", async () => {
-		expect((await factoryProbe(false, true)).calls).toEqual([]);
+		expect((await factoryProbe("in-process")).calls).toEqual([]);
 	});
 
 	it("does not consume the startup claim while maintenance is paused", async () => {

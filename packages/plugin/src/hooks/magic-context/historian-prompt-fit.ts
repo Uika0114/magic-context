@@ -335,8 +335,8 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
                 extractionFree: args.extractionFree,
                 userObservationsRequested: args.userObservationsRequested,
             };
-            const historianReferences =
-                !args.extractionFree && (args.hostReferences || (args.memoryEnabled && args.historianReferences));
+            const memoryReferences = args.memoryEnabled ? args.historianReferences : undefined;
+            const historianReferences = args.extractionFree ? undefined : args.hostReferences || memoryReferences;
             let omittedReason: "unknown_window" | "exceeds_window" | undefined;
             if (historianReferences) {
                 if (unknownRoute || !limits.length) omittedReason = "unknown_window";
