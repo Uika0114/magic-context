@@ -1,5 +1,6 @@
 import {
 	enableSessionLineage,
+	getCompartments,
 	getLastCompartmentEndMessage,
 } from "@magic-context/core/features/magic-context/compartment-storage";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
@@ -97,6 +98,18 @@ export function readSessionLineage(
 		0,
 		rows.findIndex((s) => s.physical_session === current) + 1,
 	);
+}
+
+/** Render-only prefix. Each successor seals its predecessor at an absolute ordinal.
+ * Sequence is local to a volume; getCompartments already orders each volume. */
+export function readSealedCompartments(db: Database, current: string) {
+	const segments = readSessionLineage(db, current);
+	return segments.slice(0, -1).flatMap((segment, i) => {
+		const through = segments[i + 1].global_ordinal_offset;
+		return getCompartments(db, segment.physical_session).filter(
+			(row) => row.rebaseStatus !== "unresolved" && row.endMessage <= through,
+		);
+	});
 }
 
 /** Never install a predecessor in Pi's live RawMessageProvider slot. */

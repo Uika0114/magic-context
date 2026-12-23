@@ -156,7 +156,11 @@ export type {
 	TurnModule,
 } from "./host-request";
 import { recordSessionLineage } from "./session-lineage";
-export { recordSessionLineage, readSessionLineage } from "./session-lineage";
+export {
+	recordSessionLineage,
+	readSessionLineage,
+	readSealedCompartments,
+} from "./session-lineage";
 import { registerSessionSync } from "./session-sync";
 export type { PiHostOptions, HistorianBinding } from "./controlled-host";
 export { physicalUserOrigin, applySessionSync } from "./session-sync";

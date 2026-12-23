@@ -26,7 +26,10 @@
  */
 
 import { MEMORY_MURAL_BLOCK } from "@magic-context/core/agents/magic-context-prompt";
-import { CACHED_TRIM_PARTIAL_SQL } from "@magic-context/core/features/magic-context/compartment-storage";
+import {
+	CACHED_TRIM_PARTIAL_SQL,
+	globalOrdinalOffset,
+} from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	getMaxMemoryIdForProjects,
 	getMemoriesByProject,
@@ -109,6 +112,7 @@ import {
 } from "@magic-context/core/shared/write-transaction-timing";
 import { planPiHistoryCut } from "./pi-history-cut";
 import { resolvePiStableId, SYNTH_USER_ID_PREFIX } from "./read-session-pi";
+import { readSealedCompartments } from "./session-lineage";
 import {
 	isPiSystemEntry,
 	type PiSystemEntry,
@@ -481,7 +485,7 @@ type PiProjectDocsRender = ReturnType<typeof readProjectDocsCanonical>;
 interface FrozenM0Inputs {
 	docs: PiProjectDocsRender;
 	markers: PiM0SnapshotMarkers;
-	compartments: PiCompartment[];
+	history: PiCompartment[];
 	memories: Memory[];
 	userProfile: UserMemory[];
 	workspace: WorkspaceRenderContext;
@@ -570,6 +574,8 @@ export interface PiM0M1State {
 	mural?: MuralWireOptions;
 	/** Keeps memory/docs injection while suppressing compartment history rendering and trimming. */
 	compactionOff?: boolean;
+	/** Hermes supplies its bound, immutable predecessor rows. Never a trim source. */
+	sealedHistory?: readonly PiCompartment[];
 }
 
 /** The head a committed fold serves, as `injectM0M1Pi` puts it on the wire. */
@@ -586,9 +592,41 @@ const EMPTY_PI_PROJECT_DOCS: PiProjectDocsRender = {
 	canonicalHash: "",
 };
 
-function getRenderableCompartmentsPi(
+type HistorySource = Pick<
+	PiM0M1State,
+	"sessionId" | "compactionOff" | "sealedHistory"
+>;
+
+function hasSealedHistory(db: ContextDatabase, state: HistorySource) {
+	if (state.compactionOff) return false;
+	return state.sealedHistory
+		? state.sealedHistory.length > 0
+		: globalOrdinalOffset(db, state.sessionId) > 0;
+}
+
+// Invalidate local-only M0 bytes once, without busting unrelated sessions.
+function historyRenderEpoch(db: ContextDatabase, state: HistorySource) {
+	return hasSealedHistory(db, state)
+		? `${COMPARTMENT_RENDER_EPOCH}:lineage`
+		: COMPARTMENT_RENDER_EPOCH;
+}
+
+// Only M0 decay and served-tier evidence see this view. M1 watermarks, trim
+// boundaries and marker coverage always use the current physical snapshot.
+export function historyRowsPi(
 	db: ContextDatabase,
-	state: PiM0M1State,
+	state: HistorySource,
+	local = getLocalCompartmentsPi(db, state),
+) {
+	if (!hasSealedHistory(db, state)) return local;
+	const prefix =
+		state.sealedHistory ?? readSealedCompartments(db, state.sessionId);
+	return [...prefix, ...local];
+}
+
+function getLocalCompartmentsPi(
+	db: ContextDatabase,
+	state: HistorySource,
 ): PiCompartment[] {
 	return state.compactionOff ? [] : getCompartments(db, state.sessionId);
 }
@@ -1050,7 +1088,7 @@ function getCachedMarkers(
 		return null;
 	}
 	const compartments =
-		compartmentsForNormalization ?? getRenderableCompartmentsPi(db, state);
+		compartmentsForNormalization ?? getLocalCompartmentsPi(db, state);
 	const cachedUpgradeIdentity = decodeCachedM0UpgradeIdentity(
 		meta.cachedM0UpgradeState,
 	);
@@ -1139,7 +1177,7 @@ function readCurrentMarkers(
 	return readCurrentMarkersFromCompartments(
 		db,
 		state,
-		getRenderableCompartmentsPi(db, state),
+		getLocalCompartmentsPi(db, state),
 		projectDocsHash,
 	);
 }
@@ -1204,7 +1242,7 @@ function readCurrentMarkersFromCompartments(
 		upgradeState: `${PI_M0_UPGRADE_STATE}:${
 			compartments.some((c) => c.legacy === 1) ? "legacy" : "ready"
 		}`,
-		compartmentRenderEpoch: COMPARTMENT_RENDER_EPOCH,
+		compartmentRenderEpoch: historyRenderEpoch(db, state),
 		memoryRenderEpoch: MEMORY_RENDER_FORMAT_EPOCH,
 		lastBaselineEndMessageId: lastBaselineEndMessageId(compartments),
 		lastBaselineEndPartial: isPartialBoundary(
@@ -1248,7 +1286,7 @@ export function mustMaterializePi(
 	// TOCTOU where a count change between the decision and the reload could flip
 	// markers to null and escape to the unguarded re-materialize path.
 	const currentCompartments =
-		currentCompartmentsOverride ?? getRenderableCompartmentsPi(db, state);
+		currentCompartmentsOverride ?? getLocalCompartmentsPi(db, state);
 	const current = readCurrentMarkersFromCompartments(
 		db,
 		state,
@@ -1453,7 +1491,7 @@ export function renderM0Pi(
 	// (which would duplicate it across the m[0]/m[1] split). Mirrors OpenCode,
 	// where renderM0 takes memories as a parameter rather than re-reading.
 	memoriesOverride?: Memory[],
-	compartmentsOverride?: PiCompartment[],
+	historyOverride?: PiCompartment[],
 	userProfileOverride?: UserMemory[],
 	workspaceOverride?: WorkspaceRenderContext,
 	/** Optional mural wire options (HARD fold only). When vision-capable, emits
@@ -1523,8 +1561,7 @@ export function renderM0Pi(
 		piModelRefToCanonical(state.hardSignals?.modelKey ?? ""),
 	);
 	const decayed = renderDecayedCompartments({
-		compartments:
-			compartmentsOverride ?? getRenderableCompartmentsPi(db, state),
+		compartments: historyOverride ?? historyRowsPi(db, state),
 		// v2: use the HISTORY budget (~60K), not the memory injection budget (~4K).
 		// Falling back to the memory budget would over-demote every compartment.
 		historyBudgetTokens:
@@ -1649,7 +1686,7 @@ function readFrozenM0InputsPi(
 		const workspace = resolveWorkspaceRenderContextPi(state, db);
 		const compartments = compartmentsOverride
 			? [...compartmentsOverride]
-			: getRenderableCompartmentsPi(db, state);
+			: getLocalCompartmentsPi(db, state);
 		const memories = memPath
 			? workspace.isWorkspaced
 				? getMemoriesByProjects(
@@ -1707,7 +1744,7 @@ function readFrozenM0InputsPi(
 			upgradeState: `${PI_M0_UPGRADE_STATE}:${
 				compartments.some((c) => c.legacy === 1) ? "legacy" : "ready"
 			}`,
-			compartmentRenderEpoch: COMPARTMENT_RENDER_EPOCH,
+			compartmentRenderEpoch: historyRenderEpoch(db, state),
 			memoryRenderEpoch: MEMORY_RENDER_FORMAT_EPOCH,
 			lastBaselineEndMessageId: lastBaselineEndMessageId(compartments),
 			lastBaselineEndPartial: isPartialBoundary(
@@ -1727,7 +1764,8 @@ function readFrozenM0InputsPi(
 				state.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
 			),
 		};
-		return { docs, markers, compartments, memories, userProfile, workspace };
+		const history = historyRowsPi(db, state, compartments);
+		return { docs, markers, history, memories, userProfile, workspace };
 	});
 	return read.deferred();
 }
@@ -1772,7 +1810,7 @@ function renderFreshM0PiNonPersisted(
 		docs.renderedBlock,
 		dpm,
 		frozen.memories,
-		frozen.compartments,
+		frozen.history,
 		frozen.userProfile,
 		frozen.workspace,
 		mural,
@@ -1790,7 +1828,7 @@ function renderFreshM0PiNonPersisted(
 			docs.renderedBlock,
 			dpm,
 			frozen.memories,
-			frozen.compartments,
+			frozen.history,
 			frozen.userProfile,
 			frozen.workspace,
 			mural,
@@ -1836,7 +1874,7 @@ export function materializeM0Pi(
 	const snapshotMarkers = frozen.markers;
 
 	const snapshotMemories = frozen.memories;
-	const snapshotCompartments = frozen.compartments;
+	const snapshotHistory = frozen.history;
 	const snapshotUserProfile = frozen.userProfile;
 	const renderedMemoryIds = renderedMemoryIdsForPi(
 		state,
@@ -1870,7 +1908,7 @@ export function materializeM0Pi(
 		docs.renderedBlock,
 		decayPressureMultiplier,
 		snapshotMemories,
-		snapshotCompartments,
+		snapshotHistory,
 		snapshotUserProfile,
 		frozen.workspace,
 		mural,
@@ -1892,7 +1930,7 @@ export function materializeM0Pi(
 			docs.renderedBlock,
 			decayPressureMultiplier,
 			snapshotMemories,
-			snapshotCompartments,
+			snapshotHistory,
 			snapshotUserProfile,
 			frozen.workspace,
 			mural,
@@ -2245,7 +2283,7 @@ function renderM1PiWithMetadata(
 	if (memoryUpdates.block) sections.push(memoryUpdates.block);
 
 	const newCompartments = (
-		compartmentsOverride ?? getRenderableCompartmentsPi(db, state)
+		compartmentsOverride ?? getLocalCompartmentsPi(db, state)
 	).filter(
 		(compartment) =>
 			compartment.sequence > markers.maxCompartmentSeq &&
@@ -2659,7 +2697,7 @@ function softRefreshCachedM1Pi(args: {
 					`missing sibling cached m[0]/m[1] for ${args.state.sessionId}`,
 				);
 			}
-			const siblingCompartments = getRenderableCompartmentsPi(
+			const siblingCompartments = getLocalCompartmentsPi(
 				args.db,
 				args.state,
 			);
@@ -2685,7 +2723,7 @@ function softRefreshCachedM1Pi(args: {
 			);
 		// Read the delta and its trim boundary together under the writer. A pass
 		// snapshot taken before admission may have stale in-place history ranges.
-		const compartments = getRenderableCompartmentsPi(args.db, args.state);
+		const compartments = getLocalCompartmentsPi(args.db, args.state);
 		const renderedM0Ids = readCachedM0MemoryIds(
 			row.cached_m0_upgrade_state,
 			parseMemoryBlockIds(row.memory_block_ids),

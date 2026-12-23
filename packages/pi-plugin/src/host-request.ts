@@ -4,7 +4,7 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { getCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
+import type { Compartment } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	getMessageIndexReconciliationStartOrdinal,
 	indexMessagesAfterOrdinal,
@@ -16,6 +16,7 @@ import { renderCompartmentAtTier } from "@magic-context/core/hooks/magic-context
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { systemPromptFingerprint } from "@magic-context/core/shared/prompt-surface-runtime";
 import type { BoundPiHost } from "./controlled-host";
+import { historyRowsPi } from "./inject-compartments-pi";
 import {
 	isPiOrdinalAlignmentUnanchored,
 	resolvePiOrdinalAlignment,
@@ -81,7 +82,7 @@ type RefreshEvent = { updateSystemPromptSections(patch: SectionPatch): void };
 // different budget and M1 may include a more detailed delta than M0.
 export function servedSummaries(
 	head: Messages,
-	rows: ReturnType<typeof getCompartments>,
+	rows: Compartment[],
 ) {
 	const result: ContextEvidence["summaries"] = [];
 	const text = head
@@ -337,7 +338,7 @@ export function registerHostRequests(
 					raw,
 					summaries: servedSummaries(
 						messages.slice(0, leading),
-						getCompartments(db, sessionId),
+						historyRowsPi(db, { sessionId }),
 					),
 				});
 				if (current && eligible && (initial || refreshed))

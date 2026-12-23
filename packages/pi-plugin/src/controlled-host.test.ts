@@ -16,6 +16,7 @@ import {
 	renderHistorianReferences,
 } from "./historian-context-files";
 import {
+	type ContextEvidence,
 	registerHostRequests,
 	reserveTurnTokens,
 	servedSummaries,
@@ -25,6 +26,11 @@ import {
 	awaitInFlightRecomps,
 	createPiMagicContext,
 } from "./index";
+import {
+	injectM0M1Pi,
+	materializeM0Pi,
+	trimPiMessagesToCachedBoundary,
+} from "./inject-compartments-pi";
 import { resolvePiRawOrdinalOffset } from "./pi-ordinal-alignment";
 import { spawnPiRecompRun } from "./pi-recomp-runner";
 import {
@@ -45,6 +51,7 @@ import {
 	createFakePi,
 	createTestDb,
 	fakeContext,
+	textOf,
 	userMessage,
 } from "./test-utils.test";
 import { createCtxExpandTool } from "./tools/ctx-expand";
@@ -273,6 +280,123 @@ describe("controlled host", () => {
 			);
 			expect(readSessionLineage(db, "now")).toEqual(segments);
 			expect(readSessionLineage(db, "next")).toEqual([...segments, next]);
+		} finally {
+			db.close();
+		}
+	});
+	it("keeps the sealed prefix in M0 and evidence without borrowing its trim or sequence", () => {
+		const db = createTestDb();
+		try {
+			const state = {
+				sessionId: "now",
+				projectIdentity: "git:cutover",
+				projectDirectory: process.cwd(),
+				injectDocs: false,
+				memoryEnabled: false,
+			};
+			const block = (sequence: number, ordinal: number, id: string) => ({
+				sequence,
+				startMessage: ordinal,
+				endMessage: ordinal,
+				startMessageId: id,
+				endMessageId: id,
+				title: `volume ${ordinal}`,
+				content: "summary",
+				p1: "full",
+				p2: "short",
+				p3: "brief",
+				p4: "title",
+				importance: 75,
+			});
+			// A cached local-only head from before lineage rendering must fold once.
+			materializeM0Pi(state, db);
+			const old = Array.from({ length: 709 }, (_, i) =>
+				block(i, i + 1, `mh-${i}`),
+			);
+			appendCompartments(db, "old", old);
+			recordSessionLineage(db, "now", [segment("old", 0), segment("now", 709)]);
+			appendCompartments(db, "old", [
+				{ ...block(709, 709, "missing"), title: "unresolved" },
+				block(710, 710, "past-seal"),
+			]);
+			db.exec(
+				"UPDATE compartments SET rebase_status='unresolved' WHERE session_id='old' AND sequence=709",
+			);
+			const expected = old.map((row) => row.startMessage);
+			const seeds = [userMessage("seed"), userMessage("tail", 2)];
+			// The old endpoint deliberately matches a live seed ID.
+			const ids = ["local", "mh-708"];
+			const context = fakeContext("now", process.cwd(), ids, seeds);
+			let evidence: ContextEvidence;
+			const request = registerHostRequests(
+				createFakePi().pi as never,
+				db,
+				bindPiHost({
+					...policy,
+					evidence: (value) => {
+						evidence = value;
+					},
+				}),
+			);
+			function render(refresh = false) {
+				const messages = [...seeds];
+				const result = injectM0M1Pi(state, db, messages as never, ids, refresh);
+				const retained = ids.slice(result.skippedVisibleMessages);
+				request(
+					{} as never,
+					{
+						...context,
+						model: { provider: "test", id: "mock", contextWindow: 100000 },
+						sessionManager: {
+							...context.sessionManager,
+							getLeafId: () => ids.at(-1),
+						},
+					} as never,
+				).finish(messages, [null, null, ...retained], 2, true, "hash");
+				expect(evidence.summaries.map((s) => s.start)).toEqual(expected);
+				expect(new Set(evidence.summaries.map((s) => s.tier))).toEqual(
+					new Set(["P1", "P2", "P3", "P4"]),
+				);
+				expect(evidence.summaries).toContainEqual({
+					start: 709,
+					end: 709,
+					tier: "P1",
+				});
+				return {
+					result,
+					head: textOf(messages[0]),
+					delta: textOf(messages[1]),
+					tail: messages.slice(2),
+				};
+			}
+			const first = render();
+			expect(first.result.m0Reason).toBe("compartment_render_epoch");
+			expect(first.result.renderedBoundary.ordinal).toBeNull();
+			expect(first.tail).toEqual(seeds);
+			expect(first.head).toContain("<session-history>\n## 1-1");
+			expect(first.head).not.toMatch(/unresolved|## 710-710 /);
+			expect(
+				trimPiMessagesToCachedBoundary(db, "now", [...seeds] as never, [...ids]),
+			).toBe(0);
+			const replay = render();
+			expect(replay.result.m0Materialized).toBe(false);
+			expect(replay.tail).toEqual(seeds);
+			appendCompartments(db, "now", [block(0, 710, "local")]);
+			expected.push(710);
+			const updated = render(true);
+			expect(updated.head).toBe(first.head);
+			expect(updated.delta).toContain("<new-compartments>\n## 710-710");
+			expect(updated.result.m1RenderedCoverage).toEqual({
+				endMessageId: "local",
+				ordinal: 710,
+			});
+			expect(updated.tail).toEqual(seeds.slice(1));
+			expect(render().tail).toEqual(updated.tail);
+			materializeM0Pi(state, db);
+			const rebuilt = render();
+			expect(rebuilt.head).toContain("## 710-710");
+			expect(rebuilt.delta).not.toContain("##");
+			expect(rebuilt.result.renderedBoundary.ordinal).toBe(710);
 		} finally {
 			db.close();
 		}
