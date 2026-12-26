@@ -18,7 +18,7 @@ import {
 	type StatusDialogDetail,
 	showStatusDialog,
 } from "../dialogs/status-dialog";
-import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
+import { commandProgress, createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
 export interface RegisterCtxStatusDeps {
 	db: ContextDatabase;
@@ -96,12 +96,13 @@ export function registerCtxStatusCommand(
 		description: "Show Magic Context status for the current Pi session",
 		handler: async (args, ctx) => {
 			const sendStatus = createCtxStatusSender(pi, ctx);
+			const progress = commandProgress(ctx);
 			// One view, no modes: an argument can only be a mistake now, and
 			// silently ignoring it would hide the mistake.
 			if (args.trim() !== "") {
 				sendStatus({
 					title: "/ctx-status",
-					text: "Usage: /ctx-status",
+					text: progress ? "用法：/ctx-status" : "Usage: /ctx-status",
 					level: "info",
 				});
 				return;
@@ -115,7 +116,7 @@ export function registerCtxStatusCommand(
 			if (!sessionId) {
 				sendStatus({
 					title: "/ctx-status",
-					text: "## Magic Status\n\nNo active Pi session is available.",
+					text: progress ? "没有可用的会话。" : "## Magic Status\n\nNo active Pi session is available.",
 					level: "error",
 				});
 				return;
@@ -140,7 +141,14 @@ export function registerCtxStatusCommand(
 				sendStatus(
 					{
 						title: "/ctx-status",
-						text: statusText,
+						text: progress ? [
+						"上下文状态",
+						`分卷：${details.compartmentCount}，待裁剪：${details.pendingOps}`,
+						`活跃标签：${details.activeTags}，已裁剪：${details.droppedTags}`,
+						`记忆：${details.memoryCount}，笔记：${details.noteCount}`,
+						`归档：${details.historian.inProgress ? "进行中" : "空闲"}`,
+						...(currentDeps.modelChainWarning ? ["归档模型链配置异常，请检查配置。"] : []),
+					].join("\n") : statusText,
 						level: "info",
 						rpcDisplay: "dialog",
 					},
@@ -154,7 +162,7 @@ export function registerCtxStatusCommand(
 				);
 				sendStatus({
 					title: "/ctx-status",
-					text: renderUserFacingFailure("status_unavailable"),
+					text: progress ? "上下文状态暂不可用。" : renderUserFacingFailure("status_unavailable"),
 					level: "error",
 				});
 			}

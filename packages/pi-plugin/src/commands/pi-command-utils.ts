@@ -208,6 +208,12 @@ async function presentCtxStatusMessage(
 	}
 }
 
+// Headless channel hosts provide a per-invocation signal and a non-persistent
+// progress sink. Native Pi keeps its interactive/detached command lifecycle.
+export function commandProgress(ctx: ExtensionCommandContext) {
+	return (ctx as ExtensionCommandContext & { reportProgress?: (text: string) => void }).reportProgress;
+}
+
 export function createCtxStatusSender(
 	pi: PiMessageSender,
 	ctx: ExtensionCommandContext,

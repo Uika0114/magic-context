@@ -202,6 +202,61 @@ function probeLiveCommandContext(ctx: MockCommandContext): {
 }
 
 describe("Pi Magic Context commands", () => {
+	it("channel flush and status have one plain Chinese receipt each", async () => {
+		const db = createDb();
+		const { pi, handlers, sent } = createMockPi();
+		const progress: string[] = [];
+		const ctx = { ...createCtx(), reportProgress: (line: string) => progress.push(line) };
+		registerCtxFlushCommand(pi as never, { db });
+		registerCtxStatusCommand(pi as never, { db, projectIdentity: ctx.cwd });
+		await handlers.get("ctx-flush")!("", ctx);
+		await handlers.get("ctx-status")!("", ctx);
+		expect(progress).toEqual(["正在应用待裁剪项。"]);
+		expect(sent.map(entry => entry.customType)).toEqual(["ctx-status", "ctx-status"]);
+		expect(sent[0]?.data.text).toContain("裁剪");
+		expect(sent[1]?.data.text).toContain("上下文状态");
+		expect(sent.some(entry => entry.data.text.includes("##"))).toBe(false);
+	});
+
+	it("channel recomp holds the command until the cancelled runner actually drains", async () => {
+		const db = createDb();
+		const { pi, handlers, sent } = createMockPi();
+		const started = deferred(), release = deferred();
+		const controller = new AbortController();
+		const progress: string[] = [];
+		let workerSignal: AbortSignal | undefined;
+		registerCtxRecompCommand(pi as never, {
+			db, historianModel: "anthropic/claude", historianChunkTokens: 20,
+			memoryEnabled: false, autoPromote: false,
+			runner: { run: async (args) => {
+				workerSignal = args.signal;
+				started.resolve();
+				await release.promise;
+				return { ok: true, assistantText: validCompartmentForPrompt(args.userMessage), cost: 0, durationMs: 1 };
+			} },
+		});
+		const ctx = { ...createCtx("channel-recomp"), signal: controller.signal, reportProgress: (line: string) => progress.push(line) };
+		const command = handlers.get("ctx-recomp")!;
+		await command("", ctx);
+		expect(sent[0]?.data.text).toContain("60 秒");
+		let done = false;
+		const task = command("", ctx).finally(() => { done = true; });
+		await started.promise;
+		try {
+			expect(done).toBe(false);
+			expect(sent).toHaveLength(1);
+			controller.abort();
+			expect(workerSignal?.aborted).toBe(true);
+		} finally {
+			release.resolve();
+			await task;
+		}
+		expect(progress[0]).toContain("已开始重建");
+		expect(sent).toHaveLength(2);
+		expect(sent[1]?.data.text).toContain("已停止");
+		expect(sent.some(entry => entry.data.text.includes("##"))).toBe(false);
+	});
+
 	it("registers /ctx-status and opens a UI overlay when UI is available", async () => {
 		const db = createDb();
 		const tagId = insertTag(db, "ses-1", "msg-1", "message", 1234, 1);

@@ -31,10 +31,10 @@ import {
 } from "../pi-ordinal-alignment";
 import { createPiHistorianClient } from "../pi-recomp-client-shared";
 import { stagePiRecompMarker } from "../pi-recomp-marker";
-import { isPiRecompInFlight, spawnPiRecompRun } from "../pi-recomp-runner";
+import { abortInFlightRecomps, awaitInFlightRecomps, isPiRecompInFlight, spawnPiRecompRun } from "../pi-recomp-runner";
 import { readPiSessionSnapshot } from "../read-session-pi";
 import { updateStatusLine } from "../status-line";
-import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
+import { commandProgress, createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
 interface RecompConfirmation {
 	timestamp: number;
@@ -81,11 +81,13 @@ export function registerCtxRecompCommand(
 			"Rebuild Magic Context compartments from raw Pi session history",
 		handler: async (args, ctx) => {
 			const sendStatus = createCtxStatusSender(pi, ctx);
+			const progress = commandProgress(ctx);
+			const commandSignal = progress && ctx.signal;
 			const sessionId = resolveSessionId(ctx);
 			if (!sessionId) {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: "## Magic Recomp\n\nNo active Pi session is available.",
+					text: progress ? "没有可用的会话。" : "## Magic Recomp\n\nNo active Pi session is available.",
 					level: "error",
 				});
 				return;
@@ -94,7 +96,7 @@ export function registerCtxRecompCommand(
 			if (currentDeps.compactionOff) {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: COMPACTION_OFF_COMMAND_UNAVAILABLE,
+					text: progress ? "上下文压缩已关闭，无法重建。" : COMPACTION_OFF_COMMAND_UNAVAILABLE,
 					level: "warning",
 				});
 				return;
@@ -104,7 +106,7 @@ export function registerCtxRecompCommand(
 			if (parsed.kind === "error") {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: `## Magic Recomp — Invalid Arguments\n\n${parsed.message}`,
+					text: progress ? "用法：/ctx-recomp [起点-终点|--upgrade|stop]" : `## Magic Recomp — Invalid Arguments\n\n${parsed.message}`,
 					level: "error",
 				});
 				return;
@@ -113,7 +115,7 @@ export function registerCtxRecompCommand(
 			if (parsed.kind === "upgrade") {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: executeRecompUpgradeStub(currentDeps.db, sessionId),
+					text: progress ? "升级选项已停用，请使用 /ctx-recomp 重建分卷。" : executeRecompUpgradeStub(currentDeps.db, sessionId),
 					level: "info",
 					rpcDisplay: "dialog",
 				});
@@ -123,7 +125,7 @@ export function registerCtxRecompCommand(
 			if (!currentDeps.historianModel) {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: "## Magic Recomp\n\n/ctx-recomp is unavailable because the active harness's historian model is not configured.",
+					text: progress ? "未配置归档模型，无法重建分卷。" : "## Magic Recomp\n\n/ctx-recomp is unavailable because the active harness's historian model is not configured.",
 					level: "error",
 				});
 				return;
@@ -145,6 +147,7 @@ export function registerCtxRecompCommand(
 					currentDeps.db,
 					sessionId,
 					parsed,
+					!!progress,
 				);
 				if (!warning.confirmable) confirmationBySession.delete(sessionId);
 				else confirmationBySession.set(sessionId, { timestamp: now, argsKey });
@@ -159,7 +162,7 @@ export function registerCtxRecompCommand(
 			if (isWrapupInProgress(currentDeps.db, sessionId)) {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: "## Magic Recomp\n\n/ctx-wrapup is already compacting this session. Wait for it to finish, then try `/ctx-recomp` again.",
+					text: progress ? "本会话正在归档，请结束后再试。" : "## Magic Recomp\n\n/ctx-wrapup is already compacting this session. Wait for it to finish, then try `/ctx-recomp` again.",
 					level: "warning",
 				});
 				return;
@@ -168,7 +171,7 @@ export function registerCtxRecompCommand(
 			if (isPiRecompInFlight(sessionId)) {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: "## Magic Recomp\n\nA recomp or upgrade is already running for this session in the background. Wait for it to finish, then try again.",
+					text: progress ? "本会话正在重建，请等待完成。" : "## Magic Recomp\n\nA recomp or upgrade is already running for this session in the background. Wait for it to finish, then try again.",
 					level: "warning",
 				});
 				return;
@@ -186,12 +189,13 @@ export function registerCtxRecompCommand(
 			) {
 				sendStatus({
 					title: "/ctx-recomp",
-					text: "## Magic Recomp\n\nThis session's history numbering can't be verified right now, so a partial recomp can't place its range. A full `/ctx-recomp` rebuilds the history from the current branch.",
+					text: progress ? "会话历史编号无法核验，请改用完整重建。" : "## Magic Recomp\n\nThis session's history numbering can't be verified right now, so a partial recomp can't place its range. A full `/ctx-recomp` rebuilds the history from the current branch.",
 					level: "warning",
 				});
 				return;
 			}
-			sendStatus({
+			if (progress) progress("已开始重建历史分卷，不会改动已保存的记忆。");
+			else sendStatus({
 				title: "/ctx-recomp",
 				text:
 					parsed.kind === "partial"
@@ -212,11 +216,8 @@ export function registerCtxRecompCommand(
 				readMessages: () => snapshot.rawMessages,
 			} satisfies RawMessageProvider;
 
-			// Detached: the recomp runs in the background so the Pi REPL stays
-			// responsive (parity with OpenCode's `void runManagedRecomp`). The
-			// command handler returns right after this call. Provider registration,
-			// the `recomp` status-line flag, shutdown-drain tracking, and cleanup
-			// are owned by spawnPiRecompRun.
+			// Native Pi detaches. The headless host owns the session until this run drains.
+			let published = false;
 			spawnPiRecompRun({
 				sessionId,
 				provider,
@@ -247,7 +248,8 @@ export function registerCtxRecompCommand(
 								accountingSessionId: sessionId,
 								signal,
 								notify: (text) => {
-									detachedSendStatus({
+									if (progress) return progress("正在重建历史分卷，请稍候。");
+								detachedSendStatus({
 										title: "/ctx-recomp",
 										text,
 										level: inferLevel(text),
@@ -310,12 +312,31 @@ export function registerCtxRecompCommand(
 						signalPiDeferredHistoryRefresh(sessionId);
 						signalPiDeferredMaterialization(sessionId);
 					}
+					if (progress) {
+						published = result.published;
+						return;
+					}
 					detachedSendStatus({
 						title: "/ctx-recomp",
 						text: result.message,
 						level: inferLevel(result.message),
 					});
 				},
+			});
+			if (!progress) return;
+			const cancel = () => abortInFlightRecomps(sessionId);
+			commandSignal?.addEventListener("abort", cancel, { once: true });
+			if (commandSignal?.aborted) cancel();
+			try {
+				await awaitInFlightRecomps(sessionId);
+			} finally {
+				commandSignal?.removeEventListener("abort", cancel);
+			}
+			sendStatus({
+				title: "/ctx-recomp",
+				level: published ? "success" : commandSignal?.aborted ? "warning" : "error",
+				text: published ? "MC 历史分卷重建完成，已保留原有记忆。"
+					: commandSignal?.aborted ? "MC 历史分卷重建已停止。" : "MC 历史分卷重建未完成，未确认发布。",
 			});
 		},
 	});
@@ -373,18 +394,19 @@ function buildConfirmationWarning(
 	db: ContextDatabase,
 	sessionId: string,
 	parsed: { kind: "full" } | { kind: "partial"; range: PartialRecompRange },
+	channel: boolean,
 ): { text: string; confirmable: boolean } {
 	const compartments = getCompartments(db, sessionId);
 	if (parsed.kind === "partial") {
 		const snap = snapRangeToCompartments(compartments, parsed.range);
 		if ("error" in snap)
 			return {
-				text: `## Magic Recomp — Failed\n\n${snap.error}`,
+				text: channel ? "指定范围未覆盖有效分卷，无法重建。" : `## Magic Recomp — Failed\n\n${snap.error}`,
 				confirmable: false,
 			};
 		return {
 			confirmable: true,
-			text: [
+			text: channel ? `将按分卷边界重建消息 ${snap.snapStart}–${snap.snapEnd}，保留范围外的分卷和记忆。请在 60 秒内再次发送 /ctx-recomp ${parsed.range.start}-${parsed.range.end} 确认。` : [
 				"## ⚠️ Partial Recomp Confirmation Required",
 				"",
 				`Requested range: \`${parsed.range.start}-${parsed.range.end}\``,
@@ -400,7 +422,7 @@ function buildConfirmationWarning(
 
 	return {
 		confirmable: true,
-		text: [
+		text: channel ? `将从原始历史重建分卷（当前 ${compartments.length} 卷），保留已保存的记忆。耗时较长且消耗归档模型用量，请在 60 秒内再次发送 /ctx-recomp 确认。` : [
 			"## ⚠️ Recomp Confirmation Required",
 			"",
 			`You currently have **${compartments.length}** compartments.`,

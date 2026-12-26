@@ -8,7 +8,7 @@ import {
 	signalPiPendingMaterialization,
 	signalPiSystemPromptRefresh,
 } from "../context-handler";
-import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
+import { commandProgress, createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
 export function registerCtxFlushCommand(
 	pi: ExtensionAPI,
@@ -19,11 +19,12 @@ export function registerCtxFlushCommand(
 			"Force pending Magic Context drops to materialize on the next provider call",
 		handler: async (_args, ctx) => {
 			const sendStatus = createCtxStatusSender(pi, ctx);
+			const progress = commandProgress(ctx);
 			const sessionId = resolveSessionId(ctx);
 			if (!sessionId) {
 				sendStatus({
 					title: "/ctx-flush",
-					text: "## /ctx-flush\n\nNo active Pi session is available.",
+					text: progress ? "没有可用的会话。" : "## /ctx-flush\n\nNo active Pi session is available.",
 					level: "error",
 				});
 				return;
@@ -31,12 +32,13 @@ export function registerCtxFlushCommand(
 			if (deps.compactionOff) {
 				sendStatus({
 					title: "/ctx-flush",
-					text: COMPACTION_OFF_COMMAND_UNAVAILABLE,
+					text: progress ? "上下文压缩已关闭，无法应用裁剪。" : COMPACTION_OFF_COMMAND_UNAVAILABLE,
 					level: "warning",
 				});
 				return;
 			}
 
+			progress?.("正在应用待裁剪项。");
 			const pendingBefore = getPendingOps(deps.db, sessionId).length;
 			const result = executeFlush(deps.db, sessionId);
 
@@ -70,7 +72,9 @@ export function registerCtxFlushCommand(
 			sendStatus(
 				{
 					title: "/ctx-flush",
-					text,
+					text: !progress ? text : result.startsWith("Error:")
+						? "MC 裁剪未完成，请检查日志。"
+						: `已应用 ${pendingBefore} 项裁剪，下次模型请求生效。`,
 					level: result.startsWith("Error:") ? "error" : "success",
 				},
 				{ sessionId, pendingBefore, result },

@@ -239,6 +239,37 @@ function deps(
 }
 
 describe("Pi /ctx-wrapup", () => {
+	it("channel wrapup streams progress but persists just one Chinese terminal on success or stop", async () => {
+		for (const cancel of [false, true]) {
+			const db = createDb();
+			const sessionId = `channel-wrap-${cancel}`;
+			const { api, handlers } = registerablePi();
+			const receipts: string[] = [], progress: string[] = [];
+			const controller = new AbortController();
+			try {
+				if (cancel) acquireCompartmentLease(db, sessionId, "foreign");
+				registerCtxWrapupCommand({ ...api, appendEntry(type: string, data: { text: string }) {
+					expect(type).toBe("ctx-status");
+					receipts.push(data.text);
+				} } as never, deps(db));
+				const context = Object.assign(ctx(sessionId), {
+					signal: controller.signal, reportProgress: (text: string) => progress.push(text),
+				});
+				const running = handlers.get("ctx-wrapup")!("2", context);
+				await Promise.resolve();
+				if (cancel) controller.abort();
+				await running;
+				expect(progress.length).toBeGreaterThan(1);
+				expect(receipts).toHaveLength(1);
+				expect(receipts[0]).toContain(cancel ? "已停止" : "归档完成");
+				expect([...receipts, ...progress].join("")).not.toContain("##");
+				expect(getWrapupInProgressState(db, sessionId)).toBeNull();
+			} finally {
+				closeQuietly(db);
+			}
+		}
+	});
+
 	it("does not offer the chat model to a controlled wrapup", async () => {
 		const db = createDb();
 		try {

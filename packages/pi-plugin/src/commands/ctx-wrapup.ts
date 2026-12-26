@@ -54,7 +54,7 @@ import {
 	readPiSessionMessages,
 } from "../read-session-pi";
 import { updateStatusLine } from "../status-line";
-import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
+import { commandProgress, createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
 export interface RegisterCtxWrapupDeps {
 	db: ContextDatabase;
@@ -143,23 +143,27 @@ export function registerCtxWrapupCommand(
 			"Compact older Magic Context history while keeping the newest messages raw",
 		handler: async (args, ctx) => {
 			const sendStatus = createCtxStatusSender(pi, ctx);
+			const progress = commandProgress(ctx);
+			const signal = progress && ctx.signal;
 			const sessionId = resolveSessionId(ctx);
 			if (!sessionId) {
 				sendStatus({
 					title: "/ctx-wrapup",
-					text: "## Magic Wrapup\n\nNo active Pi session is available.",
+					text: progress ? "没有可用的会话。" : "## Magic Wrapup\n\nNo active Pi session is available.",
 					level: "error",
 				});
 				return;
 			}
 			const currentDeps = {
 				...(deps.resolveRuntimeDeps?.(ctx, sessionId) ?? deps),
-				shutdownSignal: deps.shutdownSignal,
+				shutdownSignal: signal && deps.shutdownSignal
+					? AbortSignal.any([signal, deps.shutdownSignal])
+					: signal ?? deps.shutdownSignal,
 			};
 			if (currentDeps.compactionOff) {
 				sendStatus({
 					title: "/ctx-wrapup",
-					text: COMPACTION_OFF_COMMAND_UNAVAILABLE,
+					text: progress ? "上下文压缩已关闭，无法归档。" : COMPACTION_OFF_COMMAND_UNAVAILABLE,
 					level: "warning",
 				});
 				return;
@@ -169,7 +173,7 @@ export function registerCtxWrapupCommand(
 			if (sessionMeta.isSubagent) {
 				sendStatus({
 					title: "/ctx-wrapup",
-					text: "## Magic Wrapup — Skipped\n\n/ctx-wrapup is only available in primary sessions.",
+					text: progress ? "只能在主会话归档。" : "## Magic Wrapup — Skipped\n\n/ctx-wrapup is only available in primary sessions.",
 					level: "warning",
 				});
 				return;
@@ -178,7 +182,7 @@ export function registerCtxWrapupCommand(
 			if (!currentDeps.historianModel) {
 				sendStatus({
 					title: "/ctx-wrapup",
-					text: "## Magic Wrapup\n\n/ctx-wrapup is unavailable because the active harness's historian model is not configured.",
+					text: progress ? "未配置归档模型，无法整理历史。" : "## Magic Wrapup\n\n/ctx-wrapup is unavailable because the active harness's historian model is not configured.",
 					level: "error",
 				});
 				return;
@@ -188,26 +192,31 @@ export function registerCtxWrapupCommand(
 			if (!parsed.ok) {
 				sendStatus({
 					title: "/ctx-wrapup",
-					text: `## Magic Wrapup — Invalid Arguments\n\n${parsed.message}`,
+					text: progress ? "用法：/ctx-wrapup [保留消息数]" : `## Magic Wrapup — Invalid Arguments\n\n${parsed.message}`,
 					level: "error",
 				});
 				return;
 			}
 
-			const result = await runPiWrapup(
-				pi,
-				currentDeps,
-				ctx,
-				sessionId,
-				parsed.messagesToKeep,
-			);
+			let result: string;
+			try {
+				signal?.throwIfAborted();
+				result = await runPiWrapup(pi, currentDeps, ctx, sessionId, parsed.messagesToKeep);
+			} catch (error) {
+				if (!progress) throw error;
+				sessionLog(sessionId, `wrapup failed: ${error instanceof Error ? error.name : typeof error}`);
+				result = "MC 后台归档未完成，请检查日志。";
+			}
+			if (signal?.aborted) result = "MC 后台归档已停止，已提交的摘要会保留。";
+			else if (progress && result.startsWith("##")) {
+				result = result.includes("Nothing to wrap up")
+					? "当前没有需要新增归档的消息。"
+					: "MC 后台归档未完成，请检查会话边界或等待已有任务结束。";
+			}
 			sendStatus({
 				title: "/ctx-wrapup",
 				text: result,
-				level:
-					result.includes("Failed") || result.includes("Partial")
-						? "error"
-						: "success",
+				level: signal?.aborted ? "warning" : /Failed|Partial|未完成/.test(result) ? "error" : "success",
 			});
 		},
 	});
@@ -223,6 +232,7 @@ export async function runPiWrapup(
 	const directory = ctx.cwd;
 	const historianContextFiles = captureHistorianContextFiles(pi, sessionId, directory);
 	const sendStatus = createCtxStatusSender(pi, ctx);
+	const progress = commandProgress(ctx);
 	if (getOrCreateSessionMeta(deps.db, sessionId).isSubagent) {
 		return "## Magic Wrapup — Skipped\n\n/ctx-wrapup is only available in primary sessions.";
 	}
@@ -353,7 +363,8 @@ export async function runPiWrapup(
 		const stopRenewal = () => clearInterval(renewal);
 		deps.shutdownSignal?.addEventListener("abort", stopRenewal, { once: true });
 		try {
-			sendStatus({
+			if (progress) progress("已开始整理历史，完成后会通知你。");
+			else sendStatus({
 				title: "/ctx-wrapup",
 				text: `## Magic Wrapup\n\nEligible history is about ${initialPlan.snapshot.trueRawEligibleTokens.toLocaleString()} tokens across approximately ${estimateChunks(initialPlan.snapshot.trueRawEligibleTokens, deps.historianChunkTokens)} historian chunk(s).`,
 				level: "info",
@@ -367,6 +378,7 @@ export async function runPiWrapup(
 			let failure: string | null = null;
 
 			for (;;) {
+				if (deps.shutdownSignal?.aborted) break;
 				if (ownershipLost) {
 					failure = `${ownershipLostReason}; wrapped up through message ${lastEnd}. Run /ctx-wrapup again to continue.`;
 					break;
@@ -435,7 +447,8 @@ export async function runPiWrapup(
 					sessionId,
 					`wrapup chunk ${chunkIndex}: ${describeBoundaryDiagnostics(plan.snapshot)}`,
 				);
-				sendStatus({
+				if (progress) progress(`正在归档第 ${chunkIndex} 段，消息 ${plan.snapshot.offset}–${plan.snapshot.eligibleEndOrdinal - 1}。`);
+				else sendStatus({
 					title: "/ctx-wrapup",
 					text: `## Magic Wrapup\n\nChunk ${chunkIndex}: wrapping messages ${plan.snapshot.offset}-${plan.snapshot.eligibleEndOrdinal - 1} (~${plan.snapshot.trueRawEligibleTokens.toLocaleString()} eligible tokens remain).`,
 					level: "info",
@@ -520,7 +533,7 @@ export async function runPiWrapup(
 						language: deps.language,
 						compartmentLeaseHolderId: leaseHolder,
 						readBranchEntries: () => readPiWrapupBranchEntries(ctx),
-						notifyIssue: (text) =>
+						notifyIssue: (text) => progress ? progress("本段归档遇到问题，正在检查处理结果。") :
 							sendStatus({
 								title: "/ctx-wrapup",
 								text,
@@ -570,6 +583,7 @@ export async function runPiWrapup(
 				finalCompartmentCount - startCompartmentCount,
 			);
 			if (failure) {
+				if (progress) return `MC 后台归档未完成：已归档 ${messagesWrapped} 条消息，可再次发送 /ctx-wrapup 继续。`;
 				return `## Magic Wrapup — Partial\n\nWrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments; ${failure}`;
 			}
 			try {
@@ -577,6 +591,7 @@ export async function runPiWrapup(
 			} catch {
 				// Best-effort: normal historian recovery disarm remains the backstop.
 			}
+			if (progress) return `MC 后台归档完成：共归档 ${messagesWrapped} 条消息，本次未强制刷新上下文。`;
 			return `## Magic Wrapup\n\nWrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments. The compacted history is queued and materializes on the next model message that busts context. If you want it applied on the very next message, run /ctx-flush first.`;
 		} finally {
 			clearInterval(renewal);
