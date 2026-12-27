@@ -55,6 +55,7 @@ export interface CtxRecompRuntimeDeps {
 	runner: SubagentRunner;
 	rpMode?: boolean;
 	controlled?: boolean;
+	historyBlockTypes?: readonly string[];
 	resolveHostContextLimit?: (model: string) => number | undefined;
 	historianModel: string | undefined;
 	historianChunkTokens: number;
@@ -211,6 +212,7 @@ export function registerCtxRecompCommand(
 			const snapshot = readPiSessionSnapshot(
 				ctx,
 				piRawOrdinalOffsetSource(currentDeps.db, sessionId),
+				currentDeps.historyBlockTypes,
 			);
 			const provider = {
 				readMessages: () => snapshot.rawMessages,

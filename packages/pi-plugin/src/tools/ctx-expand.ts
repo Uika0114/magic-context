@@ -104,6 +104,7 @@ function err(text: string) {
 export interface CtxExpandToolDeps {
 	lineage?: boolean;
 	readArchive?: ArchiveReader;
+	historyBlockTypes?: readonly string[];
 	db: ContextDatabase;
 	expandTools?: Record<string, string | false>;
 }
@@ -149,6 +150,7 @@ export function createCtxExpandTool(
 							readPiSessionMessages(
 								ctx,
 								piRawOrdinalOffsetSource(deps.db, sessionId),
+								deps.historyBlockTypes,
 							),
 					});
 

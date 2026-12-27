@@ -4,6 +4,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { Type } from "typebox";
+import type { ContextBlock } from "./read-session-pi";
 
 export interface PhysicalOrigin {
 	origin_host_session: string;
@@ -13,7 +14,8 @@ export interface SyncOffer extends PhysicalOrigin {
 	suffix: string;
 }
 export type SessionSync = {
-	offer?(): SyncOffer | undefined;
+	/** Only the sync owner knows which verified receipt already satisfies its offer. */
+	offer?(confirmed?: readonly ContextBlock[]): SyncOffer | undefined;
 	applied?(offer: SyncOffer, entryId: string): void;
 } & (
 	| { mode: "multiple" }
@@ -73,10 +75,11 @@ export function applySessionSync(
 	id: string | undefined,
 	origin: PhysicalOrigin | undefined,
 	sync: SessionSync,
+	confirmed: readonly ContextBlock[] = [],
 ) {
 	const tail = messages.at(-1);
 	if (!id || tail?.role !== "user" || !origin) return;
-	const offer = sync.offer?.();
+	const offer = sync.offer?.(confirmed);
 	if (
 		!offer ||
 		offer.origin_host_session !== origin.origin_host_session ||

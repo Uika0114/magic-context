@@ -71,6 +71,7 @@ export interface RegisterToolsOptions {
 	projectAccess?: boolean;
 	lineage?: boolean;
 	readArchive?: import("../session-lineage").ArchiveReader;
+	historyBlockTypes?: readonly string[];
 	db: ContextDatabase;
 	ensureProjectRegistered?: (
 		directory: string,
@@ -250,6 +251,7 @@ export function registerMagicContextTools(
 					expandTools: opts.expandTools,
 					lineage: opts.lineage,
 					readArchive: opts.readArchive,
+					historyBlockTypes: opts.historyBlockTypes,
 				}),
 			),
 		);

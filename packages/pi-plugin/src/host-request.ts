@@ -24,6 +24,7 @@ import {
 import {
 	type ContextBlock,
 	convertEntriesToRawMessagePage,
+	historyBlockDigest,
 	locatePiRawOrdinals,
 	readConfirmedBlocks,
 	renderContextBlocks,
@@ -113,13 +114,6 @@ export function servedSummaries(
 	return result;
 }
 
-function personaDigest(blocks?: readonly ContextBlock[]) {
-	return blocks
-		?.filter((b) => b.block_type === "persona-memory")
-		.map((b) => b.content_sha256)
-		.join(":");
-}
-
 /** Each registered runtime owns one live run. Nothing is published on an abandoned fit pass. */
 export function registerHostRequests(
 	pi: ExtensionAPI,
@@ -130,19 +124,23 @@ export function registerHostRequests(
 	let initial = false;
 	let confirmedSystemSha256: string | undefined;
 	let pending: { leaf: string | null; snapshot: FrozenSnapshot } | undefined;
+	const { historyBlockTypes, tailBlockTypes } = host;
+	const inTail = (block: ContextBlock) => tailBlockTypes.includes(block.block_type);
 	const indexed = new Map<string, string>();
 	function reconcileReceipts(ctx: ExtensionContext) {
 		const branch = ctx.sessionManager.getBranch();
 		const id = ctx.sessionManager.getSessionId();
 		const receipts = readConfirmedBlocks(branch);
-		const changed = new Set<string>();
+		if (!historyBlockTypes.length) return receipts;
+		const changed = new Map<string, string>();
 		for (const [key, blocks] of receipts) {
-			const digest = personaDigest(blocks);
-			if (digest && indexed.get(key) !== digest) changed.add(key);
+			const digest = historyBlockDigest(
+				blocks.filter((b) => historyBlockTypes.includes(b.block_type)),
+			);
+			if ((indexed.get(key) ?? "") !== digest) changed.set(key, digest);
 		}
 		for (const key of indexed.keys())
-			if (!receipts.get(key)?.some((b) => b.block_type === "persona-memory"))
-				changed.add(key);
+			if (!receipts.has(key)) changed.set(key, "");
 		if (changed.size) {
 			const alignment = resolvePiOrdinalAlignment(db, id, branch);
 			if (isPiOrdinalAlignmentUnanchored(alignment)) return receipts;
@@ -154,6 +152,7 @@ export function registerHostRequests(
 				Number.MAX_SAFE_INTEGER,
 				Number.MAX_SAFE_INTEGER,
 				alignment.offset,
+				historyBlockTypes,
 			);
 			const watermark = getMessageIndexReconciliationStartOrdinal(db, id);
 			if (rows.length && watermark < rows[rows.length - 1].ordinal) {
@@ -166,9 +165,9 @@ export function registerHostRequests(
 				);
 			}
 			for (const message of rows) {
-				if (!changed.has(message.id)) continue;
+				const digest = changed.get(message.id);
+				if (digest === undefined) continue;
 				indexSingleMessage(db, id, message);
-				const digest = personaDigest(receipts.get(message.id));
 				if (digest) indexed.set(message.id, digest);
 				else indexed.delete(message.id);
 			}
@@ -310,22 +309,20 @@ export function registerHostRequests(
 							ordinal: alignment.offset + local,
 							blocks,
 						});
-					const body = blocks.filter(b => b.block_type !== "session-sync");
-					const sync = blocks.filter(b => b.block_type === "session-sync");
-					if (body.length) messages[slot] = appendRequestText(message, renderContextBlocks(body));
-					if (sync.length) messages[slot] = appendRequestText(messages[slot], renderContextBlocks(sync));
+					if (!blocks.length) continue;
+					const body = blocks.filter((b) => !inTail(b));
+					const trailing = blocks.filter(inTail);
+					messages[slot] = appendRequestText(message, renderContextBlocks(body));
+					messages[slot] = appendRequestText(messages[slot], renderContextBlocks(trailing));
 				}
 				const tail = ids.at(-1);
-				if (
-					host.sync &&
-					tail &&
-					!receipts.get(tail)?.some((b) => b.block_type === "session-sync")
-				) {
+				if (host.sync && tail) {
 					applySessionSync(
 						messages,
 						tail,
 						physicalUserOrigin(sessionId, sm.getEntries(), tail),
 						host.sync,
+						receipts.get(tail),
 					);
 				}
 				const model = ctx.model;

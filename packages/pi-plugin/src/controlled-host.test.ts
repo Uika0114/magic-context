@@ -36,6 +36,7 @@ import {
 import { resolvePiRawOrdinalOffset } from "./pi-ordinal-alignment";
 import { spawnPiRecompRun } from "./pi-recomp-runner";
 import {
+	convertEntriesToRawMessagePage,
 	convertEntriesToRawMessages,
 	PI_CONTEXT_BLOCKS,
 	renderContextBlocks,
@@ -497,14 +498,76 @@ describe("controlled host", () => {
 			db.close();
 		}
 	});
+	it("keeps history opt-in and replays valid blocks in stable body and tail slots", () => {
+		const db = createTestDb();
+		try {
+			const block = (block_type: string, content: string) => ({
+				block_type, content,
+				content_sha256: createHash("sha256").update(content.trim()).digest("hex"),
+			});
+			const entries = [...branch, {
+				type: "custom", customType: PI_CONTEXT_BLOCKS,
+				data: { confirmed: true, entryId: "same", blocks: [
+					block("post", "end"), block("notes", "one"), block("new-block", "one"),
+					block("notes", " one "), block("not a tag", "bad"), block("notes", "two"),
+					{ ...block("notes", "three"), content: "forged" },
+					{ ...block("session-sync", "pending"), content: "forged" },
+				] },
+			}];
+			const defaults = bindPiHost(policy);
+			expect(defaults.historyBlockTypes).toEqual([]);
+			expect(defaults.tailBlockTypes).toEqual([]);
+			expect(() => bindPiHost({ ...policy, tailBlockTypes: ["bad>"] })).toThrow();
+			expect(convertEntriesToRawMessages(entries)).toEqual(convertEntriesToRawMessages(branch));
+			const host = bindPiHost({
+				...policy, historyBlockTypes: ["notes"], tailBlockTypes: ["post", "session-sync"],
+				sync: {
+					mode: "multiple",
+					offer: (confirmed = []) => confirmed.some(b => b.block_type === "session-sync")
+						? undefined
+						: { origin_host_session: "now", origin_user_row_id: 2, suffix: "\n\n<session-sync>fresh</session-sync>" },
+				},
+			});
+			const page = convertEntriesToRawMessagePage(entries, 5, 1, 6, 5, host.historyBlockTypes);
+			expect(page[0].ordinal).toBe(6);
+			expect(page[0].parts).toEqual([{ type: "text", text: "landmark new\n\n<notes>one</notes>\n\n<notes>two</notes>" }]);
+			const request = registerHostRequests(createFakePi().pi as never, db, host);
+			function replay() {
+				const messages = [userMessage([{ type: "text", text: "original" }])];
+				request({} as never, {
+					model: { provider: "test", id: "mock", contextWindow: 100000 },
+					sessionManager: {
+						getBranch: () => entries, getEntries: () => entries,
+						getSessionId: () => "now", getLeafId: () => "same",
+					},
+				} as never).finish(messages, ["same"], 0, true, "hash");
+				return messages[0].content;
+			}
+			const body = [
+				{ type: "text", text: "original" },
+				{ type: "text", text: "\n\n<notes>one</notes>\n\n<new-block>one</new-block>\n\n<notes>two</notes>" },
+			];
+			expect(replay()).toEqual([...body,
+				{ type: "text", text: "\n\n<post>end</post>" },
+				{ type: "text", text: "\n\n<session-sync>fresh</session-sync>" },
+			]);
+			entries.at(-1).data.blocks.push(block("session-sync", "saved"));
+			expect(replay()).toEqual([...body,
+				{ type: "text", text: "\n\n<post>end</post>\n\n<session-sync>saved</session-sync>" },
+			]);
+		} finally {
+			db.close();
+		}
+	});
 	it("projects verified receipt blocks and incrementally replaces the same indexed user", () => {
 		const db = createTestDb();
 		try {
 			const entries = [...branch];
-			const raw = () => convertEntriesToRawMessages(entries)[0];
+			const host = bindPiHost({ ...policy, historyBlockTypes: ["persona-memory", "notes"] });
+			const raw = () => convertEntriesToRawMessages(entries, 0, host.historyBlockTypes)[0];
 			indexSingleMessage(db, "now", raw());
 			const { pi, handlers } = createFakePi();
-			registerHostRequests(pi as never, db, bindPiHost(policy));
+			registerHostRequests(pi as never, db, host);
 			const reconcile = () =>
 				handlers.get("agent_end")(
 					{},
@@ -546,6 +609,12 @@ describe("controlled host", () => {
 			expect(rows).toHaveLength(1);
 			expect(rows[0].content).toContain("unique-persona-memory");
 			expect(rows[0].content).not.toMatch(/worldbook|session-sync|forged/);
+			const version = raw().version;
+			receipt.blocks[0] = { ...blocks[0], block_type: "notes" };
+			reconcile();
+			expect(raw().version).not.toBe(version);
+			expect(db.prepare("select content from message_history_fts where session_id='now'").get().content)
+				.toContain("<notes>unique-persona-memory</notes>");
 			entries.pop();
 			reconcile();
 			expect(

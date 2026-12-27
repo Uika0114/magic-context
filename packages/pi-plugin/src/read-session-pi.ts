@@ -231,8 +231,11 @@ export function piContentFallbackIds(
 }
 
 export const PI_CONTEXT_BLOCKS = "mc.context-blocks.v1";
+export function isContextBlockType(value: unknown): value is string {
+	return typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(value);
+}
 export interface ContextBlock {
-	block_type: "persona-memory" | "worldbook" | "session-sync";
+	block_type: string;
 	content: string;
 	content_sha256: string;
 	logical_key?: string;
@@ -259,9 +262,12 @@ export function readConfirmedBlocks(entries: readonly unknown[]) {
 		)
 			continue;
 		const { entryId, blocks } = entry.data;
+		if (!Array.isArray(blocks)) continue;
 		const saved = receipts.get(entryId) ?? [];
 		for (const block of blocks) {
 			if (
+				!isContextBlockType(block?.block_type) ||
+				typeof block.content !== "string" ||
 				!block.content.trim() ||
 				createHash("sha256").update(block.content.trim()).digest("hex") !==
 					block.content_sha256
@@ -290,14 +296,18 @@ export function renderContextBlocks(blocks: readonly ContextBlock[]) {
 		.join("");
 }
 
-function projectPiHistory(entries: readonly unknown[]) {
+export function historyBlockDigest(blocks: readonly ContextBlock[]) {
+	return blocks.map((b) => `${b.block_type}:${b.content_sha256}`).join(":");
+}
+
+function projectPiHistory(entries: readonly unknown[], historyBlockTypes: readonly string[]) {
 	const receipts = readConfirmedBlocks(entries);
 	if (!receipts.size) return entries;
 	return entries.map((entry) => {
 		if (!isMessageEntry(entry)) return entry;
 		const blocks = receipts
 			.get(entry.id)
-			?.filter((b) => b.block_type === "persona-memory");
+			?.filter((b) => historyBlockTypes.includes(b.block_type));
 		const message = entry.message as {
 			role: string;
 			content: string | unknown[];
@@ -310,7 +320,7 @@ function projectPiHistory(entries: readonly unknown[]) {
 				: [...message.content, { type: "text", text: suffix }];
 		return {
 			...entry,
-			updatedAt: `${rawEntryVersion(entry)}:${blocks.map((b) => b.content_sha256).join(":")}`,
+			updatedAt: `${rawEntryVersion(entry)}:${historyBlockDigest(blocks)}`,
 			message: { ...message, content },
 		};
 	});
@@ -353,6 +363,7 @@ function resolveOrdinalOffset(
 export function readPiSessionSnapshot(
 	ctx: ExtensionContext,
 	ordinalOffset: PiOrdinalOffsetSource = 0,
+	historyBlockTypes?: readonly string[],
 ): PiSessionSnapshot {
 	const sm = ctx.sessionManager;
 	if (sm === undefined) return { branchEntries: [], rawMessages: [] };
@@ -374,6 +385,7 @@ export function readPiSessionSnapshot(
 		rawMessages: convertEntriesToRawMessages(
 			entries,
 			resolveOrdinalOffset(ordinalOffset, entries),
+			historyBlockTypes,
 		),
 	};
 }
@@ -381,8 +393,9 @@ export function readPiSessionSnapshot(
 export function readPiSessionMessages(
 	ctx: ExtensionContext,
 	ordinalOffset: PiOrdinalOffsetSource = 0,
+	historyBlockTypes?: readonly string[],
 ): RawMessage[] {
-	return readPiSessionSnapshot(ctx, ordinalOffset).rawMessages;
+	return readPiSessionSnapshot(ctx, ordinalOffset, historyBlockTypes).rawMessages;
 }
 
 export function readPiSessionMessagePage(
@@ -391,6 +404,7 @@ export function readPiSessionMessagePage(
 	limit: number,
 	finalWatermark: number,
 	ordinalOffset: PiOrdinalOffsetSource = 0,
+	historyBlockTypes?: readonly string[],
 ): RawMessage[] {
 	const sessionManager = ctx.sessionManager;
 	const getBranch = (
@@ -406,6 +420,7 @@ export function readPiSessionMessagePage(
 					limit,
 					finalWatermark,
 					resolveOrdinalOffset(ordinalOffset, entries),
+					historyBlockTypes,
 				)
 			: [];
 	} catch {
@@ -580,10 +595,14 @@ export function* iterateEntriesToRawMessageRange(
 	limit: number,
 	finalWatermark: number,
 	ordinalOffset = 0,
+	historyBlockTypes?: readonly string[],
 ): Generator<RawMessage> {
-	const input = (Array.isArray(entries) ? projectPiHistory(entries) : entries)[
-		Symbol.iterator
-	]();
+	// A later receipt can belong to the first row of a page. Only hosts opting
+	// into history need the complete branch; ordinary readers stay streaming.
+	const projected = historyBlockTypes?.length
+		? projectPiHistory(Array.isArray(entries) ? entries : [...entries], historyBlockTypes)
+		: entries;
+	const input = projected[Symbol.iterator]();
 	const converter = convertEntryStream(
 		afterOrdinal,
 		limit,
@@ -808,6 +827,7 @@ function* convertEntryStream(
 export function convertEntriesToRawMessages(
 	entries: readonly unknown[],
 	ordinalOffset = 0,
+	historyBlockTypes?: readonly string[],
 ): RawMessage[] {
 	return [
 		...iterateEntriesToRawMessageRange(
@@ -816,6 +836,7 @@ export function convertEntriesToRawMessages(
 			Number.MAX_SAFE_INTEGER,
 			Number.MAX_SAFE_INTEGER,
 			ordinalOffset,
+			historyBlockTypes,
 		),
 	];
 }
@@ -860,6 +881,7 @@ export function convertEntriesToRawMessagePage(
 	limit: number,
 	finalWatermark: number,
 	ordinalOffset = 0,
+	historyBlockTypes?: readonly string[],
 ): RawMessage[] {
 	return [
 		...iterateEntriesToRawMessageRange(
@@ -868,6 +890,7 @@ export function convertEntriesToRawMessagePage(
 			limit,
 			finalWatermark,
 			ordinalOffset,
+			historyBlockTypes,
 		),
 	];
 }

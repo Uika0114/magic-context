@@ -10,6 +10,7 @@ import type {
 	FrozenSections,
 	TurnModule,
 } from "./host-request";
+import { isContextBlockType } from "./read-session-pi";
 import type { ArchiveReader, SessionSegment } from "./session-lineage";
 import type { SessionSync } from "./session-sync";
 
@@ -63,15 +64,24 @@ export interface PiHostOptions extends PiHostPolicy {
 	evidence?(value: ContextEvidence): void;
 	lineage?(sessionId: string): readonly SessionSegment[];
 	readArchive?: ArchiveReader;
+	/** Confirmed blocks included in raw history and its index; none by default. */
+	historyBlockTypes?: readonly string[];
+	/** Replay these blocks together in the final text part, after the body. */
+	tailBlockTypes?: readonly string[];
 	sync?: SessionSync;
 }
 
 export function bindPiHost(options: PiHostOptions) {
+	const { historyBlockTypes = [], tailBlockTypes = [] } = options;
+	if (!historyBlockTypes.every(isContextBlockType) || !tailBlockTypes.every(isContextBlockType))
+		throw new Error("Context block types must be valid tag names");
 	const home = options.audience === "verified_home";
 	const projectAccess =
 		!options.rp_mode && (home || options.audience === "project");
 	return Object.freeze({
 		...options,
+		historyBlockTypes,
+		tailBlockTypes,
 		projectAccess,
 		owner_reference_allowed: home && options.owner_reference_allowed,
 		maintenance: home && options.headlessMaintenance,

@@ -2187,6 +2187,7 @@ async function startPiMagicContextRuntime(
 		projectAccess,
 		lineage: !!host?.lineage,
 		readArchive: host?.readArchive,
+		historyBlockTypes: host?.historyBlockTypes,
 		memoryToolEnabled: projectAccess,
 		protectedTags: config.protected_tags ?? 20,
 		protectedTools: config.protected_tools,
@@ -2478,6 +2479,7 @@ async function startPiMagicContextRuntime(
 			return {
 				db,
 				runner: host && historian ? historian.runner : recompRunner,
+				historyBlockTypes: host?.historyBlockTypes,
 				...buildPiHistorianCommandOptions(historian, current.config),
 				language: current.config.language,
 				memoryEnabled: current.config.memory.enabled,
@@ -2547,6 +2549,7 @@ async function startPiMagicContextRuntime(
 			return {
 				db,
 				runner: host && historian ? historian.runner : wrapupRunner,
+				historyBlockTypes: host?.historyBlockTypes,
 				...buildPiHistorianCommandOptions(historian, current.config),
 				historianTwoPass: historian?.twoPass,
 				language: current.config.language,

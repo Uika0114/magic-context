@@ -1365,18 +1365,6 @@ function resolvePiContextModelKey(ctx: ExtensionContext): string | undefined {
 	return `${model.provider}/${model.id}`;
 }
 
-function readPiSessionMessageById(
-	ctx: ExtensionContext,
-	messageId: string,
-	ordinalOffset = 0,
-): ReturnType<typeof readPiSessionMessages>[number] | null {
-	return (
-		readPiSessionMessages(ctx, ordinalOffset).find(
-			(message) => message.id === messageId,
-		) ?? null
-	);
-}
-
 function convertLocatedPiUserEntry(
 	branchEntries: readonly unknown[],
 	messageId: string,
@@ -4665,6 +4653,7 @@ export function registerPiContextHandler(
 	pi: ExtensionAPI,
 	baseOptions: PiContextHandlerOptions,
 ): void {
+	const historyBlockTypes = baseOptions.host?.historyBlockTypes;
 	const prepareHost =
 		baseOptions.host &&
 		registerHostRequests(pi, baseOptions.db, baseOptions.host);
@@ -4777,6 +4766,7 @@ export function registerPiContextHandler(
 					limit,
 					watermark,
 					offset,
+					historyBlockTypes,
 				),
 		});
 	});
@@ -5086,11 +5076,11 @@ export function registerPiContextHandler(
 					(rawOrdinalCount ??=
 						branchEntries !== null
 							? countPiRawMessages(branchEntries, ordinalOffset())
-							: readPiSessionMessages(ctx, ordinalOffset()).length),
+							: readPiSessionMessages(ctx, ordinalOffset(), historyBlockTypes).length),
 				readMessages: () =>
 					branchEntries !== null
-						? convertEntriesToRawMessages(branchEntries, ordinalOffset())
-						: readPiSessionMessages(ctx, ordinalOffset()),
+						? convertEntriesToRawMessages(branchEntries, ordinalOffset(), historyBlockTypes)
+						: readPiSessionMessages(ctx, ordinalOffset(), historyBlockTypes),
 				readMessagePage: (
 					afterOrdinal: number,
 					limit: number,
@@ -5103,6 +5093,7 @@ export function registerPiContextHandler(
 								limit,
 								finalWatermark,
 								ordinalOffset(),
+								historyBlockTypes,
 							)
 						: readPiSessionMessagePage(
 								ctx,
@@ -5110,9 +5101,12 @@ export function registerPiContextHandler(
 								limit,
 								finalWatermark,
 								ordinalOffset(),
+								historyBlockTypes,
 							),
 				readMessageById: (messageId: string) =>
-					readPiSessionMessageById(ctx, messageId, ordinalOffset()),
+					readPiSessionMessages(ctx, ordinalOffset(), historyBlockTypes).find(
+						(message) => message.id === messageId,
+					) ?? null,
 			};
 			rawMessageProviderUnregistersBySession.get(sessionId)?.();
 			const unregisterRaw = setRawMessageProvider(
@@ -5424,7 +5418,7 @@ export function registerPiContextHandler(
 			const tMessageIndexScheduling = performance.now();
 			if (latestUser && indexOrdinalsPlaceable()) {
 				const located =
-					branchEntries && !hostRequest
+					branchEntries && !historyBlockTypes?.length
 						? convertLocatedPiUserEntry(
 								branchEntries,
 								latestUser.messageId,
@@ -5435,9 +5429,7 @@ export function registerPiContextHandler(
 					options.db,
 					sessionId,
 					latestUser.messageId,
-					located ??
-						((_sessionId, messageId) =>
-							readPiSessionMessageById(ctx, messageId, ordinalOffset())),
+					located ?? ((_sessionId, messageId) => rawMessageProvider.readMessageById(messageId)),
 				);
 			}
 			logTransformTiming(

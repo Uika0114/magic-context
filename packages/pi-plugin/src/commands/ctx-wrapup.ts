@@ -84,6 +84,7 @@ export interface RegisterCtxWrapupDeps {
 		default?: number;
 		[modelKey: string]: number | undefined;
 	};
+	historyBlockTypes?: readonly string[];
 	runPiHistorianForWrapup?: typeof runPiHistorian;
 	wrapupLeaseWaitTimeoutMs?: number;
 	resolveRuntimeDeps?: (ctx: { cwd: string }, sessionId: string) => CtxWrapupRuntimeDeps;
@@ -251,7 +252,7 @@ export async function runPiWrapup(
 	}
 	const offsetSource = piRawOrdinalOffsetSource(deps.db, sessionId);
 	const provider = {
-		readMessages: () => readPiSessionMessages(ctx, offsetSource),
+		readMessages: () => readPiSessionMessages(ctx, offsetSource, deps.historyBlockTypes),
 		readMessagePage: (
 			afterOrdinal: number,
 			limit: number,
@@ -263,6 +264,7 @@ export async function runPiWrapup(
 				limit,
 				finalWatermark,
 				offsetSource,
+				deps.historyBlockTypes,
 			),
 	};
 	const unregister = setRawMessageProvider(sessionId, provider);
