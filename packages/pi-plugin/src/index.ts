@@ -22,7 +22,9 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { resolveModelCacheTtl } from "@magic-context/core/shared/model-cache-ttl";
+import { parseCacheTtl } from "@magic-context/core/features/magic-context/scheduler";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	isCompactionEnabled,
@@ -1311,6 +1313,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	return initializePiRuntime(pi);
 }
 
+export function modelCacheTtlMs(cacheTtl: Record<string, string>, model: string) {
+	return parseCacheTtl(resolveModelCacheTtl(cacheTtl, model).value);
+}
+
 /** One authenticated audience per loader. Each invocation gets its own request and branch state. */
 export function createPiMagicContext(
 	options: PiHostOptions | { incognito: true },
@@ -1457,11 +1463,67 @@ async function initializePiRuntime(
 	if (bootResult.status !== "ready") return;
 }
 
-/**
- * Full Pi Magic Context registration after a successful storage open.
- * Extracted so a healed re-probe from the fail-closed surface can start the
- * runtime without requiring a process restart.
- */
+/** Both startup scans use the controlled flat session directory; ordinary Pi keeps listAll defaults. */
+export async function backfillPiSessions(
+	database: ContextDatabase,
+	api: Awaited<ReturnType<typeof loadDefaultPiSessionApi>>,
+	sessionDir?: string,
+) {
+	let sessions:
+		| Array<{ sessionId: string; directory: string }>
+		| undefined;
+	await runSessionProjectBackfill(
+		database,
+		async (afterSessionId, limit) => {
+			if (!sessions) {
+				const sessionsById = new Map<
+					string,
+					{ sessionId: string; directory: string }
+				>();
+				for (const session of (await api.listSessions(sessionDir)) as Array<{
+					id?: unknown;
+					cwd?: unknown;
+				}>) {
+					const sessionId =
+						typeof session?.id === "string" ? session.id : "";
+					const directory =
+						typeof session?.cwd === "string" ? session.cwd : "";
+					if (
+						sessionId &&
+						(!sessionsById.has(sessionId) || directory)
+					) {
+						sessionsById.set(sessionId, { sessionId, directory });
+					}
+				}
+				sessions = [...sessionsById.values()];
+			}
+			const offset =
+				afterSessionId === null
+					? 0
+					: sessions.findIndex(
+							(session) => session.sessionId === afterSessionId,
+						) + 1;
+			return sessions.slice(offset, offset + limit);
+		},
+	);
+	const paths = new Map<string, string>();
+	for (const session of (await api.listSessions(sessionDir)) as Array<{
+		id?: unknown;
+		path?: unknown;
+	}>) {
+		if (
+			typeof session.id === "string" &&
+			typeof session.path === "string"
+		)
+			paths.set(session.id, session.path);
+	}
+	await backfillPiSessionActivity(
+		database,
+		PI_HARNESS_KIND,
+		paths,
+	);
+}
+
 async function startPiMagicContextRuntime(
 	pi: ExtensionAPI,
 	database: ContextDatabase,
@@ -1471,6 +1533,15 @@ async function startPiMagicContextRuntime(
 	const db = database;
 	const projectAccess = host?.projectAccess ?? true;
 	const applyPolicy = (config: MagicContextConfig): MagicContextConfig => {
+		if (host) {
+			config = {
+				...config,
+				cache_ttl: host.cacheTtl ?? config.cache_ttl,
+				cacheTtlConfigured: !!host.cacheTtl || config.cacheTtlConfigured,
+				dreamer: config.dreamer && (!host.maintenance || host.dreamerEnabled === false)
+					? { ...config.dreamer, disable: true } : config.dreamer,
+			};
+		}
 		if (projectAccess) return config;
 		return {
 			...config,
@@ -1480,12 +1551,7 @@ async function startPiMagicContextRuntime(
 				auto_promote: false,
 				auto_search: { ...config.memory.auto_search, enabled: false },
 			},
-			dreamer: host?.maintenance
-				? config.dreamer
-				: config.dreamer && {
-						...config.dreamer,
-						disable: true,
-					},
+
 			mural: { ...config.mural, enabled: false },
 			smart_notes: { ...config.smart_notes, enabled: false },
 			todowrite: { ...config.todowrite, enabled: false },
@@ -1524,61 +1590,7 @@ async function startPiMagicContextRuntime(
 					scheduleAfterBootQuiet(() => {
 						void (async () => {
 							try {
-								let sessions:
-									| Array<{ sessionId: string; directory: string }>
-									| undefined;
-								await runSessionProjectBackfill(
-									database,
-									async (afterSessionId, limit) => {
-										if (!sessions) {
-											const api = await loadDefaultPiSessionApi();
-											const sessionsById = new Map<
-												string,
-												{ sessionId: string; directory: string }
-											>();
-											for (const session of (await api.listSessions()) as Array<{
-												id?: unknown;
-												cwd?: unknown;
-											}>) {
-												const sessionId =
-													typeof session?.id === "string" ? session.id : "";
-												const directory =
-													typeof session?.cwd === "string" ? session.cwd : "";
-												if (
-													sessionId &&
-													(!sessionsById.has(sessionId) || directory)
-												) {
-													sessionsById.set(sessionId, { sessionId, directory });
-												}
-											}
-											sessions = [...sessionsById.values()];
-										}
-										const offset =
-											afterSessionId === null
-												? 0
-												: sessions.findIndex(
-														(session) => session.sessionId === afterSessionId,
-													) + 1;
-										return sessions.slice(offset, offset + limit);
-									},
-								);
-								const api = await loadDefaultPiSessionApi();
-								const paths = new Map<string, string>();
-								for (const session of (await api.listSessions()) as Array<{
-									id?: unknown;
-									path?: unknown;
-								}>) {
-									if (
-										typeof session.id === "string" &&
-										typeof session.path === "string"
-									)
-										paths.set(session.id, session.path);
-								}
-								await backfillPiSessionActivity(
-									database,
-									PI_HARNESS_KIND,
-									paths,
-								);
+								await backfillPiSessions(database, await loadDefaultPiSessionApi(), host?.sessionDir);
 							} catch (err) {
 								warn(`[session-projects] background runner failed: ${err}`);
 							}
@@ -1838,7 +1850,7 @@ async function startPiMagicContextRuntime(
 			dreamerConfig: resolveDreamerFromConfig(cfg),
 			dreamerEnabled: isDreamerRunnable(cfg),
 			configParseFailures: loadMetadata.configParseFailures,
-			cacheTtlConfigured: loadMetadata.cacheTtlConfigured,
+			cacheTtlConfigured: !!host?.cacheTtl || loadMetadata.cacheTtlConfigured,
 			hasDeprecatedProtectedTags:
 				loadMetadata.hasDeprecatedProtectedTags ?? false,
 		};
@@ -2101,7 +2113,7 @@ async function startPiMagicContextRuntime(
 			projectIdentity: current.projectIdentity,
 			registrationOwner: dreamerRegistrationOwner,
 			config: timerConfig,
-			getCurateStandingSources: () =>
+			getCurateStandingSources: host?.getCurateStandingSources ?? (() =>
 				collectCurateFiles(
 					pi,
 					current.projectIdentity,
@@ -2113,9 +2125,9 @@ async function startPiMagicContextRuntime(
 						};
 						return host.getAgentDir?.();
 					},
-				),
+				)),
 			modelRegistry,
-			sessionDir: PI_HARNESS_KIND === "pi" ? sessionDir : undefined,
+			sessionDir: PI_HARNESS_KIND === "pi" ? host?.sessionDir ?? sessionDir : undefined,
 			sampleDreamRun: () => {
 				const fresh = liveReaderFor(current.projectDir, current.config).poll()
 					.effective;
@@ -2256,7 +2268,8 @@ async function startPiMagicContextRuntime(
 
 		// Inherit before saving cache-TTL preferences creates the child's metadata
 		// row: the clone guard uses that row to distinguish first open from resume.
-		if (!host)
+		const parent = ctx.sessionManager.getHeader?.()?.parentSession;
+		if (!host || (parent && host.sessionDir && dirname(resolve(parent)) === resolve(host.sessionDir)))
 			await handlePiCloneSessionStart(event, ctx, {
 				db,
 				signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
@@ -2427,7 +2440,7 @@ async function startPiMagicContextRuntime(
 	});
 	info("registered /ctx-status");
 	if (PI_HARNESS_KIND === "pi") {
-		registerCtxExportCommand(pi, { db });
+		registerCtxExportCommand(pi, { db, host });
 		info("registered /ctx-export");
 	}
 	registerStatusLine(pi, { db, projectIdentity });

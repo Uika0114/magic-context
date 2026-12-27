@@ -53,7 +53,9 @@ export function reserveTurnTokens(modules: readonly TurnModule[]) {
 export type SectionPatch = Record<string, string | null>;
 export interface FrozenSections {
 	initial(): SectionPatch;
-	refresh(): SectionPatch;
+	refresh(): SectionPatch | Promise<SectionPatch>;
+	requested?(): boolean;
+	receipt?(): Record<string, unknown> | undefined;
 }
 export const FROZEN_SNAPSHOT = "mc.frozen-sections.v1";
 interface FrozenSnapshot {
@@ -179,9 +181,9 @@ export function registerHostRequests(
 		const saved = [...ctx.sessionManager.getBranch()]
 			.reverse()
 			.find((e) => e.type === "custom" && e.customType === FROZEN_SNAPSHOT);
-		initial = !saved;
+		initial = !saved || !!host.frozen.requested?.();
 		confirmedSystemSha256 = undefined;
-		if (saved?.type === "custom") {
+		if (!initial && saved?.type === "custom") {
 			// Earlier v1 entries persisted just the patch, with no confirmed fingerprint.
 			const data = saved.data as FrozenSnapshot | SectionPatch;
 			if (data.sections && typeof data.sections === "object") {
@@ -209,6 +211,7 @@ export function registerHostRequests(
 		if (
 			entry?.type !== "message" ||
 			entry.message.role !== "assistant" ||
+			entry.message.stopReason === "toolUse" ||
 			entry.parentId !== candidate.leaf
 		)
 			return;
@@ -260,9 +263,9 @@ export function registerHostRequests(
 		return {
 			reserved,
 			confirmedSystemSha256,
-			refresh() {
+			async refresh() {
 				if (!host.frozen) return;
-				const patch = host.frozen.refresh();
+				const patch = await host.frozen.refresh();
 				const next = { ...baseline, ...patch };
 				// A discarded candidate may have introduced a key absent from both the baseline and the retry.
 				for (const key of Object.keys(current ?? {}))
@@ -307,11 +310,10 @@ export function registerHostRequests(
 							ordinal: alignment.offset + local,
 							blocks,
 						});
-					if (blocks.length)
-						messages[slot] = appendRequestText(
-							message,
-							renderContextBlocks(blocks),
-						);
+					const body = blocks.filter(b => b.block_type !== "session-sync");
+					const sync = blocks.filter(b => b.block_type === "session-sync");
+					if (body.length) messages[slot] = appendRequestText(message, renderContextBlocks(body));
+					if (sync.length) messages[slot] = appendRequestText(messages[slot], renderContextBlocks(sync));
 				}
 				const tail = ids.at(-1);
 				if (
@@ -341,8 +343,9 @@ export function registerHostRequests(
 						historyRowsPi(db, { sessionId }),
 					),
 				});
-				if (current && eligible && (initial || refreshed))
-					pending = { leaf, snapshot: { sections: current, systemSha256 } };
+				if (refreshed && eligible) initial = true;
+				if (current && eligible && initial)
+					pending = { leaf, snapshot: { sections: current, systemSha256, ...host.frozen?.receipt?.() } };
 			},
 		};
 	};

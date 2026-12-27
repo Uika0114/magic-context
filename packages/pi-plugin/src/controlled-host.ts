@@ -47,6 +47,11 @@ export interface HistorianBinding {
 
 export interface PiHostOptions extends PiHostPolicy {
 	incognito?: false;
+	sessionDir?: string;
+	comparisonDocuments?(layer: string, store: string, at: string): Promise<[string, string][]>;
+	cacheTtl?: { default: string; [model: string]: string };
+	dreamerEnabled?: boolean;
+	getCurateStandingSources?: import("./dreamer").PiDreamerOptions["getCurateStandingSources"];
 	/** Return a new binding when fallback_chain changes the physical route. */
 	binding(): {
 		model: NonNullable<ExtensionContext["model"]>;

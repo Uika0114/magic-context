@@ -285,7 +285,7 @@ export function renderContextBlocks(blocks: readonly ContextBlock[]) {
 	return blocks
 		.map(
 			({ block_type, content }) =>
-				`\n<${block_type}>${content}</${block_type}>`,
+				`\n\n<${block_type}>${content}</${block_type}>`,
 		)
 		.join("");
 }

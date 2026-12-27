@@ -424,6 +424,9 @@ function resolvePiInvocation(
 	const scriptRuntime = isGenericRuntimeExecutable(execPath)
 		? execPath
 		: "node";
+	if (env.HOB_PI_CLI) {
+		return { command: scriptRuntime, prefixArgs: [env.HOB_PI_CLI], targetHarness: "pi" };
+	}
 	const running = resolvePiCliFromRunningEntry(currentScript, fs);
 	const checkedPaths = [...running.checkedPaths];
 
@@ -601,7 +604,10 @@ function normalizedOmpProfile(): string | undefined {
 // override, matching OMP path resolution. Plain Pi also supports the same
 // variable, so consume it only when the child target is positively OMP.
 function getHostAgentSettingsDir(targetHarness: PiHarnessKind): string {
-	if (targetHarness !== "omp") return join(homedir(), ".pi", "agent");
+	if (targetHarness !== "omp") {
+		if (process.env.HOB_PI_CLI && process.env.PI_CODING_AGENT_DIR) return process.env.PI_CODING_AGENT_DIR;
+		return join(homedir(), ".pi", "agent");
+	}
 	const configRoot = join(
 		homedir(),
 		process.env.PI_CONFIG_DIR?.trim() || ".omp",

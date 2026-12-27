@@ -47,6 +47,8 @@ import {
 	isUsableProjectIdentity,
 	resolveProjectIdentityForSession,
 } from "@magic-context/core/features/magic-context/memory/project-identity";
+import { clearIndexedMessagesInTransaction } from "@magic-context/core/features/magic-context/message-index";
+import { getCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	clearSessionTracking,
 	scheduleClearAndReindex,
@@ -4719,10 +4721,38 @@ export function registerPiContextHandler(
 				ctx.sessionManager.getLeafId(),
 			);
 	});
-	pi.on("session_tree", (event, ctx) => {
+	pi.on("session_tree", async (event, ctx) => {
 		if (event.oldLeafId === event.newLeafId) return;
 		const sessionId = resolveSessionId(ctx);
 		if (!sessionId) return;
+		if (baseOptions.host) {
+			abortInFlightHistorians(sessionId);
+			await awaitInFlightHistorians(sessionId);
+			const db = baseOptions.db;
+			const branch = ctx.sessionManager.getBranch();
+			const ids = new Set(branch.map(entry => entry.id));
+			invalidatePiOrdinaryRecovery(sessionId);
+			clearPiOrdinalAlignmentSession(sessionId);
+			clearPiInjectionTokenCountCache(sessionId);
+			clearPiLkgSessionState(sessionId);
+			clearPiServedArraySession(sessionId);
+			db.transaction(() => {
+				// Keep archived bodies addressable. Only rows anchored on this leaf
+				// may define the live boundary and the next served prefix.
+				const rows = db.prepare(`SELECT id, start_message_id, end_message_id, rebase_status
+					FROM compartments WHERE session_id=? AND harness='pi'`).all(sessionId) as Array<{
+					id: number; start_message_id: string; end_message_id: string; rebase_status: string;
+				}>;
+				const update = db.prepare("UPDATE compartments SET rebase_status=? WHERE id=?");
+				for (const row of rows) {
+					const status = ids.has(row.start_message_id) && ids.has(row.end_message_id) ? "ok" : "unresolved";
+					if (status !== row.rebase_status) update.run(status, row.id);
+				}
+				clearM0M1PiCache(db, sessionId, "session_tree");
+				clearIndexedMessagesInTransaction(db, sessionId);
+			}).immediate();
+			signalPiDeferredHistoryRefresh(sessionId);
+		}
 		// Pi and Oh My Pi emit session_tree after committing the new leaf. Read
 		// that branch in the background instead of data captured by the previous turn.
 		let entries: readonly unknown[] = [];
@@ -5318,6 +5348,9 @@ export function registerPiContextHandler(
 						sessionId,
 						compactionOff: options.compactionOff === true,
 						sessionMeta: sessionMetaForUsage,
+						compartments: options.host && !options.compactionOff
+							? getCompartments(options.db, sessionId).filter(row => row.rebaseStatus !== "unresolved")
+							: undefined,
 					})
 				: undefined;
 			logTransformTiming(sessionId, "getOrCreateSessionMeta", tMeta);
@@ -6260,8 +6293,8 @@ export function registerPiContextHandler(
 				sessionMeta,
 				effectiveSystemHash: systemHashForPass,
 				refreshSections: hostRequest
-					? () => {
-							const refreshed = hostRequest.refresh();
+					? async () => {
+							const refreshed = await hostRequest.refresh();
 							if (refreshed) systemHashForPass = refreshed.sha;
 							return refreshed;
 						}
@@ -9358,7 +9391,7 @@ function maybeFireHistorian(args: {
 	}
 }
 interface RunPipelineArgs {
-	refreshSections?: () => { hash: string; sha: string } | undefined;
+	refreshSections?: () => Promise<{ hash: string; sha: string } | undefined>;
 	providerOverflowRecovery?: boolean;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
@@ -9870,7 +9903,7 @@ async function runCompactionOffPipeline(
 			args.injectionPassSnapshot,
 		);
 		if (injectionResult?.m0Materialized && !injectionResult.contentionExhausted)
-			args.refreshSections?.();
+			await args.refreshSections?.();
 		if (servedBeforeFirstRender !== undefined) {
 			const headCount = injectionResult?.syntheticLeadingCount ?? 0;
 			const head = JSON.stringify(
@@ -10574,7 +10607,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		!prefixPreflightContended &&
 		piHardSignals
 	) {
-		const refreshed = args.refreshSections?.();
+		const refreshed = await args.refreshSections?.();
 		if (refreshed) {
 			piHardSignals.systemHash = refreshed.hash;
 			effectiveSystemChangedThisPass ||=
@@ -12769,7 +12802,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		!injectionResult.contentionExhausted &&
 		!prefixPreflightContended
 	) {
-		const refreshed = args.refreshSections?.();
+		const refreshed = await args.refreshSections?.();
 		if (refreshed && refreshed.sha !== args.effectiveSystemHash) {
 			isCacheBustingPass = true;
 			stripForPrefixRewrite();

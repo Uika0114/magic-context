@@ -87,8 +87,14 @@ afterEach(() => {
 
 type MockChild = ReturnType<typeof createMockChild>;
 
-function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
+function createMockChild({ stdout = true, waitForDrain = false }: { stdout?: boolean; waitForDrain?: boolean } = {}) {
 	const events = new EventEmitter();
+	// Unlike a real child, PassThrough holds no live OS handle. Bun on Windows
+	// otherwise sleeps through the runner's unref'ed drain timer.
+	if (waitForDrain) {
+		const handle = setInterval(() => {}, 100);
+		events.once("close", () => clearInterval(handle));
+	}
 	const stdinStream = new PassThrough();
 	stdinStream.setEncoding("utf8");
 	const stdoutStream = stdout ? new PassThrough() : null;
@@ -1531,6 +1537,44 @@ describe("subagent-runner pure helpers", () => {
 });
 
 describe("PiSubagentRunner spawn lifecycle", () => {
+	it("runs managed Dreamer under the instance CLI with tools and a fresh fallback child", async () => {
+		const previous = process.env.HOB_PI_CLI;
+		const cli = join(process.cwd(), "managed", "cli.js");
+		process.env.HOB_PI_CLI = cli;
+		const calls: string[][] = [];
+		const sentinel = "offline-secret-3";
+		const logSpy = spyOn(loggerModule, "sessionLog");
+		const oldKey = process.env.HOB_FAKE_KEY;
+		process.env.HOB_FAKE_KEY = sentinel;
+		try {
+			const runner = new PiSubagentRunner({ spawnImpl: ((cmd: string, args: string[], opts: {cwd: string}) => {
+				calls.push([cmd, ...args, opts.cwd]);
+				const child = createMockChild();
+				queueMicrotask(() => {
+					const failed = calls.length === 1;
+					const call = { role: "assistant", content: [{ type: "toolCall", name: "ctx_memory", id: "m" }], stopReason: "toolUse" };
+					child.writeStdoutLine(agentEnd([...(failed ? [] : [call]), { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: failed ? "error" : "stop" }]));
+					child.emitClose(0);
+				});
+				return child;
+			}) as never });
+			const result = await runner.run({ ...baseOptions, agent: "dreamer", model: "local/primary", fallbackModels: ["local/backup"], cwd: process.cwd() });
+			expect(result).toMatchObject({ok: true, toolCallCount: 1});
+			expect(calls).toHaveLength(2);
+			for (const argv of calls) {
+				expect(argv[1]).toBe(cli);
+				expect(argv.at(-1)).toBe(process.cwd());
+				expect(argv).toContain("ctx_memory,ctx_memory_list");
+				expect(argv).not.toContain("--no-tools");
+			}
+			expect(calls[1]).toContain("local/backup");
+			expect(JSON.stringify({calls, result, logs: logSpy.mock.calls})).not.toContain(sentinel);
+		} finally {
+			logSpy.mockRestore();
+			if (previous === undefined) delete process.env.HOB_PI_CLI; else process.env.HOB_PI_CLI = previous;
+			if (oldKey === undefined) delete process.env.HOB_FAKE_KEY; else process.env.HOB_FAKE_KEY = oldKey;
+		}
+	});
 	for (const harness of ["omp", "pi"] as const) {
 		for (const delivery of ["argv", "windows-stdin", "large-stdin"] as const) {
 			it(`${harness} ${delivery} keeps transcript mentions literal only on OMP`, async () => {
@@ -1663,8 +1707,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			const { runner } = runnerWith(child, {
 				invocation: { command: targetHarness, prefixArgs: [], targetHarness },
 			});
-			const testDataDir = createTestTempDirFromPath(
-				join(tmpdir(), `mc-${targetHarness}-model-refusal-`),
+			const { dir: testDataDir, cleanup } = createTestTempDir(
+				"mc-pi-test-xdg-", `${targetHarness}-model-refusal-`,
 			);
 			const previousTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
 			const previousXdgDataHome = process.env.XDG_DATA_HOME;
@@ -1721,7 +1765,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 				else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previousTestDataDir;
 				if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
 				else process.env.XDG_DATA_HOME = previousXdgDataHome;
-				rmSync(testDataDir, { recursive: true, force: true });
+				cleanup();
 			}
 		});
 	}
@@ -1949,7 +1993,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		"pi",
 		"omp",
 	] as const)("preserves %s stop text without agent_end through drain SIGTERM and two aborted events", async (targetHarness) => {
-		const child = createMockChild();
+		const child = createMockChild({ waitForDrain: true });
 		const { runner } = runnerWith(child, {
 			invocation: { command: targetHarness, prefixArgs: [], targetHarness },
 		});
@@ -2039,7 +2083,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 	});
 
 	it("drains a standalone agent_end and preserves its terminal text", async () => {
-		const child = createMockChild();
+		const child = createMockChild({ waitForDrain: true });
 		const { runner } = runnerWith(child);
 		child.kill.mockImplementation((signal) => {
 			expect(signal).toBe("SIGTERM");

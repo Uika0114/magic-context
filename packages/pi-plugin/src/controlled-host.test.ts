@@ -25,6 +25,8 @@ import {
 	awaitInFlightHistorians,
 	awaitInFlightRecomps,
 	createPiMagicContext,
+	backfillPiSessions,
+	modelCacheTtlMs,
 } from "./index";
 import {
 	injectM0M1Pi,
@@ -36,6 +38,7 @@ import { spawnPiRecompRun } from "./pi-recomp-runner";
 import {
 	convertEntriesToRawMessages,
 	PI_CONTEXT_BLOCKS,
+	renderContextBlocks,
 } from "./read-session-pi";
 import { readSessionLineage, recordSessionLineage } from "./session-lineage";
 import {
@@ -56,6 +59,47 @@ import {
 } from "./test-utils.test";
 import { createCtxExpandTool } from "./tools/ctx-expand";
 import { createCtxSearchTool } from "./tools/ctx-search";
+
+it("uses only the managed flat root in both startup backfills", async () => {
+	const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const db = createTestDb();
+	const root = mkdtempSync(join(tmpdir(), "pi-backfill-"));
+	try {
+		const sessions = new Map();
+		for (const id of ["instance", "global", "another"]) {
+			const dir = join(root, id, "sessions");
+			mkdirSync(dir, { recursive: true });
+			const path = join(dir, `${id}.jsonl`);
+			writeFileSync(path, JSON.stringify({ type: "message", message: { timestamp: 987654 } }) + "\n");
+			sessions.set(dir, {id, path, cwd: dir});
+		}
+		const local = join(root, "instance", "sessions");
+		const calls: string[] = [];
+		await backfillPiSessions(db, { listSessions: async (dir: string) => {
+			calls.push(dir);
+			return dir ? [sessions.get(dir)] : [...sessions.values()];
+		} } as never, local);
+		expect(calls).toEqual([local, local]);
+		expect(db.prepare("SELECT session_id FROM session_projects").all()).toEqual([{session_id: "instance"}]);
+		expect(db.prepare("SELECT key,value FROM schema_migrations_meta WHERE key LIKE 'retrospective_activity:%'").all())
+			.toEqual([{key: "retrospective_activity:instance", value: "987654"}]);
+	} finally {
+		db.close();
+		rmSync(root, {recursive:true});
+	}
+});
+
+it("matches the exact provider TTL and preserves one double newline per block", () => {
+	const ttl = {default: "1h", "agy/*": "30m", "agy-claude/*": "30m"};
+	expect(modelCacheTtlMs(ttl, "agy/foo")).toBe(1800000);
+	expect(modelCacheTtlMs(ttl, "agy-claude/model")).toBe(1800000);
+	expect(modelCacheTtlMs(ttl, "agy-pro/foo")).toBe(3600000);
+	const blocks = ["worldbook", "persona-memory", "session-sync"].map(block_type => ({block_type, content:"文",content_sha256:""}));
+	expect(renderContextBlocks(blocks.slice(0,1))).toBe("\n\n<worldbook>文</worldbook>");
+	expect(renderContextBlocks(blocks)).toBe("\n\n<worldbook>文</worldbook>\n\n<persona-memory>文</persona-memory>\n\n<session-sync>文</session-sync>");
+});
 
 const ctx = fakeContext(
 	"now",

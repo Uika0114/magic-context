@@ -145,6 +145,7 @@ function command(
 	db: ContextDatabase,
 	meta: HistorianExportSession,
 	file?: string,
+	host?: Parameters<typeof registerCtxExportCommand>[1]["host"],
 ) {
 	let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 	const entries: Receipt[] = [];
@@ -187,7 +188,7 @@ function command(
 			return forbidden();
 		},
 	} as unknown as ExtensionCommandContext;
-	registerCtxExportCommand(pi, { db });
+	registerCtxExportCommand(pi, { db, host });
 	return {
 		pi,
 		ctx,
@@ -483,6 +484,35 @@ describe("current session name metadata", () => {
 });
 
 describe("/ctx-export command", () => {
+	it("routes strict tiers and real comparison snapshots separately; no fabricated comparison", async () => {
+		const db = createDb();
+		const meta = session();
+		compartment(db, 1);
+		db.exec("UPDATE compartments SET rebase_status='ok'; INSERT OR REPLACE INTO context_store_meta(key,value) VALUES('store_uuid','own-store')");
+		const calls: string[][] = [];
+		const files: string[][] = [];
+		const cmd = command(db, meta, undefined, {
+			comparisonDocuments: async (layer: string, uuid: string) => {
+				calls.push([layer, uuid]);
+				return layer === "p2" ? [["main", "当时的 P2"]] : [];
+			},
+		} as never);
+		Object.assign(cmd.ctx, { exportDocument: async (...pair: string[]) => files.push(pair) });
+		for (const args of ["P2", "p1 p2", "compare p2", "p3 extra"]) await cmd.call(args);
+		expect(files).toHaveLength(0);
+		await cmd.call("p2 compare");
+		await cmd.call("compare");
+		expect(calls).toEqual([["p2", "own-store"], ["p1", "own-store"]]);
+		expect(files).toEqual([["ctx-export-p2-compare-1.md", "当时的 P2"]]);
+		await cmd.call("p3");
+		expect(files[1][1]).toContain("短 P3");
+		expect(files[1][1]).not.toContain("完整 P1");
+		expect(await readdir(meta.cwd)).toEqual([]);
+		const web = command(db, meta, undefined, {} as never);
+		await web.call("p4");
+		expect(web.entries[0].text).toContain(".pi/historian/");
+		expect(web.entries[0].text).not.toContain(meta.cwd);
+	});
 	it("exports the calling session under the latest file name and keeps all output model-invisible", async () => {
 		const db = createDb();
 		compartment(db, 1, { p1: "PRIVATE SUMMARY" });
