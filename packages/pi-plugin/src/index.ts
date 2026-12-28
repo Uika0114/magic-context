@@ -189,7 +189,6 @@ import {
 import { resolvePiCodingAgentModule } from "./dreamer/pi-session-api";
 import {
 	clearHistorianContextFiles,
-	captureHistorianContextFiles,
 	rememberHistorianContextFiles,
 } from "./historian-context-files";
 import { registerCtxWrapupCommand } from "./commands/ctx-wrapup";
@@ -2525,7 +2524,8 @@ async function startPiMagicContextRuntime(
 			bootProjectDeps.config.execute_threshold_percentage,
 		executeThresholdTokens: bootProjectDeps.config.execute_threshold_tokens,
 		resolveRuntimeDeps: (ctx, sessionId) => {
-			if (host?.references && !captureHistorianContextFiles(pi, sessionId, ctx.cwd)) {
+			// A manual wrapup owns a new snapshot, even on a still-bound idle session.
+			if (host?.references) {
 				rememberHistorianContextFiles(pi, sessionId, ctx.cwd, host.references(ctx.cwd));
 			}
 			const current = resolveCurrentProjectDeps(ctx);

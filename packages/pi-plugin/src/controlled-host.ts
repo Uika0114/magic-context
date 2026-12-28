@@ -1,5 +1,4 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import type {
 	SubagentRunner,
 	SubagentRunOptions,
@@ -94,10 +93,10 @@ export function historianWindowResolver(binding: HistorianBinding) {
 	const windows = new Map<string, number>();
 	for (const model of binding.fallbackModels ?? []) {
 		const window = binding.contextWindows?.[model];
-		if (window !== undefined) windows.set(piModelRefToCanonical(model), window);
+		if (window !== undefined) windows.set(model, window);
 	}
-	windows.set(piModelRefToCanonical(binding.model), binding.contextWindow);
-	return (model: string) => windows.get(piModelRefToCanonical(model));
+	windows.set(binding.model, binding.contextWindow);
+	return (model: string) => windows.get(model);
 }
 
 /** No session, resource loader, CLI, or executable tool budget. One binding per run. */

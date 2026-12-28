@@ -265,6 +265,7 @@ const loggedProducerWindows = new Set<string>();
 const loggedInconsistentWindows = new Set<string>();
 
 async function runHistorianSubagentWithTransientRetriesGuarded(args: {
+	controlled?: boolean;
 	resolveContextLimit?: (model: string) => number | undefined;
 	resolveOutputLimit?: (model: string) => number | undefined;
 	onDispatch?: () => void;
@@ -285,10 +286,11 @@ async function runHistorianSubagentWithTransientRetriesGuarded(args: {
 		const attemptStart = Date.now();
 		let result: SubagentRunResult;
 		try {
-			const key = piModelRefToCanonical(args.options.model ?? "");
-			const window =
-				args.resolveContextLimit?.(key) ??
-				resolveKnownHistorianContextLimit(key);
+			const model = args.options.model ?? "";
+			const key = args.controlled ? model : piModelRefToCanonical(model);
+			const window = args.controlled
+				? args.resolveContextLimit?.(key)
+				: args.resolveContextLimit?.(key) ?? resolveKnownHistorianContextLimit(key);
 			const limits = args.resolveContextLimit
 				? { context: window, input: undefined }
 				: resolveHistorianProducerLimits(key);
@@ -299,9 +301,13 @@ async function runHistorianSubagentWithTransientRetriesGuarded(args: {
 				args.options.maxOutputTokens,
 				args.resolveOutputLimit?.(key),
 			);
+			const inputLimit = producerInputTokenLimit(context, reserve, limits.input);
+			if (args.controlled && inputLimit === undefined) {
+				return { ok: false, reason: "abort", error: `producer_prompt_fit_unavailable model=${key}`, durationMs: Date.now() - startedAt };
+			}
 			if (
 				window !== undefined &&
-				producerInputTokenLimit(context, reserve, limits.input) === undefined &&
+				inputLimit === undefined &&
 				!loggedInconsistentWindows.has(key)
 			) {
 				loggedInconsistentWindows.add(key);
@@ -586,7 +592,9 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 		forceDrainQuota,
 		forceKeepLastCompartment,
 	} = deps;
-	const primaryModelKey = piModelRefToCanonical(
+	// A provider alias shares calibration, not authorization or an input window.
+	const routeKey = deps.controlled ? (model: string) => model : piModelRefToCanonical;
+	const primaryModelKey = routeKey(
 		historianModel ?? fallbackModelId ?? "",
 	);
 	const primaryWindow =
@@ -609,7 +617,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 		const hostWindow = deps.resolveHostContextLimit?.(model);
 		if (deps.controlled && deps.resolveHostContextLimit) return hostWindow;
 		const primaryWindow =
-			model === piModelRefToCanonical(historianModel)
+			model === routeKey(historianModel)
 				? historianContextLimit
 				: undefined;
 		const suppliedWindow = deps.producerContextLimits?.get(model);
@@ -636,6 +644,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			onDispatch: () => {
 				producerDispatched = true;
 			},
+			controlled: deps.controlled,
 			resolveOutputLimit: deps.resolveHostOutputLimit,
 			resolveContextLimit: resolveProducerContextLimit,
 		});
@@ -887,7 +896,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				directory,
 				allowHomeProject,
 			);
-			const fitModelKey = piModelRefToCanonical(historianModel ?? "");
+			const fitModelKey = routeKey(historianModel ?? "");
 			const fitContext = fitModelKey
 				? resolveProducerContextLimit(fitModelKey)
 				: undefined;
@@ -900,7 +909,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				),
 				deps.controlled ? undefined : fallbackModelId,
 			]
-				.map((model) => (model ? piModelRefToCanonical(model) : ""))
+				.map((model) => (model ? routeKey(model) : ""))
 				.filter((key) => key.length > 0 && key !== fitModelKey)
 				.map((key) => {
 					const context = resolveProducerContextLimit(key);

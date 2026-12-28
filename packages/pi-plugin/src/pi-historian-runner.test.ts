@@ -1083,6 +1083,34 @@ describe("runPiHistorian", () => {
 		});
 	}
 
+	for (const [model, backup] of [
+		["openai-codex/sample", "openai/sample"],
+		["openai/sample", "openai-codex/sample"],
+		["google-antigravity/sample", "google/sample"],
+		["google/sample", "google-antigravity/sample"],
+	]) {
+		it(`N5 ${model} cannot lend its window to ${backup}`, async () => {
+			const { historianWindowResolver } = await import("./controlled-host");
+			for (const size of [undefined, 4096, 128000]) {
+				const { db, runner } = await runHistorianWith({
+					controlled: true, historianModel: model, fallbackModels: [backup],
+					historianContextFiles: async () => ({ rules: "rules", wrap: text => text }),
+					resolveHostContextLimit: historianWindowResolver({
+						model, contextWindow: 256000, fallbackModels: [backup],
+						contextWindows: size ? { [backup]: size } : {},
+						complete: async () => okRun(successXml()),
+					}),
+					maxOutputTokens: 8000, outputs: ["bad", "bad", successXml()],
+				});
+				try {
+					const allowed = size === 128000;
+					expect(runner.run).toHaveBeenCalledTimes(allowed ? 3 : 0);
+					expect(getCompartments(db, "ses-historian")).toHaveLength(allowed ? 1 : 0);
+				} finally { closeQuietly(db); }
+			}
+		});
+	}
+
 	it("controlled in-process RP historian runs draft, repair, fallback and editor without project writes", async () => {
 		const { auxiliaryRunner, historianWindowResolver } =
 			await import("./controlled-host");
