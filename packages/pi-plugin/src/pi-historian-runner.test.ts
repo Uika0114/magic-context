@@ -1023,6 +1023,22 @@ describe("runPiHistorian", () => {
 			} finally { closeQuietly(db); }
 		}
 	});
+	for (const reason of ["abort", "model_failed"] as const) {
+		it(`D6 controlled editor ${reason} respects the host decision on draft publication`, async () => {
+			const { db, runner } = await runHistorianWith({
+				controlled: true,
+				twoPass: true,
+				historianContextFiles: async () => ({ rules: "rules", wrap: text => text }),
+				runner: runnerWithSteps([successXml(), { ok: false, reason, error: "request refused", durationMs: 1 }]),
+			});
+			try {
+				expect(runner.run).toHaveBeenCalledTimes(2);
+				expect(getCompartments(db, "ses-historian")).toHaveLength(reason === "abort" ? 0 : 1);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
 	for (const stage of ["repair", "editor"]) {
 		it(`I15 actual ${stage} overflow never retries, escalates or publishes a draft`, async () => {
 			const long = "text ".repeat(100000);

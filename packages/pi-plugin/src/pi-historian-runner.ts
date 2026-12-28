@@ -1499,6 +1499,11 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 							accountingModelConfigKey: deps.modelConfigKey,
 						},
 					});
+					// A controlled host can revoke the fitted route between passes.
+					// Unlike a failed refinement, an abort also forbids publishing the draft.
+					if (deps.controlled && !editorResult.ok && editorResult.reason === "abort") {
+						throw new Error("controlled historian editor aborted");
+					}
 					const editorPass = await validateHistorianResult(
 						editorResult,
 						sessionId,
