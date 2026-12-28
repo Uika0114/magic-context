@@ -55,7 +55,7 @@ export type SectionPatch = Record<string, string | null>;
 export interface FrozenSections {
 	initial(): SectionPatch;
 	refresh(): SectionPatch | Promise<SectionPatch>;
-	requested?(): boolean;
+	requested?(): boolean | "preamble";
 	receipt?(): Record<string, unknown> | undefined;
 }
 export const FROZEN_SNAPSHOT = "mc.frozen-sections.v1";
@@ -262,8 +262,10 @@ export function registerHostRequests(
 		return {
 			reserved,
 			confirmedSystemSha256,
-			async refresh() {
+			async refresh(reason: string | null) {
 				if (!host.frozen) return;
+				// Updating the preamble itself invalidates M0, but not the confirmed named sections.
+				if (reason === "system_hash" && host.frozen.requested?.() === "preamble") return;
 				const patch = await host.frozen.refresh();
 				const next = { ...baseline, ...patch };
 				// A discarded candidate may have introduced a key absent from both the baseline and the retry.

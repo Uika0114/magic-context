@@ -6285,8 +6285,8 @@ export function registerPiContextHandler(
 				sessionMeta,
 				effectiveSystemHash: systemHashForPass,
 				refreshSections: hostRequest
-					? async () => {
-							const refreshed = await hostRequest.refresh();
+					? async (reason) => {
+							const refreshed = await hostRequest.refresh(reason);
 							if (refreshed) systemHashForPass = refreshed.sha;
 							return refreshed;
 						}
@@ -9383,7 +9383,7 @@ function maybeFireHistorian(args: {
 	}
 }
 interface RunPipelineArgs {
-	refreshSections?: () => Promise<{ hash: string; sha: string } | undefined>;
+	refreshSections?: (reason: string | null) => Promise<{ hash: string; sha: string } | undefined>;
 	providerOverflowRecovery?: boolean;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
@@ -9895,7 +9895,7 @@ async function runCompactionOffPipeline(
 			args.injectionPassSnapshot,
 		);
 		if (injectionResult?.m0Materialized && !injectionResult.contentionExhausted)
-			await args.refreshSections?.();
+			await args.refreshSections?.(injectionResult.m0Reason);
 		if (servedBeforeFirstRender !== undefined) {
 			const headCount = injectionResult?.syntheticLeadingCount ?? 0;
 			const head = JSON.stringify(
@@ -10599,7 +10599,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		!prefixPreflightContended &&
 		piHardSignals
 	) {
-		const refreshed = await args.refreshSections?.();
+		const refreshed = await args.refreshSections?.(preFoldInjectionResult.m0Reason);
 		if (refreshed) {
 			piHardSignals.systemHash = refreshed.hash;
 			effectiveSystemChangedThisPass ||=
@@ -12794,7 +12794,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		!injectionResult.contentionExhausted &&
 		!prefixPreflightContended
 	) {
-		const refreshed = await args.refreshSections?.();
+		const refreshed = await args.refreshSections?.(injectionResult.m0Reason);
 		if (refreshed && refreshed.sha !== args.effectiveSystemHash) {
 			isCacheBustingPass = true;
 			stripForPrefixRewrite();
