@@ -262,10 +262,10 @@ export function registerHostRequests(
 		return {
 			reserved,
 			confirmedSystemSha256,
-			async refresh(reason: string | null) {
+			async refresh(soleSystemHash: boolean) {
 				if (!host.frozen) return;
 				// Updating the preamble itself invalidates M0, but not the confirmed named sections.
-				if (reason === "system_hash" && host.frozen.requested?.() === "preamble") return;
+				if (soleSystemHash && host.frozen.requested?.() === "preamble") return;
 				const patch = await host.frozen.refresh();
 				const next = { ...baseline, ...patch };
 				// A discarded candidate may have introduced a key absent from both the baseline and the retry.

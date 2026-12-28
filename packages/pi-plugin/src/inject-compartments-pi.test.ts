@@ -19,6 +19,7 @@ import {
 	getAutoSearchHintDecisions,
 	getCompartments,
 	getOrCreateSessionMeta,
+	queueM0Mutation,
 	queueMemoryMutation,
 	setProjectState,
 } from "@magic-context/core/features/magic-context/storage";
@@ -2620,12 +2621,18 @@ describe("mustMaterializePi — SOFT/HARD taxonomy (parity with OpenCode)", () =
 			expect(mustMaterializePi(changed, db)).toMatchObject({
 				value: true,
 				reason: "system_hash",
+				soleSystemHash: true,
 				mismatch: {
 					signal: "systemHash",
 					cached: "sys-v1",
 					current: "sys-v2",
 				},
 			});
+			queueM0Mutation(db, { sessionId: state.sessionId, mutationType: "compartment_delete" });
+			expect(mustMaterializePi(changed, db)).toMatchObject({ reason: "system_hash", soleSystemHash: false });
+			const result = injectM0M1Pi(changed, db, [userMessage("hi", 10)] as never, ["entry-0"]);
+			expect(result.m0Reason).toBe("system_hash");
+			expect(result.soleSystemHash).toBe(false);
 		} finally {
 			closeQuietly(db);
 		}

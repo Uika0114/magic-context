@@ -787,6 +787,7 @@ export interface PiMaterializeMismatch {
 }
 
 export interface PiMaterializeDecision {
+	soleSystemHash?: boolean;
 	value: boolean;
 	reason: string | null;
 	/** The exact compared values for the signal that fired. */
@@ -924,6 +925,7 @@ export interface PiRenderedCompartmentBoundary {
 export interface PiM0M1InjectionResult extends PiInjectionResult {
 	m0Materialized: boolean;
 	m0Reason: string | null;
+	soleSystemHash?: boolean;
 	m0Bytes: number;
 	m1Bytes: number;
 	/**
@@ -1371,17 +1373,31 @@ export function mustMaterializePi(
 			canonicalHardModelKey,
 		);
 	}
+	// Preserve the first mismatch for telemetry, but a preamble change may
+	// share this materialization with an independent named-section refresh.
+	const content = contentMismatch(state, meta, cached, current);
 	if (
 		hard.systemHash !== "" &&
 		hard.systemHash !== (meta.cachedM0SystemHash ?? "")
 	) {
-		return piMaterializeMismatch(
+		const decision = piMaterializeMismatch(
 			"system_hash",
 			"systemHash",
 			meta.cachedM0SystemHash ?? "",
 			hard.systemHash,
 		);
+		decision.soleSystemHash = !content.value;
+		return decision;
 	}
+	return content;
+}
+
+function contentMismatch(
+	state: PiM0M1State,
+	meta: ReturnType<typeof getOrCreateSessionMeta>,
+	cached: PiM0SnapshotMarkers,
+	current: PiM0SnapshotMarkers,
+): PiMaterializeDecision {
 	// Pi can switch projects within the same session (`/cd`). Legacy cached rows
 	// have a NULL marker: treat that as unknown/MATCH for lazy adoption so the
 	// first post-upgrade no-switch pass does not HARD-fold existing sessions.
@@ -3332,6 +3348,7 @@ export function injectM0M1Pi(
 		skippedVisibleMessages,
 		m0Materialized: materialized,
 		m0Reason: decision.reason,
+		soleSystemHash: decision.soleSystemHash,
 		systemHashPrev: materialized ? systemHashPrev : null,
 		systemHashNew: materialized ? systemHashNew : null,
 		m0ModelKeyPrev: materialized ? m0ModelKeyPrev : null,
