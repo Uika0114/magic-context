@@ -426,6 +426,21 @@ describe("fitHistorianPrompt across the attempt chain", () => {
     // A chunk request the small window cannot hold.
     const oversized = { requestedChunkTokens: 400_000, memories: [] };
 
+    test("I15 mandatory host data participates in sizing; no unknown or tiny candidate can be skipped", () => {
+        const input = args({ requestedChunkTokens: 1000, window: small, memoryEnabled: false });
+        const hostReferences = (text: string) => `BEGIN ${"fixed ".repeat(2000)}${text} END`;
+        const fit = fitHistorianPrompt({ ...input, hostReferences });
+        if (!fit.ok) throw new Error(fit.reason);
+        const result = fit.finishDraft("whole source");
+        expect(result.prompt.startsWith("BEGIN ")).toBe(true);
+        expect(result.prompt.endsWith(" END")).toBe(true);
+        expect(result.omittedReason).toBeUndefined();
+        for (const contextLimitTokens of [undefined, 0, 33000]) {
+            const fallbackWindows = [{ ...small, contextLimitTokens }];
+            expect(fitHistorianPrompt({ ...input, fallbackWindows, hostReferences }).ok).toBe(false);
+        }
+    });
+
     test("optional data yields before the selected chunk, atomic headroom or fitted memory", () => {
         const input = args({ requestedChunkTokens: 1000, window: large, fallbackWindows: [small] });
         const baseline = fitHistorianPrompt(input);

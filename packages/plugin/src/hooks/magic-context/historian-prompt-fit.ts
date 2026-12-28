@@ -127,7 +127,8 @@ export interface HistorianPromptFitArgs {
     fallbackWindows?: readonly HistorianProducerWindow[];
     systemPrompt: string;
     historianReferences?: string;
-    hostReferences?: string;
+    /** Mandatory controlled-host envelope, including the postscript. */
+    hostReferences?: (prompt: string) => string;
     omitSeeds?: boolean;
     /** Chunk budget the caller would use without a window, in local tokens. */
     requestedChunkTokens: number;
@@ -325,6 +326,9 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
         );
     // Optional parent data is never part of minimal-route admission or chunk sizing.
     const unknownRoute = !primary || fallbackLimits.length !== (args.fallbackWindows?.length ?? 0);
+    if (args.hostReferences && unknownRoute) {
+        return { ok: false, reason: "producer_prompt_fit_unavailable stage=draft window=unknown_or_invalid" };
+    }
     const draftBlocks = (refs: number, memoryCount: number, seedCount: number, limits: FitLimit[]) => {
         const blocks = render(refs, memoryCount, seedCount);
         const finishDraft = (inputSource: string) => {
@@ -335,8 +339,10 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
                 extractionFree: args.extractionFree,
                 userObservationsRequested: args.userObservationsRequested,
             };
-            const memoryReferences = args.memoryEnabled ? args.historianReferences : undefined;
-            const historianReferences = args.extractionFree ? undefined : args.hostReferences || memoryReferences;
+            if (args.hostReferences) {
+                return { prompt: args.hostReferences(buildCompartmentAgentPrompt(inputs)), historianReferences: args.hostReferences("") };
+            }
+            const historianReferences = !args.extractionFree && args.memoryEnabled ? args.historianReferences : undefined;
             let omittedReason: "unknown_window" | "exceeds_window" | undefined;
             if (historianReferences) {
                 if (unknownRoute || !limits.length) omittedReason = "unknown_window";
@@ -369,13 +375,14 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
     // reference window, say), so count each distinct prompt once.
     const counted = new Map<string, number>();
     const fixedLocal = (blocks: ReturnType<typeof render>, header = chunkHeader) => {
-        const text = buildCompartmentAgentPrompt({
+        const base = buildCompartmentAgentPrompt({
             ...blocks,
             inputSource: header,
             memoryEnabled: args.memoryEnabled,
             userObservationsRequested: args.userObservationsRequested,
             extractionFree: args.extractionFree,
         });
+        const text = args.hostReferences ? args.hostReferences(base) : base;
         let tokens = counted.get(text);
         if (tokens === undefined) {
             tokens = estimateFixedPromptTokens(text);
@@ -416,12 +423,12 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
     const floor = Math.min(requested, HISTORIAN_MIN_FIT_CHUNK_TOKENS);
     // The primary always takes part, so a primary that cannot hold the prompt is
     // refused exactly as before. A fallback that cannot hold even a minimal
-    // prompt on its own is left out: shrinking the chunk for it would not make it
+    // prompt on its own is left out only for native callers: shrinking the chunk would not make it
     // fit, and its own pre-send check refuses it anyway.
     const sizedFor: FitLimit[] = primary ? [primary] : [];
     for (const entry of fallbackLimits) {
         const alone = roomAmong([entry], render(0, 0, 0));
-        if (alone >= floor && alone > 0) sizedFor.push(entry);
+        if (args.hostReferences || (alone >= floor && alone > 0)) sizedFor.push(entry);
     }
     if (sizedFor.length === 0) return unguarded();
     const roomFor = (blocks: ReturnType<typeof render>): number => roomAmong(sizedFor, blocks);
@@ -466,9 +473,8 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
 
     // The refusal reason is what callers back off on, so it must not move as the
     // session grows: count the fixed parts with a constant header, not the
-    // chunk's ordinals. Only the primary can be the model that does not fit,
-    // because a fallback joins the fit only when it holds a minimal prompt.
-    const refused = sizedFor[0];
+    // chunk's ordinals. Controlled hosts require every route to fit.
+    const refused = sizedFor.find(entry => roomAmong([entry], render(0, 0, 0)) < floor) ?? sizedFor[0];
     const fixedTokens = refused.mass(fixedLocal(render(0, 0, 0), "Messages 1-1:\n\n"));
     return {
         ok: false,

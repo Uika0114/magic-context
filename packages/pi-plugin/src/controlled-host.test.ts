@@ -13,7 +13,6 @@ import { bindPiHost } from "./controlled-host";
 import {
 	captureHistorianContextFiles,
 	rememberHistorianContextFiles,
-	renderHistorianReferences,
 } from "./historian-context-files";
 import {
 	type ContextEvidence,
@@ -156,7 +155,7 @@ describe("controlled host", () => {
 			db.close();
 		}
 	});
-	it("binds independent reference, project and headless permissions", () => {
+	it("binds independent reference, project and headless permissions", async () => {
 		const rp = bindPiHost({
 			...policy,
 			audience: "verified_home",
@@ -176,29 +175,18 @@ describe("controlled host", () => {
 		const { pi } = createFakePi();
 		let reads = 0;
 		for (const host of [group, rp]) {
-			rememberHistorianContextFiles(pi as never, "now", "cwd", [], {
-				ownerAllowed: host.owner_reference_allowed,
-				references: {
-					files: [
-						{ path: "C:/USER.md", content: "private" },
-						{ path: "KNOWLEDGE.md", content: "public" },
-					],
-					user: () => {
-						reads++;
-						return "secret";
-					},
-					session_context: "csc",
-					session_sync: "news",
-				},
-			});
-			const data = renderHistorianReferences(
-				captureHistorianContextFiles(pi as never, "now", "cwd"),
-			);
-			expect(data).toContain("public");
-			expect(data).toContain("csc");
-			expect(data).toContain("news");
-			expect(data.includes("private")).toBe(host === rp);
+			const load = async () => {
+				reads++;
+				return { rules: "rules", wrap: (text: string) => text };
+			};
+			rememberHistorianContextFiles(pi as never, "now", "cwd", load);
+			const captured = captureHistorianContextFiles(pi as never, "now", "cwd");
 			expect(reads).toBe(host === rp ? 1 : 0);
+			if (typeof captured !== "function") throw new Error("expected controlled loader");
+			// One /ctx-wrapup captures once, but runs the historian once per chunk.
+			expect(await captured()).toBe(await captured());
+			expect(reads).toBe(host === rp ? 2 : 1);
+			expect(captureHistorianContextFiles(pi as never, "now", "different")).toBeUndefined();
 		}
 	});
 	it("restricts numeric shortcuts even alongside the same project's owner", async () => {

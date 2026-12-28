@@ -189,7 +189,7 @@ import {
 import { resolvePiCodingAgentModule } from "./dreamer/pi-session-api";
 import {
 	clearHistorianContextFiles,
-	type HistorianContextFiles,
+	captureHistorianContextFiles,
 	rememberHistorianContextFiles,
 } from "./historian-context-files";
 import { registerCtxWrapupCommand } from "./commands/ctx-wrapup";
@@ -1204,6 +1204,7 @@ export function resolveHistorianFromConfig(
 	const historian = config.historian as HistorianConfig | undefined;
 	if (historian?.disable === true) return undefined;
 	const binding = host?.binding().historian;
+	if (host && !binding) return undefined;
 	const resolved = resolveHistorianModel(config, harness);
 	const validated =
 		!binding && modelRegistry && resolved.primary
@@ -1251,7 +1252,7 @@ export function resolveHistorianFromConfig(
 		fallbackModels: binding ? binding.fallbackModels : fallbackModels,
 		historianChunkTokens,
 		historianContextLimit:
-			binding?.contextWindow ?? resolveKnownHistorianContextLimit(model),
+			binding ? binding.contextWindow : resolveKnownHistorianContextLimit(model),
 		timeoutMs: config.historian_timeout_ms,
 		temperature: historian?.temperature,
 		maxOutputTokens: historian?.maxTokens,
@@ -2322,6 +2323,15 @@ async function startPiMagicContextRuntime(
 	// Register the per-LLM-call transform pipeline. Tags eligible message
 	// parts via the shared Tagger and applies queued drops from
 	// `pending_ops` so /ctx-flush and ctx_reduce work against Pi sessions.
+	// HOB prepares its authorized sync snapshot in the preceding context hook,
+	// after before_agent_start. Capture values, not a live channel or a pending RPC.
+	if (host?.references) {
+		const capture = host.references;
+		pi.on("context", (_event, ctx) => {
+			const id = resolveSessionId(ctx);
+			if (id) rememberHistorianContextFiles(pi, id, ctx.cwd, capture(ctx.cwd));
+		});
+	}
 	registerPiContextHandler(pi, bootProjectDeps.contextOptions);
 	if (host?.sync?.mode === "single") registerSessionSync(pi, host.sync);
 	// Pi's model registry reaches the extension only with the first session
@@ -2490,25 +2500,6 @@ async function startPiMagicContextRuntime(
 	});
 	info("registered /ctx-recomp");
 
-	function rememberReferences(
-		sessionId: string,
-		cwd: string,
-		files?: HistorianContextFiles,
-	) {
-		rememberHistorianContextFiles(
-			pi,
-			sessionId,
-			cwd,
-			files,
-			host
-				? {
-						references: host.references?.(host.owner_reference_allowed) ?? {},
-						ownerAllowed: host.owner_reference_allowed,
-					}
-				: undefined,
-		);
-	}
-
 	registerCtxWrapupCommand(pi, {
 		shutdownSignal: commandLifecycleController.signal,
 		db,
@@ -2534,7 +2525,9 @@ async function startPiMagicContextRuntime(
 			bootProjectDeps.config.execute_threshold_percentage,
 		executeThresholdTokens: bootProjectDeps.config.execute_threshold_tokens,
 		resolveRuntimeDeps: (ctx, sessionId) => {
-			if (host) rememberReferences(sessionId, ctx.cwd);
+			if (host?.references && !captureHistorianContextFiles(pi, sessionId, ctx.cwd)) {
+				rememberHistorianContextFiles(pi, sessionId, ctx.cwd, host.references(ctx.cwd));
+			}
 			const current = resolveCurrentProjectDeps(ctx);
 			const fresh = historianRunConfig(
 				current.config,
@@ -2653,8 +2646,9 @@ async function startPiMagicContextRuntime(
 			ctx.cwd,
 			event.systemPromptOptions?.contextFiles,
 		);
-		if (sessionId) {
-			rememberReferences(
+		if (sessionId && !host) {
+			rememberHistorianContextFiles(
+				pi,
 				sessionId,
 				ctx.cwd,
 				event.systemPromptOptions?.contextFiles,

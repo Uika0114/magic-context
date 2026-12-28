@@ -992,6 +992,81 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it("I15 preserves an indivisible source exactly up to the calibrated limit", async () => {
+		const messages = rawMessages();
+		messages[0].parts = [{type: "text", text: "full source ".repeat(6000) + "END_OF_SOURCE"}];
+		const base = {
+			controlled: true, providerMessages: messages, historianChunkTokens: 1000,
+			maxOutputTokens: 2000, memoryEnabled: false, rpMode: true,
+			historianContextFiles: async () => ({ rules: "rules", wrap: (text: string) => `fixed reference ${text}` }),
+			outputs: [successXml()],
+		};
+		const baseline = await runHistorianWith(base);
+		const first = (baseline.runner.run as ReturnType<typeof mock>).mock.calls[0][0];
+		closeQuietly(baseline.db);
+		expect(first.userMessage).toContain("END_OF_SOURCE");
+		const failure = (contextLimitTokens: number) => producerPromptFailureReason({
+			sourceLocal: estimateTokens(first.userMessage), systemLocal: estimateTokens(first.systemPrompt),
+			toolsLocal: 0, modelKey: "test/model", maxOutputTokens: 2000, contextLimitTokens,
+		});
+		let lo = 2100, hi = 200000;
+		while (lo + 1 < hi) {
+			const mid = Math.floor((lo + hi) / 2);
+			if (failure(mid)) lo = mid;
+			else hi = mid;
+		}
+		for (const window of [hi, lo]) {
+			const {db, runner} = await runHistorianWith({ ...base, historianContextLimit: window });
+			try {
+				expect(attemptedUserMessages(runner)).toEqual(window === hi ? [first.userMessage] : []);
+				if (window === lo) expect(getCompartments(db, "ses-historian")).toEqual([]);
+			} finally { closeQuietly(db); }
+		}
+	});
+	for (const stage of ["repair", "editor"]) {
+		it(`I15 actual ${stage} overflow never retries, escalates or publishes a draft`, async () => {
+			const long = "text ".repeat(100000);
+			const { db, runner } = await runHistorianWith({
+				controlled: true, twoPass: true, maxOutputTokens: 2000,
+				historianContextFiles: async () => ({ rules: "rules", wrap: text => text }),
+				resolveHostContextLimit: () => 64000,
+				fallbackModels: ["test/backup"],
+				outputs: [stage === "repair" ? long : successXml(long), successXml()],
+			});
+			try {
+				expect(runner.run).toHaveBeenCalledTimes(1);
+				expect(getCompartments(db, "ses-historian")).toEqual([]);
+				expect(latestHistorianFailureReason(db)).toContain(`stage=${stage}`);
+			} finally { closeQuietly(db); }
+		});
+	}
+	for (const mode of ["draft", "editor", "fallback", "unknown", "missing-fallback", "atomic"]) {
+		it(`I15 controlled ${mode} window refuses before dispatch and publication`, async () => {
+			const messages = rawMessages();
+			if (mode === "atomic") messages[0].parts = [{ type: "text", text: "huge original ".repeat(60000) }];
+			const large = "full host data ".repeat(40000);
+			const { db, runner } = await runHistorianWith({
+				controlled: true, providerMessages: messages,
+				historianContextFiles: async () => ({
+					rules: "\n\nreference rules",
+					wrap: (text: string, editor = false) => (mode === "draft" || (mode === "editor" && editor) ? large : "") + text,
+				}),
+				maxOutputTokens: 2000,
+				twoPass: mode === "editor",
+				fallbackModels: ["test/fallback"],
+				resolveHostContextLimit: key => key === "test/model"
+					? mode === "unknown" ? undefined : 64000
+					: mode === "missing-fallback" ? undefined : mode === "fallback" ? 2300 : 64000,
+				outputs: [successXml(), successXml()],
+			});
+			try {
+				expect(runner.run).not.toHaveBeenCalled();
+				expect(getCompartments(db, "ses-historian")).toEqual([]);
+				expect(latestHistorianFailureReason(db)).toMatch(/producer_prompt_/);
+			} finally { closeQuietly(db); }
+		});
+	}
+
 	it("controlled in-process RP historian runs draft, repair, fallback and editor without project writes", async () => {
 		const { auxiliaryRunner, historianWindowResolver } =
 			await import("./controlled-host");
@@ -1025,7 +1100,10 @@ describe("runPiHistorian", () => {
 				eligibleEndOrdinal: 3,
 				eligibleEndMessageId: "m2",
 			}),
-			historianContextFiles: [{ path: "CSC", content: "authorized reference" }],
+			historianContextFiles: async () => ({
+				rules: "\n\ntest host rules",
+				wrap: (text: string) => `authorized reference\n\n${text}`,
+			}),
 			fallbackModels: binding.fallbackModels,
 			producerContextLimits: new Map(),
 			resolveHostContextLimit: historianWindowResolver(binding),
@@ -1043,6 +1121,10 @@ describe("runPiHistorian", () => {
 				),
 			).toBeTrue();
 			expect(calls[0].systemPrompt).toContain("RP 版");
+			for (const call of calls) {
+				expect(call.systemPrompt.split("test host rules")).toHaveLength(2);
+				expect(call.userMessage).toContain("authorized reference");
+			}
 			expect(calls[0].userMessage).toContain("authorized reference");
 			expect(calls[2].userMessage).toContain("authorized reference");
 			expect(calls[2].userMessage).toBe(calls[1].userMessage);

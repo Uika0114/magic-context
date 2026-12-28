@@ -4,7 +4,7 @@ import type {
 	SubagentRunner,
 	SubagentRunOptions,
 } from "@magic-context/core/shared/subagent-runner";
-import type { HistorianReferences } from "./historian-context-files";
+import type { HistorianLoader } from "./historian-context-files";
 import type {
 	ContextEvidence,
 	FrozenSections,
@@ -58,7 +58,8 @@ export interface PiHostOptions extends PiHostPolicy {
 		model: NonNullable<ExtensionContext["model"]>;
 		historian: HistorianBinding;
 	};
-	references?(ownerAllowed: boolean): HistorianReferences;
+	/** Pin the current turn now; read the selected files only when a task starts. */
+	references?(cwd: string): HistorianLoader;
 	frozen?: FrozenSections;
 	modules?(): readonly TurnModule[];
 	evidence?(value: ContextEvidence): void;

@@ -8670,7 +8670,7 @@ function spawnPiHistorianRun(args: {
 					},
 					resolveHostContextLimit: (model) => {
 						const bound = historian.resolveHostContextLimit?.(model);
-						if (bound !== undefined) return bound;
+						if (historian.controlled || bound !== undefined) return bound;
 						const slash = model.indexOf("/");
 						if (slash < 1) return undefined;
 						const window = ctx.modelRegistry?.find(

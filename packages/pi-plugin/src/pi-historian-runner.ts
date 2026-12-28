@@ -119,7 +119,7 @@ import {
 } from "@magic-context/core/hooks/magic-context/historian-history-wait";
 import { globalOrdinalOffset } from "@magic-context/core/features/magic-context/compartment-storage";
 import { rpTemplates } from "./rp/templates";
-import { type HistorianContextFiles, renderHistorianReferences } from "./historian-context-files";
+import { type HistorianInput, renderHistorianReferences } from "./historian-context-files";
 import {
 	describeHistorianPromptTrim,
 	fitHistorianPrompt,
@@ -439,7 +439,7 @@ export function clearPiHistorianAlertState(sessionId: string): void {
 export interface PiHistorianDeps {
 	controlled?: boolean;
 	rpMode?: boolean;
-	historianContextFiles?: HistorianContextFiles;
+	historianContextFiles?: HistorianInput;
 	/** SQLite handle for the shared cortexkit DB. */
 	db: Database;
 	/** Pi-resolved sessionId (from `pi.sessionManager.getSessionId()`). */
@@ -600,22 +600,20 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					undefined,
 					deps.resolveHostOutputLimit?.(primaryModelKey) ?? 32_000,
 				));
-	const historianSystemPrompt = withContentLanguageDirective(
-		deps.rpMode ? rpTemplates.historian : COMPARTMENT_AGENT_SYSTEM_PROMPT,
-		deps.language,
-		{ preserveUserQuotes: true },
-	);
+
 	const historianChunkTokens = producerSourceLocalBudget(
 		providerHistorianChunkTokens,
 		piModelRefToCanonical(historianModel ?? fallbackModelId ?? ""),
 	);
 	const resolveProducerContextLimit = (model: string): number | undefined => {
 		const hostWindow = deps.resolveHostContextLimit?.(model);
+		if (deps.controlled && deps.resolveHostContextLimit) return hostWindow;
 		const primaryWindow =
 			model === piModelRefToCanonical(historianModel)
 				? historianContextLimit
 				: undefined;
 		const suppliedWindow = deps.producerContextLimits?.get(model);
+		if (deps.controlled) return primaryWindow ?? suppliedWindow;
 		const cachedWindow = resolveKnownHistorianContextLimit(model);
 		const window =
 			hostWindow ?? primaryWindow ?? suppliedWindow ?? cachedWindow;
@@ -918,15 +916,20 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				});
 			const factExtractionEnabled =
 				memoryEnabled !== false && autoPromote !== false;
-			const historianReferences =
-				deps.controlled || factExtractionEnabled
-					? renderHistorianReferences(deps.historianContextFiles)
-					: "";
+			const input = deps.historianContextFiles;
+			const host = typeof input === "function" ? await input(signal) : undefined;
+			if (deps.controlled && !host?.rules.trim()) throw new Error("historian reference rules unavailable");
+			const systemPrompt = (body: string) => withContentLanguageDirective(
+				body + (host?.rules ?? ""), deps.language, { preserveUserQuotes: true },
+			);
+			const historianSystemPrompt = systemPrompt(deps.rpMode ? rpTemplates.historian : COMPARTMENT_AGENT_SYSTEM_PROMPT);
+			const historianEditorSystemPrompt = systemPrompt(deps.rpMode ? rpTemplates.editor : HISTORIAN_EDITOR_SYSTEM_PROMPT);
+			const historianReferences = typeof input !== "function" && factExtractionEnabled
+				? renderHistorianReferences(input) : "";
 			const promptFit = fitHistorianPrompt({
 				omitSeeds: deps.rpMode,
-				...(deps.controlled
-					? { hostReferences: historianReferences }
-					: { historianReferences }),
+				hostReferences: host?.wrap,
+				historianReferences,
 				window: {
 					modelKey: fitModelKey || undefined,
 					contextLimitTokens: fitContext,
@@ -1094,7 +1097,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			// golden. The prompt fit above rendered these blocks, trimmed if the
 			// producer window needed room for the chunk. Mirrors the OpenCode
 			// incremental runner.
-			const fittedAtomicSource = chunk.oversizeAtomicUnit
+			const fittedAtomicSource = !deps.controlled && chunk.oversizeAtomicUnit
 				? fitAtomicHistorianSourceToProducerWindow({
 						text: chunk.text,
 						resultBoundaries: chunk.toolResultBoundaries,
@@ -1103,7 +1106,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 						maxSourceTokens: promptFit.roomTokens,
 					})
 				: null;
-			const chunkText = chunk.oversizeAtomicUnit
+			const chunkText = deps.controlled || chunk.oversizeAtomicUnit
 				? (fittedAtomicSource?.text ?? chunk.text)
 				: truncateHistorianInputIfNeeded(chunk.text, chunkTokens);
 			const producerSourceTokens = estimateTokens(chunkText);
@@ -1124,7 +1127,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				contextLimitTokens: historianContextLimit,
 				maxOutputTokens,
 			});
-			if (producerWindowFailure) {
+			if (!deps.controlled && producerWindowFailure) {
 				telemetry.failureReason = producerWindowFailure;
 				rollbackDrainReservation();
 				sessionLog(
@@ -1234,11 +1237,24 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 			};
 
 			retainDrainReservationForRetryThrottle = true;
-			const historianEditorSystemPrompt = withContentLanguageDirective(
-				deps.rpMode ? rpTemplates.editor : HISTORIAN_EDITOR_SYSTEM_PROMPT,
-				deps.language,
-				{ preserveUserQuotes: true },
-			);
+			// Guard the entire authorized chain before any candidate receives this stage.
+			// The editor receives a draft, not the source; reserve its maximum length now
+			// and recheck the actual validated text below, outside the draft fallback path.
+			const checkWindow = (stage: string, system: string, user: string, reserve = 0) => {
+				if (!host) return;
+				const sourceLocal = estimateTokens(user) + reserve;
+				const systemLocal = estimateTokens(system);
+				for (const window of [{ modelKey: fitModelKey, contextLimitTokens: fitContext, maxOutputTokens }, ...fallbackWindows]) {
+					const reason = producerPromptFailureReason({ ...window, sourceLocal, systemLocal, toolsLocal: 0 });
+					if (reason) throw new Error(`${reason} stage=${stage} model=${window.modelKey}`);
+				}
+			};
+			const editorPrompt = (draft: string) => {
+				const text = buildHistorianEditorPrompt(draft);
+				return host ? host.wrap(text, true) : text;
+			};
+			checkWindow("draft", historianSystemPrompt, prompt);
+			if (twoPass && host) checkWindow("editor", historianEditorSystemPrompt, editorPrompt(""), maxOutputTokens);
 
 			// First pass.
 			if (!forceDrainQuota) {
@@ -1302,6 +1318,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 					validatedPass.error,
 					deps.language,
 				);
+				checkWindow("repair", historianSystemPrompt, repairPrompt);
 				fallbackPrompt = repairPrompt;
 				const repairResult = await runHistorianSubagentWithTransientRetries({
 					runner,
@@ -1458,6 +1475,8 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 				const draftAssistantText = validatedDraftText ?? "";
 				if (draftAssistantText.trim().length > 0) {
 					sessionLog(sessionId, "historian two-pass: running editor on draft");
+					const editorMessage = editorPrompt(draftAssistantText);
+					checkWindow("editor", historianEditorSystemPrompt, editorMessage);
 					const editorResult = await runHistorianSubagentWithTransientRetries({
 						runner,
 						sessionId,
@@ -1466,7 +1485,7 @@ async function runPiHistorianAccepted(deps: PiHistorianDeps): Promise<void> {
 						options: {
 							agent: HISTORIAN_AGENT_NAME,
 							systemPrompt: historianEditorSystemPrompt,
-							userMessage: buildHistorianEditorPrompt(draftAssistantText),
+							userMessage: editorMessage,
 							model: historianModel,
 							timeoutMs: historianTimeoutMs,
 							cwd: directory,
